@@ -1470,9 +1470,88 @@ struct PeerAcc<'a> {
     last_outbound: Option<(i64, &'a str)>,
 }
 
+struct RunnerKey {
+    observed: bool,
+    finishing: bool,
+    workers: BTreeMap<String, String>,
+}
+
+impl RunnerKey {
+    fn from_observation(runner: &RunnerObservation) -> Self {
+        match runner {
+            RunnerObservation::Observed {
+                workers,
+                finish_requested_by,
+                ..
+            } => Self {
+                observed: true,
+                finishing: finish_requested_by.is_some(),
+                workers: workers.clone(),
+            },
+            _ => Self {
+                observed: false,
+                finishing: false,
+                workers: BTreeMap::new(),
+            },
+        }
+    }
+
+    fn matches(&self, runner: &RunnerObservation) -> bool {
+        match runner {
+            RunnerObservation::Observed {
+                workers,
+                finish_requested_by,
+                ..
+            } => {
+                self.observed
+                    && self.finishing == finish_requested_by.is_some()
+                    && self.workers == *workers
+            }
+            _ => !self.observed && !self.finishing && self.workers.is_empty(),
+        }
+    }
+}
+
+struct StreamKeyEntry {
+    id: String,
+    stream_bytes: u64,
+    observed_at: i64,
+    reply_draft: Option<(String, bool)>,
+}
+
+fn streams_match(cached: &[StreamKeyEntry], live: &BTreeMap<String, Progress>) -> bool {
+    cached.len() == live.len()
+        && cached.iter().zip(live.iter()).all(|(c, (lk, lv))| {
+            c.id == *lk
+                && c.stream_bytes == lv.stream_bytes
+                && c.observed_at == lv.observed_at
+                && match (&c.reply_draft, &lv.reply_draft) {
+                    (None, None) => true,
+                    (Some((ct, ctr)), Some(ld)) => ct == &ld.text && *ctr == ld.truncated,
+                    _ => false,
+                }
+        })
+}
+
+fn capture_streams(streams: &BTreeMap<String, Progress>) -> Vec<StreamKeyEntry> {
+    streams
+        .iter()
+        .map(|(id, p)| StreamKeyEntry {
+            id: id.clone(),
+            stream_bytes: p.stream_bytes,
+            observed_at: p.observed_at,
+            reply_draft: p
+                .reply_draft
+                .as_ref()
+                .map(|d| (d.text.clone(), d.truncated)),
+        })
+        .collect()
+}
+
 /// Accumulates the event-derived parts across incremental refreshes and caches
 /// the record-derived parts of the last snapshot, so a stream-only change only
-/// re-derives `PersonaNow`.
+/// re-derives `PersonaNow` and decision-only backfill ticks return the cached
+/// `Arc<StageModel>` in O(1).
 #[derive(Default)]
 pub(crate) struct Builder {
     generation: u64,
@@ -1535,6 +1614,10 @@ pub(crate) struct Builder {
     peers_by_persona: BTreeMap<String, Vec<PeerLink>>,
     work_last_seq: BTreeMap<String, Option<i64>>,
     open_works_by_persona: BTreeMap<String, Vec<String>>,
+    // Cached output & runner/stream inputs for O(1) decision-only backfill ticks.
+    last_runner: Option<RunnerKey>,
+    last_streams: Vec<StreamKeyEntry>,
+    last_model: Option<Arc<StageModel>>,
 }
 
 impl Builder {
@@ -1546,7 +1629,34 @@ impl Builder {
         runner: &RunnerObservation,
         streams: &BTreeMap<String, Progress>,
     ) -> Arc<StageModel> {
+        let runner_unchanged = self
+            .last_runner
+            .as_ref()
+            .is_some_and(|prev| prev.matches(runner));
+        let streams_unchanged = streams_match(&self.last_streams, streams);
+
         if let Some(snap) = snapshot {
+            let event_hydration_unchanged = self.hydration.events_complete
+                == snap.hydration.events_complete
+                && self.hydration.loaded_events == snap.hydration.loaded_events
+                && self.hydration.total_events == snap.hydration.total_events
+                && self.hydration.oldest_loaded_seq == snap.hydration.oldest_loaded_seq;
+            if snap.is_backfill_only
+                && snap.older_events.is_empty()
+                && snap.events.is_empty()
+                && snap.event_seeds.is_none()
+                && event_hydration_unchanged
+                && runner_unchanged
+                && streams_unchanged
+            {
+                if let Some(cached) = self.last_model.as_ref() {
+                    self.hydration = snap.hydration.clone();
+                    return Arc::clone(cached);
+                }
+            }
+            // Drop cached model before mutating `self.timeline` so `Arc::get_mut`
+            // is not blocked by `Builder`'s own reference.
+            self.last_model = None;
             self.hydration = snap.hydration.clone();
             let ingested = self.ingest_events(snap);
             if ingested > 0 {
@@ -1561,6 +1671,7 @@ impl Builder {
                 self.records_generation = self.records_generation.wrapping_add(1);
             }
         } else {
+            self.last_model = None;
             self.stream_generation = self.stream_generation.wrapping_add(1);
         }
         self.generation = self.generation.wrapping_add(1);
@@ -1592,7 +1703,7 @@ impl Builder {
         for (i, p) in personas.iter().enumerate() {
             persona_idx.entry(p.id.clone()).or_insert(i);
         }
-        Arc::new(StageModel {
+        let model = Arc::new(StageModel {
             generation: self.generation,
             timeline_generation: self.timeline_generation,
             records_generation: self.records_generation,
@@ -1624,7 +1735,15 @@ impl Builder {
             outcome_idx: Arc::clone(&self.outcome_idx),
             delivery_idx: Arc::clone(&self.delivery_idx),
             need_idx: Arc::clone(&self.need_idx),
-        })
+        });
+        if !runner_unchanged {
+            self.last_runner = Some(RunnerKey::from_observation(runner));
+        }
+        if !streams_unchanged {
+            self.last_streams = capture_streams(streams);
+        }
+        self.last_model = Some(Arc::clone(&model));
+        model
     }
 
     fn record_delivery_check(&mut self, delivery_ref: &str, check: DeliveryCheck) {

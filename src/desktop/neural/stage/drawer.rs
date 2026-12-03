@@ -2626,13 +2626,19 @@ fn persona(
 
 fn format_elapsed_ms(ms: Option<u64>) -> Option<String> {
     let ms = ms?;
-    if ms < 1000 {
+    if ms == 0 {
+        Some("<1s".to_owned())
+    } else if ms < 1_000 {
         Some(format!("{ms}ms"))
     } else if ms < 60_000 {
-        Some(format!("{:.1}s", ms as f64 / 1000.0_f64))
+        if ms % 1_000 == 0 {
+            Some(format!("{}s", ms / 1_000))
+        } else {
+            Some(format!("{:.1}s", ms as f64 / 1_000.0_f64))
+        }
     } else {
         let mins = ms / 60_000;
-        let secs = (ms % 60_000) / 1000;
+        let secs = (ms % 60_000) / 1_000;
         Some(format!("{mins}m {secs:02}s"))
     }
 }
@@ -2967,10 +2973,13 @@ fn paint_command_terminal_card(
                 .show(
                     ui,
                     |ui| {
-                        let cmd_tip = if !cmd.working_directory.trim().is_empty() {
-                            format!("$ {hydrated_cmd_line}\ncwd: {}", cmd.working_directory.trim())
+                        let tip_cmd = non_empty(hydrated_cmd_line).unwrap_or(prog);
+                        let cmd_tip = if let Some(cwd) = non_empty(&cmd.working_directory) {
+                            format!("$ {tip_cmd}\ncwd: {cwd}")
+                        } else if let Some(mode) = non_empty(&cmd.directory_mode) {
+                            format!("$ {tip_cmd}\ncwd: {mode}")
                         } else {
-                            format!("$ {hydrated_cmd_line}")
+                            format!("$ {tip_cmd}")
                         };
                         ui.add(
                             egui::Label::new(
@@ -3132,10 +3141,34 @@ fn paint_command_terminal_card(
             } else {
                 p.canvas
             };
+            let mono_line_h = ui
+                .ctx()
+                .fonts_mut(|f| f.row_height(&FontId::monospace(10.5_f32)))
+                .max(11.0_f32);
+            let well_margin_v = 11.0_f32; // Frame inner_margin: top 5 + bottom 6
+            let mut below_well_h = 4.0_f32 + 20.0_f32; // spacing + footer row
+            if !cmd.outputs.is_empty() {
+                below_well_h += 16.0_f32 + 4.0_f32; // compact output chips + spacing
+            }
+            if cmd.next_turn.is_some() {
+                below_well_h += 30.0_f32 + 4.0_f32; // next-turn callout + spacing
+            }
             let well_max_h = if state.cmd_expanded {
                 240.0_f32
             } else {
-                116.0_f32
+                let min_lines_h = (mono_line_h * 4.0_f32).ceil() + 1.0_f32;
+                let fit_h =
+                    (ui.available_height() + 12.0_f32 - well_margin_v - below_well_h).floor();
+                if fit_h >= 116.0_f32 {
+                    116.0_f32
+                } else if fit_h >= min_lines_h {
+                    let whole_lines = ((fit_h - 1.0_f32) / mono_line_h).floor().max(4.0_f32);
+                    (whole_lines * mono_line_h).ceil() + 1.0_f32
+                } else if fit_h >= 24.0_f32 {
+                    min_lines_h
+                } else {
+                    96.0_f32
+                }
             };
             let show_stdout = matches!(
                 state.cmd_stream_tab,
@@ -3151,9 +3184,15 @@ fn paint_command_terminal_card(
                 .fill(well_fill)
                 .stroke(Stroke::new(0.75_f32, p.hairline))
                 .corner_radius(5)
-                .inner_margin(egui::Margin::symmetric(7, 5))
+                .inner_margin(egui::Margin {
+                    left: 7,
+                    right: 7,
+                    top: 5,
+                    bottom: 6,
+                })
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    ui.visuals_mut().clip_rect_margin = 0.0_f32;
                     egui::ScrollArea::vertical()
                         .id_salt((
                             "drawer-cmd-well",
@@ -3162,148 +3201,173 @@ fn paint_command_terminal_card(
                             state.cmd_stream_tab as u8,
                         ))
                         .max_height(well_max_h)
+                        .min_scrolled_height(well_max_h)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            let err_ink = p.ink_on(CORAL, well_fill);
-                            let mut painted_any = false;
+                            egui::Frame::new()
+                                .inner_margin(egui::Margin {
+                                    left: 0,
+                                    right: 0,
+                                    top: 0,
+                                    bottom: 2,
+                                })
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    let err_ink = p.ink_on(CORAL, well_fill);
+                                    let mut painted_any = false;
 
-                            if let Some(err) = err_line {
-                                painted_any = true;
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format!("error: {err}"))
-                                            .monospace()
-                                            .size(10.5_f32)
-                                            .strong()
-                                            .color(err_ink),
-                                    )
-                                    .wrap()
-                                    .selectable(true),
-                                );
-                            }
-
-                            if show_stdout {
-                                if painted_any {
-                                    ui.add_space(4.0_f32);
-                                }
-                                painted_any = true;
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(stdout_text.trim_end())
-                                            .monospace()
-                                            .size(10.5_f32)
-                                            .color(p.text),
-                                    )
-                                    .wrap()
-                                    .selectable(true),
-                                );
-                            }
-
-                            if show_stderr {
-                                if painted_any {
-                                    ui.add_space(4.0_f32);
-                                }
-                                painted_any = true;
-                                let bar_resp = ui.horizontal_top(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 0.0_f32;
-                                    ui.add_space(7.0_f32);
-                                    ui.vertical(|ui| {
-                                        ui.set_width(ui.available_width().max(60.0_f32));
+                                    if let Some(err) = err_line {
+                                        painted_any = true;
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(stderr_text.trim_end())
+                                                RichText::new(format!("error: {err}"))
                                                     .monospace()
                                                     .size(10.5_f32)
+                                                    .strong()
                                                     .color(err_ink),
                                             )
                                             .wrap()
                                             .selectable(true),
                                         );
-                                    });
-                                });
-                                let br = bar_resp.response.rect;
-                                ui.painter().line_segment(
-                                    [
-                                        pos2(br.left() + 1.5_f32, br.top() + 1.0_f32),
-                                        pos2(br.left() + 1.5_f32, br.bottom() - 1.0_f32),
-                                    ],
-                                    Stroke::new(2.0_f32, err_ink),
-                                );
-                            }
+                                    }
 
-                            if !painted_any {
-                                let placeholder = if cmd.is_live {
-                                    "Command running — awaiting output…"
-                                } else if detail_loading {
-                                    "Loading command output…"
-                                } else {
-                                    match state.cmd_stream_tab {
-                                        DrawerOutputStreamTab::All => "No stdout or stderr captured.",
-                                        DrawerOutputStreamTab::Stdout => "No stdout output.",
-                                        DrawerOutputStreamTab::Stderr => "No stderr output.",
+                                    if show_stdout {
+                                        if painted_any {
+                                            ui.add_space(4.0_f32);
+                                        }
+                                        painted_any = true;
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(stdout_text.trim_end())
+                                                    .monospace()
+                                                    .size(10.5_f32)
+                                                    .color(p.text),
+                                            )
+                                            .wrap()
+                                            .selectable(true),
+                                        );
                                     }
-                                };
-                                ui.label(
-                                    RichText::new(placeholder)
-                                        .monospace()
-                                        .size(10.2_f32)
-                                        .color(p.muted),
-                                );
-                            } else if detail_loading {
-                                ui.add_space(3.0_f32);
-                                ui.label(
-                                    RichText::new("… loading full stream")
-                                        .monospace()
-                                        .size(9.5_f32)
-                                        .color(p.muted),
-                                );
-                            } else {
-                                let trunc_note = match state.cmd_stream_tab {
-                                    DrawerOutputStreamTab::Stdout if stdout_truncated => Some(
-                                        format!("… stdout truncated ({})", format_bytes(stdout_bytes)),
-                                    ),
-                                    DrawerOutputStreamTab::Stderr if stderr_truncated => Some(
-                                        format!("… stderr truncated ({})", format_bytes(stderr_bytes)),
-                                    ),
-                                    DrawerOutputStreamTab::All
-                                        if stdout_truncated || stderr_truncated =>
-                                    {
-                                        Some("… output preview truncated".to_owned())
+
+                                    if show_stderr {
+                                        if painted_any {
+                                            ui.add_space(4.0_f32);
+                                        }
+                                        painted_any = true;
+                                        let bar_resp = ui.horizontal_top(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 0.0_f32;
+                                            ui.add_space(7.0_f32);
+                                            ui.vertical(|ui| {
+                                                ui.set_width(ui.available_width().max(60.0_f32));
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(stderr_text.trim_end())
+                                                            .monospace()
+                                                            .size(10.5_f32)
+                                                            .color(err_ink),
+                                                    )
+                                                    .wrap()
+                                                    .selectable(true),
+                                                );
+                                            });
+                                        });
+                                        let br = bar_resp.response.rect;
+                                        ui.painter().line_segment(
+                                            [
+                                                pos2(br.left() + 1.5_f32, br.top() + 1.0_f32),
+                                                pos2(br.left() + 1.5_f32, br.bottom() - 1.0_f32),
+                                            ],
+                                            Stroke::new(2.0_f32, err_ink),
+                                        );
                                     }
-                                    _ => None,
-                                };
-                                if let Some(note) = trunc_note {
-                                    ui.add_space(3.0_f32);
-                                    ui.label(
-                                        RichText::new(note)
-                                            .monospace()
-                                            .size(9.5_f32)
-                                            .color(p.muted),
-                                    );
-                                }
-                            }
+
+                                    if !painted_any {
+                                        let placeholder = if cmd.is_live {
+                                            "Command running — awaiting output…"
+                                        } else if detail_loading {
+                                            "Loading command output…"
+                                        } else {
+                                            match state.cmd_stream_tab {
+                                                DrawerOutputStreamTab::All => {
+                                                    "No stdout or stderr captured."
+                                                }
+                                                DrawerOutputStreamTab::Stdout => {
+                                                    "No stdout output."
+                                                }
+                                                DrawerOutputStreamTab::Stderr => {
+                                                    "No stderr output."
+                                                }
+                                            }
+                                        };
+                                        ui.label(
+                                            RichText::new(placeholder)
+                                                .monospace()
+                                                .size(10.2_f32)
+                                                .color(p.muted),
+                                        );
+                                    } else if detail_loading {
+                                        ui.add_space(3.0_f32);
+                                        ui.label(
+                                            RichText::new("… loading full stream")
+                                                .monospace()
+                                                .size(9.5_f32)
+                                                .color(p.muted),
+                                        );
+                                    } else {
+                                        let trunc_note = match state.cmd_stream_tab {
+                                            DrawerOutputStreamTab::Stdout if stdout_truncated => {
+                                                Some(format!(
+                                                    "… stdout truncated ({})",
+                                                    format_bytes(stdout_bytes)
+                                                ))
+                                            }
+                                            DrawerOutputStreamTab::Stderr if stderr_truncated => {
+                                                Some(format!(
+                                                    "… stderr truncated ({})",
+                                                    format_bytes(stderr_bytes)
+                                                ))
+                                            }
+                                            DrawerOutputStreamTab::All
+                                                if stdout_truncated || stderr_truncated =>
+                                            {
+                                                Some("… output preview truncated".to_owned())
+                                            }
+                                            _ => None,
+                                        };
+                                        if let Some(note) = trunc_note {
+                                            ui.add_space(3.0_f32);
+                                            ui.label(
+                                                RichText::new(note)
+                                                    .monospace()
+                                                    .size(9.5_f32)
+                                                    .color(p.muted),
+                                            );
+                                        }
+                                    }
+                                });
                         });
                 });
 
             // Output file chips (up to 4 basenames)
             if !cmd.outputs.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(4.0_f32, 3.0_f32);
-                    for path in cmd.outputs.iter().take(4) {
-                        let leaf = short_path_leaf(path);
-                        mini_mono_pill(ui, &clip(leaf, 24), p.amber, 16.0_f32)
-                            .on_hover_text(path.as_str());
-                    }
-                    if cmd.outputs.len() > 4 {
-                        let extra = cmd.outputs.len().saturating_sub(4);
-                        ui.label(
-                            RichText::new(format!("+{extra} more"))
-                                .monospace()
-                                .size(9.5_f32)
-                                .color(p.muted),
-                        );
-                    }
+                ui.scope(|ui| {
+                    ui.spacing_mut().interact_size.y = 16.0_f32;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(4.0_f32, 3.0_f32);
+                        for path in cmd.outputs.iter().take(4) {
+                            let leaf = short_path_leaf(path);
+                            mini_mono_pill(ui, &clip(leaf, 24), p.amber, 16.0_f32)
+                                .on_hover_text(path.as_str());
+                        }
+                        if cmd.outputs.len() > 4 {
+                            let extra = cmd.outputs.len().saturating_sub(4);
+                            ui.label(
+                                RichText::new(format!("+{extra} more"))
+                                    .monospace()
+                                    .size(9.5_f32)
+                                    .color(p.muted),
+                            );
+                        }
+                    });
                 });
             }
 
@@ -3591,6 +3655,7 @@ fn paint_persona_last_response_and_output(
                     },
                     |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0_f32;
+                        ui.spacing_mut().interact_size = vec2(0.0_f32, 18.0_f32);
                         // Right-to-left order: Expand/Compact rightmost, HH:MM UTC to its left
                         if has_expandable {
                             let link_lbl = if is_expanded { "Compact" } else { "Expand" };
@@ -3602,6 +3667,7 @@ fn paint_persona_last_response_and_output(
                             )
                             .fill(Color32::TRANSPARENT)
                             .stroke(Stroke::NONE)
+                            .min_size(vec2(0.0_f32, 16.0_f32))
                             .frame(false);
                             if ui
                                 .add(btn)
@@ -3626,65 +3692,79 @@ fn paint_persona_last_response_and_output(
             egui::ScrollArea::vertical()
                 .id_salt(("drawer-last-resp", &person.id, resp.id))
                 .max_height(body_max_h)
+                .min_scrolled_height(if is_expanded {
+                    body_max_h
+                } else {
+                    body_max_h.min(64.0_f32)
+                })
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 4.0_f32;
-                    if !primary_text.is_empty() {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(primary_text).size(11.5_f32).color(p.text),
-                            )
-                            .wrap()
-                            .selectable(true),
-                        );
-                    }
-                    if let Some(cd) = distinct_cont {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(cd).size(11.0_f32).color(p.muted),
-                            )
-                            .wrap()
-                            .selectable(true),
-                        );
-                    }
-                    if is_expanded {
-                        if let Some(wn) = working_note {
-                            hairline_divider(ui);
-                            ui.label(
-                                RichText::new("WORKING NOTE")
-                                    .monospace()
-                                    .size(9.0_f32)
-                                    .color(p.muted),
-                            );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(wn).size(11.0_f32).color(p.muted),
-                                )
-                                .wrap()
-                                .selectable(true),
-                            );
-                        }
-                        if let Some(se) = stance_effect {
-                            hairline_divider(ui);
-                            ui.label(
-                                RichText::new("STANCE EFFECT")
-                                    .monospace()
-                                    .size(9.0_f32)
-                                    .color(p.muted),
-                            );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(se)
-                                        .size(11.0_f32)
-                                        .italics()
-                                        .color(p.muted),
-                                )
-                                .wrap()
-                                .selectable(true),
-                            );
-                        }
-                    }
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin {
+                            left: 0,
+                            right: 0,
+                            top: 0,
+                            bottom: 2,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 4.0_f32;
+                            if !primary_text.is_empty() {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(primary_text).size(11.5_f32).color(p.text),
+                                    )
+                                    .wrap()
+                                    .selectable(true),
+                                );
+                            }
+                            if let Some(cd) = distinct_cont {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(cd).size(11.0_f32).color(p.muted),
+                                    )
+                                    .wrap()
+                                    .selectable(true),
+                                );
+                            }
+                            if is_expanded {
+                                if let Some(wn) = working_note {
+                                    hairline_divider(ui);
+                                    ui.label(
+                                        RichText::new("WORKING NOTE")
+                                            .monospace()
+                                            .size(9.0_f32)
+                                            .color(p.muted),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(wn).size(11.0_f32).color(p.muted),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
+                                    );
+                                }
+                                if let Some(se) = stance_effect {
+                                    hairline_divider(ui);
+                                    ui.label(
+                                        RichText::new("STANCE EFFECT")
+                                            .monospace()
+                                            .size(9.0_f32)
+                                            .color(p.muted),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(se)
+                                                .size(11.0_f32)
+                                                .italics()
+                                                .color(p.muted),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
+                                    );
+                                }
+                            }
+                        });
                 });
         });
 
@@ -3700,7 +3780,7 @@ fn paint_persona_last_response_and_output(
     // Card 2 — Last Command Output (Real Terminal + Stepper + ↻ Next Turn)
     if !commands.is_empty() {
         if last_response.is_some() {
-            ui.add_space(6.0_f32);
+            ui.add_space(2.0_f32);
         }
         let total_cmds = commands.len();
         let cmd_idx = state
@@ -3932,68 +4012,71 @@ fn paint_persona_passed_with_peers(
     }
 
     // Filter micro-row (`All | Sent → | Recv ← | ↻ Self`)
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(4.0_f32, 3.0_f32);
-        let all_lbl = format!("All ({total_relays})");
-        let sent_lbl = if sent_relays > 0 {
-            format!("Sent → ({sent_relays})")
-        } else {
-            "Sent →".to_owned()
-        };
-        let recv_lbl = if recv_relays > 0 {
-            format!("Recv ← ({recv_relays})")
-        } else {
-            "Recv ←".to_owned()
-        };
-        let self_lbl = if self_relays > 0 {
-            format!("↻ Self ({self_relays})")
-        } else {
-            "↻ Self".to_owned()
-        };
-        if micro_toggle_pill(
-            ui,
-            &all_lbl,
-            state.pass_filter == DrawerPassFilter::All,
-            p.blue,
-            false,
-        )
-        .clicked()
-        {
-            state.pass_filter = DrawerPassFilter::All;
-        }
-        if micro_toggle_pill(
-            ui,
-            &sent_lbl,
-            state.pass_filter == DrawerPassFilter::Sent,
-            hue,
-            false,
-        )
-        .clicked()
-        {
-            state.pass_filter = DrawerPassFilter::Sent;
-        }
-        if micro_toggle_pill(
-            ui,
-            &recv_lbl,
-            state.pass_filter == DrawerPassFilter::Recv,
-            TEAL,
-            false,
-        )
-        .clicked()
-        {
-            state.pass_filter = DrawerPassFilter::Recv;
-        }
-        if micro_toggle_pill(
-            ui,
-            &self_lbl,
-            state.pass_filter == DrawerPassFilter::SelfLoop,
-            p.amber,
-            false,
-        )
-        .clicked()
-        {
-            state.pass_filter = DrawerPassFilter::SelfLoop;
-        }
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size.y = 18.0_f32;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0_f32, 3.0_f32);
+            let all_lbl = format!("All ({total_relays})");
+            let sent_lbl = if sent_relays > 0 {
+                format!("Sent → ({sent_relays})")
+            } else {
+                "Sent →".to_owned()
+            };
+            let recv_lbl = if recv_relays > 0 {
+                format!("Recv ← ({recv_relays})")
+            } else {
+                "Recv ←".to_owned()
+            };
+            let self_lbl = if self_relays > 0 {
+                format!("↻ Self ({self_relays})")
+            } else {
+                "↻ Self".to_owned()
+            };
+            if micro_toggle_pill(
+                ui,
+                &all_lbl,
+                state.pass_filter == DrawerPassFilter::All,
+                p.blue,
+                false,
+            )
+            .clicked()
+            {
+                state.pass_filter = DrawerPassFilter::All;
+            }
+            if micro_toggle_pill(
+                ui,
+                &sent_lbl,
+                state.pass_filter == DrawerPassFilter::Sent,
+                hue,
+                false,
+            )
+            .clicked()
+            {
+                state.pass_filter = DrawerPassFilter::Sent;
+            }
+            if micro_toggle_pill(
+                ui,
+                &recv_lbl,
+                state.pass_filter == DrawerPassFilter::Recv,
+                TEAL,
+                false,
+            )
+            .clicked()
+            {
+                state.pass_filter = DrawerPassFilter::Recv;
+            }
+            if micro_toggle_pill(
+                ui,
+                &self_lbl,
+                state.pass_filter == DrawerPassFilter::SelfLoop,
+                p.amber,
+                false,
+            )
+            .clicked()
+            {
+                state.pass_filter = DrawerPassFilter::SelfLoop;
+            }
+        });
     });
     ui.add_space(5.0_f32);
 
@@ -4101,19 +4184,22 @@ fn paint_persona_passed_with_peers(
                     );
                 }
                 if let Some(first_file) = relay.file_paths.first() {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0_f32;
-                        let leaf = short_path_leaf(first_file);
-                        mini_mono_pill(ui, &clip(leaf, 28), p.amber, 15.0_f32);
-                        if relay.file_paths.len() > 1 {
-                            let extra = relay.file_paths.len().saturating_sub(1);
-                            ui.label(
-                                RichText::new(format!("+{extra}"))
-                                    .monospace()
-                                    .size(9.5_f32)
-                                    .color(p.muted),
-                            );
-                        }
+                    ui.scope(|ui| {
+                        ui.spacing_mut().interact_size.y = 16.0_f32;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0_f32;
+                            let leaf = short_path_leaf(first_file);
+                            mini_mono_pill(ui, &clip(leaf, 28), p.amber, 15.0_f32);
+                            if relay.file_paths.len() > 1 {
+                                let extra = relay.file_paths.len().saturating_sub(1);
+                                ui.label(
+                                    RichText::new(format!("+{extra}"))
+                                        .monospace()
+                                        .size(9.5_f32)
+                                        .color(p.muted),
+                                );
+                            }
+                        });
                     });
                 }
             },

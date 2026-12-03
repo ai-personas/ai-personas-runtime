@@ -16,8 +16,9 @@
 //!   (never `substr(bytes, ...)` on huge blobs, and never reads > 1 MiB into RAM).
 
 use super::{
-    CommandRunSummary, FlowDetail, FlowDetailKey, FlowLedger, FlowRelay, FlowRelayKind,
-    HottestHandoff, NextTurnReaction, PersonaFlowSummary, RelayTarget, TurnResponseSummary,
+    format_directory_label, meaningful_output_line, CommandRunSummary, FlowDetail, FlowDetailKey,
+    FlowLedger, FlowRelay, FlowRelayKind, HottestHandoff, NextTurnReaction, PersonaFlowSummary,
+    RelayTarget, TurnResponseSummary,
 };
 use eframe::egui;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
@@ -3983,7 +3984,11 @@ impl FlowEngine {
                 kind: FlowRelayKind::Command,
                 is_self_loop,
                 kind_badge,
-                headline: format!("$ {}", raw.command_line),
+                headline: if raw.command_line.trim().is_empty() {
+                    meaningful_output_line(&body_preview, HEADLINE_MAX_CHARS)
+                } else {
+                    format!("$ {}", raw.command_line)
+                },
                 body_preview,
                 full_body: None,
                 event_digest: None,
@@ -4128,7 +4133,7 @@ impl FlowEngine {
                 is_self_loop,
                 kind_badge,
                 headline: format!("$ {}", cmd_arc.command_line),
-                body_preview: format!("[{}] {}", cmd_arc.live_state, cmd_arc.directory_mode),
+                body_preview: command_body_preview(cmd_arc),
                 full_body: None,
                 event_digest: None,
                 reply_to: None,
@@ -4393,13 +4398,25 @@ impl FlowEngine {
                 summary.last_passed_relay_id = Some(item.relay.id);
                 summary.last_passed_seq = item.relay.seq;
                 summary.last_passed_created = Some(item.relay.created);
-                let snippet_src = if item.relay.headline.is_empty() {
-                    &item.relay.body_preview
+                summary.last_passed_snippet = if item.relay.kind == FlowRelayKind::Command {
+                    let head = collapse_single_line(&item.relay.headline, 72);
+                    let out = meaningful_output_line(&item.relay.body_preview, 100);
+                    match (head.is_empty(), out.is_empty()) {
+                        (true, true) => None,
+                        (false, true) => Some(head),
+                        (true, false) => Some(out),
+                        (false, false) => {
+                            Some(truncate_chars(&format!("{head} \u{00b7} {out}"), 180))
+                        }
+                    }
                 } else {
-                    &item.relay.headline
+                    let snippet_src = if item.relay.headline.is_empty() {
+                        &item.relay.body_preview
+                    } else {
+                        &item.relay.headline
+                    };
+                    non_empty_trimmed(Some(snippet_src)).map(|s| collapse_single_line(&s, 180))
                 };
-                summary.last_passed_snippet =
-                    non_empty_trimmed(Some(snippet_src)).map(|s| collapse_single_line(&s, 180));
             }
 
             if let Some(peer) = item.relay.to.peer_id() {
@@ -5018,12 +5035,21 @@ impl FlowEngine {
                 );
                 let mut preview = ev.purpose.clone().unwrap_or_default();
                 if let Some(err) = &ev.check_error {
-                    if !preview.is_empty() {
-                        preview.push_str(" — ");
+                    let err_line = meaningful_output_line(err, 220);
+                    if !err_line.is_empty() {
+                        if !preview.is_empty() {
+                            preview.push_str(" — ");
+                        }
+                        preview.push_str(&err_line);
                     }
-                    preview.push_str(err);
                 }
-                body_preview = collapse_single_line(&preview, BODY_PREVIEW_MAX_CHARS);
+                body_preview = if !preview.trim().is_empty() {
+                    collapse_single_line(&preview, BODY_PREVIEW_MAX_CHARS)
+                } else if let Some(cmd) = linked_cmd.as_ref() {
+                    command_body_preview(cmd)
+                } else {
+                    String::new()
+                };
                 verdict = Some(if ok { "pass" } else { "fail" }.to_owned());
             }
             "package_review" => {
@@ -5242,24 +5268,38 @@ impl FlowEngine {
 
 fn command_body_preview(cmd: &CommandRunSummary) -> String {
     if cmd.is_live {
-        return format!("[{}] {}", cmd.live_state, cmd.directory_mode);
+        let dir = format_directory_label(&cmd.directory_mode, &cmd.working_directory);
+        return if dir.is_empty() {
+            format!("[{}]", cmd.live_state)
+        } else {
+            format!("[{}] {dir}", cmd.live_state)
+        };
     }
     if let Some(err) = &cmd.error {
-        let mut s = collapse_single_line(err, 220);
-        if !cmd.stderr_preview.is_empty() {
+        let mut s = meaningful_output_line(err, 220);
+        if s.is_empty() {
+            s = collapse_single_line(err, 220);
+        }
+        let stderr_line = meaningful_output_line(&cmd.stderr_preview, 140);
+        if !stderr_line.is_empty() {
             s.push_str(" \u{00b7} ");
-            s.push_str(&collapse_single_line(&cmd.stderr_preview, 140));
+            s.push_str(&stderr_line);
         }
         return truncate_chars(&s, BODY_PREVIEW_MAX_CHARS);
     }
-    if cmd.problem && !cmd.stderr_preview.trim().is_empty() {
-        return collapse_single_line(&cmd.stderr_preview, BODY_PREVIEW_MAX_CHARS);
+    if cmd.problem {
+        let stderr_line = meaningful_output_line(&cmd.stderr_preview, BODY_PREVIEW_MAX_CHARS);
+        if !stderr_line.is_empty() {
+            return stderr_line;
+        }
     }
-    if !cmd.stdout_preview.trim().is_empty() {
-        return collapse_single_line(&cmd.stdout_preview, BODY_PREVIEW_MAX_CHARS);
+    let stdout_line = meaningful_output_line(&cmd.stdout_preview, BODY_PREVIEW_MAX_CHARS);
+    if !stdout_line.is_empty() {
+        return stdout_line;
     }
-    if !cmd.stderr_preview.trim().is_empty() {
-        return collapse_single_line(&cmd.stderr_preview, BODY_PREVIEW_MAX_CHARS);
+    let stderr_line = meaningful_output_line(&cmd.stderr_preview, BODY_PREVIEW_MAX_CHARS);
+    if !stderr_line.is_empty() {
+        return stderr_line;
     }
     if !cmd.outputs.is_empty() {
         return format!("outputs: {}", summarize_paths(&cmd.outputs));

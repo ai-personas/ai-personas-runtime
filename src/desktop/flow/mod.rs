@@ -158,6 +158,10 @@ impl CommandRunSummary {
             stderr_object: self.stderr_object.clone(),
         }
     }
+
+    pub fn directory_label(&self) -> String {
+        format_directory_label(&self.directory_mode, &self.working_directory)
+    }
 }
 
 /// Grounded summary of an accepted `DecisionV4` turn (`invocations WHERE state='accepted'`).
@@ -587,4 +591,552 @@ impl FlowDetailCache {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Smart output preview & compact elapsed/directory formatting helpers
+// ---------------------------------------------------------------------------
+
+/// Formats an elapsed duration in milliseconds for compact UI badges.
+///
+/// SQLite `command_run` `started`/`finished` timestamps are integer Unix seconds,
+/// so `ms == 0` represents a sub-second run (`"<1s"`), never literally `"0ms"`.
+pub fn format_elapsed_ms(ms: u64) -> String {
+    if ms == 0 {
+        "<1s".to_owned()
+    } else if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        if ms % 1_000 == 0 {
+            format!("{}s", ms / 1_000)
+        } else {
+            format!("{:.1}s", ms as f64 / 1_000.0)
+        }
+    } else {
+        format!("{}m {}s", ms / 60_000, (ms % 60_000) / 1_000)
+    }
+}
+
+/// Formats a command's execution directory label without duplicating redundant
+/// mode/leaf segments (e.g. `directory_mode = "workspace"` with
+/// `working_directory = ".../workspace"` renders as `"workspace"`, never
+/// `"workspace · workspace"`).
+pub fn format_directory_label(directory_mode: &str, working_directory: &str) -> String {
+    let mode = directory_mode.trim();
+    let dir_trimmed = working_directory.trim().trim_end_matches(['/', '\\']);
+    let leaf = dir_trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(dir_trimmed);
+
+    match (mode.is_empty(), leaf.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => mode.to_owned(),
+        (true, false) => leaf.to_owned(),
+        (false, false) => {
+            if leaf.eq_ignore_ascii_case(mode) {
+                mode.to_owned()
+            } else {
+                format!("{mode} \u{00b7} {leaf}")
+            }
+        }
+    }
+}
+
+/// Extracts a concise, human-meaningful single-line preview from command output.
+///
+/// - Skips blank lines and pure punctuation/brace/delimiter lines (`{`, `}`, `},`, `],`,
+///   `---`, `===`, `"`, etc.).
+/// - For JSON-like output (pretty-printed or compact, even when truncated), collects up
+///   to 3 informative leaf key-value pairs (`key: value`) joined by `" · "`, cleaning
+///   redundant quotes and trailing commas and clipping cleanly to `max_chars`.
+/// - For non-JSON output, prefers the last short summary line containing pass/fail/error/
+///   found/violations signals, or otherwise the first non-delimiter line, collapsed to a
+///   single line and clipped to `max_chars`.
+/// - If every line consists solely of punctuation, falls back to the first non-empty
+///   trimmed line.
+pub fn meaningful_output_line(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    if looks_like_json(trimmed) {
+        let kv_items = extract_json_kv_pairs(trimmed, 3);
+        if !kv_items.is_empty() {
+            return join_json_items(&kv_items, max_chars);
+        }
+        let scalar_items = extract_json_scalars(trimmed, 3);
+        if !scalar_items.is_empty() {
+            return join_json_items(&scalar_items, max_chars);
+        }
+    }
+
+    if let Some(summary) = trimmed
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !is_delimiter_only_line(line) && is_summary_line(line))
+    {
+        return clip_single_line(summary, max_chars);
+    }
+
+    if let Some(first_meaningful) = trimmed
+        .lines()
+        .map(str::trim)
+        .find(|line| !is_delimiter_only_line(line))
+    {
+        return clip_single_line(first_meaningful, max_chars);
+    }
+
+    trimmed
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| clip_single_line(line, max_chars))
+        .unwrap_or_default()
+}
+
+fn is_delimiter_only_line(line: &str) -> bool {
+    let t = line.trim();
+    t.is_empty()
+        || t.chars().all(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '{' | '}'
+                        | '['
+                        | ']'
+                        | '('
+                        | ')'
+                        | ','
+                        | ';'
+                        | ':'
+                        | '-'
+                        | '='
+                        | '_'
+                        | '*'
+                        | '/'
+                        | '\\'
+                        | '|'
+                        | '"'
+                        | '\''
+                        | '`'
+                        | '~'
+                        | '+'
+                )
+        })
+}
+
+fn looks_like_json(trimmed: &str) -> bool {
+    let mut chars = trimmed.chars();
+    match chars.next() {
+        Some('{') => {
+            let rest = chars.as_str().trim_start();
+            rest.is_empty() || rest.starts_with('"') || rest.starts_with('}')
+        }
+        Some('[') => {
+            let rest = chars.as_str().trim_start();
+            if rest.is_empty()
+                || rest.starts_with(']')
+                || rest.starts_with('{')
+                || rest.starts_with('[')
+                || rest.starts_with('"')
+            {
+                return true;
+            }
+            let token_end = rest
+                .find(|c: char| c == ',' || c == ']' || c.is_whitespace())
+                .unwrap_or(rest.len());
+            let token = &rest[..token_end];
+            if matches!(token, "true" | "false" | "null")
+                || (!token.is_empty() && is_json_number_token(token))
+            {
+                let after = rest[token_end..].trim_start();
+                return after.is_empty()
+                    || after.starts_with(',')
+                    || (after.starts_with(']') && after[1..].trim().is_empty());
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn is_json_number_token(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    let mut i = 0;
+    if bytes.get(i) == Some(&b'-') {
+        i += 1;
+    }
+    let start_digits = i;
+    while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+    }
+    if i == start_digits {
+        return false;
+    }
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        let frac_start = i;
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        if i == frac_start {
+            return false;
+        }
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(bytes.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        let exp_start = i;
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        if i == exp_start {
+            return false;
+        }
+    }
+    i == bytes.len()
+}
+
+fn skip_ascii_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn read_json_string(s: &str, start_quote: usize) -> (String, usize) {
+    let mut out = String::new();
+    let mut escaped = false;
+    let body = &s[start_quote + 1..];
+    for (rel_idx, ch) in body.char_indices() {
+        if escaped {
+            match ch {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'n' | 'r' | 't' => out.push(' '),
+                other => out.push(other),
+            }
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return (out, start_quote + 1 + rel_idx + 1);
+        } else {
+            out.push(ch);
+        }
+    }
+    (out, s.len())
+}
+
+fn scan_json_primitive_end(s: &str, start: usize) -> usize {
+    for (rel_idx, ch) in s[start..].char_indices() {
+        if matches!(ch, ',' | '}' | ']') || ch.is_whitespace() {
+            return start + rel_idx;
+        }
+    }
+    s.len()
+}
+
+fn extract_json_kv_pairs(s: &str, max_items: usize) -> Vec<String> {
+    let mut limit = s.len().min(65_536);
+    while limit > 0 && !s.is_char_boundary(limit) {
+        limit -= 1;
+    }
+    let slice = &s[..limit];
+    let bytes = slice.as_bytes();
+    let mut primary: Vec<String> = Vec::with_capacity(max_items);
+    let mut secondary: Vec<String> = Vec::with_capacity(max_items);
+    let mut i = 0usize;
+
+    while i < bytes.len() && primary.len() < max_items {
+        let Some(rel_q) = slice[i..].find('"') else {
+            break;
+        };
+        let q_start = i + rel_q;
+        let (key_raw, after_key) = read_json_string(slice, q_start);
+        let mut j = skip_ascii_ws(bytes, after_key);
+
+        if bytes.get(j) != Some(&b':') {
+            i = after_key;
+            continue;
+        }
+        j = skip_ascii_ws(bytes, j + 1);
+        if j >= bytes.len() {
+            break;
+        }
+
+        let key = collapse_ws_owned(&key_raw);
+        match bytes[j] {
+            b'{' | b'[' => {
+                let close = if bytes[j] == b'{' { b'}' } else { b']' };
+                let after_open = skip_ascii_ws(bytes, j + 1);
+                if bytes.get(after_open) == Some(&close) {
+                    if !key.is_empty() {
+                        let empty_lit = if close == b'}' { "{}" } else { "[]" };
+                        primary.push(format!("{key}: {empty_lit}"));
+                    }
+                    i = after_open + 1;
+                } else {
+                    i = j + 1;
+                }
+            }
+            b'"' => {
+                let (val_raw, after_val) = read_json_string(slice, j);
+                let val = collapse_ws_owned(&val_raw);
+                if !key.is_empty() {
+                    if val.is_empty() {
+                        if secondary.len() < max_items {
+                            secondary.push(format!("{key}: \"\""));
+                        }
+                    } else {
+                        primary.push(format!("{key}: {val}"));
+                    }
+                }
+                i = after_val;
+            }
+            _ => {
+                let val_end = scan_json_primitive_end(slice, j);
+                let val = slice[j..val_end].trim();
+                if !key.is_empty() && !val.is_empty() && val != "\u{2026}" {
+                    if val == "null" {
+                        if secondary.len() < max_items {
+                            secondary.push(format!("{key}: null"));
+                        }
+                    } else {
+                        primary.push(format!("{key}: {val}"));
+                    }
+                }
+                i = if val_end > j {
+                    val_end
+                } else {
+                    slice[j..]
+                        .chars()
+                        .next()
+                        .map_or(slice.len(), |ch| j + ch.len_utf8())
+                };
+            }
+        }
+    }
+
+    if primary.len() < max_items {
+        for item in secondary {
+            if primary.len() >= max_items {
+                break;
+            }
+            primary.push(item);
+        }
+    }
+    primary
+}
+
+fn extract_json_scalars(s: &str, max_items: usize) -> Vec<String> {
+    let mut limit = s.len().min(16_384);
+    while limit > 0 && !s.is_char_boundary(limit) {
+        limit -= 1;
+    }
+    let slice = &s[..limit];
+    let bytes = slice.as_bytes();
+    let mut out: Vec<String> = Vec::with_capacity(max_items);
+    let mut i = 0usize;
+
+    while i < bytes.len() && out.len() < max_items {
+        i = skip_ascii_ws(bytes, i);
+        if i >= bytes.len() {
+            break;
+        }
+        match bytes[i] {
+            b'{' | b'}' | b'[' | b']' | b',' | b':' => {
+                i += 1;
+            }
+            b'"' => {
+                let (raw, after) = read_json_string(slice, i);
+                let next = skip_ascii_ws(bytes, after);
+                if bytes.get(next) != Some(&b':') {
+                    let clean = collapse_ws_owned(&raw);
+                    if !clean.is_empty() {
+                        out.push(clean);
+                    }
+                }
+                i = after;
+            }
+            _ => {
+                let end = scan_json_primitive_end(slice, i);
+                let tok = slice[i..end].trim();
+                if !tok.is_empty() && tok != "\u{2026}" && !is_delimiter_only_line(tok) {
+                    out.push(tok.to_owned());
+                }
+                i = if end > i {
+                    end
+                } else {
+                    slice[i..]
+                        .chars()
+                        .next()
+                        .map_or(slice.len(), |ch| i + ch.len_utf8())
+                };
+            }
+        }
+    }
+    out
+}
+
+fn join_json_items(items: &[String], max_chars: usize) -> String {
+    const SEP: &str = " \u{00b7} ";
+    const SEP_CHARS: usize = 3;
+
+    let mut joined = String::new();
+    let mut joined_chars = 0usize;
+
+    for item in items {
+        let clean = collapse_ws_owned(item);
+        if clean.is_empty() {
+            continue;
+        }
+        let item_chars = clean.chars().count();
+        if joined.is_empty() {
+            joined = clean;
+            joined_chars = item_chars;
+            if joined_chars >= max_chars {
+                break;
+            }
+        } else {
+            let fits = joined_chars + SEP_CHARS + item_chars <= max_chars;
+            let room_for_partial = joined_chars + SEP_CHARS + 10 <= max_chars;
+            if !fits && !room_for_partial {
+                break;
+            }
+            joined.push_str(SEP);
+            joined.push_str(&clean);
+            joined_chars += SEP_CHARS + item_chars;
+            if joined_chars >= max_chars {
+                break;
+            }
+        }
+    }
+
+    clip_single_line(&joined, max_chars)
+}
+
+fn is_summary_line(trimmed: &str) -> bool {
+    if trimmed.is_empty() || trimmed.chars().count() > 180 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("ok")
+        && lower
+            .as_bytes()
+            .get(2)
+            .is_none_or(|b| !b.is_ascii_alphanumeric())
+    {
+        return true;
+    }
+    if lower.contains("all ok")
+        || lower.contains("[ok]")
+        || lower.contains("result: ok")
+        || lower.contains("status: ok")
+    {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| {
+            matches!(
+                word,
+                "pass"
+                    | "passed"
+                    | "passing"
+                    | "fail"
+                    | "failed"
+                    | "failing"
+                    | "failure"
+                    | "failures"
+                    | "error"
+                    | "errors"
+                    | "found"
+                    | "violation"
+                    | "violations"
+                    | "exception"
+                    | "panic"
+                    | "panicked"
+                    | "fatal"
+                    | "succeeded"
+                    | "success"
+            ) || (word.len() > 5 && word.ends_with("error") && word != "terror")
+                || (word.len() > 9 && word.ends_with("exception"))
+        })
+}
+
+fn collapse_ws_owned(s: &str) -> String {
+    let mut out = String::with_capacity(s.len().min(256));
+    let mut prev_ws = true;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                prev_ws = true;
+            }
+        } else {
+            if prev_ws && !out.is_empty() {
+                out.push(' ');
+            }
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    out
+}
+
+fn clip_single_line(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut collapsed = String::new();
+    let mut prev_ws = true;
+    let mut count = 0usize;
+    let mut truncated = false;
+
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                prev_ws = true;
+            }
+        } else {
+            let need_space = prev_ws && !collapsed.is_empty();
+            let add = if need_space { 2 } else { 1 };
+            if count + add > max_chars {
+                truncated = true;
+                break;
+            }
+            if need_space {
+                collapsed.push(' ');
+                count += 1;
+            }
+            collapsed.push(ch);
+            count += 1;
+            prev_ws = false;
+        }
+    }
+
+    if !truncated {
+        return collapsed;
+    }
+
+    let target = max_chars.saturating_sub(1);
+    let mut out = String::new();
+    for ch in collapsed.chars().take(target) {
+        out.push(ch);
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out.push('\u{2026}');
+    out
 }

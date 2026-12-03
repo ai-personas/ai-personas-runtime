@@ -2161,7 +2161,6 @@ fn show_live_dock_body(
     let mut toggle_delta_order = false;
     let mut toggle_flow_order = false;
     let mut toggle_flow_follow = false;
-    let mut load_older_flow = false;
 
     ui.allocate_ui_with_layout(
         vec2(hdr_bar_w, hdr_bar_h),
@@ -2409,14 +2408,6 @@ fn show_live_dock_body(
                                     toggle_flow_follow = true;
                                 }
                             }
-                            if view.flow.has_older && ui.available_width() >= 92.0_f32 {
-                                if theater_pill_btn(ui, "Load older", false, p.muted, p, dark)
-                                    .on_hover_text("Fetch older commands and handoffs from ledger")
-                                    .clicked()
-                                {
-                                    load_older_flow = true;
-                                }
-                            }
                         } else if state.mode == DockMode::DeltaSequence && scoped_rev_count > 1 {
                             let order_lbl = if state.delta_newest_first {
                                 "Newest ▾"
@@ -2460,9 +2451,6 @@ fn show_live_dock_body(
         if state.flow_follow_live {
             state.last_scrolled_flow_id = None;
         }
-    }
-    if load_older_flow {
-        actions.push(Action::LoadOlderFlow);
     }
 
     // Secondary persona filter strip when in DeltaSequence and chips didn't fit inline
@@ -3965,9 +3953,13 @@ fn paint_mind_card_with_delta(
     let frame_pad_y = f32::from(margin.top + margin.bottom) + stroke_w * 2.0_f32;
     let inner_w = (card_w - frame_pad_x).max(160.0_f32);
     let inner_h = (card_h - frame_pad_y).max(48.0_f32);
-    let gap_y = if inner_h < 154.0_f32 { 3.0_f32 } else { 4.0_f32 };
+    let gap_y = if inner_h < 154.0_f32 || (!is_live && inner_h < 188.0_f32) {
+        3.0_f32
+    } else {
+        4.0_f32
+    };
     let row1_h = 24.0_f32;
-    let row2_h = 18.0_f32;
+    let row2_h = if is_live { 18.0_f32 } else { 16.0_f32 };
     let cmd_strip_h = 34.0_f32;
     let rev_strip_h = 30.0_f32;
     let row_weather_h = 20.0_f32;
@@ -4239,6 +4231,7 @@ fn paint_mind_card_with_delta(
                                             .map(|(l, t)| (l.as_str(), t.as_str())),
                                         &person.recent_tools,
                                         actual_trail_w,
+                                        row2_h,
                                         chip_tone,
                                         p,
                                         dark,
@@ -4519,34 +4512,50 @@ fn paint_persona_command_strip(
         cursor_r -= 4.0_f32;
 
         if show_delta_toggle {
-            let tg_w = 20.0_f32;
+            let tg_w = 21.0_f32;
+            let tg_h = 13.0_f32;
             let tg_r = Rect::from_min_size(
-                pos2(cursor_r - tg_w, line1_cy - 6.5_f32),
-                vec2(tg_w, 13.0_f32),
+                pos2(cursor_r - tg_w, line1_cy - tg_h * 0.5_f32),
+                vec2(tg_w, tg_h),
             );
             let tg_hov = ui.rect_contains_pointer(tg_r);
             let tg_fill = if tg_hov {
                 widgets::dual_wash(p, dark, p.amber)
             } else {
-                p.panel
+                fill.lerp_to_gamma(p.amber, if dark { 0.14_f32 } else { 0.09_f32 })
+            };
+            let tg_border = if tg_hov {
+                widgets::dual_border(p, dark, p.amber)
+            } else {
+                widgets::dual_border(p, dark, p.amber).gamma_multiply(0.75_f32)
             };
             let tg_ink = if tg_hov {
                 p.ink_on(p.amber, tg_fill)
             } else {
-                p.muted
+                p.ink_on(p.amber, tg_fill).gamma_multiply(0.92_f32)
             };
             painter.rect(
                 tg_r,
-                CornerRadius::same(4),
+                CornerRadius::same(6),
                 tg_fill,
-                Stroke::new(0.7_f32, if tg_hov { p.border_for(p.amber) } else { p.hairline }),
+                Stroke::new(0.85_f32, tg_border),
                 StrokeKind::Inside,
             );
-            painter.text(
-                tg_r.center(),
-                Align2::CENTER_CENTER,
-                "Δ",
-                FontId::monospace(8.8_f32),
+            let tg_g = WidgetText::from(
+                RichText::new("Δ")
+                    .monospace()
+                    .size(8.8_f32)
+                    .strong()
+                    .color(tg_ink),
+            )
+            .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+            let tgsz = tg_g.size();
+            painter.galley(
+                pos2(
+                    tg_r.center().x - tgsz.x * 0.5_f32,
+                    tg_r.center().y - tgsz.y * 0.5_f32,
+                ),
+                tg_g,
                 tg_ink,
             );
             toggle_rect = Some(tg_r);
@@ -4656,9 +4665,15 @@ fn paint_persona_command_strip(
         tip.push_str(&format!(" · {}", format_duration_ms(ms)));
     }
     if !cmd.stderr_preview.trim().is_empty() {
-        tip.push_str(&format!("\nstderr: {}", clip(cmd.stderr_preview.trim(), 140)));
+        tip.push_str(&format!(
+            "\nstderr: {}",
+            meaningful_output_preview(&cmd.stderr_preview, 140)
+        ));
     } else if !cmd.stdout_preview.trim().is_empty() {
-        tip.push_str(&format!("\nstdout: {}", clip(cmd.stdout_preview.trim(), 140)));
+        tip.push_str(&format!(
+            "\nstdout: {}",
+            meaningful_output_preview(&cmd.stdout_preview, 140)
+        ));
     }
     tip.push_str("\nClick to inspect command & output in Flow & Outputs");
 
@@ -4762,41 +4777,60 @@ fn paint_persona_latest_change_strip(
                         let mut right_bound = arrow_x;
 
                         if show_cmd_toggle {
-                            let tg_w = 26.0_f32;
+                            let tg_w = 28.0_f32;
+                            let tg_h = 13.0_f32;
+                            let tg_top = (top_cy - tg_h * 0.5_f32).max(text_r.top());
                             let tg_r = Rect::from_min_size(
-                                pos2(right_bound - tg_w - 4.0_f32, top_cy - 6.0_f32),
-                                vec2(tg_w, 12.0_f32),
+                                pos2(right_bound - tg_w - 4.0_f32, tg_top),
+                                vec2(tg_w, tg_h),
                             );
                             let tg_hov = ui.rect_contains_pointer(tg_r);
                             let tg_fill = if tg_hov {
                                 widgets::dual_wash(p, dark, p.blue)
                             } else {
-                                p.panel
+                                fill.lerp_to_gamma(p.blue, if dark { 0.14_f32 } else { 0.09_f32 })
+                            };
+                            let tg_border = if tg_hov {
+                                widgets::dual_border(p, dark, p.blue)
+                            } else {
+                                widgets::dual_border(p, dark, p.blue).gamma_multiply(0.75_f32)
                             };
                             let tg_ink = if tg_hov {
                                 p.ink_on(p.blue, tg_fill)
                             } else {
-                                p.muted
+                                p.ink_on(p.blue, tg_fill).gamma_multiply(0.92_f32)
                             };
                             painter.rect(
                                 tg_r,
-                                CornerRadius::same(4),
+                                CornerRadius::same(6),
                                 tg_fill,
-                                Stroke::new(
-                                    0.7_f32,
-                                    if tg_hov { p.border_for(p.blue) } else { p.hairline },
-                                ),
+                                Stroke::new(0.85_f32, tg_border),
                                 StrokeKind::Inside,
                             );
-                            painter.text(
-                                tg_r.center(),
-                                Align2::CENTER_CENTER,
-                                "Cmd",
-                                FontId::monospace(8.2_f32),
+                            let tg_g = WidgetText::from(
+                                RichText::new("Cmd")
+                                    .monospace()
+                                    .size(8.4_f32)
+                                    .strong()
+                                    .color(tg_ink),
+                            )
+                            .into_galley(
+                                ui,
+                                Some(TextWrapMode::Extend),
+                                f32::INFINITY,
+                                TextStyle::Small,
+                            );
+                            let tgsz = tg_g.size();
+                            painter.galley(
+                                pos2(
+                                    tg_r.center().x - tgsz.x * 0.5_f32,
+                                    tg_r.center().y - tgsz.y * 0.5_f32,
+                                ),
+                                tg_g,
                                 tg_ink,
                             );
                             cmd_toggle_rect = Some(tg_r);
-                            right_bound = tg_r.left() - 2.0_f32;
+                            right_bound = tg_r.left() - 3.0_f32;
                         }
 
                         let badge_col = p.ink_on(hue, fill);
@@ -5141,22 +5175,25 @@ fn paint_inline_phase_stepper(
 }
 
 /// Strictly single-line tool/phase chip + recent execution trail for Row 2 of a Living Mind Card.
+#[allow(clippy::too_many_arguments)]
 fn paint_inline_tool_trail(
     ui: &mut Ui,
     active_chip: Option<(&str, &str)>,
     recent_tools: &[String],
     max_w: f32,
+    row_h: f32,
     tone: Color32,
     p: theme::Palette,
     dark: bool,
 ) {
+    let h = row_h.max(14.0_f32);
     ui.allocate_ui_with_layout(
-        vec2(max_w, 18.0_f32),
+        vec2(max_w, h),
         egui::Layout::left_to_right(Align::Center),
         |ui| {
             ui.set_width(max_w);
-            ui.set_min_height(18.0_f32);
-            ui.set_max_height(18.0_f32);
+            ui.set_min_height(h);
+            ui.set_max_height(h);
             ui.spacing_mut().item_spacing.x = 5.0_f32;
 
             if let Some((label, hover_tip)) = active_chip {
@@ -5178,7 +5215,8 @@ fn paint_inline_tool_trail(
                 );
                 let sz = g.size();
                 let chip_w = (sz.x.min(chip_max_text).ceil() + 10.0_f32).min(ui.available_width());
-                let (r, resp) = ui.allocate_exact_size(vec2(chip_w, 16.0_f32), Sense::hover());
+                let (r, resp) =
+                    ui.allocate_exact_size(vec2(chip_w, h.min(16.0_f32)), Sense::hover());
                 ui.painter().rect(
                     r,
                     CornerRadius::same(7),
@@ -5273,7 +5311,12 @@ fn paint_response_or_stance_well(
 ) -> bool {
     let well_fill = if dark { p.plinth } else { p.field };
     let well_stroke_w = 0.75_f32;
-    let well_margin = Margin::symmetric(8, 4);
+    let well_margin = Margin {
+        left: 8,
+        right: 8,
+        top: 3,
+        bottom: 4,
+    };
     let inner_w =
         (well_w - f32::from(well_margin.left + well_margin.right) - well_stroke_w * 2.0_f32)
             .max(100.0_f32);
@@ -5282,15 +5325,98 @@ fn paint_response_or_stance_well(
             .max(0.0_f32);
     let hdr_h = 15.0_f32;
     let hdr_gap = 2.0_f32;
+    let bottom_inset = 2.0_f32;
     let show_hdr = inner_h >= 28.0_f32;
-    let scroll_h = if show_hdr {
-        (inner_h - hdr_h - hdr_gap).max(0.0_f32)
+    let raw_scroll_h = if show_hdr {
+        (inner_h - hdr_h - hdr_gap - bottom_inset).max(0.0_f32)
     } else {
-        inner_h
+        (inner_h - bottom_inset).max(0.0_f32)
     };
 
     let mut details_clicked = false;
     let is_live = person.state.is_live();
+
+    // Snap visible scroll viewport height cleanly to whole rendered lines so
+    // the bottom edge of Row 3 never half-slices a line of LAST RESPONSE text.
+    let wrap_w = inner_w.max(110.0_f32);
+    let scroll_h = if raw_scroll_h < 6.0_f32 {
+        raw_scroll_h
+    } else {
+        let phase_offset = if is_live {
+            person
+                .active_phase_detail
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|phase_txt| {
+                    let pg = WidgetText::from(
+                        RichText::new(phase_txt)
+                            .monospace()
+                            .size(9.8_f32)
+                            .strong(),
+                    )
+                    .into_galley(ui, Some(TextWrapMode::Wrap), wrap_w, TextStyle::Small);
+                    pg.size().y + 3.0_f32
+                })
+                .unwrap_or(0.0_f32)
+        } else {
+            0.0_f32
+        };
+
+        if let Some(resp) = last_response {
+            let headline = resp.headline.trim();
+            let cont = resp.continuation_detail.trim();
+            let reason = resp.work_reason.trim();
+            let sub_text = if !cont.is_empty() && cont != headline {
+                Some(format!("Next: {cont}"))
+            } else if !reason.is_empty() && reason != headline {
+                Some(reason.to_owned())
+            } else {
+                None
+            };
+            let rem_after_phase = (raw_scroll_h - phase_offset).max(0.0_f32);
+            if !headline.is_empty() && rem_after_phase >= 6.0_f32 {
+                let hg = WidgetText::from(RichText::new(headline).size(11.2_f32))
+                    .into_galley(ui, Some(TextWrapMode::Wrap), wrap_w, TextStyle::Body);
+                let h_total = hg.size().y;
+                if h_total > rem_after_phase + 0.25_f32 {
+                    (phase_offset + whole_lines_height(&hg, rem_after_phase)).min(raw_scroll_h)
+                } else if let Some(ref sub) = sub_text {
+                    let y_sub = phase_offset + h_total + 3.0_f32;
+                    let rem_sub = raw_scroll_h - y_sub;
+                    let sg = WidgetText::from(RichText::new(sub).size(10.2_f32))
+                        .into_galley(ui, Some(TextWrapMode::Wrap), wrap_w, TextStyle::Body);
+                    let first_sub_h = sg.rows.first().map_or(0.0_f32, |r| r.rect().max.y);
+                    if first_sub_h > 0.0_f32 && rem_sub + 0.25_f32 >= first_sub_h {
+                        (y_sub + whole_lines_height(&sg, rem_sub)).min(raw_scroll_h)
+                    } else {
+                        (phase_offset + h_total).min(raw_scroll_h)
+                    }
+                } else {
+                    raw_scroll_h
+                }
+            } else if let Some(ref sub) = sub_text.filter(|_| rem_after_phase >= 6.0_f32) {
+                let sg = WidgetText::from(RichText::new(sub).size(10.2_f32))
+                    .into_galley(ui, Some(TextWrapMode::Wrap), wrap_w, TextStyle::Body);
+                (phase_offset + whole_lines_height(&sg, rem_after_phase)).min(raw_scroll_h)
+            } else {
+                raw_scroll_h
+            }
+        } else {
+            let sample = WidgetText::from(RichText::new("Ag\nAg").size(11.2_f32))
+                .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Body);
+            let line_step = if sample.rows.len() >= 2 {
+                (sample.rows[1].rect().min.y - sample.rows[0].rect().min.y).max(11.0_f32)
+            } else {
+                sample.size().y.max(11.0_f32)
+            };
+            if raw_scroll_h >= line_step {
+                (((raw_scroll_h + 0.25_f32) / line_step).floor() * line_step).min(raw_scroll_h)
+            } else {
+                raw_scroll_h
+            }
+        }
+    };
 
     egui::Frame::new()
         .fill(well_fill)
@@ -5810,7 +5936,9 @@ fn clock_hms(ts: i64) -> String {
 }
 
 fn format_duration_ms(ms: u64) -> String {
-    if ms < 1000 {
+    if ms == 0 {
+        "<1s".to_owned()
+    } else if ms < 1000 {
         format!("{ms}ms")
     } else if ms < 60_000 {
         format!("{:.1}s", ms as f64 / 1000.0_f64)
@@ -5867,9 +5995,12 @@ fn command_output_preview_line(
     let stderr = cmd.stderr_preview.trim();
     let stdout = cmd.stdout_preview.trim();
     if (cmd.problem || !stderr.is_empty()) && !stderr.is_empty() {
-        (first_non_empty_line(stderr), p.ink_on(CORAL, well_fill))
+        (
+            meaningful_output_preview(stderr, 120),
+            p.ink_on(CORAL, well_fill),
+        )
     } else if !stdout.is_empty() {
-        (first_non_empty_line(stdout), p.muted)
+        (meaningful_output_preview(stdout, 120), p.muted)
     } else if !cmd.outputs.is_empty() {
         let n = cmd.outputs.len();
         (
@@ -5888,12 +6019,192 @@ fn command_output_preview_line(
     }
 }
 
-fn first_non_empty_line(s: &str) -> String {
-    s.lines()
+/// True when a line is empty or contains only structural braces/punctuation/dividers
+/// (`{`, `}`, `},`, `[`, `]`, `---`, `===`, etc.).
+fn is_boilerplate_line(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() {
+        return true;
+    }
+    t.chars().all(|c| {
+        matches!(
+            c,
+            '{' | '}'
+                | '['
+                | ']'
+                | '('
+                | ')'
+                | ','
+                | ':'
+                | ';'
+                | '-'
+                | '='
+                | '_'
+                | '*'
+                | '~'
+                | '#'
+                | '|'
+                | '+'
+                | '/'
+                | '\\'
+                | '`'
+                | '.'
+                | ' '
+                | '\t'
+        )
+    })
+}
+
+/// Parse a pretty-printed JSON line `"key": <val>` into `(key, value_without_trailing_comma)`.
+fn parse_json_key_line(line: &str) -> Option<(&str, &str)> {
+    let rest = line.strip_prefix('"')?;
+    let mut escaped = false;
+    let mut key_end = None;
+    for (i, ch) in rest.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            key_end = Some(i);
+            break;
+        }
+    }
+    let key_end = key_end?;
+    let key = &rest[..key_end];
+    if key.is_empty() {
+        return None;
+    }
+    let after_key = rest[key_end + 1..].trim_start();
+    let val = after_key
+        .strip_prefix(':')?
+        .trim()
+        .trim_end_matches(',')
+        .trim();
+    Some((key, val))
+}
+
+/// True when `text` begins as multi-line pretty-printed JSON (`{\n  "key": ...` or `[\n ...`).
+fn looks_like_pretty_json(text: &str) -> bool {
+    let mut saw_opener = false;
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if matches!(line, "{" | "[") {
+            saw_opener = true;
+            continue;
+        }
+        if is_boilerplate_line(line) {
+            continue;
+        }
+        if parse_json_key_line(line).is_some() {
+            return true;
+        }
+        return saw_opener && (line.starts_with('"') || line.starts_with('{'));
+    }
+    false
+}
+
+/// Extract a crisp, informative single-line preview from command stdout/stderr:
+/// skips empty and pure brace/punctuation lines (`{`, `}`, `},`, `[`, `]`, `---`, `===`)
+/// and, for pretty-printed JSON, joins 2–3 informative `"key": value` leaf lines
+/// (e.g. `clearance: 74 · silk_over_copper: 1 · lib_footprint_issues: 199`).
+fn meaningful_output_preview(text: &str, max_chars: usize) -> String {
+    let max_chars = max_chars.max(16);
+    if looks_like_pretty_json(text) {
+        let mut primary_leaves: Vec<String> = Vec::new();
+        let mut secondary_leaves: Vec<String> = Vec::new();
+        for line in text.lines().map(str::trim) {
+            if let Some((key, raw_val)) = parse_json_key_line(line) {
+                if raw_val.is_empty() || matches!(raw_val, "{" | "[") {
+                    continue;
+                }
+                let is_empty_val = matches!(raw_val, "{}" | "[]" | "\"\"" | "null");
+                let clean_val = if let Some(inner) = raw_val.strip_prefix('"') {
+                    inner.strip_suffix('"').unwrap_or(inner).trim()
+                } else {
+                    raw_val
+                };
+                if clean_val.is_empty() {
+                    continue;
+                }
+                let entry = format!("{}: {}", clip(key, 32), clip(clean_val, 32));
+                if is_empty_val {
+                    if secondary_leaves.len() < 3 {
+                        secondary_leaves.push(entry);
+                    }
+                } else {
+                    primary_leaves.push(entry);
+                    if primary_leaves.len() >= 3 {
+                        break;
+                    }
+                }
+            }
+        }
+        if !primary_leaves.is_empty() {
+            return clip(&primary_leaves.join(" · "), max_chars);
+        }
+        if !secondary_leaves.is_empty() {
+            return clip(&secondary_leaves.join(" · "), max_chars);
+        }
+        let mut scalars: Vec<String> = Vec::new();
+        for line in text.lines().map(str::trim) {
+            if is_boilerplate_line(line) {
+                continue;
+            }
+            let cleaned = line.trim_end_matches(',').trim();
+            let cleaned = cleaned
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(cleaned)
+                .trim();
+            if !cleaned.is_empty() && !is_boilerplate_line(cleaned) {
+                scalars.push(clip(cleaned, 36));
+                if scalars.len() >= 3 {
+                    break;
+                }
+            }
+        }
+        if !scalars.is_empty() {
+            return clip(&scalars.join(" · "), max_chars);
+        }
+    }
+
+    if let Some(line) = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !is_boilerplate_line(l))
+    {
+        return clip(line, max_chars);
+    }
+
+    text.lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
-        .map(|l| clip(l, 120))
+        .map(|l| clip(l, max_chars))
         .unwrap_or_default()
+}
+
+/// Return the exact pixel height of the largest prefix of complete wrapped rows
+/// in `galley` that fit within `max_h` so bottom lines are never half-sliced.
+fn whole_lines_height(galley: &egui::Galley, max_h: f32) -> f32 {
+    if max_h <= 0.0_f32 || galley.rows.is_empty() {
+        return 0.0_f32;
+    }
+    let mut best = 0.0_f32;
+    for row in &galley.rows {
+        let row_bottom = row.rect().max.y;
+        if row_bottom <= max_h + 0.25_f32 {
+            best = row_bottom;
+        } else {
+            break;
+        }
+    }
+    if best > 0.0_f32 {
+        best.min(max_h)
+    } else {
+        max_h
+    }
 }
 
 fn relay_badge_spec(relay: &FlowRelay, p: theme::Palette) -> (String, Color32) {
@@ -7030,23 +7341,67 @@ fn paint_flow_payload_well(
                 p.muted
             };
             if !raw_stream.is_empty() {
-                let mut shown = 0usize;
-                let max_lines = if expanded_card { 3 } else { 3 };
-                for line in raw_stream.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                    if shown >= max_lines || y + 11.0_f32 > body_bottom {
-                        break;
+                if looks_like_pretty_json(raw_stream) {
+                    let preview = meaningful_output_preview(raw_stream, 180);
+                    if !preview.is_empty() && y + 11.0_f32 <= body_bottom {
+                        let pg = WidgetText::from(
+                            RichText::new(&preview)
+                                .monospace()
+                                .size(9.4_f32)
+                                .color(line_col),
+                        )
+                        .into_galley(ui, Some(TextWrapMode::Wrap), text_w, TextStyle::Small);
+                        let avail_body_h = (body_bottom - y).max(0.0_f32);
+                        let clip_h = whole_lines_height(&pg, avail_body_h);
+                        if clip_h > 0.0_f32 {
+                            let clip_r = Rect::from_min_max(
+                                pos2(pad_l, y),
+                                pos2(pad_r, (y + clip_h).min(body_bottom)),
+                            );
+                            ui.painter()
+                                .with_clip_rect(clip_r.intersect(rect))
+                                .galley(pos2(pad_l, y), pg, line_col);
+                        }
                     }
-                    let lg = WidgetText::from(
-                        RichText::new(line)
-                            .monospace()
-                            .size(9.4_f32)
-                            .color(line_col),
-                    )
-                    .into_galley(ui, Some(TextWrapMode::Truncate), text_w, TextStyle::Small);
-                    let lh = lg.size().y;
-                    painter.galley(pos2(pad_l, y), lg, line_col);
-                    y += lh + 1.5_f32;
-                    shown = shown.saturating_add(1);
+                } else {
+                    let mut shown = 0usize;
+                    let max_lines = 3usize;
+                    for line in raw_stream
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !is_boilerplate_line(l))
+                    {
+                        if shown >= max_lines || y + 11.0_f32 > body_bottom {
+                            break;
+                        }
+                        let lg = WidgetText::from(
+                            RichText::new(line)
+                                .monospace()
+                                .size(9.4_f32)
+                                .color(line_col),
+                        )
+                        .into_galley(ui, Some(TextWrapMode::Truncate), text_w, TextStyle::Small);
+                        let lh = lg.size().y;
+                        if y + lh > body_bottom + 0.5_f32 {
+                            break;
+                        }
+                        painter.galley(pos2(pad_l, y), lg, line_col);
+                        y += lh + 1.5_f32;
+                        shown = shown.saturating_add(1);
+                    }
+                    if shown == 0 && y + 11.0_f32 <= body_bottom {
+                        let preview = meaningful_output_preview(raw_stream, 120);
+                        if !preview.is_empty() {
+                            let lg = WidgetText::from(
+                                RichText::new(&preview)
+                                    .monospace()
+                                    .size(9.4_f32)
+                                    .color(line_col),
+                            )
+                            .into_galley(ui, Some(TextWrapMode::Truncate), text_w, TextStyle::Small);
+                            painter.galley(pos2(pad_l, y), lg, line_col);
+                        }
+                    }
                 }
             } else if y + 11.0_f32 <= body_bottom {
                 let (fallback_txt, fallback_col) = command_output_preview_line(cmd, well_fill, p);
@@ -7186,7 +7541,15 @@ fn paint_flow_payload_well(
         if !sub.is_empty() && y + 11.0_f32 <= rect.bottom() - 4.0_f32 {
             let sg = WidgetText::from(RichText::new(sub).size(10.0_f32).color(p.muted))
                 .into_galley(ui, Some(TextWrapMode::Wrap), text_w, TextStyle::Small);
-            painter.galley(pos2(pad_l, y), sg, p.muted);
+            let avail_sub_h = (rect.bottom() - 4.0_f32 - y).max(0.0_f32);
+            let clip_h = whole_lines_height(&sg, avail_sub_h);
+            let sub_clip = Rect::from_min_max(
+                pos2(pad_l, y),
+                pos2(pad_r, (y + clip_h).min(rect.bottom() - 4.0_f32)),
+            );
+            ui.painter()
+                .with_clip_rect(sub_clip.intersect(rect))
+                .galley(pos2(pad_l, y), sg, p.muted);
         }
         return;
     }
@@ -7209,7 +7572,6 @@ fn paint_flow_payload_well(
             },
         ),
     );
-    let body_painter = ui.painter().with_clip_rect(body_clip.intersect(rect));
     if !body.is_empty() {
         let bg = WidgetText::from(
             RichText::new(body)
@@ -7217,7 +7579,14 @@ fn paint_flow_payload_well(
                 .color(p.text),
         )
         .into_galley(ui, Some(TextWrapMode::Wrap), text_w, TextStyle::Body);
-        body_painter.galley(pos2(pad_l, y), bg, p.text);
+        let clip_h = whole_lines_height(&bg, body_clip.height());
+        let snapped_clip = Rect::from_min_max(
+            body_clip.min,
+            pos2(body_clip.max.x, (body_clip.min.y + clip_h).min(body_clip.max.y)),
+        );
+        ui.painter()
+            .with_clip_rect(snapped_clip.intersect(rect))
+            .galley(pos2(pad_l, y), bg, p.text);
     }
 
     if has_files {
@@ -8350,16 +8719,23 @@ fn paint_command_terminal_inspector(
                             .color(p.muted),
                     );
                 }
-                if !cmd.directory_mode.is_empty() {
-                    let dir_txt = if cmd.working_directory.is_empty() {
-                        cmd.directory_mode.clone()
+                let dir_mode = cmd.directory_mode.trim();
+                let dir_leaf = short_target_leaf(&cmd.working_directory);
+                let dir_txt = if !dir_mode.is_empty() {
+                    if dir_leaf.is_empty()
+                        || dir_leaf == "."
+                        || dir_leaf.eq_ignore_ascii_case(dir_mode)
+                    {
+                        dir_mode.to_owned()
                     } else {
-                        format!(
-                            "{} · {}",
-                            cmd.directory_mode,
-                            short_target_leaf(&cmd.working_directory)
-                        )
-                    };
+                        format!("{dir_mode} · {dir_leaf}")
+                    }
+                } else if !dir_leaf.is_empty() && dir_leaf != "." {
+                    dir_leaf.to_owned()
+                } else {
+                    String::new()
+                };
+                if !dir_txt.is_empty() {
                     ui.label(
                         RichText::new(dir_txt)
                             .monospace()

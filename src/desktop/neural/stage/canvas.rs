@@ -2028,12 +2028,487 @@ fn paint_persona_card(
     card_rect
 }
 
-fn cmd_one_line_tail(text: &str) -> Option<&str> {
-    text.lines().rev().map(str::trim).find(|line| !line.is_empty())
+fn is_pure_punct_line(line: &str) -> bool {
+    let t = line.trim();
+    t.is_empty() || t.starts_with("... [truncated") || !t.chars().any(char::is_alphanumeric)
+}
+
+fn clip_mono(s: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(max_chars.saturating_mul(2)));
+    let mut count = 0usize;
+    let mut pending_space = false;
+    let mut truncated = false;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            if count > 0 {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            if count >= max_chars {
+                truncated = true;
+                break;
+            }
+            out.push(' ');
+            count += 1;
+            pending_space = false;
+        }
+        if count >= max_chars {
+            truncated = true;
+            break;
+        }
+        out.push(c);
+        count += 1;
+    }
+    if truncated && max_chars > 1 {
+        if let Some((idx, _)) = out.char_indices().last() {
+            out.truncate(idx);
+        }
+        while out.ends_with([' ', ',', ';', ':']) {
+            out.pop();
+        }
+        out.push('…');
+    }
+    out
+}
+
+fn path_basename(s: &str) -> &str {
+    let trimmed = s.trim().trim_matches(['"', '\'']).trim_end_matches(['/', '\\']);
+    trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|part| !part.is_empty())
+        .unwrap_or(trimmed)
+}
+
+fn is_script_runner(prog: &str) -> bool {
+    let lower = prog.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "python" | "python3" | "kicad6-python" | "sh" | "bash" | "zsh" | "dash" | "env"
+    ) || lower.starts_with("python3.")
+        || lower.ends_with("-python")
+        || lower.ends_with("-python3")
+}
+
+fn split_cmd_tokens(cmd_line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for c in cmd_line.chars() {
+        if escaped {
+            cur.push(c);
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some(q) => {
+                if c == '\\' && (q == '"' || q == '\'') {
+                    escaped = true;
+                } else if c == q {
+                    quote = None;
+                } else {
+                    cur.push(c);
+                }
+            }
+            None => {
+                if c == '\\' {
+                    escaped = true;
+                } else if c == '\'' || c == '"' {
+                    quote = Some(c);
+                } else if c.is_whitespace() {
+                    if !cur.is_empty() {
+                        tokens.push(std::mem::take(&mut cur));
+                    }
+                } else {
+                    cur.push(c);
+                }
+            }
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn extract_runner_target(prog: &str, args: &[String], depth: u8) -> Option<String> {
+    if depth > 2 {
+        return None;
+    }
+    let lower = prog.to_ascii_lowercase();
+    let is_shell = matches!(lower.as_str(), "sh" | "bash" | "zsh" | "dash");
+    let is_env = lower == "env";
+    let mut i = 0usize;
+    while i < args.len() {
+        let tok = args[i].trim();
+        if tok.is_empty() {
+            i += 1;
+            continue;
+        }
+        if is_env && tok.contains('=') && !tok.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if is_env && !tok.starts_with('-') {
+            let sub = path_basename(tok);
+            if is_script_runner(sub) {
+                return extract_runner_target(sub, &args[i + 1..], depth + 1)
+                    .or_else(|| Some(sub.to_owned()));
+            }
+            return Some(sub.to_owned());
+        }
+        if tok == "--" {
+            if let Some(next) = args.get(i + 1) {
+                let base = path_basename(next);
+                if !base.is_empty() {
+                    return Some(base.to_owned());
+                }
+            }
+            return None;
+        }
+        if tok.starts_with('-') {
+            if !is_shell && tok == "-m" {
+                if let Some(module) = args.get(i + 1).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    return Some(module.to_owned());
+                }
+                return None;
+            }
+            if !is_shell && tok == "-c" {
+                return None;
+            }
+            if is_shell && !tok.starts_with("--") && tok.contains('c') {
+                if let Some(inline) = args.get(i + 1) {
+                    let inner = split_cmd_tokens(inline);
+                    if let Some(first) = inner.first() {
+                        let first_clean = first.trim();
+                        let ok_cmd = !first_clean.is_empty()
+                            && !first_clean.contains('=')
+                            && !first_clean
+                                .chars()
+                                .any(|c| matches!(c, ';' | '|' | '&' | '(' | ')' | '$'))
+                            && !matches!(
+                                first_clean,
+                                "set"
+                                    | "cd"
+                                    | "export"
+                                    | "if"
+                                    | "for"
+                                    | "while"
+                                    | "echo"
+                                    | "true"
+                                    | "false"
+                            );
+                        if ok_cmd {
+                            let sub = path_basename(first_clean);
+                            if is_script_runner(sub) {
+                                return extract_runner_target(sub, &inner[1..], depth + 1)
+                                    .or_else(|| Some(sub.to_owned()));
+                            }
+                            return Some(sub.to_owned());
+                        }
+                    }
+                }
+                return None;
+            }
+            if (!is_shell && matches!(tok, "-W" | "-X"))
+                || (is_shell && matches!(tok, "-o" | "+o"))
+            {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        let base = path_basename(tok);
+        if !base.is_empty() && base.chars().any(char::is_alphanumeric) {
+            return Some(base.to_owned());
+        }
+        i += 1;
+    }
+    None
+}
+
+fn cmd_badge_program(cmd: &CommandRunSummary) -> String {
+    let raw_prog = cmd.program.trim();
+    let base_prog = if !raw_prog.is_empty() {
+        path_basename(raw_prog)
+    } else if !cmd.tool.trim().is_empty() {
+        cmd.tool.trim()
+    } else {
+        "cmd"
+    };
+    if is_script_runner(base_prog) {
+        let cmd_line = cmd.command_line.trim();
+        if !cmd_line.is_empty() {
+            let tokens = split_cmd_tokens(cmd_line);
+            let args = match tokens.first() {
+                Some(first) if path_basename(first).eq_ignore_ascii_case(base_prog) => &tokens[1..],
+                _ => tokens.as_slice(),
+            };
+            if let Some(target) = extract_runner_target(base_prog, args, 0) {
+                return target;
+            }
+        }
+    }
+    base_prog.to_owned()
+}
+
+fn parse_json_kv_line(line: &str) -> Option<(&str, &str)> {
+    let l = line.trim();
+    if !l.starts_with('"') {
+        return None;
+    }
+    let bytes = l.as_bytes();
+    let mut i = 1usize;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == b'"' {
+            break;
+        }
+        i += 1;
+    }
+    if i >= bytes.len() || i <= 1 {
+        return None;
+    }
+    let key = &l[1..i];
+    let rest = l[i + 1..].trim_start();
+    let val_raw = rest.strip_prefix(':')?.trim();
+    let val = val_raw.strip_suffix(',').unwrap_or(val_raw).trim();
+    if val.is_empty() {
+        return None;
+    }
+    Some((key, val))
+}
+
+fn clean_json_scalar(val: &str) -> Option<String> {
+    let v = val.trim().trim_end_matches(',').trim();
+    if v.is_empty() || matches!(v, "{" | "}" | "[" | "]" | "{}" | "[]") {
+        return None;
+    }
+    let unquoted = if v.starts_with('"') && v.ends_with('"') && v.len() >= 2 {
+        &v[1..v.len() - 1]
+    } else if let Some(stripped) = v.strip_prefix('"') {
+        stripped
+    } else {
+        v
+    };
+    let unquoted = unquoted.trim();
+    if unquoted.is_empty() || !unquoted.chars().any(char::is_alphanumeric) {
+        return None;
+    }
+    Some(unquoted.to_owned())
+}
+
+fn is_hex_digest(s: &str) -> bool {
+    s.len() >= 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn extract_inline_json_pairs(line: &str) -> Option<String> {
+    let l = line.trim();
+    if !l.starts_with('{') || !l.contains("\":") {
+        return None;
+    }
+    let bytes = l.as_bytes();
+    let mut primary: Vec<String> = Vec::with_capacity(2);
+    let mut fallback: Vec<String> = Vec::with_capacity(2);
+    let mut i = 1usize;
+    while i < bytes.len() && primary.len() < 2 {
+        while i < bytes.len() && bytes[i] != b'"' {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let key_start = i + 1;
+        i += 1;
+        let mut esc = false;
+        while i < bytes.len() {
+            if esc {
+                esc = false;
+            } else if bytes[i] == b'\\' {
+                esc = true;
+            } else if bytes[i] == b'"' {
+                break;
+            }
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let key = &l[key_start..i];
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b':' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let val_raw = if bytes[i] == b'"' {
+            let v_start = i;
+            i += 1;
+            let mut v_esc = false;
+            while i < bytes.len() {
+                if v_esc {
+                    v_esc = false;
+                } else if bytes[i] == b'\\' {
+                    v_esc = true;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            &l[v_start..i]
+        } else if bytes[i] == b'{' || bytes[i] == b'[' {
+            i += 1;
+            continue;
+        } else {
+            let v_start = i;
+            while i < bytes.len() && !matches!(bytes[i], b',' | b'}' | b']') {
+                i += 1;
+            }
+            &l[v_start..i]
+        };
+        if !key.is_empty() {
+            if let Some(val) = clean_json_scalar(val_raw) {
+                let entry = format!("{key}: {}", clip_mono(&val, 22));
+                if !is_hex_digest(&val) && val != "null" {
+                    primary.push(entry);
+                } else if fallback.len() < 2 {
+                    fallback.push(entry);
+                }
+            }
+        }
+    }
+    if !primary.is_empty() {
+        Some(primary.join(" · "))
+    } else if !fallback.is_empty() {
+        Some(fallback.join(" · "))
+    } else {
+        None
+    }
+}
+
+fn meaningful_cmd_line(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        let mut primary: Vec<String> = Vec::with_capacity(2);
+        let mut fallback: Vec<String> = Vec::with_capacity(2);
+        let mut pending_array_key: Option<&str> = None;
+
+        for raw in trimmed.lines().take(48) {
+            let l = raw.trim();
+            if l.starts_with("... [truncated") {
+                break;
+            }
+            if is_pure_punct_line(l) {
+                if l.starts_with(']') || l.starts_with('}') {
+                    pending_array_key = None;
+                }
+                continue;
+            }
+            if let Some((key, val)) = parse_json_kv_line(l) {
+                if val == "[" {
+                    pending_array_key = Some(key);
+                } else if val == "{" {
+                    pending_array_key = None;
+                } else if let Some(clean_val) = clean_json_scalar(val) {
+                    pending_array_key = None;
+                    let entry = format!("{key}: {}", clip_mono(&clean_val, 22));
+                    if !is_hex_digest(&clean_val) && clean_val != "null" {
+                        primary.push(entry);
+                        if primary.len() >= 2 {
+                            break;
+                        }
+                    } else if fallback.len() < 2 {
+                        fallback.push(entry);
+                    }
+                } else {
+                    pending_array_key = None;
+                }
+            } else if let Some(arr_key) = pending_array_key {
+                if let Some(item) = clean_json_scalar(l) {
+                    if fallback.len() < 2 {
+                        fallback.push(format!("{arr_key}: {}", clip_mono(&item, 20)));
+                    }
+                    pending_array_key = None;
+                }
+            }
+        }
+
+        if !primary.is_empty() {
+            return Some(primary.join(" · "));
+        }
+        if !fallback.is_empty() {
+            return Some(fallback.join(" · "));
+        }
+        if let Some(first_line) = trimmed
+            .lines()
+            .map(str::trim)
+            .find(|l| !is_pure_punct_line(l))
+        {
+            if let Some(inline) = extract_inline_json_pairs(first_line) {
+                return Some(inline);
+            }
+            if let Some(clean) = clean_json_scalar(first_line) {
+                return Some(clip_mono(&clean, 64));
+            }
+            return Some(clip_mono(first_line, 64));
+        }
+        return None;
+    }
+
+    trimmed
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !is_pure_punct_line(line))
+        .map(|line| {
+            if let Some((key, val)) = parse_json_kv_line(line) {
+                if let Some(clean_val) = clean_json_scalar(val) {
+                    return format!("{key}: {}", clip_mono(&clean_val, 22));
+                }
+            }
+            extract_inline_json_pairs(line).unwrap_or_else(|| clip_mono(line, 64))
+        })
+}
+
+fn fit_badge_tail(tail: &str, budget: usize) -> String {
+    if tail.chars().count() <= budget {
+        return tail.to_owned();
+    }
+    if let Some((first, _)) = tail.split_once(" · ") {
+        if first.chars().count() <= budget {
+            return first.to_owned();
+        }
+        return clip_mono(first, 64);
+    }
+    clip_mono(tail, 64)
 }
 
 fn format_elapsed_ms(ms: u64) -> String {
-    if ms < 1_000 {
+    if ms == 0 {
+        "<1s".to_owned()
+    } else if ms < 1_000 {
         format!("{ms}ms")
     } else if ms < 60_000 {
         format!("{:.1}s", ms as f64 / 1_000.0_f64)
@@ -2092,7 +2567,11 @@ fn format_command_tooltip(cmd: &CommandRunSummary) -> String {
         [cmd.stdout_preview.as_str(), cmd.stderr_preview.as_str()]
     };
     for stream_text in streams {
-        for line in stream_text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        for line in stream_text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !is_pure_punct_line(l))
+        {
             if lines_added >= 5 {
                 break;
             }
@@ -2179,14 +2658,7 @@ fn paint_command_result_badge(
     );
 
     let cy = rect.center().y;
-    let prog = cmd.program.trim();
-    let prog = if !prog.is_empty() {
-        prog
-    } else if !cmd.tool.trim().is_empty() {
-        cmd.tool.trim()
-    } else {
-        "cmd"
-    };
+    let prog_label = cmd_badge_program(cmd);
 
     let right_tag = if is_running {
         "RUN".to_owned()
@@ -2220,11 +2692,11 @@ fn paint_command_result_badge(
             left_x = rect.left() + 14.5_f32;
         }
         let compact_txt = if is_running {
-            format!("$ {prog} · RUN")
+            format!("$ {prog_label} · RUN")
         } else if is_succeeded {
-            format!("✓ $ {prog} · {right_tag}")
+            format!("✓ $ {prog_label} · {right_tag}")
         } else {
-            format!("✗ $ {prog} · {right_tag}")
+            format!("✗ $ {prog_label} · {right_tag}")
         };
         let avail_w = (rect.right() - left_x - 5.0_f32).max(20.0_f32);
         let galley = WidgetText::from(RichText::new(compact_txt).monospace().size(9.3_f32).color(ink))
@@ -2237,7 +2709,7 @@ fn paint_command_result_badge(
         return rect;
     }
 
-    // Standard width (>= 190px): left status + `$ <program> · <tail>` | right mono tag pill + optional `↗`
+    // Standard width (>= 190px): left status + `$ <script/program> · <tail>` | right mono tag pill + optional `↗`
     let mut right_edge = rect.right() - 5.0_f32;
     if !is_running {
         painter.text(
@@ -2276,38 +2748,52 @@ fn paint_command_result_badge(
         tag_ink,
     );
 
-    let mut left_x = rect.left() + 6.5_f32;
-    let left_txt = if is_running {
+    let left_x = if is_running {
         let dot_c = pos2(rect.left() + 8.5_f32, cy);
         if animating {
             let pulse = ((time * 3.2_f64).sin() * 0.5_f64 + 0.5_f64) as f32;
             painter.circle_filled(dot_c, 3.8_f32 + 1.1_f32 * pulse, ink.gamma_multiply(0.22_f32));
         }
         painter.circle_filled(dot_c, 2.3_f32, ink);
-        left_x = rect.left() + 15.0_f32;
-        format!("$ {prog} · running…")
-    } else if is_succeeded {
-        let tail = cmd_one_line_tail(&cmd.stdout_preview)
-            .or_else(|| cmd_one_line_tail(&cmd.stderr_preview));
-        match tail {
-            Some(t) => format!("✓ $ {prog} · {}", clip(t, 64)),
-            None => format!("✓ $ {prog}"),
-        }
+        rect.left() + 15.0_f32
     } else {
-        let tail = cmd
-            .error
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| cmd_one_line_tail(&cmd.stderr_preview))
-            .or_else(|| cmd_one_line_tail(&cmd.stdout_preview));
+        rect.left() + 6.5_f32
+    };
+    let left_max_w = (tag_rect.left() - left_x - 5.0_f32).max(24.0_f32);
+    let max_chars = (left_max_w / 5.75_f32).floor() as usize;
+
+    let left_txt = if is_running {
+        let prog_cap = max_chars.saturating_sub(13).clamp(10, 28);
+        let prog_disp = clip_mono(&prog_label, prog_cap);
+        format!("$ {prog_disp} · running…")
+    } else {
+        let glyph = if is_succeeded { "✓" } else { "✗" };
+        let tail = if is_succeeded {
+            meaningful_cmd_line(&cmd.stdout_preview)
+                .or_else(|| meaningful_cmd_line(&cmd.stderr_preview))
+        } else {
+            cmd.error
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !is_pure_punct_line(s))
+                .map(|s| clip_mono(s, 64))
+                .or_else(|| meaningful_cmd_line(&cmd.stderr_preview))
+                .or_else(|| meaningful_cmd_line(&cmd.stdout_preview))
+        };
         match tail {
-            Some(t) => format!("✗ $ {prog} · {}", clip(t, 64)),
-            None => format!("✗ $ {prog}"),
+            Some(t) => {
+                let avail = max_chars.saturating_sub(7);
+                let first_len = t.split(" · ").next().unwrap_or(&t).chars().count();
+                let prog_cap = avail.saturating_sub(first_len.min(14)).clamp(10, 28);
+                let prog_disp = clip_mono(&prog_label, prog_cap);
+                let tail_budget = avail.saturating_sub(prog_disp.chars().count());
+                let tail_disp = fit_badge_tail(&t, tail_budget);
+                format!("{glyph} $ {prog_disp} · {tail_disp}")
+            }
+            None => format!("{glyph} $ {prog_label}"),
         }
     };
 
-    let left_max_w = (tag_rect.left() - left_x - 5.0_f32).max(24.0_f32);
     let left_galley = WidgetText::from(RichText::new(left_txt).monospace().size(9.5_f32).color(ink))
         .into_galley(ui, Some(TextWrapMode::Truncate), left_max_w, TextStyle::Small);
     painter.galley(

@@ -188,7 +188,6 @@ impl Actions {
 /// Read-only context every region paints from.
 pub(crate) struct View<'a> {
     pub model: &'a StageModel,
-    pub sigils: &'a BTreeMap<String, design::PersonaSigilSpec>,
     pub flow: &'a crate::desktop::flow::FlowLedger,
     pub flow_details: &'a crate::desktop::flow::FlowDetailCache,
     pub busy: bool,
@@ -205,14 +204,7 @@ impl View<'_> {
             .model
             .persona(id)
             .map(|p| (p.sigil, p.color))
-            .unwrap_or_else(|| {
-                let spec = self
-                    .sigils
-                    .get(id)
-                    .copied()
-                    .unwrap_or_else(|| design::PersonaSigilSpec::seeded(id));
-                (spec, persona_color(id))
-            });
+            .unwrap_or_else(|| (design::PersonaSigilSpec::seeded(id), persona_color(id)));
         design::persona_sigil(ui, rect, self.model.label(id), color, &spec);
     }
     pub(crate) fn color(&self, id: &str) -> Color32 {
@@ -230,8 +222,9 @@ impl View<'_> {
 #[derive(Default)]
 pub(crate) struct Stage {
     pub model: Arc<StageModel>,
-    sigils: BTreeMap<String, design::PersonaSigilSpec>,
-    sigil_generation: u64,
+    usage_sigils: BTreeMap<String, design::PersonaSigilSpec>,
+    usage_sigils_generation: u64,
+    usage_sigils_work: Option<String>,
     pub scope_work: Option<String>,
     pub(super) sheet_maximized: bool,
     sheet_restore_rect: Option<egui::Rect>,
@@ -352,26 +345,18 @@ impl App {
         }
         self.stage_top_bar(ctx, &mut actions);
         if self.snapshot.status.is_null() {
+            if self.stage.usage_sigils_work.is_some() {
+                self.stage.usage_sigils.clear();
+                self.stage.usage_sigils_work = None;
+            }
             self.stage_loading_panel(ctx, &mut actions);
             self.apply_stage_actions(ctx, actions);
             return;
         }
-        if self.stage.sigil_generation != self.stage.model.records_generation {
-            self.stage.sigils = self
-                .stage
-                .model
-                .personas
-                .iter()
-                .map(|p| (p.id.clone(), p.sigil))
-                .collect();
-            self.stage.sigil_generation = self.stage.model.records_generation;
-        }
         let model = self.stage.model.clone();
-        let sigils = std::mem::take(&mut self.stage.sigils);
         let scope_work = self.stage.scope_work.clone();
         let view = View {
             model: &model,
-            sigils: &sigils,
             flow: &self.flow_ledger,
             flow_details: &self.flow_details,
             busy: self.busy,
@@ -487,7 +472,6 @@ impl App {
         }
         let palette_focused =
             palette::show(ctx, &view, &mut self.stage.palette, &mut focus, &mut actions);
-        self.stage.sigils = sigils;
         if focus != before {
             self.set_focus(focus);
         }
@@ -900,7 +884,7 @@ impl App {
                             && hydration.total_events > hydration.loaded_events
                         {
                             let label = format!(
-                                "Syncing history · {}/{}",
+                                "Syncing {}/{}",
                                 compact_event_count(hydration.loaded_events),
                                 compact_event_count(hydration.total_events),
                             );
@@ -912,14 +896,14 @@ impl App {
                             egui::Frame::new()
                                 .fill(p.field)
                                 .stroke(Stroke::new(0.75_f32, p.hairline))
-                                .corner_radius(10)
-                                .inner_margin(egui::Margin::symmetric(8, 2))
+                                .corner_radius(9)
+                                .inner_margin(egui::Margin::symmetric(7, 2))
                                 .show(ui, |ui| {
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(label)
                                                 .monospace()
-                                                .size(10.5_f32)
+                                                .size(10.0_f32)
                                                 .color(p.muted),
                                         )
                                         .wrap_mode(egui::TextWrapMode::Extend)
@@ -1149,16 +1133,21 @@ impl App {
     }
 
     fn prioritize_for_tool(&self, tool: Tool) {
-        if self.snapshot.hydration.is_complete() {
+        let h = &self.snapshot.hydration;
+        if h.is_complete() {
             return;
         }
         let prio = match tool {
-            Tool::Artifacts => Some(data::BackfillPriority::Assets),
-            Tool::Delivery | Tool::Inbox | Tool::Usage => Some(data::BackfillPriority::FullStatus),
-            Tool::Character | Tool::Atlas | Tool::Profile | Tool::Activity => {
+            Tool::Artifacts if !h.assets_complete => Some(data::BackfillPriority::Assets),
+            Tool::Delivery | Tool::Inbox | Tool::Usage if !h.status_complete => {
+                Some(data::BackfillPriority::FullStatus)
+            }
+            Tool::Character | Tool::Atlas | Tool::Profile | Tool::Activity
+                if !h.decisions_complete =>
+            {
                 Some(data::BackfillPriority::Decisions)
             }
-            Tool::Responsibilities | Tool::Agreements => None,
+            _ => None,
         };
         if let Some(prio) = prio {
             self.prioritize_backfill(prio);
@@ -1460,7 +1449,7 @@ impl App {
                     self.stage.canvas.delivery_filter = canvas::DeliveryFilter::Unreviewed;
                 }
                 Action::Find => {
-                    if !self.snapshot.hydration.is_complete() {
+                    if !self.snapshot.hydration.events_complete {
                         self.prioritize_backfill(data::BackfillPriority::Events);
                     }
                     self.open_workspace_find(ctx);
@@ -2131,19 +2120,47 @@ impl App {
         let ctx = ui.ctx().clone();
         let activities: Vec<(String, String)> =
             self.home_index.activities.iter().map(|a| (a.id.clone(), a.title.clone())).collect();
-        let wf = (!self.work.is_empty()).then_some(self.work.as_str());
-        let sigils: BTreeMap<String, design::PersonaSigilSpec> = self
-            .records("personas")
-            .iter()
-            .filter_map(|p| {
-                let id = s(&p["body"], "id");
-                (!id.is_empty()).then(|| (id.to_owned(), self.persona_sigil_spec(id, wf)))
-            })
-            .collect();
+        let generation = self.stage.model.generation;
+        let cache_hit = self.stage.usage_sigils_generation == generation
+            && self.stage.usage_sigils_work.as_deref() == Some(self.work.as_str());
+        if !cache_hit {
+            let wf = (!self.work.is_empty()).then_some(self.work.as_str());
+            self.stage.usage_sigils = if !self.stage.model.personas.is_empty() {
+                self.stage
+                    .model
+                    .personas
+                    .iter()
+                    .map(|p| {
+                        let spec = if wf.is_none() || p.work.as_deref() == wf {
+                            p.sigil
+                        } else {
+                            self.persona_sigil_spec(&p.id, wf)
+                        };
+                        (p.id.clone(), spec)
+                    })
+                    .collect()
+            } else {
+                self.records("personas")
+                    .iter()
+                    .filter_map(|p| {
+                        let id = s(&p["body"], "id");
+                        (!id.is_empty()).then(|| (id.to_owned(), self.persona_sigil_spec(id, wf)))
+                    })
+                    .collect()
+            };
+            self.stage.usage_sigils_generation = generation;
+            self.stage.usage_sigils_work = Some(self.work.clone());
+        }
         let assessments = self.snapshot.assessments.len();
-        if let Some(reference) =
-            self.usage.show(ui, &self.root, &mut self.work, &activities, &self.snapshot.status, &sigils, assessments)
-        {
+        if let Some(reference) = self.usage.show(
+            ui,
+            &self.root,
+            &mut self.work,
+            &activities,
+            &self.snapshot.status,
+            &self.stage.usage_sigils,
+            assessments,
+        ) {
             self.open_resource(&ctx, reference);
         }
     }

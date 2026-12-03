@@ -120,8 +120,8 @@ pub(super) enum BackfillPriority {
 }
 
 const INITIAL_EVENT_WINDOW: i64 = 300;
-const BACKFILL_EVENT_CHUNK: i64 = 800;
-const BACKFILL_DECISION_CHUNK: i64 = 300;
+const BACKFILL_EVENT_CHUNK: i64 = 2500;
+const BACKFILL_DECISION_CHUNK: i64 = 1200;
 
 #[derive(Clone)]
 pub(super) struct Character {
@@ -173,6 +173,7 @@ struct CachedAssetMeta {
     size: i64,
     media: String,
     created: i64,
+    path: Value,
 }
 
 #[derive(Clone)]
@@ -962,6 +963,258 @@ impl<'de> serde::Deserialize<'de> for CharacterUseMeta {
     }
 }
 
+struct IsBoolFalse(bool);
+
+impl<'de> serde::Deserialize<'de> for IsBoolFalse {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = IsBoolFalse;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(IsBoolFalse(!v))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(IsBoolFalse(false))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(IsBoolFalse(false))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(IsBoolFalse(false))
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(IsBoolFalse(false))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(IsBoolFalse(false))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(IsBoolFalse(false))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                drain_seq(seq)?;
+                Ok(IsBoolFalse(false))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                drain_map(map)?;
+                Ok(IsBoolFalse(false))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct OutcomeMeta {
+    elapsed_milliseconds: Value,
+    failure: Value,
+}
+
+impl<'de> serde::Deserialize<'de> for OutcomeMeta {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = OutcomeMeta;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut meta = OutcomeMeta::default();
+                while let Some(BorrowedKey(key)) = map.next_key::<BorrowedKey<'de>>()? {
+                    match key.as_ref() {
+                        "elapsed_milliseconds" => {
+                            meta.elapsed_milliseconds = map.next_value::<Value>()?;
+                        }
+                        "failure" => {
+                            meta.failure = map.next_value::<Value>()?;
+                        }
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(meta)
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OutcomeMeta::default())
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OutcomeMeta::default())
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OutcomeMeta::default())
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OutcomeMeta::default())
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(OutcomeMeta::default())
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OutcomeMeta::default())
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OutcomeMeta::default())
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                drain_seq(seq)?;
+                Ok(OutcomeMeta::default())
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct ExecutionFormatMeta(Option<Value>);
+
+impl<'de> serde::Deserialize<'de> for ExecutionFormatMeta {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = ExecutionFormatMeta;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut format = None;
+                while let Some(BorrowedKey(key)) = map.next_key::<BorrowedKey<'de>>()? {
+                    if key.as_ref() == "format" {
+                        format = Some(map.next_value::<Value>()?);
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(ExecutionFormatMeta(format))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ExecutionFormatMeta(None))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ExecutionFormatMeta(None))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ExecutionFormatMeta(None))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ExecutionFormatMeta(None))
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(ExecutionFormatMeta(None))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(ExecutionFormatMeta(None))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(ExecutionFormatMeta(None))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                drain_seq(seq)?;
+                Ok(ExecutionFormatMeta(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+/// Streaming projection for generic historical `tool_result` objects during
+/// Phase-2 backfill, skipping large `text`/`matches`/`records`/`schemas`
+/// payloads via `IgnoredAny`.
+#[derive(Default)]
+struct GenericToolResultMeta {
+    error: Value,
+    dispatched_is_false: bool,
+    success_is_false: bool,
+    outcome: OutcomeMeta,
+    program: Value,
+    execution_format: Option<Value>,
+    format: Option<Value>,
+}
+
+impl<'de> serde::Deserialize<'de> for GenericToolResultMeta {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = GenericToolResultMeta;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("generic tool result payload")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut meta = GenericToolResultMeta::default();
+                while let Some(BorrowedKey(key)) = map.next_key::<BorrowedKey<'de>>()? {
+                    match key.as_ref() {
+                        "error" => meta.error = map.next_value::<Value>()?,
+                        "dispatched" => meta.dispatched_is_false = map.next_value::<IsBoolFalse>()?.0,
+                        "success" => meta.success_is_false = map.next_value::<IsBoolFalse>()?.0,
+                        "outcome" => meta.outcome = map.next_value::<OutcomeMeta>()?,
+                        "program" => meta.program = map.next_value::<Value>()?,
+                        "execution" => {
+                            meta.execution_format = map.next_value::<ExecutionFormatMeta>()?.0;
+                        }
+                        "format" => meta.format = Some(map.next_value::<Value>()?),
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(meta)
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(GenericToolResultMeta::default())
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(GenericToolResultMeta::default())
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(GenericToolResultMeta::default())
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(GenericToolResultMeta::default())
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(GenericToolResultMeta::default())
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(GenericToolResultMeta::default())
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(GenericToolResultMeta::default())
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                drain_seq(seq)?;
+                Ok(GenericToolResultMeta::default())
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
 fn clip_arguments(input: &Value) -> Option<Vec<String>> {
     let list = input
         .get("arguments")
@@ -1126,6 +1379,84 @@ fn extract_effect_target(tool: &str, input: &Value) -> Option<String> {
         )
         .and_then(|s| clip_target(s, 96)),
     }
+}
+
+fn row_bytes<'a>(r: &'a rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Option<&'a [u8]>> {
+    match r.get_ref(idx)? {
+        rusqlite::types::ValueRef::Null => Ok(None),
+        rusqlite::types::ValueRef::Blob(b) | rusqlite::types::ValueRef::Text(b) => Ok(Some(b)),
+        other => Err(rusqlite::Error::InvalidColumnType(
+            idx,
+            idx.to_string(),
+            other.data_type(),
+        )),
+    }
+}
+
+/// Desktop read-only fast JSON decoder skipping redundant pure-Rust SHA-256
+/// re-hashing during bulk Phase-2 historical backfill.
+fn decode_fast_json(bytes: &[u8]) -> neural::Result<Value> {
+    Ok(serde_json::from_slice(bytes)?)
+}
+
+fn read_fast_json(db: &Connection, digest: &str) -> neural::Result<Value> {
+    let mut stmt = db.prepare_cached("SELECT bytes FROM objects WHERE digest=?1")?;
+    let parsed: Option<neural::Result<Value>> = stmt
+        .query_row([digest], |r| Ok(row_bytes(r, 0)?.map(decode_fast_json)))
+        .optional()?
+        .flatten();
+    parsed.ok_or_else(|| neural::failure(format!("Missing retained object: object:{digest}")))?
+}
+
+fn parse_exact_handle(handle: &str) -> neural::Result<(&str, &str, i64)> {
+    let (kind, rest) = handle
+        .split_once(':')
+        .ok_or_else(|| neural::failure("reference requires kind:id@revision"))?;
+    let (id, revision) = rest
+        .rsplit_once('@')
+        .ok_or_else(|| neural::failure("reference requires an exact revision"))?;
+    let revision: i64 = revision.parse()?;
+    Ok((kind, id, revision))
+}
+
+fn cached_asset_path(cache: Option<&SnapshotCache>, handle: &str) -> Option<(String, Value)> {
+    let cache = cache?;
+    let (kind, id, revision) = parse_exact_handle(handle).ok()?;
+    if kind != "asset" {
+        return None;
+    }
+    if let Some(meta) = cache.assets.get(&(id.to_owned(), revision)) {
+        return Some((format!("asset:{id}@{revision}"), meta.path.clone()));
+    }
+    if let Some(rec) = cache.historical_assets.get(handle) {
+        return Some((rec.reference.handle(), rec.body["path"].clone()));
+    }
+    None
+}
+
+fn read_fast_asset_path(db: &Connection, handle: &str) -> neural::Result<(String, Value)> {
+    let (kind, id, revision) = parse_exact_handle(handle)?;
+    let mut stmt = db.prepare_cached(
+        "SELECT v.digest,o.bytes
+         FROM versions v LEFT JOIN objects o ON o.digest=v.digest
+         WHERE v.kind=?1 AND v.id=?2 AND v.revision=?3",
+    )?;
+    let parsed: Option<(String, Option<neural::Result<Value>>)> = stmt
+        .query_row(rusqlite::params![kind, id, revision], |r| {
+            let digest: String = r.get(0)?;
+            let body = row_bytes(r, 1)?.map(decode_fast_json);
+            Ok((digest, body))
+        })
+        .optional()?;
+    let (digest, body) = parsed.ok_or_else(|| {
+        neural::failure(format!(
+            "No retained version matches exact reference {handle}; copy its observed handle or search its path/cues"
+        ))
+    })?;
+    let mut body = body.ok_or_else(|| {
+        neural::failure(format!("Missing retained object: object:{digest}"))
+    })??;
+    Ok((format!("{kind}:{id}@{revision}"), body["path"].take()))
 }
 
 fn decode_verified_json(digest: &str, bytes: Option<Vec<u8>>) -> neural::Result<Value> {
@@ -1661,8 +1992,7 @@ impl Monitor {
                         self.decisions_before_rowid,
                         self.priority,
                         self.last_cursor,
-                        &self.cache.cached_assets,
-                        self.cache.assets_version,
+                        &self.cache,
                         &self.last_active,
                         &self.last_active_effects,
                         &self.working_directory,
@@ -2219,7 +2549,12 @@ fn fast_status(db: &Connection) -> neural::Result<(Value, PathBuf)> {
     Ok((status, directory))
 }
 
-fn decode_event_row(db: &Connection, r: &rusqlite::Row<'_>) -> neural::Result<Value> {
+fn decode_event_row(
+    db: &Connection,
+    r: &rusqlite::Row<'_>,
+    fast: bool,
+    cache: Option<&SnapshotCache>,
+) -> neural::Result<Value> {
     let seq: i64 = r.get(0)?;
     let work: String = r.get(1)?;
     let actor: String = r.get(2)?;
@@ -2229,41 +2564,58 @@ fn decode_event_row(db: &Connection, r: &rusqlite::Row<'_>) -> neural::Result<Va
     let created: i64 = r.get(6)?;
     let created_utc: Option<String> = r.get(7)?;
     let invocation: Option<String> = r.get(8)?;
-    let bytes: Option<Vec<u8>> = r.get(9)?;
-    let body = decode_verified_json(&digest, bytes)?;
+    let bytes = row_bytes(r, 9)?.ok_or_else(|| {
+        neural::failure(format!("Missing retained object: object:{digest}"))
+    })?;
+    if !fast && ai_personas::store::sha256_bytes(bytes) != digest {
+        return Err(neural::failure("retained object digest mismatch"));
+    }
+    let body = decode_fast_json(bytes)?;
     let outcome = if kind == "tool_result" && body["tool"] == "document.print_html" {
-        print_outcome(db, seq, &body)
+        if fast {
+            print_outcome_fast(db, &body)
+        } else {
+            print_outcome(db, seq, &body)
+        }
     } else if kind == "tool_result" && body["tool"] == "human.requests" {
-        super::outside_lookup::outcome(db, &work, &body)
+        if fast {
+            outside_lookup_outcome_fast(db, &work, &body)
+        } else {
+            super::outside_lookup::outcome(db, &work, &body)
+        }
     } else if kind == "tool_result" || kind == "operator_render" {
-        tool_outcome(db, &body)?
+        tool_outcome(db, &body, fast, cache)?
     } else {
         Value::Null
     };
-    let mut event = json!({
-        "event": seq,
-        "work": work,
-        "actor": actor,
-        "target": target,
-        "kind": kind,
-        "body": body,
-        "tool_outcome": outcome,
-        "digest": digest,
-        "created": created,
-        "created_utc": created_utc,
-        "invocation": invocation,
-    });
-    if kind == "provider_failure" {
-        event["failed_call"] = provider_failures::for_event(
+    let failed_call = if kind == "provider_failure" {
+        Some(provider_failures::for_event(
             db,
             &actor,
             &work,
             &target,
             invocation.as_deref(),
             &body,
-        )?;
+        )?)
+    } else {
+        None
+    };
+    let mut map = serde_json::Map::new();
+    map.insert("event".into(), Value::from(seq));
+    map.insert("work".into(), Value::from(work));
+    map.insert("actor".into(), Value::from(actor));
+    map.insert("target".into(), Value::from(target));
+    map.insert("kind".into(), Value::from(kind));
+    map.insert("body".into(), body);
+    map.insert("tool_outcome".into(), outcome);
+    map.insert("digest".into(), Value::from(digest));
+    map.insert("created".into(), Value::from(created));
+    map.insert("created_utc".into(), Value::from(created_utc));
+    map.insert("invocation".into(), Value::from(invocation));
+    if let Some(fc) = failed_call {
+        map.insert("failed_call".into(), fc);
     }
-    Ok(event)
+    Ok(Value::Object(map))
 }
 
 fn load_events_newest(db: &Connection, limit: i64) -> neural::Result<Vec<Value>> {
@@ -2277,7 +2629,7 @@ fn load_events_newest(db: &Connection, limit: i64) -> neural::Result<Vec<Value>>
     )?;
     let mut rows = q.query([limit])?;
     while let Some(r) = rows.next()? {
-        events.push(decode_event_row(db, r)?);
+        events.push(decode_event_row(db, r, false, None)?);
     }
     events.reverse();
     Ok(events)
@@ -2294,7 +2646,7 @@ fn load_events_after(db: &Connection, after: i64) -> neural::Result<Vec<Value>> 
     )?;
     let mut rows = q.query([after])?;
     while let Some(r) = rows.next()? {
-        events.push(decode_event_row(db, r)?);
+        events.push(decode_event_row(db, r, false, None)?);
     }
     Ok(events)
 }
@@ -2303,6 +2655,7 @@ fn load_events_before(
     db: &Connection,
     before_seq: i64,
     limit: i64,
+    cache: &SnapshotCache,
 ) -> neural::Result<(Vec<Value>, bool)> {
     if before_seq <= 1 {
         return Ok((Vec::new(), false));
@@ -2310,7 +2663,7 @@ fn load_events_before(
     let cap = usize::try_from(limit.max(0)).unwrap_or(0);
     let mut events = Vec::with_capacity(cap);
     let mut has_more = false;
-    let mut q = db.prepare(
+    let mut q = db.prepare_cached(
         "SELECT e.seq,e.work,e.actor,e.target,e.kind,e.digest,e.created,
                 strftime('%Y-%m-%d %H:%M:%S UTC',e.created,'unixepoch'),
                 e.invocation,o.bytes
@@ -2323,7 +2676,7 @@ fn load_events_before(
             has_more = true;
             break;
         }
-        events.push(decode_event_row(db, r)?);
+        events.push(decode_event_row(db, r, true, Some(cache))?);
     }
     events.reverse();
     Ok((events, has_more))
@@ -2542,6 +2895,7 @@ fn load_assets_delivery_only(
                     size: sz,
                     media: med.clone(),
                     created,
+                    path: record.body["path"].clone(),
                 },
             );
         }
@@ -2586,6 +2940,7 @@ fn load_assets_delivery_only(
                     size: sz,
                     media: med.clone(),
                     created,
+                    path: record.body["path"].clone(),
                 },
             );
         }
@@ -2722,6 +3077,7 @@ fn load_assets_full(
                                 size: sz,
                                 media: med.clone(),
                                 created,
+                                path: cached_body["path"].clone(),
                             },
                         );
                     }
@@ -2761,6 +3117,7 @@ fn load_assets_full(
                             size: sz,
                             media: med.clone(),
                             created,
+                            path: body["path"].clone(),
                         },
                     );
                 }
@@ -2807,6 +3164,7 @@ fn load_assets_full(
                                 size: sz,
                                 media: med.clone(),
                                 created,
+                                path: rec.body["path"].clone(),
                             },
                         );
                     }
@@ -2826,6 +3184,7 @@ fn load_assets_full(
                             size: sz,
                             media: med.clone(),
                             created,
+                            path: rec.body["path"].clone(),
                         },
                     );
                 }
@@ -2919,6 +3278,7 @@ fn load_assets_full(
                         size: sz,
                         media: med.clone(),
                         created,
+                        path: body["path"].clone(),
                     },
                 );
             }
@@ -2971,6 +3331,7 @@ fn load_assets_full(
                             size: sz,
                             media: med.clone(),
                             created,
+                            path: rec.body["path"].clone(),
                         },
                     );
                 }
@@ -2990,6 +3351,7 @@ fn load_assets_full(
                         size: sz,
                         media: med.clone(),
                         created,
+                        path: rec.body["path"].clone(),
                     },
                 );
             }
@@ -3406,7 +3768,11 @@ fn load_candidates_and_assessments(
     Ok((candidates, assessments))
 }
 
-fn project_decision_row(db: &Connection, r: &rusqlite::Row<'_>) -> neural::Result<Value> {
+fn project_decision_row(
+    db: &Connection,
+    r: &rusqlite::Row<'_>,
+    fast: bool,
+) -> neural::Result<Value> {
     let invocation: String = r.get(0)?;
     let actor: String = r.get(1)?;
     let work: String = r.get(2)?;
@@ -3415,43 +3781,54 @@ fn project_decision_row(db: &Connection, r: &rusqlite::Row<'_>) -> neural::Resul
     let accepted: i64 = r.get(5)?;
     let order: i64 = r.get(6)?;
     let accepted_utc: Option<String> = r.get(7)?;
-    let response_bytes: Option<Vec<u8>> = r.get(8)?;
     let cu_rev: Option<i64> = r.get(9)?;
     let cu_digest: Option<String> = r.get(10)?;
-    let cu_bytes: Option<Vec<u8>> = r.get(11)?;
 
-    let decision = decode_verified_json(&response, response_bytes)?;
-    let operations: Vec<Value> = decision["operations"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|op| {
-            matches!(
-                op["tool"].as_str(),
-                Some(
-                    "development.update"
-                        | "development.close"
-                        | "persona.initialize"
-                        | "persona.evaluate"
-                        | "persona.paths"
-                        | "persona.replay_input"
-                        | "persona.patch"
-                        | "persona.assess"
-                )
-            )
-        })
-        .map(|op| json!({"id":op["id"],"tool":op["tool"]}))
-        .collect();
+    let response_bytes = row_bytes(r, 8)?.ok_or_else(|| {
+        neural::failure(format!("Missing retained object: object:{response}"))
+    })?;
+    if !fast && ai_personas::store::sha256_bytes(response_bytes) != response {
+        return Err(neural::failure("retained object digest mismatch"));
+    }
+    let mut decision = decode_fast_json(response_bytes)?;
+    let operations: Vec<Value> = match decision.get_mut("operations").map(Value::take) {
+        Some(Value::Array(ops)) => ops
+            .into_iter()
+            .filter_map(|mut op| {
+                let keep = matches!(
+                    op["tool"].as_str(),
+                    Some(
+                        "development.update"
+                            | "development.close"
+                            | "persona.initialize"
+                            | "persona.evaluate"
+                            | "persona.paths"
+                            | "persona.replay_input"
+                            | "persona.patch"
+                            | "persona.assess"
+                    )
+                );
+                if !keep {
+                    return None;
+                }
+                let mut entry = serde_json::Map::new();
+                entry.insert("id".into(), op["id"].take());
+                entry.insert("tool".into(), op["tool"].take());
+                Some(Value::Object(entry))
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
 
     let (character_use, basis, has_image_inputs, is_before_action) =
         if let (Some(rev), Some(digest)) = (cu_rev, cu_digest) {
-            let bytes = cu_bytes.ok_or_else(|| {
+            let bytes = row_bytes(r, 11)?.ok_or_else(|| {
                 neural::failure(format!("Missing retained object: object:{digest}"))
             })?;
-            if ai_personas::store::sha256_bytes(&bytes) != digest {
+            if !fast && ai_personas::store::sha256_bytes(bytes) != digest {
                 return Err(neural::failure("retained object digest mismatch"));
             }
-            let meta: CharacterUseMeta = serde_json::from_slice(&bytes)?;
+            let meta: CharacterUseMeta = serde_json::from_slice(bytes)?;
             (
                 Some(format!("character_use:{invocation}@{rev}")),
                 Some(if meta.contextual_is_object {
@@ -3468,7 +3845,9 @@ fn project_decision_row(db: &Connection, r: &rusqlite::Row<'_>) -> neural::Resul
 
     // Screen on the cheap, already-loaded receipt. Do not identify a
     // follow-up from this pointer alone or assume it is the next row.
-    let pre_action = if is_before_action {
+    // Skip expensive `provider_evidence::accepted(..., true)` on historical
+    // bulk backfill (unused by Stage).
+    let pre_action = if !fast && is_before_action {
         match neural::character_paths::pre_action_source(db, &actor, &work, &invocation) {
             Ok(Some(source)) => json!({"source":source}),
             Ok(None) => Value::Null,
@@ -3477,53 +3856,65 @@ fn project_decision_row(db: &Connection, r: &rusqlite::Row<'_>) -> neural::Resul
     } else {
         Value::Null
     };
-    let deferred_questions = if decision["persona_maintenance"]["kind"] == "defer" {
+    let maintenance = decision["persona_maintenance"].take();
+    let deferred_questions = if maintenance["kind"] == "defer" {
         neural::development::deferred_revisions(db, &invocation)?
     } else {
         Vec::new()
     };
-    let trial: Option<Value> = if decision["persona_maintenance"]["kind"] == "trial" {
-        let digest: Option<String> = db
-            .query_row(
-                "SELECT digest FROM events WHERE invocation=?1 AND work=?2 AND actor=?3 AND target=actor AND kind='personal_trial_proposed'",
-                rusqlite::params![invocation, work, actor],
-                |r| r.get(0),
-            )
+    let trial: Option<Value> = if maintenance["kind"] == "trial" {
+        let mut stmt = db.prepare_cached(
+            "SELECT digest FROM events WHERE invocation=?1 AND work=?2 AND actor=?3 AND target=actor AND kind='personal_trial_proposed'",
+        )?;
+        let digest: Option<String> = stmt
+            .query_row(rusqlite::params![invocation, work, actor], |r| r.get(0))
             .optional()?;
-        digest.map(|d| store::object(db, &d)).transpose()?
+        digest
+            .map(|d| {
+                if fast {
+                    read_fast_json(db, &d)
+                } else {
+                    store::object(db, &d)
+                }
+            })
+            .transpose()?
     } else {
         None
     };
-    let character_stance = decision
-        .get("character_stance")
-        .filter(|v| v.is_object())
-        .cloned()
-        .unwrap_or(Value::Null);
+    let character_stance = match decision.get_mut("character_stance").map(Value::take) {
+        Some(v) if v.is_object() => v,
+        _ => Value::Null,
+    };
+    let judgment = decision["work"].take();
+    let continuation = decision["continuation"].take();
+    let behavior = decision["behavior"].take();
+    let next_model = decision["next_model"].take();
+    let next_appraisal = decision["next_context"]["appraisal"].take();
 
-    Ok(json!({
-        "character_use": character_use,
-        "basis": basis,
-        "has_image_inputs": has_image_inputs,
-        "deferred_questions": deferred_questions,
-        "trial": trial,
-        "invocation": invocation,
-        "actor": actor,
-        "work": work,
-        "accepted": accepted,
-        "accepted_utc": accepted_utc,
-        "order": order,
-        "response": format!("object:{response}"),
-        "request": format!("object:{request}"),
-        "judgment": decision["work"],
-        "continuation": decision["continuation"],
-        "maintenance": decision["persona_maintenance"],
-        "behavior": decision["behavior"],
-        "next_model": decision["next_model"],
-        "next_appraisal": decision["next_context"]["appraisal"],
-        "pre_action": pre_action,
-        "operations": operations,
-        "character_stance": character_stance,
-    }))
+    let mut map = serde_json::Map::new();
+    map.insert("character_use".into(), Value::from(character_use));
+    map.insert("basis".into(), Value::from(basis));
+    map.insert("has_image_inputs".into(), Value::from(has_image_inputs));
+    map.insert("deferred_questions".into(), Value::Array(deferred_questions));
+    map.insert("trial".into(), trial.unwrap_or(Value::Null));
+    map.insert("invocation".into(), Value::from(invocation));
+    map.insert("actor".into(), Value::from(actor));
+    map.insert("work".into(), Value::from(work));
+    map.insert("accepted".into(), Value::from(accepted));
+    map.insert("accepted_utc".into(), Value::from(accepted_utc));
+    map.insert("order".into(), Value::from(order));
+    map.insert("response".into(), Value::from(format!("object:{response}")));
+    map.insert("request".into(), Value::from(format!("object:{request}")));
+    map.insert("judgment".into(), judgment);
+    map.insert("continuation".into(), continuation);
+    map.insert("maintenance".into(), maintenance);
+    map.insert("behavior".into(), behavior);
+    map.insert("next_model".into(), next_model);
+    map.insert("next_appraisal".into(), next_appraisal);
+    map.insert("pre_action".into(), pre_action);
+    map.insert("operations".into(), Value::Array(operations));
+    map.insert("character_stance".into(), character_stance);
+    Ok(Value::Object(map))
 }
 
 fn load_decisions_chunk(
@@ -3537,7 +3928,7 @@ fn load_decisions_chunk(
         return Ok((Vec::new(), before_rowid, false));
     }
     let cap = usize::try_from(limit.max(0)).unwrap_or(0);
-    let mut decisions = Vec::new();
+    let mut decisions = Vec::with_capacity(cap);
     let mut min_rowid: Option<i64> = None;
     let mut has_more = false;
     let mut scanned = 0usize;
@@ -3563,7 +3954,7 @@ fn load_decisions_chunk(
          WHERE i.state='accepted'
          ORDER BY i.rowid DESC LIMIT ?1"
     };
-    let mut stmt = db.prepare(sql)?;
+    let mut stmt = db.prepare_cached(sql)?;
     let mut rows = if let Some(before) = before_rowid {
         stmt.query(rusqlite::params![before, limit + 1])?
     } else {
@@ -3583,7 +3974,7 @@ fn load_decisions_chunk(
         {
             continue;
         }
-        decisions.push(project_decision_row(db, r)?);
+        decisions.push(project_decision_row(db, r, true)?);
     }
     decisions.reverse();
     Ok((decisions, min_rowid, has_more))
@@ -3623,7 +4014,7 @@ fn load_decisions_live(
         if known_decisions.contains(&invocation) {
             continue;
         }
-        decisions.push(project_decision_row(db, r)?);
+        decisions.push(project_decision_row(db, r, false)?);
     }
     Ok((decisions, max_updated, max_rowid))
 }
@@ -3656,7 +4047,7 @@ fn load_decisions_all_unknown(
         if known_decisions.contains(&invocation) {
             continue;
         }
-        decisions.push(project_decision_row(db, r)?);
+        decisions.push(project_decision_row(db, r, false)?);
     }
     Ok((decisions, max_updated, max_rowid))
 }
@@ -4130,8 +4521,7 @@ fn phase2_backfill_chunk(
     prior_decisions_before_rowid: Option<i64>,
     priority: Option<BackfillPriority>,
     last_cursor: i64,
-    cached_assets: &SharedVec<Value>,
-    assets_version: u64,
+    cache: &SnapshotCache,
     last_active: &[Value],
     last_active_effects: &[Value],
     working_directory: &Path,
@@ -4165,7 +4555,8 @@ fn phase2_backfill_chunk(
             }
         }
     } else if !hydration.events_complete {
-        let (chunk, has_more) = load_events_before(db, backfill_before_seq, BACKFILL_EVENT_CHUNK)?;
+        let (chunk, has_more) =
+            load_events_before(db, backfill_before_seq, BACKFILL_EVENT_CHUNK, cache)?;
         let oldest = chunk
             .first()
             .and_then(|e| e["event"].as_i64())
@@ -4199,8 +4590,8 @@ fn phase2_backfill_chunk(
             is_backfill_only: true,
             assets_replaced: false,
             cursor: last_cursor,
-            assets: cached_assets.clone(),
-            assets_version,
+            assets: cache.cached_assets.clone(),
+            assets_version: cache.assets_version,
             characters: BTreeMap::new(),
             evaluations: BTreeMap::new(),
             appraisal_provenance: BTreeMap::new(),
@@ -4330,7 +4721,7 @@ fn steady_state_snapshot(
             }
         } else if !hydration.events_complete {
             let (chunk, has_more) =
-                load_events_before(db, backfill_before_seq, BACKFILL_EVENT_CHUNK)?;
+                load_events_before(db, backfill_before_seq, BACKFILL_EVENT_CHUNK, cache)?;
             let oldest = chunk
                 .first()
                 .and_then(|e| e["event"].as_i64())
@@ -4446,14 +4837,182 @@ fn print_outcome(db: &Connection, sequence: i64, body: &Value) -> Value {
     }
 }
 
-fn tool_outcome(db: &Connection, body: &Value) -> neural::Result<Value> {
+fn print_outcome_fast(db: &Connection, body: &Value) -> Value {
+    let result = body["result"]
+        .as_str()
+        .and_then(|r| r.strip_prefix("object:"))
+        .map(|digest| read_fast_json(db, digest));
+    match result {
+        Some(Ok(mut result)) if result["success"] == true => {
+            let pages = result["page_count"].as_u64().unwrap_or(0);
+            let mut map = serde_json::Map::new();
+            map.insert(
+                "label".into(),
+                Value::from(format!(
+                    "Printed HTML · {}",
+                    super::counted(pages, "page", "pages")
+                )),
+            );
+            map.insert("problem".into(), Value::Bool(false));
+            map.insert("pdf".into(), result["reference"].take());
+            map.insert("result".into(), body["result"].clone());
+            Value::Object(map)
+        }
+        Some(Ok(mut result)) => {
+            let label = if result["dispatched"] == false {
+                "Superseded before dispatch"
+            } else if result["cancelled"] == true {
+                "Print cancelled"
+            } else {
+                "Print layout failed"
+            };
+            let error = result
+                .get_mut("error")
+                .map(Value::take)
+                .or_else(|| result.get_mut("reason").map(Value::take))
+                .unwrap_or(Value::Null);
+            let mut map = serde_json::Map::new();
+            map.insert("label".into(), Value::from(label));
+            map.insert("problem".into(), Value::Bool(true));
+            map.insert("error".into(), error);
+            map.insert("result".into(), body["result"].clone());
+            Value::Object(map)
+        }
+        Some(Err(reason)) => json!({
+            "label": "Unverified print receipt",
+            "problem": true,
+            "error": reason.to_string(),
+        }),
+        None => json!({
+            "label": "Unverified print receipt",
+            "problem": true,
+            "error": "Tool result has no exact reference",
+        }),
+    }
+}
+
+fn outside_lookup_outcome_fast(db: &Connection, work: &str, body: &Value) -> Value {
+    let reference = body["result"].as_str().filter(|r| r.starts_with("object:"));
+    let saved = reference
+        .and_then(|r| r.strip_prefix("object:"))
+        .and_then(|digest| read_fast_json(db, digest).ok());
+    if let Some(page) = saved {
+        if let Some(rows) = neural::human_requests::entries_at_lookup(work, &page) {
+            let count = rows.len();
+            let unknown = page["status_unavailable_count"].as_u64().unwrap_or(0);
+            let mut label = format!(
+                "{} on page",
+                super::counted(count as u64, "entry", "entries")
+            );
+            if unknown > 0 {
+                label.push_str(&format!(" · {unknown} unknown"));
+            }
+            let mut map = serde_json::Map::new();
+            map.insert("label".into(), Value::from(label));
+            map.insert("problem".into(), Value::Bool(unknown > 0));
+            map.insert("register_page".into(), page);
+            map.insert("result".into(), Value::from(reference));
+            return Value::Object(map);
+        }
+    }
+    json!({
+        "label": "Saved page unavailable",
+        "problem": true,
+        "result": reference,
+    })
+}
+
+fn is_special_outcome_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "asset.read"
+            | "persona.read"
+            | "command.install"
+            | "web.fetch"
+            | "workspace.bundle"
+            | "workspace.open"
+            | "workspace.write"
+            | "workspace.edit"
+            | "command.run"
+            | "command.local"
+            | "geometry.install"
+            | "document.render_pdf"
+            | "geometry.render"
+            | "geometry.inspect_stl"
+            | "compute.inspect"
+            | "compute.run"
+            | "host.start"
+            | "host.cancel"
+            | "host.command"
+            | "asset.save"
+            | "asset.register"
+            | "asset.import"
+            | "asset.organize"
+    )
+}
+
+fn generic_tool_outcome_fast(
+    db: &Connection,
+    reference: &str,
+    digest: &str,
+) -> neural::Result<Value> {
+    let mut stmt = db.prepare_cached("SELECT bytes FROM objects WHERE digest=?1")?;
+    let parsed: Option<neural::Result<GenericToolResultMeta>> = stmt
+        .query_row([digest], |r| {
+            Ok(row_bytes(r, 0)?.map(|b| Ok(serde_json::from_slice::<GenericToolResultMeta>(b)?)))
+        })
+        .optional()?
+        .flatten();
+    let meta = parsed
+        .ok_or_else(|| neural::failure(format!("Missing retained object: object:{digest}")))??;
+    let (label, problem) = if meta.error.is_string() {
+        ("Failed", true)
+    } else if meta.dispatched_is_false && meta.success_is_false {
+        ("Superseded before dispatch", false)
+    } else {
+        ("Recorded", false)
+    };
+    let mut map = serde_json::Map::new();
+    map.insert("label".into(), Value::from(label));
+    map.insert("problem".into(), Value::Bool(problem));
+    map.insert(
+        "elapsed_milliseconds".into(),
+        meta.outcome.elapsed_milliseconds,
+    );
+    map.insert("failure".into(), meta.outcome.failure);
+    map.insert("error".into(), meta.error);
+    map.insert("result".into(), Value::from(reference));
+    map.insert("program".into(), meta.program);
+    map.insert(
+        "program_format".into(),
+        meta.execution_format
+            .or(meta.format)
+            .unwrap_or(Value::Null),
+    );
+    Ok(Value::Object(map))
+}
+
+fn tool_outcome(
+    db: &Connection,
+    body: &Value,
+    fast: bool,
+    cache: Option<&SnapshotCache>,
+) -> neural::Result<Value> {
     let reference = body["result"]
         .as_str()
         .ok_or_else(|| neural::failure("Tool result has no exact reference"))?;
     let digest = reference
         .strip_prefix("object:")
         .ok_or_else(|| neural::failure("Tool result reference is not immutable"))?;
-    let stored = read_verified_json(db, digest)?;
+    let tool = body["tool"].as_str().unwrap_or("");
+    if fast && !is_special_outcome_tool(tool) {
+        return generic_tool_outcome_fast(db, reference, digest);
+    }
+    let stored = if fast {
+        read_fast_json(db, digest)?
+    } else {
+        read_verified_json(db, digest)?
+    };
     let result=if body["origin"]=="operator" && body["tool"]=="geometry.render" {&stored["result"]} else {&stored};
     let outcome = &result["outcome"];
     let (label, problem) = if result["error"].is_string() {
@@ -4576,9 +5135,18 @@ fn tool_outcome(db: &Connection, body: &Value) -> neural::Result<Value> {
         "program":result["program"],"program_format":result["execution"].get("format").or_else(||result.get("format"))});
     if matches!(body["tool"].as_str(), Some("asset.save" | "asset.register" | "asset.import" | "asset.organize")) {
         if let Some(handle) = result["reference"].as_str().filter(|r| r.starts_with("asset:")) {
-            let file = read_exact_record(db, handle)?;
-            projection["file_reference"] = json!(file.reference.handle());
-            projection["file_path"] = file.body["path"].clone();
+            if let Some((canonical, path)) = cached_asset_path(cache, handle) {
+                projection["file_reference"] = Value::from(canonical);
+                projection["file_path"] = path;
+            } else if fast {
+                let (canonical, path) = read_fast_asset_path(db, handle)?;
+                projection["file_reference"] = Value::from(canonical);
+                projection["file_path"] = path;
+            } else {
+                let file = read_exact_record(db, handle)?;
+                projection["file_reference"] = json!(file.reference.handle());
+                projection["file_path"] = file.body["path"].clone();
+            }
         }
     }
     if body["tool"]=="workspace.bundle" && result["reference"].is_string() {

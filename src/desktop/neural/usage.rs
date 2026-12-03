@@ -13,12 +13,14 @@ const MAX_CACHED_REPORTS: usize = 16;
 const DEFAULT_VISIBLE_CALLS: usize = 80;
 const CALL_PAGE_STEP: usize = 100;
 const CALL_PAGE_BIG_STEP: usize = 500;
+const PHASE1_CALL_LIMIT: usize = 250;
+const STAMP_RECHECK_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_UNRANGED_READ_BYTES: u64 = 32_768;
 const MAX_MODE_PROBES_PER_ACTOR: usize = 16;
 
 enum UsageProgress {
-    Phase1(Value),
-    Complete(Value),
+    Phase1(Arc<Value>, Option<Arc<ActivityStats>>),
+    Complete(Arc<Value>, Option<Arc<ActivityStats>>),
     Error(String),
 }
 
@@ -96,6 +98,7 @@ impl SparklineSummary {
 
 struct ActivityStats {
     call_count: u64,
+    loaded_calls: u64,
     by_actor: BTreeMap<String, ActorStats>,
     max_actor_tokens: u64,
     max_actor_calls: f32,
@@ -113,45 +116,68 @@ struct ActivityStats {
     any_chartable_gaps: bool,
 }
 
+fn call_kind_from_data(c: &CallData) -> CallKind {
+    if c.mode == "pre_decision_appraisal" || c.mode == "appraisal" || c.id.starts_with("appr-") {
+        CallKind::Appraisal
+    } else if c.mode == "assessment"
+        || c.id.starts_with("probe-")
+        || c.state.starts_with("probe_")
+    {
+        CallKind::Comparison
+    } else {
+        CallKind::Decision
+    }
+}
+
+fn reporting_gap_from_data(c: &CallData) -> bool {
+    let evidence_gap =
+        c.input_evidence != "verified_completed_input" && c.input_evidence != "pending_verification";
+    let usage_gap = match &c.usage {
+        Some(u) => {
+            u.total_tokens.is_none()
+                || u.input_tokens.is_none()
+                || u.output_tokens.is_none()
+                || u.cached_input_tokens.is_none()
+        }
+        None => true,
+    };
+    evidence_gap || usage_gap
+}
+
 impl ActivityStats {
-    fn compute(report: &Value) -> Self {
-        let totals = &report["totals"];
-        let calls = report["calls"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let call_count = report["call_count"].as_u64().unwrap_or(calls.len() as u64);
+    fn from_calls(calls: &[CallData], call_count: u64, totals: &Value) -> Self {
+        let loaded_calls = calls.len() as u64;
         let mut by_actor: BTreeMap<String, ActorStats> = BTreeMap::new();
         let mut overall_cache = CacheStats::default();
         let mut decisions = KindStats::default();
         let mut appraisals = KindStats::default();
         let mut comparisons = KindStats::default();
         let mut init_calls = 0_u64;
-        let mut cache_samples: Vec<f32> = Vec::new();
+        let mut cache_samples: Vec<f32> = Vec::with_capacity(calls.len());
         let mut gap_indices: Vec<usize> = Vec::new();
         let mut max_tokens = 1_u64;
         let mut any_chartable_all = false;
         let mut any_chartable_gaps = false;
 
         for (idx, c) in calls.iter().enumerate() {
-            let actor = s(c, "actor");
-            let entry = if let Some(existing) = by_actor.get_mut(actor) {
+            let entry = if let Some(existing) = by_actor.get_mut(c.actor.as_str()) {
                 existing
             } else {
-                by_actor.entry(actor.to_owned()).or_default()
+                by_actor.entry(c.actor.clone()).or_default()
             };
             entry.calls += 1;
-            let usage = &c["usage"];
-            if let Some(tok) = usage["total_tokens"].as_u64() {
+            let usage = c.usage.as_ref();
+            let total_tok = usage.and_then(|u| u.total_tokens);
+            if let Some(tok) = total_tok {
                 entry.total_tokens += tok;
                 entry.reported_tokens += 1;
             }
-            entry.output_tokens += usage["output_tokens"].as_u64().unwrap_or(0);
-            entry.cache.observe(usage);
-            overall_cache.observe(usage);
+            let out = usage.and_then(|u| u.output_tokens);
+            entry.output_tokens += out.unwrap_or(0);
+            entry.cache.observe_compact(usage);
+            overall_cache.observe_compact(usage);
 
-            let inp = usage["input_tokens"].as_u64();
-            let out = usage["output_tokens"].as_u64();
+            let inp = usage.and_then(|u| u.input_tokens);
             let chartable = inp.is_some() && out.is_some();
             if let (Some(i), Some(o)) = (inp, out) {
                 if let Some(sum) = i.checked_add(o) {
@@ -162,27 +188,29 @@ impl ActivityStats {
                 any_chartable_all = true;
             }
 
-            if let (Some(i), Some(cac)) = (inp.filter(|&n| n > 0), usage["cached_input_tokens"].as_u64()) {
-                cache_samples.push(
-                    (cac.min(i) as f64 / i as f64).clamp(0.0_f64, 1.0_f64) as f32,
-                );
+            if let (Some(i), Some(cac)) = (
+                inp.filter(|&n| n > 0),
+                usage.and_then(|u| u.cached_input_tokens),
+            ) {
+                cache_samples
+                    .push((cac.min(i) as f64 / i as f64).clamp(0.0_f64, 1.0_f64) as f32);
             }
 
-            if s(c, "mode") == "initialization" {
+            if c.mode == "initialization" {
                 init_calls += 1;
             }
-            let bucket = match call_kind(c) {
+            let bucket = match call_kind_from_data(c) {
                 CallKind::Decision => &mut decisions,
                 CallKind::Appraisal => &mut appraisals,
                 CallKind::Comparison => &mut comparisons,
             };
             bucket.count += 1;
-            if let Some(tok) = usage["total_tokens"].as_u64() {
+            if let Some(tok) = total_tok {
                 bucket.tokens += tok;
                 bucket.reported_tokens += 1;
             }
 
-            if reporting_gap(c) {
+            if reporting_gap_from_data(c) {
                 gap_indices.push(idx);
                 if chartable {
                     any_chartable_gaps = true;
@@ -190,7 +218,12 @@ impl ActivityStats {
             }
         }
         if overall_cache.reported_calls == 0 {
-            overall_cache = CacheStats::from_totals(totals, call_count);
+            let fallback_calls = if loaded_calls > 0 {
+                loaded_calls
+            } else {
+                call_count
+            };
+            overall_cache = CacheStats::from_totals(totals, fallback_calls);
         }
         let max_actor_tokens = by_actor
             .values()
@@ -209,6 +242,7 @@ impl ActivityStats {
 
         Self {
             call_count,
+            loaded_calls,
             by_actor,
             max_actor_tokens,
             max_actor_calls,
@@ -252,9 +286,15 @@ impl Fnv64 {
     }
 }
 
-fn status_fingerprint(root: &Path, status: &Value, workspace_assessments: usize) -> u64 {
+fn root_fingerprint(root: &Path) -> u64 {
     let mut h = Fnv64::new();
     h.str(&root.to_string_lossy());
+    h.0
+}
+
+fn status_fingerprint(root_hash: u64, status: &Value, workspace_assessments: usize) -> u64 {
+    let mut h = Fnv64::new();
+    h.u64(root_hash);
     h.u64(workspace_assessments as u64);
     if let Some(inv) = status["invocations"].as_object() {
         h.u64(inv.len() as u64);
@@ -270,21 +310,8 @@ fn status_fingerprint(root: &Path, status: &Value, workspace_assessments: usize)
             h.i64(v.as_i64().unwrap_or(0));
         }
     }
-    if let Some(works) = status["work"].as_array() {
-        h.u64(works.len() as u64);
-        for w in works {
-            h.str(s(&w["reference"], "id"));
-            h.i64(w["reference"]["revision"].as_i64().unwrap_or(0));
-        }
-    }
-    if let Some(parts) = status["participation"].as_array() {
-        h.u64(parts.len() as u64);
-        for pt in parts {
-            h.str(s(&pt["reference"], "id"));
-            h.i64(pt["reference"]["revision"].as_i64().unwrap_or(0));
-            h.i64(pt["body"]["cursor"].as_i64().unwrap_or(0));
-        }
-    }
+    h.u64(status["work"].as_array().map_or(0, Vec::len) as u64);
+    h.u64(status["participation"].as_array().map_or(0, Vec::len) as u64);
     h.u64(status["deliveries"].as_array().map_or(0, Vec::len) as u64);
     h.u64(status["outcomes"].as_array().map_or(0, Vec::len) as u64);
     h.0
@@ -506,7 +533,10 @@ fn load_storage_2phase(
         ]
     });
 
-    if sender.send(UsageProgress::Phase1(report.clone())).is_err() {
+    if sender
+        .send(UsageProgress::Phase1(Arc::new(report.clone()), None))
+        .is_err()
+    {
         return Ok(());
     }
     ctx.request_repaint();
@@ -640,7 +670,10 @@ fn load_storage_2phase(
     });
     report["overlapping_payload_roles"] = Value::Object(roles);
 
-    if sender.send(UsageProgress::Complete(report)).is_ok() {
+    if sender
+        .send(UsageProgress::Complete(Arc::new(report), None))
+        .is_ok()
+    {
         ctx.request_repaint();
     }
     Ok(())
@@ -1075,7 +1108,7 @@ fn expected_disposition(state: &str) -> Option<&str> {
     }
 }
 
-fn build_totals(calls: &[CallData]) -> BTreeMap<&'static str, Value> {
+fn build_totals(calls: &[CallData]) -> serde_json::Map<String, Value> {
     let mut prompt_bytes = Measure::default();
     let mut request_bytes = Measure::default();
     let mut response_schema_bytes = Measure::default();
@@ -1120,26 +1153,38 @@ fn build_totals(calls: &[CallData]) -> BTreeMap<&'static str, Value> {
         }
     }
 
-    let mut totals = BTreeMap::new();
-    totals.insert("prompt_bytes", prompt_bytes.report());
-    totals.insert("request_bytes", request_bytes.report());
-    totals.insert("response_schema_bytes", response_schema_bytes.report());
-    totals.insert("elapsed_ms", elapsed_ms.report());
-    totals.insert("input_tokens", input_tokens.report());
-    totals.insert("cached_input_tokens", cached_input_tokens.report());
-    totals.insert("cache_write_input_tokens", cache_write_input_tokens.report());
+    let mut totals = serde_json::Map::with_capacity(13);
+    totals.insert("prompt_bytes".to_owned(), prompt_bytes.report());
+    totals.insert("request_bytes".to_owned(), request_bytes.report());
     totals.insert(
-        "cache_write_30m_input_tokens",
+        "response_schema_bytes".to_owned(),
+        response_schema_bytes.report(),
+    );
+    totals.insert("elapsed_ms".to_owned(), elapsed_ms.report());
+    totals.insert("input_tokens".to_owned(), input_tokens.report());
+    totals.insert(
+        "cached_input_tokens".to_owned(),
+        cached_input_tokens.report(),
+    );
+    totals.insert(
+        "cache_write_input_tokens".to_owned(),
+        cache_write_input_tokens.report(),
+    );
+    totals.insert(
+        "cache_write_30m_input_tokens".to_owned(),
         cache_write_30m_input_tokens.report(),
     );
     totals.insert(
-        "cache_write_12h_input_tokens",
+        "cache_write_12h_input_tokens".to_owned(),
         cache_write_12h_input_tokens.report(),
     );
-    totals.insert("output_tokens", output_tokens.report());
-    totals.insert("reasoning_tokens", reasoning_tokens.report());
-    totals.insert("total_tokens", total_tokens.report());
-    totals.insert("actual_cost_microusd", actual_cost_microusd.report());
+    totals.insert("output_tokens".to_owned(), output_tokens.report());
+    totals.insert("reasoning_tokens".to_owned(), reasoning_tokens.report());
+    totals.insert("total_tokens".to_owned(), total_tokens.report());
+    totals.insert(
+        "actual_cost_microusd".to_owned(),
+        actual_cost_microusd.report(),
+    );
     totals
 }
 
@@ -1285,13 +1330,175 @@ fn observe_text_entry(
     cov.add_many(start, end, whole, 1);
 }
 
+fn matches_object_ref(field: Option<&str>, digest: Option<&str>) -> bool {
+    match (field, digest) {
+        (Some(raw), Some(d)) => raw.strip_prefix("object:") == Some(d),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn parse_invocation_row(row: &Row<'_>) -> Result<(CallData, i64), String> {
+    let id: String = row.get(0).map_err(|e| e.to_string())?;
+    let actor: String = row.get(1).map_err(|e| e.to_string())?;
+    let state: String = row.get(2).map_err(|e| e.to_string())?;
+    let snapshot_digest: String = row.get(3).map_err(|e| e.to_string())?;
+    let response_digest: Option<String> = row.get(4).map_err(|e| e.to_string())?;
+    let receipt_digest: Option<String> = row.get(5).map_err(|e| e.to_string())?;
+    let created: i64 = row.get(6).map_err(|e| e.to_string())?;
+    let updated: i64 = row.get(7).map_err(|e| e.to_string())?;
+    let receipt_bytes = blob_col(row, 8);
+    let rowid: i64 = row.get(9).map_err(|e| e.to_string())?;
+
+    let mode = initial_call_mode(&id, &state);
+    let mut call = CallData {
+        id,
+        actor,
+        state,
+        mode,
+        snapshot_digest,
+        response_digest,
+        receipt_digest,
+        created,
+        updated,
+        transport_profile: None,
+        reported_model: None,
+        reported_effort: None,
+        usage: None,
+        prompt_bytes: None,
+        request_bytes: None,
+        schema_bytes: None,
+        elapsed_ms: None,
+        prompt_sha256: None,
+        response_completed: false,
+        is_failed_connect: false,
+        receipt_problem: None,
+        input_evidence: "completion_unconfirmed",
+        images: Vec::new(),
+    };
+
+    match (call.receipt_digest.as_deref(), receipt_bytes) {
+        (None, _) => {
+            if matches!(
+                call.state.as_str(),
+                "prepared" | "probe_prepared" | "abandoned_preparation" | "interrupted"
+            ) && call.response_digest.is_none()
+            {
+                call.input_evidence = "completion_unconfirmed";
+            } else {
+                call.mark_receipt_problem("Missing receipt for this call");
+            }
+        }
+        (Some(digest), None) => {
+            let msg = format!("Missing retained object: object:{digest}");
+            call.mark_receipt_problem(msg);
+        }
+        (Some(_), Some(bytes)) => match serde_json::from_slice::<CompactReceipt>(bytes) {
+            Err(e) => {
+                call.mark_receipt_problem(e.to_string());
+            }
+            Ok(parsed) => match (call.state.as_str(), call.response_digest.as_deref()) {
+                ("provider_failed", None) => {
+                    if parsed.audit.is_none()
+                        && parsed.dispatch_observation.is_some()
+                        && parsed.error.is_some()
+                    {
+                        call.input_evidence = "completion_unconfirmed";
+                    } else if parsed
+                        .audit
+                        .as_ref()
+                        .and_then(|a| a.invocation_id.as_deref())
+                        != Some(call.id.as_str())
+                    {
+                        call.mark_receipt_problem("The receipt does not identify this invocation");
+                    } else {
+                        call.is_failed_connect = parsed.http_status.is_none()
+                            && parsed.stream_bytes_observed.unwrap_or(0) == 0;
+                        if let Some(a) = parsed.audit {
+                            call.transport_profile = a.transport_profile;
+                            call.prompt_bytes = a.prompt_bytes;
+                            call.request_bytes = a.request_bytes;
+                            call.schema_bytes = a.schema_bytes;
+                            call.prompt_sha256 = a.prompt_sha256;
+                        }
+                        call.reported_model = parsed.reported_model;
+                        call.reported_effort = parsed.reported_effort;
+                        call.usage = parsed.usage;
+                        call.elapsed_ms = parsed.elapsed_ms;
+                        call.response_completed = parsed.response_completed == Some(true);
+                        call.input_evidence = if call.response_completed {
+                            "pending_verification"
+                        } else {
+                            "completion_unconfirmed"
+                        };
+                    }
+                }
+                ("dispatched" | "probe_dispatched" | "uncertain" | "interrupted", None) => {
+                    if parsed.request_sha256.is_none()
+                        || parsed.prompt_sha256.is_none()
+                        || parsed.audit.is_some()
+                    {
+                        call.mark_receipt_problem(
+                            "Expected the request audit, not a provider response",
+                        );
+                    } else if parsed.invocation_id.as_deref() != Some(call.id.as_str()) {
+                        call.mark_receipt_problem("The receipt does not identify this invocation");
+                    } else {
+                        call.transport_profile = parsed.transport_profile;
+                        call.prompt_bytes = parsed.prompt_bytes;
+                        call.request_bytes = parsed.request_bytes;
+                        call.schema_bytes = parsed.schema_bytes;
+                        call.prompt_sha256 = parsed.prompt_sha256;
+                        call.input_evidence = "completion_unconfirmed";
+                    }
+                }
+                (state, Some(_)) => {
+                    if expected_disposition(state).is_none() {
+                        call.mark_receipt_problem(
+                            "Call state does not identify a provider completion",
+                        );
+                    } else if parsed.response_completed != Some(true) {
+                        call.mark_receipt_problem("Missing completed provider receipt");
+                    } else if parsed
+                        .audit
+                        .as_ref()
+                        .and_then(|a| a.invocation_id.as_deref())
+                        != Some(call.id.as_str())
+                    {
+                        call.mark_receipt_problem("The receipt does not identify this invocation");
+                    } else {
+                        if let Some(a) = parsed.audit {
+                            call.transport_profile = a.transport_profile;
+                            call.prompt_bytes = a.prompt_bytes;
+                            call.request_bytes = a.request_bytes;
+                            call.schema_bytes = a.schema_bytes;
+                            call.prompt_sha256 = a.prompt_sha256;
+                        }
+                        call.reported_model = parsed.reported_model;
+                        call.reported_effort = parsed.reported_effort;
+                        call.usage = parsed.usage;
+                        call.elapsed_ms = parsed.elapsed_ms;
+                        call.response_completed = true;
+                        call.input_evidence = "pending_verification";
+                    }
+                }
+                _ => {
+                    call.mark_receipt_problem("Receipt does not match the recorded call state");
+                }
+            },
+        },
+    }
+
+    Ok((call, rowid))
+}
+
 fn load_activity_2phase(
     db: &Connection,
     work: &str,
     sender: &Sender<UsageProgress>,
     ctx: &egui::Context,
 ) -> Result<(), String> {
-    // Phase 1 (< 100 ms): ZERO snapshot reads, ZERO prompt re-render, ZERO Base64/SHA-256.
+    // Phase 1 (< 120 ms even in debug): exact total count + newest 250 invocations + worker-side ActivityStats.
     let work_rev: i64 = db
         .query_row(
             "SELECT revision FROM heads WHERE kind = 'work' AND id = ?1",
@@ -1303,231 +1510,158 @@ fn load_activity_2phase(
         .ok_or_else(|| format!("missing work:{work}"))?;
     let work_reference = format!("work:{work}@{work_rev}");
 
-    let mut calls: Vec<CallData> = Vec::new();
-    let mut states: BTreeMap<String, usize> = BTreeMap::new();
-    let mut actors: BTreeMap<String, usize> = BTreeMap::new();
-    let mut first: Option<i64> = None;
-    let mut last: Option<i64> = None;
+    let total_call_count: u64 = db
+        .query_row(
+            "SELECT count(*) FROM invocations WHERE work = ?1",
+            [work],
+            |r| r.get::<_, i64>(0),
+        )
+        .map_err(|e| e.to_string())?
+        .max(0) as u64;
 
-    {
+    let mut recent_calls: Vec<CallData> =
+        Vec::with_capacity((total_call_count as usize).min(PHASE1_CALL_LIMIT));
+    let mut oldest_recent: Option<(i64, i64)> = None;
+    if total_call_count > 0 {
         let mut stmt = db
             .prepare(
                 "SELECT i.id, i.actor, i.state, i.snapshot, i.response, i.receipt, \
-                 i.created, i.updated, r.bytes \
+                 i.created, i.updated, r.bytes, i.rowid \
                  FROM invocations i \
                  LEFT JOIN objects r ON r.digest = i.receipt \
                  WHERE i.work = ?1 \
-                 ORDER BY i.created, i.rowid",
+                 ORDER BY i.created DESC, i.rowid DESC \
+                 LIMIT ?2",
             )
             .map_err(|e| e.to_string())?;
-        let mut rows = stmt.query([work]).map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query(rusqlite::params![work, PHASE1_CALL_LIMIT as i64])
+            .map_err(|e| e.to_string())?;
         while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-            let id: String = row.get(0).map_err(|e| e.to_string())?;
-            let actor: String = row.get(1).map_err(|e| e.to_string())?;
-            let state: String = row.get(2).map_err(|e| e.to_string())?;
-            let snapshot_digest: String = row.get(3).map_err(|e| e.to_string())?;
-            let response_digest: Option<String> = row.get(4).map_err(|e| e.to_string())?;
-            let receipt_digest: Option<String> = row.get(5).map_err(|e| e.to_string())?;
-            let created: i64 = row.get(6).map_err(|e| e.to_string())?;
-            let updated: i64 = row.get(7).map_err(|e| e.to_string())?;
-            let receipt_bytes = blob_col(row, 8);
+            let (call, rowid) = parse_invocation_row(row)?;
+            oldest_recent = Some((call.created, rowid));
+            recent_calls.push(call);
+        }
+        recent_calls.reverse();
+    }
 
-            first.get_or_insert(created);
-            last = Some(last.map_or(updated, |n| n.max(updated)));
-            *states.entry(state.clone()).or_default() += 1;
-            *actors.entry(actor.clone()).or_default() += 1;
-
-            let mode = initial_call_mode(&id, &state);
-            let mut call = CallData {
-                id,
-                actor,
-                state,
-                mode,
-                snapshot_digest,
-                response_digest,
-                receipt_digest,
-                created,
-                updated,
-                transport_profile: None,
-                reported_model: None,
-                reported_effort: None,
-                usage: None,
-                prompt_bytes: None,
-                request_bytes: None,
-                schema_bytes: None,
-                elapsed_ms: None,
-                prompt_sha256: None,
-                response_completed: false,
-                is_failed_connect: false,
-                receipt_problem: None,
-                input_evidence: "completion_unconfirmed",
-                images: Vec::new(),
-            };
-
-            match (call.receipt_digest.as_deref(), receipt_bytes) {
-                (None, _) => {
-                    if matches!(
-                        call.state.as_str(),
-                        "prepared" | "probe_prepared" | "abandoned_preparation" | "interrupted"
-                    ) && call.response_digest.is_none()
-                    {
-                        call.input_evidence = "completion_unconfirmed";
-                    } else {
-                        call.mark_receipt_problem("Missing receipt for this call");
-                    }
-                }
-                (Some(digest), None) => {
-                    let msg = format!("Missing retained object: object:{digest}");
-                    call.mark_receipt_problem(msg);
-                }
-                (Some(_), Some(bytes)) => match serde_json::from_slice::<CompactReceipt>(bytes) {
-                    Err(e) => {
-                        call.mark_receipt_problem(e.to_string());
-                    }
-                    Ok(parsed) => match (call.state.as_str(), call.response_digest.as_deref()) {
-                        ("provider_failed", None) => {
-                            if parsed.audit.is_none()
-                                && parsed.dispatch_observation.is_some()
-                                && parsed.error.is_some()
-                            {
-                                call.input_evidence = "completion_unconfirmed";
-                            } else if parsed
-                                .audit
-                                .as_ref()
-                                .and_then(|a| a.invocation_id.as_deref())
-                                != Some(call.id.as_str())
-                            {
-                                call.mark_receipt_problem(
-                                    "The receipt does not identify this invocation",
-                                );
-                            } else {
-                                call.is_failed_connect = parsed.http_status.is_none()
-                                    && parsed.stream_bytes_observed.unwrap_or(0) == 0;
-                                if let Some(a) = parsed.audit {
-                                    call.transport_profile = a.transport_profile;
-                                    call.prompt_bytes = a.prompt_bytes;
-                                    call.request_bytes = a.request_bytes;
-                                    call.schema_bytes = a.schema_bytes;
-                                    call.prompt_sha256 = a.prompt_sha256;
-                                }
-                                call.reported_model = parsed.reported_model;
-                                call.reported_effort = parsed.reported_effort;
-                                call.usage = parsed.usage;
-                                call.elapsed_ms = parsed.elapsed_ms;
-                                call.response_completed = parsed.response_completed == Some(true);
-                                call.input_evidence = if call.response_completed {
-                                    "pending_verification"
-                                } else {
-                                    "completion_unconfirmed"
-                                };
-                            }
-                        }
-                        ("dispatched" | "probe_dispatched" | "uncertain" | "interrupted", None) => {
-                            if parsed.request_sha256.is_none()
-                                || parsed.prompt_sha256.is_none()
-                                || parsed.audit.is_some()
-                            {
-                                call.mark_receipt_problem(
-                                    "Expected the request audit, not a provider response",
-                                );
-                            } else if parsed.invocation_id.as_deref() != Some(call.id.as_str()) {
-                                call.mark_receipt_problem(
-                                    "The receipt does not identify this invocation",
-                                );
-                            } else {
-                                call.transport_profile = parsed.transport_profile;
-                                call.prompt_bytes = parsed.prompt_bytes;
-                                call.request_bytes = parsed.request_bytes;
-                                call.schema_bytes = parsed.schema_bytes;
-                                call.prompt_sha256 = parsed.prompt_sha256;
-                                call.input_evidence = "completion_unconfirmed";
-                            }
-                        }
-                        (state, Some(_)) => {
-                            if expected_disposition(state).is_none() {
-                                call.mark_receipt_problem(
-                                    "Call state does not identify a provider completion",
-                                );
-                            } else if parsed.response_completed != Some(true) {
-                                call.mark_receipt_problem("Missing completed provider receipt");
-                            } else if parsed
-                                .audit
-                                .as_ref()
-                                .and_then(|a| a.invocation_id.as_deref())
-                                != Some(call.id.as_str())
-                            {
-                                call.mark_receipt_problem(
-                                    "The receipt does not identify this invocation",
-                                );
-                            } else {
-                                if let Some(a) = parsed.audit {
-                                    call.transport_profile = a.transport_profile;
-                                    call.prompt_bytes = a.prompt_bytes;
-                                    call.request_bytes = a.request_bytes;
-                                    call.schema_bytes = a.schema_bytes;
-                                    call.prompt_sha256 = a.prompt_sha256;
-                                }
-                                call.reported_model = parsed.reported_model;
-                                call.reported_effort = parsed.reported_effort;
-                                call.usage = parsed.usage;
-                                call.elapsed_ms = parsed.elapsed_ms;
-                                call.response_completed = true;
-                                call.input_evidence = "pending_verification";
-                            }
-                        }
-                        _ => {
-                            call.mark_receipt_problem(
-                                "Receipt does not match the recorded call state",
-                            );
-                        }
-                    },
-                },
-            }
-
-            calls.push(call);
+    let mut p1_states: BTreeMap<String, usize> = BTreeMap::new();
+    let mut p1_actors: BTreeMap<String, usize> = BTreeMap::new();
+    let mut p1_first: Option<i64> = None;
+    let mut p1_last: Option<i64> = None;
+    for c in &recent_calls {
+        p1_first.get_or_insert(c.created);
+        p1_last = Some(p1_last.map_or(c.updated, |n| n.max(c.updated)));
+        if let Some(count) = p1_states.get_mut(&c.state) {
+            *count += 1;
+        } else {
+            p1_states.insert(c.state.clone(), 1);
+        }
+        if let Some(count) = p1_actors.get_mut(&c.actor) {
+            *count += 1;
+        } else {
+            p1_actors.insert(c.actor.clone(), 1);
         }
     }
 
-    let phase1_totals = build_totals(&calls);
-    let phase1_receipts = build_reasoning_receipts(&calls, true);
-    let phase1_calls: Vec<Value> = calls.iter().map(CallData::to_json).collect();
-    let span = last.zip(first).map(|(b, a)| b - a);
+    let phase1_totals_val = Value::Object(build_totals(&recent_calls));
+    let phase1_stats = Arc::new(ActivityStats::from_calls(
+        &recent_calls,
+        total_call_count,
+        &phase1_totals_val,
+    ));
+    let phase1_receipts = build_reasoning_receipts(&recent_calls, true);
+    let phase1_calls: Vec<Value> = recent_calls.iter().map(CallData::to_json).collect();
+    let p1_span = p1_last.zip(p1_first).map(|(b, a)| b - a);
 
-    let phase1_report = json!({
+    let phase1_report = Arc::new(json!({
         "work": work,
         "work_reference": work_reference,
-        "call_count": calls.len(),
-        "states": states,
-        "actors": actors,
+        "call_count": total_call_count,
+        "states": p1_states,
+        "actors": p1_actors,
         "verified_completed_inputs": Value::Null,
         "calls_without_verified_input": 0,
-        "first_call_created": first,
-        "last_call_updated": last,
-        "recorded_call_span_seconds": span,
+        "first_call_created": p1_first,
+        "last_call_updated": p1_last,
+        "recorded_call_span_seconds": p1_span,
         "events_by_kind": {},
         "effects_by_state": {},
         "decision_revisions_by_kind": {},
-        "totals": phase1_totals,
+        "totals": phase1_totals_val,
         "tool_results": {},
         "verified_component_json_bytes": {},
         "verified_image_bytes_with_repeats": 0,
         "text_sources": [],
         "reasoning_receipts": phase1_receipts,
         "calls": phase1_calls,
-    });
+    }));
 
-    if sender.send(UsageProgress::Phase1(phase1_report)).is_err() {
+    if sender
+        .send(UsageProgress::Phase1(phase1_report, Some(phase1_stats)))
+        .is_err()
+    {
         return Ok(());
     }
     ctx.request_repaint();
 
-    // Phase 2: Fast indexed enrichment — ZERO snapshot prompt re-render, ZERO Base64/SHA-256.
+    // Phase 2: Load remaining older invocations (reusing Phase 1's newest <=250) + full verification + worker-side ActivityStats.
+    let mut calls = if (recent_calls.len() as u64) >= total_call_count {
+        recent_calls
+    } else if let Some((oldest_created, oldest_rowid)) = oldest_recent {
+        let mut all_calls = Vec::with_capacity(total_call_count as usize);
+        let mut stmt = db
+            .prepare(
+                "SELECT i.id, i.actor, i.state, i.snapshot, i.response, i.receipt, \
+                 i.created, i.updated, r.bytes, i.rowid \
+                 FROM invocations i \
+                 LEFT JOIN objects r ON r.digest = i.receipt \
+                 WHERE i.work = ?1 AND i.created <= ?2 \
+                 ORDER BY i.created, i.rowid",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query(rusqlite::params![work, oldest_created])
+            .map_err(|e| e.to_string())?;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let created: i64 = row.get(6).map_err(|e| e.to_string())?;
+            let rowid: i64 = row.get(9).map_err(|e| e.to_string())?;
+            if created > oldest_created || (created == oldest_created && rowid >= oldest_rowid) {
+                break;
+            }
+            let (call, _) = parse_invocation_row(row)?;
+            all_calls.push(call);
+        }
+        all_calls.extend(recent_calls);
+        all_calls
+    } else {
+        recent_calls
+    };
+
+    let mut states: BTreeMap<String, usize> = BTreeMap::new();
+    let mut actors: BTreeMap<String, usize> = BTreeMap::new();
+    let mut first: Option<i64> = None;
+    let mut last: Option<i64> = None;
+    for c in &calls {
+        first.get_or_insert(c.created);
+        last = Some(last.map_or(c.updated, |n| n.max(c.updated)));
+        if let Some(count) = states.get_mut(&c.state) {
+            *count += 1;
+        } else {
+            states.insert(c.state.clone(), 1);
+        }
+        if let Some(count) = actors.get_mut(&c.actor) {
+            *count += 1;
+        } else {
+            actors.insert(c.actor.clone(), 1);
+        }
+    }
+    let span = last.zip(first).map(|(b, a)| b - a);
+
     let mut call_index: HashMap<String, usize> = HashMap::with_capacity(calls.len());
     for (idx, c) in calls.iter().enumerate() {
         call_index.insert(c.id.clone(), idx);
     }
-
-    let mut totals_dirty = false;
 
     // 2a. Verify provider_completion records in one indexed join.
     let mut completion_ok: Vec<Option<Option<String>>> = vec![None; calls.len()];
@@ -1567,15 +1701,12 @@ fn load_activity_2phase(
                 continue;
             };
             let expected_disp = expected_disposition(&c.state);
-            let snap_ref = format!("object:{}", c.snapshot_digest);
-            let resp_ref = c.response_digest.as_deref().map(|d| format!("object:{d}"));
-            let rcpt_ref = c.receipt_digest.as_deref().map(|d| format!("object:{d}"));
             let matches_binding = pc.invocation.as_deref() == Some(c.id.as_str())
                 && pc.work.as_deref() == Some(work)
                 && pc.actor.as_deref() == Some(c.actor.as_str())
-                && pc.snapshot.as_deref() == Some(snap_ref.as_str())
-                && pc.response.as_deref() == resp_ref.as_deref()
-                && pc.receipt.as_deref() == rcpt_ref.as_deref()
+                && matches_object_ref(pc.snapshot.as_deref(), Some(c.snapshot_digest.as_str()))
+                && matches_object_ref(pc.response.as_deref(), c.response_digest.as_deref())
+                && matches_object_ref(pc.receipt.as_deref(), c.receipt_digest.as_deref())
                 && pc.disposition.as_deref() == expected_disp;
             if !matches_binding {
                 completion_ok[idx] = Some(Some(
@@ -1607,13 +1738,11 @@ fn load_activity_2phase(
                 }
                 Some(Some(reason)) => {
                     c.mark_receipt_problem(reason.clone());
-                    totals_dirty = true;
                 }
                 None => {
                     c.mark_receipt_problem(
                         "Missing original completion record written for this invocation",
                     );
-                    totals_dirty = true;
                 }
             }
         } else if c.input_evidence == "pending_verification" {
@@ -1675,10 +1804,8 @@ fn load_activity_2phase(
                 .unwrap_or_default();
             if matching.is_empty() {
                 c.mark_receipt_problem("Missing failure notice for this call");
-                totals_dirty = true;
             } else if matching.len() > 1 {
                 c.mark_receipt_problem("More than one failure notice names this call");
-                totals_dirty = true;
             } else {
                 let (_, notice_inv, notice_rcpt) = matching[0];
                 let expected_rcpt = format!("object:{digest}");
@@ -1688,7 +1815,6 @@ fn load_activity_2phase(
                     c.mark_receipt_problem(
                         "The receipt in the call index differs from the recorded failure notice",
                     );
-                    totals_dirty = true;
                 }
             }
         }
@@ -2176,11 +2302,12 @@ fn load_activity_2phase(
         tool_results_map.insert(tool, entry);
     }
 
-    let final_totals = if totals_dirty {
-        build_totals(&calls)
-    } else {
-        phase1_totals
-    };
+    let final_totals_val = Value::Object(build_totals(&calls));
+    let final_stats = Arc::new(ActivityStats::from_calls(
+        &calls,
+        calls.len() as u64,
+        &final_totals_val,
+    ));
     let final_receipts = build_reasoning_receipts(&calls, false);
     let final_calls: Vec<Value> = calls.iter().map(CallData::to_json).collect();
     let sources: Vec<Value> = coverage
@@ -2188,7 +2315,7 @@ fn load_activity_2phase(
         .map(|(reference, ranges)| ranges.report(reference))
         .collect();
 
-    let complete_report = json!({
+    let complete_report = Arc::new(json!({
         "work": work,
         "work_reference": work_reference,
         "call_count": calls.len(),
@@ -2202,19 +2329,32 @@ fn load_activity_2phase(
         "events_by_kind": {},
         "effects_by_state": {},
         "decision_revisions_by_kind": {},
-        "totals": final_totals,
+        "totals": final_totals_val,
         "tool_results": Value::Object(tool_results_map),
         "verified_component_json_bytes": {},
         "verified_image_bytes_with_repeats": verified_image_bytes_with_repeats,
         "text_sources": sources,
         "reasoning_receipts": final_receipts,
         "calls": final_calls,
-    });
+    }));
 
-    if sender.send(UsageProgress::Complete(complete_report)).is_ok() {
+    if sender
+        .send(UsageProgress::Complete(complete_report, Some(final_stats)))
+        .is_ok()
+    {
         ctx.request_repaint();
     }
     Ok(())
+}
+
+fn drop_large_report_off_thread(report: Option<Arc<Value>>) {
+    if let Some(r) = report {
+        if Arc::strong_count(&r) == 1
+            && r["calls"].as_array().is_some_and(|calls| calls.len() > 500)
+        {
+            std::thread::spawn(move || drop(r));
+        }
+    }
 }
 
 pub(super) struct Panel {
@@ -2230,8 +2370,11 @@ pub(super) struct Panel {
     error: Option<String>,
     cache: HashMap<CacheKey, CachedReport>,
     cache_tick: u64,
+    last_stamp_root: PathBuf,
+    last_root_hash: u64,
+    last_stamp_assessments: usize,
     last_status_hash: u64,
-    last_disk_stamp: Option<(Instant, u64, u64, u64, u64)>,
+    last_stamp: Option<(Instant, CacheStamp)>,
     visible_calls: usize,
     call_filter: String,
     filter_cache: CallFilterCache,
@@ -2252,8 +2395,11 @@ impl Default for Panel {
             error: None,
             cache: HashMap::new(),
             cache_tick: 0,
+            last_stamp_root: PathBuf::new(),
+            last_root_hash: 0,
+            last_stamp_assessments: 0,
             last_status_hash: 0,
-            last_disk_stamp: None,
+            last_stamp: None,
             visible_calls: DEFAULT_VISIBLE_CALLS,
             call_filter: String::new(),
             filter_cache: CallFilterCache::default(),
@@ -2269,30 +2415,37 @@ impl Panel {
         workspace_assessments: usize,
         force_stat: bool,
     ) -> CacheStamp {
-        let status_hash = status_fingerprint(root, status, workspace_assessments);
         let now = Instant::now();
-        let need_stat = force_stat
-            || status_hash != self.last_status_hash
-            || self
-                .last_disk_stamp
-                .is_none_or(|(at, ..)| now.duration_since(at) >= Duration::from_millis(500));
+        let root_changed = self.last_stamp_root.as_path() != root;
+        if root_changed {
+            self.last_stamp_root = root.to_path_buf();
+            self.last_root_hash = root_fingerprint(root);
+        }
+        let status_hash = status_fingerprint(self.last_root_hash, status, workspace_assessments);
+        let unchanged = !force_stat
+            && !root_changed
+            && self.last_stamp_assessments == workspace_assessments
+            && status_hash == self.last_status_hash;
+        if unchanged {
+            if let Some((at, stamp)) = self.last_stamp {
+                if now.duration_since(at) < STAMP_RECHECK_INTERVAL {
+                    return stamp;
+                }
+            }
+        }
+        self.last_stamp_assessments = workspace_assessments;
         self.last_status_hash = status_hash;
-        let (sqlite_len, sqlite_mtime, wal_len, wal_mtime) = if need_stat {
-            let (sl, sm) = file_len_mtime(&root.join("neural.sqlite"));
-            let (wl, wm) = file_len_mtime(&root.join("neural.sqlite-wal"));
-            self.last_disk_stamp = Some((now, sl, sm, wl, wm));
-            (sl, sm, wl, wm)
-        } else {
-            let (_, sl, sm, wl, wm) = self.last_disk_stamp.unwrap();
-            (sl, sm, wl, wm)
-        };
-        CacheStamp {
+        let (sqlite_len, sqlite_mtime) = file_len_mtime(&root.join("neural.sqlite"));
+        let (wal_len, wal_mtime) = file_len_mtime(&root.join("neural.sqlite-wal"));
+        let stamp = CacheStamp {
             status_hash,
             sqlite_len,
             sqlite_mtime,
             wal_len,
             wal_mtime,
-        }
+        };
+        self.last_stamp = Some((now, stamp));
+        stamp
     }
 
     fn insert_cache(&mut self, key: CacheKey, report: Arc<Value>, stats: Option<Arc<ActivityStats>>) {
@@ -2303,18 +2456,22 @@ impl Panel {
                 .min_by_key(|(_, entry)| entry.last_used)
                 .map(|(k, _)| k.clone())
             {
-                self.cache.remove(&evict_key);
+                if let Some(evicted) = self.cache.remove(&evict_key) {
+                    drop_large_report_off_thread(Some(evicted.report));
+                }
             }
         }
         self.cache_tick = self.cache_tick.wrapping_add(1);
-        self.cache.insert(
+        if let Some(prev) = self.cache.insert(
             key,
             CachedReport {
                 report,
                 stats,
                 last_used: self.cache_tick,
             },
-        );
+        ) {
+            drop_large_report_off_thread(Some(prev.report));
+        }
     }
 
     fn drain_pending(&mut self) {
@@ -2322,16 +2479,16 @@ impl Panel {
             return;
         };
         let mut keep_open = true;
-        let mut latest_phase1: Option<Value> = None;
-        let mut latest_complete: Option<Value> = None;
+        let mut latest_phase1: Option<(Arc<Value>, Option<Arc<ActivityStats>>)> = None;
+        let mut latest_complete: Option<(Arc<Value>, Option<Arc<ActivityStats>>)> = None;
         let mut latest_error: Option<String> = None;
         loop {
             match receiver.try_recv() {
-                Ok(UsageProgress::Phase1(value)) => {
-                    latest_phase1 = Some(value);
+                Ok(UsageProgress::Phase1(report, stats)) => {
+                    latest_phase1 = Some((report, stats));
                 }
-                Ok(UsageProgress::Complete(value)) => {
-                    latest_complete = Some(value);
+                Ok(UsageProgress::Complete(report, stats)) => {
+                    latest_complete = Some((report, stats));
                     keep_open = false;
                     break;
                 }
@@ -2355,21 +2512,28 @@ impl Panel {
                 }
             }
         }
-        if let Some(value) = latest_complete {
-            let report = Arc::new(value);
-            let stats = (!self.storage).then(|| Arc::new(ActivityStats::compute(&report)));
-            self.report = Some(Arc::clone(&report));
+        if let Some((report, stats)) = latest_complete {
+            let prev = self.report.replace(Arc::clone(&report));
+            drop_large_report_off_thread(prev);
             self.stats = stats.clone();
             self.error = None;
             self.verifying = false;
             if let Some(active_key) = self.active_key.clone() {
                 self.insert_cache(active_key, report, stats);
             }
-        } else if let Some(value) = latest_phase1 {
-            let report = Arc::new(value);
-            let stats = (!self.storage).then(|| Arc::new(ActivityStats::compute(&report)));
-            self.report = Some(report);
-            self.stats = stats;
+        } else if let Some((report, stats)) = latest_phase1 {
+            let is_partial = stats
+                .as_deref()
+                .is_some_and(|st| st.loaded_calls < st.call_count);
+            let keep_existing_full = is_partial
+                && self.stats.as_deref().is_some_and(|cur| {
+                    cur.loaded_calls >= cur.call_count && cur.loaded_calls > 0
+                });
+            if !keep_existing_full {
+                let prev = self.report.replace(report);
+                drop_large_report_off_thread(prev);
+                self.stats = stats;
+            }
             self.error = None;
             self.verifying = keep_open;
         } else if let Some(reason) = latest_error {
@@ -2389,7 +2553,8 @@ impl Panel {
         let (sender, receiver) = mpsc::channel();
         self.pending = Some(receiver);
         if !preserve_report {
-            self.report = None;
+            let prev = self.report.take();
+            drop_large_report_off_thread(prev);
             self.stats = None;
         }
         self.verifying = true;
@@ -2435,6 +2600,52 @@ impl Panel {
         ];
         let mut refresh = false;
         let show_inline_picker = !self.storage && activities.len() > 1 && row_w >= 680.0_f32;
+        let verifying_badge: Option<(String, String)> = if self.verifying && self.report.is_some() {
+            if !self.storage {
+                if let Some(st) = self.stats.as_deref() {
+                    if st.loaded_calls < st.call_count {
+                        Some((
+                            format!(
+                                "Showing newest {} of {} · Loading full history…",
+                                number(st.loaded_calls),
+                                number(st.call_count),
+                            ),
+                            format!(
+                                "Live telemetry from the newest {} of {}; full history and verification are loading in the background.",
+                                number(st.loaded_calls),
+                                counted(st.call_count, "call", "calls"),
+                            ),
+                        ))
+                    } else {
+                        Some((
+                            "Verifying details…".to_owned(),
+                            "Primary telemetry is live; background verification is completing."
+                                .to_owned(),
+                        ))
+                    }
+                } else {
+                    Some((
+                        "Verifying details…".to_owned(),
+                        "Primary telemetry is live; background verification is completing."
+                            .to_owned(),
+                    ))
+                }
+            } else {
+                Some((
+                    "Verifying details…".to_owned(),
+                    "Primary storage stats are live; object store scan is completing.".to_owned(),
+                ))
+            }
+        } else {
+            None
+        };
+        let badge_is_wide = verifying_badge
+            .as_ref()
+            .is_some_and(|(label, _)| label.len() > 24);
+        let inline_badge = verifying_badge.is_some()
+            && (!badge_is_wide
+                || (!show_inline_picker && row_w >= 760.0_f32)
+                || row_w >= 1020.0_f32);
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let p = theme::palette(ui);
@@ -2455,11 +2666,11 @@ impl Panel {
                 {
                     refresh = true;
                 }
-                if self.verifying && self.report.is_some() {
-                    ui.add_space(4.0_f32);
-                    pill(ui, "Verifying details…", p.muted, 0.0_f32).on_hover_text(
-                        "Primary telemetry is live; background verification is completing.",
-                    );
+                if inline_badge {
+                    if let Some((badge_text, badge_tip)) = &verifying_badge {
+                        ui.add_space(4.0_f32);
+                        pill(ui, badge_text, p.muted, 0.0_f32).on_hover_text(badge_tip);
+                    }
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     design::segmented_tabs(
@@ -2478,10 +2689,22 @@ impl Panel {
                 });
             });
         });
-        if !self.storage && activities.len() > 1 && !show_inline_picker {
+        let show_sub_picker = !self.storage && activities.len() > 1 && !show_inline_picker;
+        let show_sub_badge = !inline_badge && verifying_badge.is_some();
+        if show_sub_picker || show_sub_badge {
             ui.add_space(4.0_f32);
-            let picker_w = row_w.clamp(160.0_f32, 360.0_f32);
-            draw_activity_picker(ui, work, activities, picker_w, false);
+            let p = theme::palette(ui);
+            ui.horizontal_wrapped(|ui| {
+                if show_sub_picker {
+                    let picker_w = row_w.clamp(160.0_f32, 360.0_f32);
+                    draw_activity_picker(ui, work, activities, picker_w, false);
+                }
+                if let Some((badge_text, badge_tip)) = &verifying_badge {
+                    if show_sub_badge {
+                        pill(ui, badge_text, p.muted, 0.0_f32).on_hover_text(badge_tip);
+                    }
+                }
+            });
         }
         ui.add_space(6.0_f32);
         design::divider_h(ui);
@@ -2490,7 +2713,8 @@ impl Panel {
             self.active_key = None;
             self.pending = None;
             self.verifying = false;
-            self.report = None;
+            let prev = self.report.take();
+            drop_large_report_off_thread(prev);
             self.stats = None;
             self.error = None;
             let p = theme::palette(ui);
@@ -2621,9 +2845,6 @@ impl Panel {
         }
         let report = self.report.as_ref().map(Arc::clone)?;
         let stats = if !self.storage {
-            if self.stats.is_none() {
-                self.stats = Some(Arc::new(ActivityStats::compute(&report)));
-            }
             self.stats.as_ref().map(Arc::clone)
         } else {
             None
@@ -2789,10 +3010,40 @@ fn connection(call: &Value) -> &str {
     crate::desktop::providers::transport_label(profile).unwrap_or(profile)
 }
 
+fn build_persona_index<'a>(status: &'a Value) -> HashMap<&'a str, (&'a str, Option<u64>)> {
+    let Some(personas) = status["personas"].as_array() else {
+        return HashMap::new();
+    };
+    let mut map = HashMap::with_capacity(personas.len());
+    for p in personas {
+        let body = &p["body"];
+        if let Some(id) = body["id"].as_str() {
+            let label = body["label"].as_str().unwrap_or(id);
+            let epoch = body["epoch"].as_u64().filter(|&e| e > 0);
+            map.entry(id).or_insert((label, epoch));
+        }
+    }
+    map
+}
+
+fn persona_name<'a>(
+    personas: &HashMap<&'a str, (&'a str, Option<u64>)>,
+    actor: &'a str,
+) -> &'a str {
+    personas.get(actor).map_or(actor, |&(label, _)| label)
+}
+
+fn persona_epoch_lookup(
+    personas: &HashMap<&str, (&str, Option<u64>)>,
+    actor: &str,
+) -> Option<u64> {
+    personas.get(actor).and_then(|&(_, epoch)| epoch)
+}
+
 fn reasoning_receipts(
     ui: &mut Ui,
     report: &Value,
-    status: &Value,
+    personas: &HashMap<&str, (&str, Option<u64>)>,
     sigils: &BTreeMap<String, design::PersonaSigilSpec>,
 ) -> Option<String> {
     let rows = report["reasoning_receipts"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -2807,7 +3058,7 @@ fn reasoning_receipts(
             if i != 0 { ui.separator(); }
             ui.push_id(s(row, "last_invocation"), |ui| {
                 let actor = s(row, "actor");
-                let name = persona_label(status, actor);
+                let name = persona_name(personas, actor);
                 ui.horizontal_top(|ui| {
                     let (mark, hover) = ui.allocate_exact_size(egui::Vec2::splat(34.0_f32), egui::Sense::hover());
                     let fallback = design::PersonaSigilSpec::seeded(actor);
@@ -2859,15 +3110,14 @@ struct CacheStats {
 }
 
 impl CacheStats {
-    fn observe(&mut self, usage: &Value) {
+    fn observe_compact(&mut self, usage: Option<&CompactUsage>) {
         self.total_calls += 1;
-        if let (Some(input), Some(cached)) = (
-            usage["input_tokens"].as_u64(),
-            usage["cached_input_tokens"].as_u64(),
-        ) {
-            self.reported_calls += 1;
-            self.input_tokens = self.input_tokens.saturating_add(input);
-            self.cached_tokens = self.cached_tokens.saturating_add(cached.min(input));
+        if let Some(u) = usage {
+            if let (Some(input), Some(cached)) = (u.input_tokens, u.cached_input_tokens) {
+                self.reported_calls += 1;
+                self.input_tokens = self.input_tokens.saturating_add(input);
+                self.cached_tokens = self.cached_tokens.saturating_add(cached.min(input));
+            }
         }
     }
 
@@ -3001,15 +3251,6 @@ fn pill(ui: &mut Ui, text: &str, color: Color32, min_width: f32) -> egui::Respon
     );
     ui.painter().galley(pos, galley, ink);
     response
-}
-
-fn persona_epoch(status: &Value, id: &str) -> Option<u64> {
-    status["personas"]
-        .as_array()?
-        .iter()
-        .find(|p| p["body"]["id"] == id)
-        .and_then(|p| p["body"]["epoch"].as_u64())
-        .filter(|&e| e > 0)
 }
 
 fn epoch_pill(ui: &mut Ui, epoch: u64, color: Color32) {
@@ -3604,8 +3845,15 @@ fn activity_view(
 ) -> Option<String> {
     let totals = &report["totals"];
     let p = theme::palette(ui);
+    let personas = build_persona_index(status);
     let calls = report["calls"].as_array().map(Vec::as_slice).unwrap_or_default();
     let call_count = stats.call_count;
+    let partial_window = verifying && stats.loaded_calls < call_count;
+    let sampled_calls = if partial_window {
+        stats.loaded_calls
+    } else {
+        call_count
+    };
     let no_calls = call_count == 0;
     let by_actor = &stats.by_actor;
     let overall_cache = stats.overall_cache;
@@ -3616,6 +3864,7 @@ fn activity_view(
 
     let missing_label = if no_calls { "—" } else { "Unreported" };
     let output_sub = reasoning_note(&totals["reasoning_tokens"]["sum"]);
+    let calls_sub = partial_window.then(|| format!("newest {} sampled", number(stats.loaded_calls)));
     let cards = [
         ("Reported tokens", &totals["total_tokens"]["sum"], p.text, None),
         ("Reported input", &totals["input_tokens"]["sum"], TEAL, None),
@@ -3625,7 +3874,12 @@ fn activity_view(
             PURPLE,
             output_sub.as_deref(),
         ),
-        ("Recorded calls", &report["call_count"], theme::ACCENT, None),
+        (
+            "Recorded calls",
+            &report["call_count"],
+            theme::ACCENT,
+            calls_sub.as_deref(),
+        ),
     ];
     let columns = if ui.available_width() < 760.0_f32 { 2 } else { 4 };
     for (row_idx, group) in cards.chunks(columns).enumerate() {
@@ -3782,7 +4036,7 @@ fn activity_view(
                 format!(
                     "{label}: {}/{}",
                     number(totals[key]["reported"].as_u64().unwrap_or(0)),
-                    counted(call_count, "call", "calls"),
+                    counted(sampled_calls, "call", "calls"),
                 )
             })
             .collect();
@@ -3790,7 +4044,14 @@ fn activity_view(
             let ledger_text = if no_calls {
                 "No model calls have run for this activity yet. Token usage, cache efficiency, and receipts will appear once calls are recorded.".to_owned()
             } else {
-                let verified_part = if verifying && report["verified_completed_inputs"].is_null() {
+                let verified_part = if partial_window {
+                    format!(
+                        "Showing newest {} of {} ({} with tokens) · Loading full history…",
+                        number(stats.loaded_calls),
+                        counted(call_count, "call", "calls"),
+                        number(totals["total_tokens"]["reported"].as_u64().unwrap_or(0)),
+                    )
+                } else if verifying && report["verified_completed_inputs"].is_null() {
                     format!(
                         "Tokens reported: {}/{} · Verifying details…",
                         number(totals["total_tokens"]["reported"].as_u64().unwrap_or(0)),
@@ -4027,8 +4288,8 @@ fn activity_view(
                         }
                         let raw_color = persona_color(actor);
                         let hue = p.ink(raw_color);
-                        let name = persona_label(status, actor);
-                        let epoch = persona_epoch(status, actor);
+                        let name = persona_name(&personas, actor);
+                        let epoch = persona_epoch_lookup(&personas, actor);
                         ui.horizontal_wrapped(|ui| {
                             let (sigil_rect, _) = ui.allocate_exact_size(
                                 egui::Vec2::splat(22.0_f32),
@@ -4137,11 +4398,16 @@ fn activity_view(
                 .stroke(Stroke::new(1.0_f32, p.border))
                 .show(ui, |ui| {
                     ui.set_min_width((ui.available_width() - 2.0_f32).max(0.0_f32));
-                    section(
-                        ui,
-                        "Call-kind breakdown",
-                        &counted(calls.len() as u64, "call", "calls"),
-                    );
+                    let kind_subtitle = if partial_window {
+                        format!(
+                            "newest {} of {}",
+                            number(stats.loaded_calls),
+                            counted(call_count, "call", "calls"),
+                        )
+                    } else {
+                        counted(calls.len() as u64, "call", "calls")
+                    };
+                    section(ui, "Call-kind breakdown", &kind_subtitle);
                     let kind_rows = [
                         ("Ordinary decisions", decisions, TEAL, init_calls),
                         ("Pre-decision appraisals", appraisals, theme::ACCENT, 0_u64),
@@ -4439,7 +4705,8 @@ fn activity_view(
             calls,
             report_ptr,
             stats,
-            status,
+            verifying,
+            &personas,
             sigils,
             selected_call,
             true,
@@ -4448,7 +4715,7 @@ fn activity_view(
             filter_cache,
         );
     }
-    let mut open = reasoning_receipts(ui, report, status, sigils);
+    let mut open = reasoning_receipts(ui, report, &personas, sigils);
     ui.add_space(10.0_f32);
     let sources = report["text_sources"]
         .as_array()
@@ -4684,7 +4951,8 @@ fn activity_view(
             calls,
             report_ptr,
             stats,
-            status,
+            verifying,
+            &personas,
             sigils,
             selected_call,
             false,
@@ -4694,19 +4962,6 @@ fn activity_view(
         )
         .or(open)
     }
-}
-
-fn reporting_gap(c: &Value) -> bool {
-    let evidence = c["input_evidence"].as_str().unwrap_or("");
-    (evidence != "verified_completed_input" && evidence != "pending_verification")
-        || [
-            "total_tokens",
-            "input_tokens",
-            "output_tokens",
-            "cached_input_tokens",
-        ]
-        .iter()
-        .any(|k| !c["usage"][*k].is_u64())
 }
 
 fn quiet_chip(ui: &mut Ui, label: &str, hover: &str) -> bool {
@@ -4758,7 +5013,8 @@ fn call_list(
     calls: &[Value],
     report_ptr: usize,
     stats: &ActivityStats,
-    status: &Value,
+    verifying: bool,
+    personas: &HashMap<&str, (&str, Option<u64>)>,
     sigils: &BTreeMap<String, design::PersonaSigilSpec>,
     selected_call: &mut Option<String>,
     gaps_only: bool,
@@ -4770,6 +5026,7 @@ fn call_list(
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
     let max = stats.max_tokens;
+    let base_offset = (stats.call_count as usize).saturating_sub(calls.len());
     let chartable = |c: &Value| c["usage"]["input_tokens"].is_u64() && c["usage"]["output_tokens"].is_u64();
     let any_chartable = if gaps_only {
         stats.any_chartable_gaps
@@ -4858,12 +5115,12 @@ fn call_list(
                         .ok();
                     let mut check = |idx: usize| {
                         let call = &calls[idx];
-                        if num_query.is_some_and(|n| n == idx + 1) {
+                        if num_query.is_some_and(|n| n == base_offset + idx + 1) {
                             filter_cache.indices.push(idx);
                             return;
                         }
                         let actor = s(call, "actor");
-                        let name = persona_label(status, actor);
+                        let name = persona_name(personas, actor);
                         let id = s(call, "id");
                         let state_raw = s(call, "state");
                         let mode_raw = s(call, "mode");
@@ -4910,7 +5167,11 @@ fn call_list(
             let inner_w = ui.available_width();
             let wide_table = inner_w >= 620.0_f32;
             let col_gap = 8.0_f32;
-            let num_w = 38.0_f32;
+            let num_w = if stats.call_count >= 1_000 {
+                48.0_f32
+            } else {
+                38.0_f32
+            };
             let persona_w = (inner_w * 0.22_f32).clamp(116.0_f32, 172.0_f32);
             let total_w = 72.0_f32;
             let status_w = 96.0_f32;
@@ -4991,7 +5252,8 @@ fn call_list(
                 shown_rows += 1;
                 let id = s(call, "id");
                 let actor = s(call, "actor");
-                let actor_name = persona_label(status, actor);
+                let actor_name = persona_name(personas, actor);
+                let call_num = base_offset + i + 1;
                 let state_raw = s(call, "state");
                 let state_label = title(state_raw);
                 let state_tone = call_state_tone(state_raw, p.muted);
@@ -5046,7 +5308,7 @@ fn call_list(
                                                             RichText::new(format!(
                                                                 "{} {}",
                                                                 if expanded { "▾" } else { "▸" },
-                                                                i + 1
+                                                                call_num
                                                             ))
                                                             .monospace()
                                                             .size(11.0_f32)
@@ -5182,7 +5444,7 @@ fn call_list(
                                                 RichText::new(format!(
                                                     "{} #{}",
                                                     if expanded { "▾" } else { "▸" },
-                                                    i + 1
+                                                    call_num
                                                 ))
                                                 .monospace()
                                                 .size(11.0_f32)
@@ -5450,7 +5712,9 @@ fn call_list(
                     }
                 });
             }
+            let partial_window = verifying && base_offset > 0;
             if total_matching > shown_rows
+                || partial_window
                 || (limit > DEFAULT_VISIBLE_CALLS && total_matching > DEFAULT_VISIBLE_CALLS)
             {
                 let remaining = total_matching.saturating_sub(shown_rows);
@@ -5458,15 +5722,21 @@ fn call_list(
                 design::divider_h(ui);
                 ui.add_space(6.0_f32);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(format!(
+                    let summary_label = if partial_window {
+                        format!(
+                            "Showing {} of {} loaded ({} total · loading full history…)",
+                            number(shown_rows as u64),
+                            number(total_matching as u64),
+                            counted(stats.call_count, "call", "calls"),
+                        )
+                    } else {
+                        format!(
                             "Showing {} of {} (newest first)",
                             number(shown_rows as u64),
                             counted(total_matching as u64, "call", "calls"),
-                        ))
-                        .size(11.5_f32)
-                        .color(p.muted),
-                    );
+                        )
+                    };
+                    ui.label(RichText::new(summary_label).size(11.5_f32).color(p.muted));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0_f32;
                         if limit > DEFAULT_VISIBLE_CALLS

@@ -99,6 +99,39 @@ enum PollSignal {
     Prioritize(data::BackfillPriority),
     Stop,
 }
+/// Exact-size iterator yielding `older_events` chunks in chronological order
+/// (oldest chunk first, ascending within each chunk) so `Vec::splice(0..0, ..)`
+/// shifts existing events once in place without a temporary buffer.
+struct PrependChunks {
+    chunks: std::iter::Rev<std::vec::IntoIter<Vec<Value>>>,
+    current: std::vec::IntoIter<Value>,
+    remaining: usize,
+}
+impl PrependChunks {
+    fn new(chunks: Vec<Vec<Value>>, total: usize) -> Self {
+        Self {
+            chunks: chunks.into_iter().rev(),
+            current: Vec::new().into_iter(),
+            remaining: total,
+        }
+    }
+}
+impl Iterator for PrependChunks {
+    type Item = Value;
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(item) = self.current.next() {
+                self.remaining -= 1;
+                return Some(item);
+            }
+            self.current = self.chunks.next()?.into_iter();
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+impl ExactSizeIterator for PrependChunks {}
 #[derive(PartialEq, Eq)]
 enum RunnerSig {
     Unobserved,
@@ -182,7 +215,6 @@ pub struct App {
     runner_observation: ai_personas::neural::live::RunnerObservation,
     toolchain: ai_personas::neural::context::WorkspaceToolchain,
     character_decisions: Vec<Value>,
-    known_decisions: Arc<BTreeSet<String>>,
     cursor: i64,
     tx: mpsc::Sender<Update>,
     rx: mpsc::Receiver<Update>,
@@ -330,7 +362,6 @@ impl App {
             runner_observation: Default::default(),
             toolchain: Default::default(),
             character_decisions: vec![],
-            known_decisions: Default::default(),
             cursor: 0,
             tx,
             rx,
@@ -436,6 +467,8 @@ impl App {
                 let mut active: Vec<Value> = Vec::new();
                 let mut active_effects: Vec<Value> = Vec::new();
                 let mut delivered_once = false;
+                let mut last_hydration_complete = false;
+                let mut last_events_complete = false;
                 let mut fast_burst_until: Option<Instant> = None;
                 let mut last_runner: Option<RunnerSig> = None;
                 let mut last_streams: StreamSig = Vec::new();
@@ -504,43 +537,99 @@ impl App {
                                 fast_burst_until.is_some_and(|until| Instant::now() < until);
                             let err_cleared = last_error.take().is_some();
                             let pending_backfill = monitor.has_pending_backfill();
+                            let runner_changed = last_runner.as_ref() != Some(&runner_sig);
+                            let streams_changed = last_streams != streams_sig;
                             let changed = !delivered_once
                                 || err_cleared
                                 || fresh.snapshot.is_some()
-                                || last_runner.as_ref() != Some(&runner_sig)
-                                || last_streams != streams_sig
+                                || runner_changed
+                                || streams_changed
                                 || toolchain_changed;
                             if changed {
+                                let first_delivery = !delivered_once;
                                 delivered_once = true;
                                 last_runner = Some(runner_sig);
                                 last_streams = streams_sig;
+
+                                let mut snap_is_backfill_only = false;
+                                let mut snap_has_events = false;
+                                let mut snap_hydration_complete = false;
+                                let mut hydration_just_completed = false;
+                                let mut events_just_completed = false;
+
                                 if let Some(snap) = fresh.snapshot.as_ref() {
-                                    let status_ref = if snap.is_backfill_only {
-                                        &last_status
-                                    } else {
-                                        &snap.status
-                                    };
-                                    fresh.home_index = Some(home_index_builder.build(
-                                        status_ref,
-                                        &snap.older_events,
-                                        &snap.events,
-                                        snap.event_seeds.as_ref().map(|seeds| &seeds.work_agg),
-                                    ));
-                                    if !pending_backfill {
+                                    snap_is_backfill_only = snap.is_backfill_only;
+                                    snap_has_events =
+                                        !snap.older_events.is_empty() || !snap.events.is_empty();
+                                    snap_hydration_complete = snap.hydration.is_complete();
+                                    hydration_just_completed =
+                                        !last_hydration_complete && snap_hydration_complete;
+                                    events_just_completed =
+                                        !last_events_complete && snap.hydration.events_complete;
+                                    last_hydration_complete = snap_hydration_complete;
+                                    last_events_complete = snap.hydration.events_complete;
+
+                                    // Pure character_decisions backfill chunks affect neither
+                                    // HomeIndex nor StageModel; leave `home_index = None` so
+                                    // we skip cloning/rebuilding it.
+                                    if !snap.is_backfill_only || snap_has_events {
+                                        let status_ref = if snap.is_backfill_only {
+                                            &last_status
+                                        } else {
+                                            &snap.status
+                                        };
+                                        fresh.home_index = Some(home_index_builder.build(
+                                            status_ref,
+                                            &snap.older_events,
+                                            &snap.events,
+                                            snap.event_seeds
+                                                .as_ref()
+                                                .map(|seeds| &seeds.work_agg),
+                                        ));
+                                    }
+                                    if !pending_backfill || snap.hydration.events_complete {
                                         last_status = Value::Null;
                                     } else if !snap.is_backfill_only {
                                         last_status = snap.status.clone();
                                     }
                                 }
-                                fresh.stage = Some(stage_builder.build(
-                                    fresh.snapshot.as_ref(),
-                                    &fresh.runner,
-                                    &fresh.streams,
-                                ));
+
+                                let rebuild_stage = first_delivery
+                                    || err_cleared
+                                    || runner_changed
+                                    || streams_changed
+                                    || (fresh.snapshot.is_some()
+                                        && (!snap_is_backfill_only
+                                            || snap_has_events
+                                            || hydration_just_completed
+                                            || events_just_completed));
+                                if rebuild_stage {
+                                    fresh.stage = Some(stage_builder.build(
+                                        fresh.snapshot.as_ref(),
+                                        &fresh.runner,
+                                        &fresh.streams,
+                                    ));
+                                }
+
+                                // Keep background decision-only backfill silent (0.0 Hz) on
+                                // Stage; wake the UI once events advance, hydration finishes,
+                                // or live runner/stream/toolchain state changes.
+                                let should_repaint = first_delivery
+                                    || err_cleared
+                                    || runner_changed
+                                    || streams_changed
+                                    || toolchain_changed
+                                    || !snap_is_backfill_only
+                                    || snap_has_events
+                                    || snap_hydration_complete
+                                    || events_just_completed;
+
                                 if tx.send(Update::Status(Ok(fresh))).is_err() {
                                     break;
                                 }
-                                ctx.request_repaint();
+                                if should_repaint {
+                                    ctx.request_repaint();
+                                }
                             }
                             Duration::from_millis(if pending_backfill {
                                 15
@@ -734,25 +823,74 @@ impl App {
             ctx.request_repaint();
         });
     }
-    fn apply_snapshot(&mut self, mut snapshot: data::Snapshot) {
+    fn apply_snapshot_state(&mut self, mut snapshot: data::Snapshot) {
         self.cursor = self.cursor.max(snapshot.cursor);
-        if !snapshot.older_events.is_empty() {
-            if self.events.is_empty() {
-                self.events = std::mem::take(&mut snapshot.older_events);
-            } else {
-                let mut merged = std::mem::take(&mut snapshot.older_events);
-                merged.append(&mut self.events);
-                self.events = merged;
+        if snapshot.is_backfill_only {
+            self.snapshot.hydration = std::mem::take(&mut snapshot.hydration);
+            self.snapshot.cursor = self.snapshot.cursor.max(snapshot.cursor);
+            self.defer_drop(snapshot);
+        } else {
+            let prev = std::mem::replace(&mut self.snapshot, snapshot);
+            self.defer_drop(prev);
+        }
+    }
+
+    fn flush_snapshot_batches(
+        &mut self,
+        pending_older_events: &mut Vec<Vec<Value>>,
+        pending_newer_events: &mut Vec<Vec<Value>>,
+        pending_decisions: &mut Vec<Vec<Value>>,
+        pending_total_events: &mut usize,
+    ) {
+        let prepend_len: usize = pending_older_events.iter().map(Vec::len).sum();
+        let append_len: usize = pending_newer_events.iter().map(Vec::len).sum();
+        let total_hint = std::mem::take(pending_total_events);
+        if prepend_len > 0 || append_len > 0 {
+            let needed_len = self.events.len() + prepend_len + append_len;
+            let target_cap = total_hint.max(needed_len);
+            if prepend_len > 0 {
+                let mut chunks = std::mem::take(pending_older_events);
+                if self.events.is_empty() && chunks.len() == 1 {
+                    self.events = chunks.pop().unwrap();
+                    if target_cap > self.events.capacity() {
+                        self.events
+                            .reserve(target_cap.saturating_sub(self.events.len()));
+                    }
+                } else if self.events.is_empty() {
+                    if target_cap > self.events.capacity() {
+                        self.events.reserve(target_cap);
+                    }
+                    for mut chunk in chunks.into_iter().rev() {
+                        self.events.append(&mut chunk);
+                    }
+                } else {
+                    if target_cap > self.events.capacity() {
+                        self.events
+                            .reserve(target_cap.saturating_sub(self.events.len()));
+                    }
+                    self.events
+                        .splice(0..0, PrependChunks::new(chunks, prepend_len));
+                }
+            }
+            if append_len > 0 {
+                let mut chunks = std::mem::take(pending_newer_events);
+                if self.events.is_empty() && chunks.len() == 1 {
+                    self.events = chunks.pop().unwrap();
+                } else {
+                    if target_cap > self.events.capacity() {
+                        self.events
+                            .reserve(target_cap.saturating_sub(self.events.len()));
+                    }
+                    for mut chunk in chunks {
+                        self.events.append(&mut chunk);
+                    }
+                }
             }
         }
-        if !snapshot.events.is_empty() {
-            if self.events.is_empty() {
-                self.events = std::mem::take(&mut snapshot.events);
-            } else {
-                self.events.append(&mut snapshot.events);
-            }
-        }
-        if !snapshot.character_decisions.is_empty() {
+        if !pending_decisions.is_empty() {
+            let chunks = std::mem::take(pending_decisions);
+            let total_new: usize = chunks.iter().map(Vec::len).sum();
+            self.character_decisions.reserve(total_new);
             let mut last_key = self.character_decisions.last().map(|d| {
                 (
                     d["accepted"].as_i64().unwrap_or(0),
@@ -760,23 +898,20 @@ impl App {
                 )
             });
             let mut monotonic = true;
-            let known = Arc::make_mut(&mut self.known_decisions);
-            for decision in snapshot.character_decisions.drain(..) {
-                let inv = s(&decision, "invocation");
-                if !inv.is_empty() {
-                    known.insert(inv.into());
-                }
-                let key = (
-                    decision["accepted"].as_i64().unwrap_or(0),
-                    decision["order"].as_i64().unwrap_or(0),
-                );
-                if let Some(prev) = last_key {
-                    if key < prev {
-                        monotonic = false;
+            for chunk in chunks.into_iter().rev() {
+                for decision in chunk {
+                    let key = (
+                        decision["accepted"].as_i64().unwrap_or(0),
+                        decision["order"].as_i64().unwrap_or(0),
+                    );
+                    if let Some(prev) = last_key {
+                        if key < prev {
+                            monotonic = false;
+                        }
                     }
+                    last_key = Some(key);
+                    self.character_decisions.push(decision);
                 }
-                last_key = Some(key);
-                self.character_decisions.push(decision);
             }
             if !monotonic {
                 self.character_decisions.sort_by_key(|d| {
@@ -786,14 +921,6 @@ impl App {
                     )
                 });
             }
-        }
-        if snapshot.is_backfill_only {
-            self.snapshot.hydration = std::mem::take(&mut snapshot.hydration);
-            self.snapshot.cursor = self.snapshot.cursor.max(snapshot.cursor);
-            self.defer_drop(snapshot);
-        } else {
-            let prev = std::mem::replace(&mut self.snapshot, snapshot);
-            self.defer_drop(prev);
         }
     }
 
@@ -897,69 +1024,76 @@ impl App {
     }
 
     fn drain(&mut self, ctx: &egui::Context) {
+        #[derive(Default)]
+        struct PendingStatus {
+            runner: Option<ai_personas::neural::live::RunnerObservation>,
+            stage: Option<Arc<stage::StageModel>>,
+            home_index: Option<Arc<home_index::Index>>,
+            streams: Option<BTreeMap<String, ai_personas::neural::live::Progress>>,
+            error: Option<String>,
+            older_events: Vec<Vec<Value>>,
+            newer_events: Vec<Vec<Value>>,
+            decisions: Vec<Vec<Value>>,
+            total_events: usize,
+            any_snapshot_applied: bool,
+        }
+
         let records_gen_before = self.stage.model.records_generation;
-        let mut pending_runner: Option<ai_personas::neural::live::RunnerObservation> = None;
-        let mut pending_stage: Option<Arc<stage::StageModel>> = None;
-        let mut pending_home_index: Option<Arc<home_index::Index>> = None;
-        let mut pending_streams: Option<BTreeMap<String, ai_personas::neural::live::Progress>> =
-            None;
-        let mut pending_error: Option<String> = None;
-        let mut any_snapshot_applied = false;
+        let mut pending = PendingStatus::default();
         let mut nudge_workers = false;
 
-        let flush_status =
-            |app: &mut Self,
-             pending_runner: &mut Option<ai_personas::neural::live::RunnerObservation>,
-             pending_stage: &mut Option<Arc<stage::StageModel>>,
-             pending_home_index: &mut Option<Arc<home_index::Index>>,
-             pending_streams: &mut Option<BTreeMap<String, ai_personas::neural::live::Progress>>,
-             pending_error: &mut Option<String>,
-             any_snapshot_applied: &mut bool| {
-                if let Some(idx) = pending_home_index.take() {
-                    let prev = std::mem::replace(&mut app.home_index, idx);
-                    app.defer_drop(prev);
+        let flush_status = |app: &mut Self, pending: &mut PendingStatus| {
+            app.flush_snapshot_batches(
+                &mut pending.older_events,
+                &mut pending.newer_events,
+                &mut pending.decisions,
+                &mut pending.total_events,
+            );
+            if let Some(idx) = pending.home_index.take() {
+                let prev = std::mem::replace(&mut app.home_index, idx);
+                app.defer_drop(prev);
+            }
+            if let Some(model) = pending.stage.take() {
+                let prev = std::mem::replace(&mut app.stage.model, model);
+                app.defer_drop(prev);
+            }
+            if let Some(e) = pending.error.take() {
+                app.runner_observation =
+                    ai_personas::neural::live::RunnerObservation::Unavailable {
+                        reason: e.clone(),
+                    };
+                for call in &mut app.snapshot.active {
+                    if let Some(fields) = call.as_object_mut() {
+                        fields.remove("reply_draft");
+                    }
                 }
-                if let Some(model) = pending_stage.take() {
-                    let prev = std::mem::replace(&mut app.stage.model, model);
-                    app.defer_drop(prev);
+                app.error = Some(e);
+                pending.runner = None;
+                pending.streams = None;
+            } else {
+                if let Some(runner) = pending.runner.take() {
+                    app.runner_observation = runner;
                 }
-                if let Some(e) = pending_error.take() {
-                    app.runner_observation =
-                        ai_personas::neural::live::RunnerObservation::Unavailable {
-                            reason: e.clone(),
-                        };
+                if let Some(streams) = pending.streams.take() {
                     for call in &mut app.snapshot.active {
                         if let Some(fields) = call.as_object_mut() {
                             fields.remove("reply_draft");
                         }
-                    }
-                    app.error = Some(e);
-                    *pending_runner = None;
-                    *pending_streams = None;
-                } else {
-                    if let Some(runner) = pending_runner.take() {
-                        app.runner_observation = runner;
-                    }
-                    if let Some(streams) = pending_streams.take() {
-                        for call in &mut app.snapshot.active {
-                            if let Some(fields) = call.as_object_mut() {
-                                fields.remove("reply_draft");
-                            }
-                            if let Some(progress) = streams.get(s(call, "id")) {
-                                call["stream_bytes"] = serde_json::json!(progress.stream_bytes);
-                                call["observed_at"] = serde_json::json!(progress.observed_at);
-                                if let Some(draft) = &progress.reply_draft {
-                                    call["reply_draft"] = serde_json::json!(draft);
-                                }
+                        if let Some(progress) = streams.get(s(call, "id")) {
+                            call["stream_bytes"] = serde_json::json!(progress.stream_bytes);
+                            call["observed_at"] = serde_json::json!(progress.observed_at);
+                            if let Some(draft) = &progress.reply_draft {
+                                call["reply_draft"] = serde_json::json!(draft);
                             }
                         }
                     }
                 }
-                if *any_snapshot_applied {
-                    *any_snapshot_applied = false;
-                    app.finalize_snapshot_selection();
-                }
-            };
+            }
+            if pending.any_snapshot_applied {
+                pending.any_snapshot_applied = false;
+                app.finalize_snapshot_selection();
+            }
+        };
 
         while let Ok(update) = self.rx.try_recv() {
             match update {
@@ -967,47 +1101,56 @@ impl App {
                     self.polling = false;
                     match result {
                         Ok(mut fresh) => {
-                            pending_error = None;
-                            pending_runner = Some(fresh.runner);
+                            pending.error = None;
+                            pending.runner = Some(fresh.runner);
                             if let Some(model) = fresh.stage.take() {
-                                if let Some(prev) = pending_stage.replace(model) {
+                                if let Some(prev) = pending.stage.replace(model) {
                                     self.defer_drop(prev);
                                 }
                             }
                             if let Some(idx) = fresh.home_index.take() {
-                                if let Some(prev) = pending_home_index.replace(idx) {
+                                if let Some(prev) = pending.home_index.replace(idx) {
                                     self.defer_drop(prev);
                                 }
                             }
                             if let Some(toolchain) = fresh.toolchain.take() {
                                 self.toolchain = toolchain;
                             }
-                            if let Some(snapshot) = fresh.snapshot.take() {
+                            if let Some(mut snapshot) = fresh.snapshot.take() {
                                 if !snapshot.is_backfill_only || !snapshot.events.is_empty() {
                                     nudge_workers = true;
                                 }
-                                self.apply_snapshot(snapshot);
-                                any_snapshot_applied = true;
+                                pending.total_events =
+                                    pending.total_events.max(snapshot.hydration.total_events);
+                                if !snapshot.older_events.is_empty() {
+                                    pending
+                                        .older_events
+                                        .push(std::mem::take(&mut snapshot.older_events));
+                                }
+                                if !snapshot.events.is_empty() {
+                                    pending
+                                        .newer_events
+                                        .push(std::mem::take(&mut snapshot.events));
+                                }
+                                if !snapshot.character_decisions.is_empty() {
+                                    pending
+                                        .decisions
+                                        .push(std::mem::take(&mut snapshot.character_decisions));
+                                }
+                                self.apply_snapshot_state(snapshot);
+                                pending.any_snapshot_applied = true;
                             }
-                            pending_streams = Some(fresh.streams);
+                            pending.streams = Some(fresh.streams);
                         }
                         Err(e) => {
-                            pending_error = Some(e);
-                            pending_runner = None;
-                            pending_streams = None;
+                            pending.error = Some(e);
+                            pending.runner = None;
+                            pending.streams = None;
                         }
                     }
                 }
                 other => {
-                    flush_status(
-                        self,
-                        &mut pending_runner,
-                        &mut pending_stage,
-                        &mut pending_home_index,
-                        &mut pending_streams,
-                        &mut pending_error,
-                        &mut any_snapshot_applied,
-                    );
+                    flush_status(self, &mut pending);
                     match other {
                         Update::Status(_) => unreachable!(),
                         Update::Preview(serial, result) if serial == self.preview_generation => {
@@ -1117,15 +1260,7 @@ impl App {
                 }
             }
         }
-        flush_status(
-            self,
-            &mut pending_runner,
-            &mut pending_stage,
-            &mut pending_home_index,
-            &mut pending_streams,
-            &mut pending_error,
-            &mut any_snapshot_applied,
-        );
+        flush_status(self, &mut pending);
         if self.stage.model.records_generation != records_gen_before && self.focus != Focus::None {
             self.align_focus_selection();
         }
