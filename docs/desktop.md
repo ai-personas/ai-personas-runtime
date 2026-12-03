@@ -1008,13 +1008,28 @@ the preview of a newer selection or another workspace.
 | --- | --- | --- |
 | DXF | Python 3 + ezdxf | Fitted modelspace drawing plus a [layer and circle register](#read-the-layers-of-a-dxf-drawing). Paper layouts, external references, proxy entities and CAD constraints are not represented by the drawing. |
 | DWG | LibreDWG `dwg2dxf` + Python 3 + ezdxf | Converted modelspace SVG. DWG version and entity coverage depend on LibreDWG; unsupported objects and paper layouts may be lost. |
-| Gerber / Excellon | `gerbv` for a single file; Python 3 + Gerbonara for issued ZIP overlays | The file viewer renders one layer. In the delivery desk, **Overlay CAM layers…** plots selected artwork and drills from one exact ZIP in common coordinates. Neither is a manufacturing check. |
+| Gerber / Excellon | `gerbv` or Python 3 + Gerbonara for a single file; Python 3 + Gerbonara for issued ZIP overlays | The file viewer renders one layer. In the delivery desk, **Overlay CAM layers…** plots selected artwork and drills from one exact ZIP in common coordinates. Neither is a manufacturing check. |
 | STEP / IGES | Python 3 + Open CASCADE (OCP) | Actual BREP decoded and tessellated to STL for 3D review. PMI, colors, constraints and assembly semantics are not preserved. |
 | FreeCAD `.FCStd` | Python 3 + Open CASCADE (OCP) | Stored BREP members read directly from the archive without loading the FreeCAD document or executing feature scripts; geometry is tessellated to STL. All stored BREP members are combined; documents that store intermediate feature shapes may show overlapping historical geometry. Parametric history, visible-object selection and GUI state are not rendered. |
 | HDF5 | Python 3 + h5py + NumPy | Dataset names, shapes, dtypes, attributes and complete readable supported values become a parameter tree with tables/plots where applicable. There are no application value, dataset-count, group-count or hierarchy-depth caps. Hard-link cycles are identified by object identity; aliases and unresolved soft/external links remain listed. |
 | Blender `.blend` | Blender background exporter | Scene geometry exported to GLB with automatic execution disabled. Modifiers may be applied; animation, materials, lighting, render settings and custom properties are not fully represented. |
 
-These are optional compatible renderers; no tools are automatically installed. The Python adapters are bundled read-only parsers and do not execute code embedded in the selected artifact. They use normal installed Python packages, including user installations, while ignoring ambient Python environment overrides and keeping selected inputs outside the script import directory. Blender runs with `--disable-autoexec` and a bundled trusted exporter. DWG conversion is version/entity limited, not universal. Missing dependencies and malformed inputs remain explicit errors. DXF, CAD and FreeCAD inputs have no application file-size, member-size, total-extraction-size or entry-count caps. Actual parser, memory and host failures remain explicit. Renderer diagnostics are retained without a display truncation cap. The runtime does not redistribute Blender, LibreDWG, gerbv, Python packages, or Open CASCADE binaries; these remain separately installed tools. The OCP bindings are Apache-2.0, while the Open CASCADE core has LGPL-2.1 with the Open CASCADE exception. Any future bundling or linking of those binaries requires a separate license review.
+These are optional compatible renderers; no tools are automatically installed. The Python adapters are bundled read-only parsers and do not execute code embedded in the selected artifact. Native converters run with a temporary home and a restricted environment. The Python adapters do not use packages installed only in the caller’s home or ambient `PYTHONPATH`; install the packages for the Python interpreter that Studio resolves on `PATH`. Selected inputs stay outside the script import directory. Blender runs with `--disable-autoexec` and a bundled trusted exporter. DWG conversion is version/entity limited, not universal. Missing dependencies and malformed inputs remain explicit errors. DXF, CAD and FreeCAD inputs have no application file-size, member-size, total-extraction-size or entry-count caps. Actual parser, memory and host failures remain explicit. Renderer diagnostics are retained without a display truncation cap. The runtime does not redistribute Blender, LibreDWG, gerbv, Python packages, or Open CASCADE binaries; these remain separately installed tools. The OCP bindings are Apache-2.0, while the Open CASCADE core has LGPL-2.1 with the Open CASCADE exception. Any future bundling or linking of those binaries requires a separate license review.
+
+For a local Gerbonara installation without a system-wide change, use a dedicated
+Python environment. Studio resolves executable symlinks, so use `--copies` to
+keep the interpreter associated with that environment. From the repository,
+after building or installing the desktop:
+
+```sh
+python3 -m venv --copies "$HOME/.venvs/personas-preview"
+"$HOME/.venvs/personas-preview/bin/python3" -m pip install gerbonara
+PATH="$HOME/.venvs/personas-preview/bin:$PATH" ./personas --gui
+```
+
+This supplies the Python renderer for issued-ZIP overlays and the fallback for
+a standalone Gerber or drill file. A standalone file can also use `gerbv`
+without Python.
 
 ### Compatible renderers inside the window
 
