@@ -35,18 +35,6 @@ enum DiagramFlavor {
 }
 
 impl DiagramFlavor {
-    fn badge(self) -> &'static str {
-        match self {
-            Self::DotDigraph => "DOT DIGRAPH",
-            Self::DotGraph => "DOT GRAPH",
-            Self::MermaidFlowchart => "MERMAID FLOW",
-            Self::MermaidSequence => "SEQUENCE",
-            Self::MermaidState => "STATE",
-            Self::MermaidClass => "CLASS",
-            Self::MermaidEr => "ER DIAGRAM",
-        }
-    }
-
     fn chip_label(self) -> &'static str {
         match self {
             Self::DotDigraph => "Graphviz Digraph",
@@ -2727,6 +2715,7 @@ impl FileRenderer for DiagramRenderer {
             pan: Vec2::ZERO,
             selected: None,
             search_query: String::new(),
+            prev_hud_rect: None,
         }))
     }
 }
@@ -2744,6 +2733,7 @@ struct DiagramView {
     pan: Vec2,
     selected: Option<usize>,
     search_query: String,
+    prev_hud_rect: Option<Rect>,
 }
 
 impl DiagramView {
@@ -2757,44 +2747,6 @@ impl DiagramView {
             self.graph_layout = Some(compute_graph_layout(g, dir));
             self.fit_mode = true;
             self.pan = Vec2::ZERO;
-        }
-    }
-
-    fn counts_text(&self) -> String {
-        match &self.model {
-            DiagramModel::Graph(g) => {
-                if g.clusters.is_empty() {
-                    format!(
-                        "{} {} · {} {}",
-                        g.nodes.len(),
-                        if g.nodes.len() == 1 { "node" } else { "nodes" },
-                        g.edges.len(),
-                        if g.edges.len() == 1 { "edge" } else { "edges" }
-                    )
-                } else {
-                    format!(
-                        "{} nodes · {} edges · {} groups",
-                        g.nodes.len(),
-                        g.edges.len(),
-                        g.clusters.len()
-                    )
-                }
-            }
-            DiagramModel::Sequence(s) => format!(
-                "{} {} · {} {}",
-                s.participants.len(),
-                if s.participants.len() == 1 {
-                    "participant"
-                } else {
-                    "participants"
-                },
-                s.messages.len(),
-                if s.messages.len() == 1 {
-                    "message"
-                } else {
-                    "messages"
-                }
-            ),
         }
     }
 
@@ -2880,143 +2832,47 @@ impl RenderedView for DiagramView {
         chips
     }
 
-    fn ui(&mut self, ui: &mut Ui, actions: &mut Vec<ShellAction>) {
+    fn ui(&mut self, ui: &mut Ui, _actions: &mut Vec<ShellAction>) {
         let dark = ui.visuals().dark_mode;
         let p = theme::palette(ui);
-
-        let title_opt = match &self.model {
-            DiagramModel::Graph(g) => g.title.clone(),
-            DiagramModel::Sequence(s) => s.title.clone(),
-        };
         let is_graph = matches!(self.model, DiagramModel::Graph(_));
-        let counts = self.counts_text();
 
-        // Studio Diagram Toolbar — `Sides::shrink_left` reserves space for `Copy source`
-        // before wrapping left controls so the right action never overlaps metadata pills.
-        let mut copy_source_clicked = false;
-        let bar = egui::Frame::new()
-            .fill(p.header)
-            .stroke(Stroke::new(1.0_f32, p.border))
-            .corner_radius(6)
-            .inner_margin(egui::Margin::symmetric(10, 5))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width().max(1.0_f32));
-                egui::Sides::new().shrink_left().spacing(8.0_f32).show(
-                    ui,
-                    |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0_f32;
-                            ui.spacing_mut().item_spacing.y = 4.0_f32;
-                            diagram_pill(ui, self.flavor.badge(), p.accent, p);
-                            if let Some(title) = &title_opt {
-                                let display_title = truncate_toolbar_title(title, 26);
-                                let resp = ui.add(
-                                    egui::Label::new(
-                                        RichText::new(display_title)
-                                            .size(theme::SMALL_TEXT)
-                                            .strong(),
-                                    )
-                                    .wrap_mode(egui::TextWrapMode::Extend),
-                                );
-                                if title.chars().count() > 26 {
-                                    let _ = resp.on_hover_text(title);
-                                }
-                            }
-                            ui.separator();
-
-                            let is_fit = self.fit_mode && self.pan.length_sq() < 4.0_f32;
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Fit")
-                                            .size(theme::SMALL_TEXT)
-                                            .color(if is_fit { p.accent } else { p.text }),
-                                    )
-                                    .small()
-                                    .selected(is_fit),
-                                )
-                                .on_hover_text("Fit entire diagram inside canvas")
-                                .clicked()
-                            {
-                                self.fit_mode = true;
-                                self.pan = Vec2::ZERO;
-                            }
-                            if ui.small_button("−").on_hover_text("Zoom out").clicked() {
-                                self.fit_mode = false;
-                                self.zoom = (self.zoom / 1.2_f32).clamp(MIN_ZOOM, MAX_ZOOM);
-                            }
-                            if ui.small_button("+").on_hover_text("Zoom in").clicked() {
-                                self.fit_mode = false;
-                                self.zoom = (self.zoom * 1.2_f32).clamp(MIN_ZOOM, MAX_ZOOM);
-                            }
-                            let pct = (self.zoom * 100.0_f32).round().max(1.0_f32) as u32;
-                            diagram_pill(ui, &format!("{pct}%"), p.muted, p);
-
-                            if is_graph {
-                                ui.separator();
-                                for (d, label, tip) in [
-                                    (LayoutDir::TB, "TB", "Top-to-bottom layered layout"),
-                                    (LayoutDir::LR, "LR", "Left-to-right layered layout"),
-                                ] {
-                                    let active = self.dir == d;
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(label)
-                                                    .monospace()
-                                                    .size(11.5_f32)
-                                                    .color(if active { p.accent } else { p.text }),
-                                            )
-                                            .small()
-                                            .selected(active),
-                                        )
-                                        .on_hover_text(tip)
-                                        .clicked()
-                                    {
-                                        self.set_dir(d);
-                                    }
-                                }
-                            }
-
-                            ui.add_space(2.0_f32);
-                            diagram_pill(ui, &counts, p.muted, p);
-                        });
-                    },
-                    |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("Copy source").size(theme::SMALL_TEXT),
-                                )
-                                .small(),
-                            )
-                            .on_hover_text("Copy diagram source text")
-                            .clicked()
-                        {
-                            copy_source_clicked = true;
-                        }
-                    },
-                );
-            });
-        if copy_source_clicked {
-            actions.push(ShellAction::CopyText(self.source.clone()));
-            ui.ctx().copy_text(self.source.clone());
-        }
-        design::specimen_card_chrome(ui.painter(), bar.response.rect, 6.0_f32, None, p, dark);
-        ui.add_space(5.0_f32);
-
-        // Interactive Diagram Canvas
+        // Edge-to-edge Interactive Diagram Canvas (0px top chrome).
         let (rect, mut response) = ui.allocate_exact_size(
             ui.available_size().max(egui::vec2(120.0_f32, 120.0_f32)),
             Sense::click_and_drag(),
         );
-        if response.dragged() {
+
+        // Compute floating inspector card rect up front so canvas hit-testing excludes it.
+        let inspector_card_rect = self.selected.map(|_| {
+            let cw = 264.0_f32.min((rect.width() - 24.0_f32).max(160.0_f32));
+            let ch = 268.0_f32.min((rect.height() - 48.0_f32).max(120.0_f32));
+            Rect::from_min_size(
+                egui::pos2(rect.right() - cw - 10.0_f32, rect.top() + 10.0_f32),
+                egui::vec2(cw, ch),
+            )
+        });
+
+        let pointer_pos = ui.input(|i| i.pointer.hover_pos());
+        let press_origin = ui.input(|i| i.pointer.press_origin());
+        let interact_pos = response.interact_pointer_pos();
+        let popup_open = egui::Popup::is_any_open(ui.ctx());
+        let in_overlay = |pos: Pos2| {
+            self.prev_hud_rect.is_some_and(|r| r.contains(pos))
+                || inspector_card_rect.is_some_and(|cr| cr.contains(pos))
+        };
+        let pointer_over_overlay = popup_open || pointer_pos.is_some_and(in_overlay);
+        let press_in_overlay = popup_open
+            || press_origin.is_some_and(in_overlay)
+            || interact_pos.is_some_and(in_overlay);
+
+        if response.dragged() && !press_in_overlay {
             response = response.on_hover_cursor(CursorIcon::Grabbing);
         }
 
         // On first pass with real viewport dimensions, auto-switch ultra-wide LR graphs
         // to TB if LR auto-fit would crush below 46% and TB yields a clearly larger zoom.
-        let mut needs_toolbar_sync = false;
+        let mut needs_hud_sync = false;
         if self.fit_mode && !self.auto_orient_checked && self.dir == LayoutDir::LR {
             self.auto_orient_checked = true;
             let next_tb_layout =
@@ -3037,7 +2893,7 @@ impl RenderedView for DiagramView {
             if let Some(tb_layout) = next_tb_layout {
                 self.dir = LayoutDir::TB;
                 self.graph_layout = Some(tb_layout);
-                needs_toolbar_sync = true;
+                needs_hud_sync = true;
             }
         }
 
@@ -3051,14 +2907,14 @@ impl RenderedView for DiagramView {
             self.zoom.clamp(MIN_ZOOM, MAX_ZOOM)
         };
 
-        // Drag pan
-        if response.dragged() {
+        // Drag pan (excluded over HUD and inspector card).
+        if response.dragged() && !press_in_overlay {
             self.fit_mode = false;
             self.pan += ui.input(|i| i.pointer.delta());
         }
 
-        // Pointer-anchored scroll & Ctrl+scroll zoom
-        if response.hovered() {
+        // Pointer-anchored scroll & Ctrl+scroll zoom (excluded over HUD and inspector card).
+        if response.hovered() && !pointer_over_overlay {
             let (zoom_delta, scroll_y) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta.y));
             let factor = if (zoom_delta - 1.0_f32).abs() > 1e-4_f32 {
                 zoom_delta
@@ -3080,7 +2936,7 @@ impl RenderedView for DiagramView {
             }
         }
 
-        if response.double_clicked() {
+        if response.double_clicked() && !press_in_overlay && !pointer_over_overlay {
             self.fit_mode = true;
             scale = fit_scale;
             self.pan = Vec2::ZERO;
@@ -3093,7 +2949,7 @@ impl RenderedView for DiagramView {
         self.pan.x = self.pan.x.clamp(-max_pan_x, max_pan_x);
         self.pan.y = self.pan.y.clamp(-max_pan_y, max_pan_y);
         self.zoom = scale;
-        if needs_toolbar_sync || (self.zoom - prev_zoom).abs() > 0.005_f32 {
+        if needs_hud_sync || (self.zoom - prev_zoom).abs() > 0.005_f32 {
             ui.ctx().request_repaint();
         }
 
@@ -3107,18 +2963,12 @@ impl RenderedView for DiagramView {
         painter.rect_filled(rect, 7, p.plinth);
         paint_dot_grid(&painter, rect, screen_center, (28.0_f32 * scale).clamp(14.0_f32, 48.0_f32), p);
 
-        // Compute hovered node and handle click selection (excluding inspector card area).
-        let inspector_card_rect = self.selected.map(|_| {
-            let cw = 264.0_f32.min((rect.width() - 24.0_f32).max(160.0_f32));
-            let ch = 268.0_f32.min((rect.height() - 24.0_f32).max(120.0_f32));
-            Rect::from_min_size(
-                egui::pos2(rect.right() - cw - 10.0_f32, rect.top() + 10.0_f32),
-                egui::vec2(cw, ch),
-            )
-        });
-        let hover_pos = response.hover_pos().filter(|pos| {
-            inspector_card_rect.is_none_or(|cr| !cr.contains(*pos))
-        });
+        // Compute hovered node and handle click selection (excluding HUD and inspector card).
+        let hover_pos = if pointer_over_overlay {
+            None
+        } else {
+            response.hover_pos().filter(|pos| !in_overlay(*pos))
+        };
 
         let hovered_node = hover_pos.and_then(|pos| match &self.model {
             DiagramModel::Graph(_) => self.graph_layout.as_ref().and_then(|gl| {
@@ -3143,9 +2993,9 @@ impl RenderedView for DiagramView {
             response = response.on_hover_cursor(CursorIcon::PointingHand);
         }
 
-        if response.clicked() {
+        if response.clicked() && !press_in_overlay {
             if let Some(click_pos) = response.interact_pointer_pos() {
-                if inspector_card_rect.is_none_or(|cr| !cr.contains(click_pos)) {
+                if !in_overlay(click_pos) {
                     let hit = match &self.model {
                         DiagramModel::Graph(_) => self.graph_layout.as_ref().and_then(|gl| {
                             gl.nodes
@@ -3211,23 +3061,162 @@ impl RenderedView for DiagramView {
         painter.rect_stroke(rect, 7, Stroke::new(1.0_f32, p.border), StrokeKind::Inside);
         design::specimen_card_chrome(&painter, rect, 7.0_f32, None, p, dark);
 
-        // Bottom-right subtle HUD pill
-        let hud = format!(
-            "{}% · {}",
-            (scale * 100.0_f32).round().max(1.0_f32) as u32,
-            if self.selected.is_some() {
-                "Click canvas to clear selection"
-            } else {
-                "Click a node to inspect · Scroll to zoom"
+        // Interactive 26px translucent floating glass HUD capsule anchored at bottom-right.
+        if rect.width() >= 120.0_f32 && rect.height() >= 56.0_f32 {
+            let inset = 10.0_f32;
+            let capsule_h = 26.0_f32;
+            let est_w = if is_graph { 216.0_f32 } else { 148.0_f32 };
+            let max_avail_w = (rect.width() - inset * 2.0_f32).max(80.0_f32);
+            let prev_w = self.prev_hud_rect.map(|r| r.width());
+            let target_w = prev_w.unwrap_or(est_w).min(max_avail_w);
+            let left = (rect.right() - inset - target_w).max(rect.left() + inset);
+            let hud_max = Rect::from_min_max(
+                egui::pos2(left, rect.bottom() - inset - capsule_h),
+                egui::pos2((rect.right() - inset).max(left + 40.0_f32), rect.bottom() - inset),
+            );
+
+            let (hud_bg, hud_border, hud_text, hud_muted, hud_accent, hud_active_bg, hud_hover_bg) =
+                if dark {
+                    (
+                        Color32::from_rgba_unmultiplied(22, 24, 28, 215),
+                        Color32::from_rgba_unmultiplied(92, 96, 106, 175),
+                        Color32::from_rgb(236, 234, 228),
+                        Color32::from_rgb(164, 166, 172),
+                        Color32::from_rgb(244, 174, 139),
+                        Color32::from_rgba_unmultiplied(244, 174, 139, 36),
+                        Color32::from_rgba_unmultiplied(255, 252, 246, 24),
+                    )
+                } else {
+                    (
+                        Color32::from_rgba_unmultiplied(248, 246, 240, 230),
+                        Color32::from_rgba_unmultiplied(166, 162, 152, 190),
+                        Color32::from_rgb(34, 35, 32),
+                        Color32::from_rgb(96, 97, 90),
+                        Color32::from_rgb(144, 63, 41),
+                        Color32::from_rgba_unmultiplied(144, 63, 41, 28),
+                        Color32::from_rgba_unmultiplied(34, 32, 28, 18),
+                    )
+                };
+
+            let pct = (scale * 100.0_f32).round().max(1.0_f32) as u32;
+            let is_fit = self.fit_mode && self.pan.length_sq() < 4.0_f32;
+            let mut hud_changed = false;
+
+            let hud_resp = ui.scope_builder(
+                UiBuilder::new()
+                    .id_salt("diagram-canvas-hud")
+                    .max_rect(hud_max)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                |ui| {
+                    ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+                    {
+                        let w = &mut ui.visuals_mut().widgets;
+                        w.hovered.weak_bg_fill = hud_hover_bg;
+                        w.hovered.bg_fill = hud_hover_bg;
+                        w.hovered.bg_stroke = Stroke::NONE;
+                        w.active.weak_bg_fill = hud_active_bg;
+                        w.active.bg_fill = hud_active_bg;
+                        w.active.bg_stroke = Stroke::NONE;
+                    }
+                    egui::Frame::new()
+                        .fill(hud_bg)
+                        .stroke(Stroke::new(1.0_f32, hud_border))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(7, 3))
+                        .show(ui, |ui| {
+                            ui.set_height(20.0_f32);
+                            ui.spacing_mut().item_spacing = egui::vec2(2.0_f32, 0.0_f32);
+                            ui.spacing_mut().button_padding = egui::vec2(5.0_f32, 1.0_f32);
+                            ui.spacing_mut().interact_size = egui::vec2(18.0_f32, 20.0_f32);
+
+                            // [ − | 100% | + | Fit ]
+                            if diagram_hud_btn(ui, "−", hud_text, false, hud_active_bg, true)
+                                .on_hover_text("Zoom out")
+                                .clicked()
+                            {
+                                self.fit_mode = false;
+                                self.zoom = (scale / 1.2_f32).clamp(MIN_ZOOM, MAX_ZOOM);
+                                hud_changed = true;
+                            }
+                            let zoom_lbl = format!("{pct}%");
+                            if diagram_hud_btn(
+                                ui,
+                                &zoom_lbl,
+                                if is_fit { hud_muted } else { hud_text },
+                                false,
+                                hud_active_bg,
+                                true,
+                            )
+                            .on_hover_text("Click to set 100% scale · Scroll to zoom · Click a node to inspect")
+                            .clicked()
+                            {
+                                self.fit_mode = false;
+                                self.zoom = 1.0_f32;
+                                hud_changed = true;
+                            }
+                            if diagram_hud_btn(ui, "+", hud_text, false, hud_active_bg, true)
+                                .on_hover_text("Zoom in")
+                                .clicked()
+                            {
+                                self.fit_mode = false;
+                                self.zoom = (scale * 1.2_f32).clamp(MIN_ZOOM, MAX_ZOOM);
+                                hud_changed = true;
+                            }
+                            if diagram_hud_btn(
+                                ui,
+                                "Fit",
+                                if is_fit { hud_accent } else { hud_text },
+                                is_fit,
+                                hud_active_bg,
+                                false,
+                            )
+                            .on_hover_text("Fit entire diagram inside canvas (double-click canvas)")
+                            .clicked()
+                            {
+                                self.fit_mode = true;
+                                self.pan = Vec2::ZERO;
+                                hud_changed = true;
+                            }
+
+                            // [ TB | LR ] for graph flavor
+                            if is_graph {
+                                diagram_hud_divider(ui, hud_border);
+                                for (d, label, tip) in [
+                                    (LayoutDir::TB, "TB", "Top-to-bottom layered layout"),
+                                    (LayoutDir::LR, "LR", "Left-to-right layered layout"),
+                                ] {
+                                    let active = self.dir == d;
+                                    if diagram_hud_btn(
+                                        ui,
+                                        label,
+                                        if active { hud_accent } else { hud_muted },
+                                        active,
+                                        hud_active_bg,
+                                        true,
+                                    )
+                                    .on_hover_text(tip)
+                                    .clicked()
+                                    {
+                                        self.set_dir(d);
+                                        hud_changed = true;
+                                    }
+                                }
+                            }
+                        })
+                        .response
+                        .rect
+                },
+            );
+
+            let actual_rect = hud_resp.inner;
+            let width_shifted = prev_w.is_none_or(|w| (w - actual_rect.width()).abs() > 0.5_f32);
+            self.prev_hud_rect = Some(actual_rect);
+            if hud_changed || width_shifted {
+                ui.ctx().request_repaint();
             }
-        );
-        paint_canvas_hud(
-            &painter,
-            egui::pos2(rect.right() - 10.0_f32, rect.bottom() - 10.0_f32),
-            &hud,
-            p,
-            dark,
-        );
+        } else {
+            self.prev_hud_rect = None;
+        }
 
         // Floating corner inspector card for the selected node/participant.
         if let (Some(sel_idx), Some(card_rect)) = (self.selected, inspector_card_rect) {
@@ -4236,29 +4225,44 @@ fn paint_dot_grid(
     }
 }
 
-fn paint_canvas_hud(
-    painter: &egui::Painter,
-    anchor: Pos2,
-    text: &str,
-    p: theme::Palette,
-    dark: bool,
-) {
-    let bg = if dark {
-        Color32::from_rgba_unmultiplied(22, 24, 28, 224)
-    } else {
-        Color32::from_rgba_unmultiplied(250, 248, 242, 232)
-    };
-    let fg = p.ink_on(p.muted, bg);
-    let galley = painter.layout_no_wrap(text.to_owned(), FontId::monospace(10.5_f32), fg);
-    let size = galley.size() + egui::vec2(12.0_f32, 6.0_f32);
-    let pill = Rect::from_min_size(egui::pos2(anchor.x - size.x, anchor.y - size.y), size);
-    painter.rect_filled(pill, 5, bg);
-    painter.rect_stroke(pill, 5, Stroke::new(0.75_f32, p.border), StrokeKind::Inside);
-    painter.galley(
-        egui::pos2(pill.left() + 6.0_f32, pill.center().y - galley.size().y * 0.5_f32),
-        galley,
-        fg,
-    );
+fn diagram_hud_btn(
+    ui: &mut Ui,
+    label: &str,
+    color: Color32,
+    active: bool,
+    active_bg: Color32,
+    mono: bool,
+) -> egui::Response {
+    let mut rt = RichText::new(label).size(11.0_f32).color(color);
+    if mono {
+        rt = rt.monospace();
+    }
+    ui.add(
+        egui::Button::new(rt)
+            .fill(if active {
+                active_bg
+            } else {
+                Color32::TRANSPARENT
+            })
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(5))
+            .min_size(Vec2::new(18.0_f32, 20.0_f32)),
+    )
+    .on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn diagram_hud_divider(ui: &mut Ui, border: Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(5.0_f32, 16.0_f32), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let x = rect.center().x;
+        ui.painter().line_segment(
+            [
+                egui::pos2(x, rect.top() + 2.5_f32),
+                egui::pos2(x, rect.bottom() - 2.5_f32),
+            ],
+            Stroke::new(1.0_f32, border.gamma_multiply(0.75_f32)),
+        );
+    }
 }
 
 fn diagram_pill(ui: &mut Ui, text: &str, color: Color32, p: theme::Palette) {

@@ -21,6 +21,15 @@ enum DetailTab {
     Provenance,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum DrawerPane {
+    #[default]
+    Files,
+    ChecksAndReviews,
+    UseAndLimits,
+    Provenance,
+}
+
 #[derive(Default)]
 struct CitedReviewCache {
     populated: bool,
@@ -32,7 +41,6 @@ struct CitedReviewCache {
     index_by_ref: BTreeMap<String, usize>,
 }
 
-#[derive(Default)]
 pub(super) struct Desk {
     package: String,
     generation: Option<u64>,
@@ -40,6 +48,8 @@ pub(super) struct Desk {
     selected: usize,
     pending_file: Option<String>,
     detail_tab: DetailTab,
+    folio_drawer_open: bool,
+    drawer_pane: DrawerPane,
     inline: Inline,
     focus_preview: bool,
     document_trail: Vec<(String, String)>, // bounded path through this edition's documents
@@ -64,6 +74,45 @@ pub(super) struct Desk {
     explorer_category: Option<ArtifactGroup>,
     file_search: String,
     origin: Option<(String, ReturnTo)>,
+}
+
+impl Default for Desk {
+    fn default() -> Self {
+        Self {
+            package: String::new(),
+            generation: None,
+            model: None,
+            selected: 0,
+            pending_file: None,
+            detail_tab: DetailTab::default(),
+            folio_drawer_open: true,
+            drawer_pane: DrawerPane::default(),
+            inline: Inline::default(),
+            focus_preview: false,
+            document_trail: Vec::new(),
+            slip: 0,
+            slip_page: 0,
+            show_references: false,
+            file_page: 0,
+            file_folders: Default::default(),
+            explorer_folders: Default::default(),
+            request_page: 0,
+            brief_page: 0,
+            check_page: 0,
+            updates: updates::Updates::default(),
+            cited_reviews: CitedReviewCache::default(),
+            origins: None,
+            compare: None,
+            lookup_return: None,
+            cam: None,
+            cam_probe_root: PathBuf::new(),
+            cam_probes: BTreeMap::new(),
+            explorer_search: String::new(),
+            explorer_category: None,
+            file_search: String::new(),
+            origin: None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -461,17 +510,17 @@ fn classify_artifact(path: &str) -> FileTag {
         .map(|(_, e)| e.to_ascii_lowercase())
         .unwrap_or_default();
     match ext.as_str() {
-        "kicad_sch" | "sch" => FileTag {
+        "kicad_sch" | "kicad_sym" | "sch" => FileTag {
             label: "SCH",
             color: Color32::from_rgb(238, 178, 88),
             group: ArtifactGroup::Schematic,
         },
-        "cir" | "spice" | "sp" | "net" | "vcd" => FileTag {
+        "cir" | "spice" | "sp" | "ckt" | "net" | "vcd" => FileTag {
             label: "SIM",
             color: Color32::from_rgb(104, 176, 232),
             group: ArtifactGroup::Schematic,
         },
-        "kicad_pcb" | "pcb" | "kicad_pro" | "kicad_prl" => FileTag {
+        "kicad_pcb" | "kicad_mod" | "pcb" | "kicad_pro" | "kicad_prl" => FileTag {
             label: "PCB",
             color: theme::ACCENT,
             group: ArtifactGroup::Pcb,
@@ -1159,6 +1208,7 @@ impl App {
             if desk.package != self.layout.delivery || desk.model.is_none() {
                 desk.selected = model.as_ref().map_or(0, |p| p.default_file());
                 desk.detail_tab = DetailTab::ChecksAndReviews;
+                desk.drawer_pane = DrawerPane::Files;
                 desk.file_page = 0;
                 desk.request_page = 0;
                 desk.brief_page = 0;
@@ -1224,234 +1274,427 @@ impl App {
 
     fn workbench_command_bar(&mut self, ui: &mut Ui, p: &Package) {
         let colors = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
         let b = &p.body;
         let title = s(b, "title");
         let owner = s(b, "owner");
         let owner_label = self.label(owner).to_owned();
+        let work = s(b, "work");
+        let act_title = (!work.is_empty()).then(|| self.work_name(work));
         let single = match p.files.as_slice() {
             [file] => Some(file),
             _ => None,
         };
         let has_md = p.files.iter().any(|f| f.format.markdown());
         let has_zip = p.files.iter().any(|f| f.format.archive());
-        let mut go_editions = false;
-        let mut go_activity: Option<String> = None;
-        let single_row = ui.available_width() >= 960.0_f32;
+
+        let activity_editions: Vec<(String, String, Option<String>)> = self
+            .home_index
+            .activity(work)
+            .map(|act| {
+                act.deliveries
+                    .iter()
+                    .filter_map(|&idx| {
+                        let d = self.records("deliveries").get(idx)?;
+                        let handle = inbox::handle(d);
+                        let d_title = s(&d["body"], "title").to_owned();
+                        let rev = revision(&handle).map(str::to_owned);
+                        Some((handle, d_title, rev))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // Compute ONE canonical honest status badge for the slim command bar.
+        let check_tally = self.receiving_check_tally(&p.reference, None);
+        let check_badge = self.check_summary_badge(&p.reference, None);
+        let review_badge = self.review_summary_badge(&p.reference);
+        let operator_accepted =
+            self.snapshot.status["delivery_reviews"][&p.reference]["accepted"].as_bool();
+        let (scope_label, scope_tint) = scope(b);
+        let open_n = strings(&p.body["remaining"]).count();
+        let (status_label, status_col, status_hover) = if check_tally.issues > 0 {
+            let col = if check_tally.passed > 0 {
+                theme::ACCENT
+            } else {
+                widgets::PEER_CONCERN_COLOR
+            };
+            let lbl = if check_tally.total > 1 {
+                format!("! Check issue · {}/{}", check_tally.issues, check_tally.total)
+            } else {
+                "! Check issue".to_owned()
+            };
+            let hover = check_badge
+                .as_ref()
+                .map(|(_, _, h)| h.clone())
+                .unwrap_or_else(|| "Receiving check recorded an issue.\nClick to inspect Checks & reviews.".to_owned());
+            (lbl, col, hover)
+        } else if check_tally.all_passed() {
+            let lbl = if check_tally.total > 1 {
+                format!("✓ Verified · {}", check_tally.total)
+            } else {
+                "✓ Verified".to_owned()
+            };
+            let mut hover = check_badge
+                .as_ref()
+                .map(|(_, _, h)| h.clone())
+                .unwrap_or_else(|| "All recorded receiving checks passed.".to_owned());
+            if open_n > 0 {
+                hover.push_str(&format!("\n{open_n} open items listed in Use & limits."));
+            }
+            (lbl, theme::GREEN, hover)
+        } else if operator_accepted == Some(true) {
+            let hover = review_badge
+                .as_ref()
+                .map(|(_, _, h)| h.clone())
+                .unwrap_or_else(|| "Operator verdict: Accepted (0 receiving checks recorded).".to_owned());
+            ("✓ Accepted".to_owned(), theme::BLUE, hover)
+        } else if operator_accepted == Some(false) {
+            let hover = review_badge
+                .as_ref()
+                .map(|(_, _, h)| h.clone())
+                .unwrap_or_else(|| "Operator requested changes.\nClick to inspect Checks & reviews.".to_owned());
+            ("! Changes req.".to_owned(), widgets::PEER_CONCERN_COLOR, hover)
+        } else {
+            let lbl = match s(b, "scope") {
+                "partial" => {
+                    if open_n > 0 {
+                        format!("Partial · {open_n} open")
+                    } else {
+                        "Partial".to_owned()
+                    }
+                }
+                "claimed_complete" => "Awaiting review".to_owned(),
+                _ => scope_label.to_owned(),
+            };
+            let col = if s(b, "scope") == "partial" || open_n > 0 {
+                theme::ACCENT
+            } else {
+                scope_tint
+            };
+            (
+                lbl,
+                col,
+                format!("{scope_label} · Click to open Checks & reviews"),
+            )
+        };
 
         enum CmdAction {
+            BrowseEditions,
+            OpenActivity(String),
+            SwitchEdition(String),
+            OpenChecks,
+            AcceptReview,
+            ReturnFeedback,
+            OpenFindings,
             SaveHandoff,
             SaveSingle(String, String, String),
             SaveFilesZip,
             NewBrief,
             Origins,
             CompareZips,
-            Feedback,
             SelectFile(usize),
         }
-        let mut cmd_action: Option<CmdAction> = None;
-        let work = s(b, "work");
-        let act_title = (!work.is_empty()).then(|| self.work_name(work));
+        let mut left_action: Option<CmdAction> = None;
+        let mut right_action: Option<CmdAction> = None;
 
-        let draw_package_menu = |ui: &mut Ui, cmd_action: &mut Option<CmdAction>| {
-            ui.menu_button("Package ▼", |ui| {
-                ui.set_min_width(185.0_f32);
-                if single.is_some()
-                    && ui
-                        .button("Save handoff…")
-                        .on_hover_text(
-                            "Save the printable delivery sheet and its files together.",
-                        )
-                        .clicked()
-                {
-                    *cmd_action = Some(CmdAction::SaveHandoff);
-                    ui.close();
-                }
-                if p.files.len() > 1
-                    && ui
-                        .button("Save files ZIP…")
-                        .on_hover_text("Collect all the issued files into a ZIP.")
-                        .clicked()
-                {
-                    *cmd_action = Some(CmdAction::SaveFilesZip);
-                    ui.close();
-                }
-                if ui
-                    .button("New brief from edition…")
-                    .on_hover_text(
-                        "Start a separate activity with this exact edition as its source.",
-                    )
-                    .clicked()
-                {
-                    *cmd_action = Some(CmdAction::NewBrief);
-                    ui.close();
-                }
-                if !p.files.is_empty()
-                    && ui
-                        .button("File origins…")
-                        .on_hover_text(
-                            "See where files came from and which earlier deliveries share them",
-                        )
-                        .clicked()
-                {
-                    *cmd_action = Some(CmdAction::Origins);
-                    ui.close();
-                }
-                if has_zip
-                    && ui
-                        .button("Compare ZIPs…")
-                        .on_hover_text(
-                            "Compare the file bytes inside two ZIPs from issued editions",
-                        )
-                        .clicked()
-                {
-                    *cmd_action = Some(CmdAction::CompareZips);
-                    ui.close();
-                }
-                if has_md {
-                    ui.separator();
-                    ui.small("Markdown documents");
-                    for (i, f) in p
-                        .files
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, f)| f.format.markdown())
-                    {
-                        if ui
-                            .add(egui::Button::selectable(false, &f.path).wrap())
-                            .on_hover_text(&f.reference)
-                            .clicked()
-                        {
-                            *cmd_action = Some(CmdAction::SelectFile(i));
-                            ui.close();
-                        }
-                    }
-                }
-            });
-        };
-        let draw_primary = |ui: &mut Ui, cmd_action: &mut Option<CmdAction>| {
-            if let Some(file) = single {
-                let label = if file.format.archive() {
-                    "Save original ZIP…"
-                } else {
-                    "Save original file…"
-                };
-                if ui
-                    .add_enabled(file.digest.is_some(), theme::primary(label))
-                    .on_hover_text(format!("Save {} exactly as issued.", file.path))
-                    .on_disabled_hover_text("This edition’s byte reference is unavailable.")
-                    .clicked()
-                {
-                    if let Some(digest) = &file.digest {
-                        *cmd_action = Some(CmdAction::SaveSingle(
-                            file.reference.clone(),
-                            file.path.clone(),
-                            digest.clone(),
-                        ));
-                    }
-                }
-            } else if ui
-                .add(theme::primary("Save handoff…"))
-                .on_hover_text("Save the printable delivery sheet and its files together.")
-                .clicked()
-            {
-                *cmd_action = Some(CmdAction::SaveHandoff);
+        let picker_title = {
+            let max_chars = ((ui.available_width() * 0.28_f32 / 7.2_f32) as usize).clamp(14, 42);
+            let short = widgets::short_text(if title.is_empty() { &p.reference } else { title }, max_chars);
+            if let Some(rev) = revision(&p.reference) {
+                format!("{short} · Rev {rev} ▾")
+            } else {
+                format!("{short} ▾")
             }
         };
-        let draw_feedback = |ui: &mut Ui, cmd_action: &mut Option<CmdAction>| {
-            if ui
-                .button("Send feedback…")
-                .on_hover_text(format!(
-                    "Write to {owner_label} about this delivery revision."
-                ))
-                .clicked()
-            {
-                *cmd_action = Some(CmdAction::Feedback);
-            }
-        };
+        let mut picker_hover = format!("{title}\nIssued by {owner_label}\n{}", p.reference);
+        if let Some(act) = &act_title {
+            picker_hover.push_str(&format!("\nActivity: {act}"));
+        }
 
         egui::Frame::new()
             .fill(colors.header)
             .stroke(Stroke::new(1.0_f32, colors.border))
-            .corner_radius(7)
-            .inner_margin(egui::Margin::symmetric(10, 5))
+            .corner_radius(6)
+            .inner_margin(egui::Margin::symmetric(8, 4))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                if single_row {
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0_f32;
-                            draw_package_menu(ui, &mut cmd_action);
-                            draw_feedback(ui, &mut cmd_action);
-                            draw_primary(ui, &mut cmd_action);
-                            ui.with_layout(
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.spacing_mut().item_spacing.x = 5.0_f32;
+                ui.spacing_mut().interact_size.y = 22.0_f32;
+                ui.spacing_mut().item_spacing.x = 5.0_f32;
+                egui::Sides::new().height(24.0_f32).shrink_left().show(
+                    ui,
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                        let picker = ui.menu_button(
+                            RichText::new(&picker_title)
+                                .size(12.5_f32)
+                                .strong()
+                                .color(colors.text),
+                            |ui| {
+                                ui.set_min_width(240.0_f32);
+                                if !activity_editions.is_empty() {
+                                    ui.small("Editions in this activity");
+                                    egui::ScrollArea::vertical()
+                                        .id_salt(("delivery-cmd-picker", &p.reference))
+                                        .max_height(240.0_f32)
+                                        .show(ui, |ui| {
+                                            for (handle, d_title, rev) in &activity_editions {
+                                                let current = handle == &p.reference;
+                                                let lbl = match rev {
+                                                    Some(r) => format!("Rev {r} · {d_title}"),
+                                                    None => d_title.clone(),
+                                                };
+                                                if ui
+                                                    .add(
+                                                        egui::Button::selectable(current, lbl)
+                                                            .wrap(),
+                                                    )
+                                                    .on_hover_text(handle)
+                                                    .clicked()
+                                                {
+                                                    if !current {
+                                                        left_action = Some(
+                                                            CmdAction::SwitchEdition(handle.clone()),
+                                                        );
+                                                    }
+                                                    ui.close();
+                                                }
+                                            }
+                                        });
+                                    ui.separator();
+                                }
+                                if ui
+                                    .button("Browse issued editions…")
+                                    .on_hover_text("Browse all issued editions for this activity")
+                                    .clicked()
+                                {
+                                    left_action = Some(CmdAction::BrowseEditions);
+                                    ui.close();
+                                }
+                                if let Some(act) = &act_title {
                                     if ui
-                                        .link("Issued editions")
-                                        .on_hover_text("Browse issued editions for this activity")
+                                        .button(format!(
+                                            "Open activity: {} ↗",
+                                            widgets::short_text(act, 36)
+                                        ))
+                                        .on_hover_text(format!("{act}\n{work}"))
                                         .clicked()
                                     {
-                                        go_editions = true;
+                                        left_action = Some(CmdAction::OpenActivity(work.to_owned()));
+                                        ui.close();
                                     }
-                                    if let Some(act_title) = &act_title {
-                                        ui.weak("/");
-                                        let max_chars = ((ui.available_width() / 7.8_f32) as usize)
-                                            .clamp(12, 46);
-                                        let short = widgets::short_text(act_title, max_chars);
+                                }
+                            },
+                        );
+                        picker.response.on_hover_text(&picker_hover);
+
+                        if status_pill_button(ui, &status_label, status_col, false, &status_hover) {
+                            left_action = Some(CmdAction::OpenChecks);
+                        }
+                    },
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0_f32;
+                        // Right side of egui::Sides is RTL: add rightmost item first.
+                        ui.menu_button(
+                            RichText::new("··· Package")
+                                .size(11.5_f32)
+                                .color(colors.text),
+                            |ui| {
+                                ui.set_min_width(196.0_f32);
+                                if let Some(file) = single {
+                                    let save_lbl = if file.format.archive() {
+                                        "Save original ZIP…"
+                                    } else {
+                                        "Save original file…"
+                                    };
+                                    if ui
+                                        .add_enabled(
+                                            file.digest.is_some(),
+                                            egui::Button::new(save_lbl),
+                                        )
+                                        .on_hover_text(format!("Save {} exactly as issued.", file.path))
+                                        .on_disabled_hover_text(
+                                            "This edition’s byte reference is unavailable.",
+                                        )
+                                        .clicked()
+                                    {
+                                        if let Some(digest) = &file.digest {
+                                            right_action = Some(CmdAction::SaveSingle(
+                                                file.reference.clone(),
+                                                file.path.clone(),
+                                                digest.clone(),
+                                            ));
+                                        }
+                                        ui.close();
+                                    }
+                                }
+                                if ui
+                                    .button("Save handoff…")
+                                    .on_hover_text(
+                                        "Save the printable delivery sheet and its files together.",
+                                    )
+                                    .clicked()
+                                {
+                                    right_action = Some(CmdAction::SaveHandoff);
+                                    ui.close();
+                                }
+                                if p.files.len() > 1
+                                    && ui
+                                        .button("Save files ZIP…")
+                                        .on_hover_text("Collect all the issued files into a ZIP.")
+                                        .clicked()
+                                {
+                                    right_action = Some(CmdAction::SaveFilesZip);
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui
+                                    .button("Decisions & findings…")
+                                    .on_hover_text("Inspect package findings and review decisions")
+                                    .clicked()
+                                {
+                                    right_action = Some(CmdAction::OpenFindings);
+                                    ui.close();
+                                }
+                                if ui
+                                    .button("New brief from edition…")
+                                    .on_hover_text(
+                                        "Start a separate activity with this exact edition as its source.",
+                                    )
+                                    .clicked()
+                                {
+                                    right_action = Some(CmdAction::NewBrief);
+                                    ui.close();
+                                }
+                                if !p.files.is_empty()
+                                    && ui
+                                        .button("File origins…")
+                                        .on_hover_text(
+                                            "See where files came from and which earlier deliveries share them",
+                                        )
+                                        .clicked()
+                                {
+                                    right_action = Some(CmdAction::Origins);
+                                    ui.close();
+                                }
+                                if has_zip
+                                    && ui
+                                        .button("Compare ZIPs…")
+                                        .on_hover_text(
+                                            "Compare the file bytes inside two ZIPs from issued editions",
+                                        )
+                                        .clicked()
+                                {
+                                    right_action = Some(CmdAction::CompareZips);
+                                    ui.close();
+                                }
+                                if has_md {
+                                    ui.separator();
+                                    ui.small("Markdown documents");
+                                    for (i, f) in p
+                                        .files
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(_, f)| f.format.markdown())
+                                    {
                                         if ui
-                                            .link(short)
-                                            .on_hover_text(format!("{act_title}\n{work}"))
+                                            .add(egui::Button::selectable(false, &f.path).wrap())
+                                            .on_hover_text(&f.reference)
                                             .clicked()
                                         {
-                                            go_activity = Some(work.to_owned());
+                                            right_action = Some(CmdAction::SelectFile(i));
+                                            ui.close();
                                         }
                                     }
-                                },
-                            );
-                        });
-                    });
-                } else {
-                    // Below 960px: wrap breadcrumb and actions cleanly across two rows.
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
+                                }
+                            },
+                        );
+
                         if ui
-                            .link("Issued editions")
-                            .on_hover_text("Browse issued editions for this activity")
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Return…")
+                                        .size(11.5_f32)
+                                        .color(colors.text),
+                                )
+                                .fill(colors.panel)
+                                .stroke(Stroke::new(0.85_f32, colors.border))
+                                .corner_radius(egui::CornerRadius::same(5))
+                                .min_size(egui::vec2(0.0_f32, 22.0_f32))
+                                .small(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!(
+                                "Send feedback or return notes to {owner_label} about this delivery revision."
+                            ))
                             .clicked()
                         {
-                            go_editions = true;
+                            right_action = Some(CmdAction::ReturnFeedback);
                         }
-                        if let Some(act_title) = &act_title {
-                            ui.weak("/");
-                            let max_chars =
-                                ((ui.available_width() / 7.8_f32) as usize).clamp(16, 56);
-                            let short = widgets::short_text(act_title, max_chars);
-                            if ui
-                                .link(short)
-                                .on_hover_text(format!("{act_title}\n{work}"))
-                                .clicked()
-                            {
-                                go_activity = Some(work.to_owned());
-                            }
+
+                        let accept_wash = widgets::dual_wash(colors, dark, theme::GREEN);
+                        let accept_ink = colors.ink_on(theme::GREEN, accept_wash);
+                        let accept_border = widgets::dual_border(colors, dark, theme::GREEN);
+                        let accept_lbl = if operator_accepted == Some(true) {
+                            "Review"
+                        } else {
+                            "Accept"
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(accept_lbl)
+                                        .size(11.5_f32)
+                                        .strong()
+                                        .color(accept_ink),
+                                )
+                                .fill(accept_wash)
+                                .stroke(Stroke::new(0.9_f32, accept_border))
+                                .corner_radius(egui::CornerRadius::same(5))
+                                .min_size(egui::vec2(0.0_f32, 22.0_f32))
+                                .small(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(
+                                "Record operator acceptance or request changes for this edition.",
+                            )
+                            .clicked()
+                        {
+                            right_action = Some(CmdAction::AcceptReview);
                         }
-                    });
-                    ui.add_space(4.0_f32);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
-                        draw_primary(ui, &mut cmd_action);
-                        draw_feedback(ui, &mut cmd_action);
-                        draw_package_menu(ui, &mut cmd_action);
-                    });
-                }
+                    },
+                );
             });
 
-        if go_editions {
-            self.browse_editions();
-        } else if let Some(work) = go_activity {
-            self.open_home_activity(&work);
-        } else if let Some(act) = cmd_action {
+        let cmd_action = left_action.or(right_action);
+
+        if let Some(act) = cmd_action {
             match act {
+                CmdAction::BrowseEditions => self.browse_editions(),
+                CmdAction::OpenActivity(w) => self.open_home_activity(&w),
+                CmdAction::SwitchEdition(handle) => self.open_home_delivery(&handle, work),
+                CmdAction::OpenChecks => {
+                    self.delivery_desk.folio_drawer_open = true;
+                    self.delivery_desk.drawer_pane = DrawerPane::ChecksAndReviews;
+                    self.delivery_desk.detail_tab = DetailTab::ChecksAndReviews;
+                }
+                CmdAction::AcceptReview => {
+                    if let Some(form) = edition_review::Form::open(self, &p.reference, title) {
+                        self.error = None;
+                        self.dialog = Some(Dialog::Review(form));
+                    } else {
+                        self.error = Some(
+                            "The issuing or current brief is unavailable for this edition.".into(),
+                        );
+                    }
+                }
+                CmdAction::ReturnFeedback => {
+                    self.open_delivery_feedback(&p.reference, work, owner, title);
+                }
+                CmdAction::OpenFindings => {
+                    self.package_reviews
+                        .open(ui.ctx(), &self.root, &self.work, Some(&p.reference));
+                }
                 CmdAction::SaveHandoff => {
                     self.save_delivery_handoff(&p.reference, title, p.files.len());
                 }
@@ -1467,9 +1710,6 @@ impl App {
                 }
                 CmdAction::CompareZips => {
                     self.delivery_desk.compare = Some(compare::Window::new(self, p));
-                }
-                CmdAction::Feedback => {
-                    self.open_delivery_feedback(&p.reference, work, owner, title);
                 }
                 CmdAction::SelectFile(i) => {
                     self.delivery_desk.selected = i;
@@ -2223,6 +2463,10 @@ impl App {
         ui.separator();
         ui.add_space(6.0_f32);
 
+        self.detail_ledger_body(ui, p);
+    }
+
+    fn detail_ledger_body(&mut self, ui: &mut Ui, p: &Package) {
         match self.delivery_desk.detail_tab {
             DetailTab::UseAndLimits => {
                 panel(ui).show(ui, |ui| {
@@ -2261,6 +2505,50 @@ impl App {
         }
     }
 
+    fn drawer_tab_dots(&self, p: &Package) -> (Option<Color32>, Option<Color32>, Option<Color32>) {
+        let check_tally = self.receiving_check_tally(&p.reference, None);
+        let operator_accepted =
+            self.snapshot.status["delivery_reviews"][&p.reference]["accepted"].as_bool();
+        let cited_concerns = cited_reviews(&p.body)
+            .iter()
+            .filter(|r| {
+                self.find_cited_review_event(r)
+                    .is_some_and(|e| s(&e["body"], "verdict") == "concern")
+            })
+            .count();
+        let updates_summary = self
+            .delivery_desk
+            .updates
+            .summary(self.home_index.generation);
+        let checks_dot = if updates_summary.concerns + cited_concerns > 0
+            || (check_tally.issues > 0 && check_tally.passed == 0)
+            || operator_accepted == Some(false)
+        {
+            Some(widgets::PEER_CONCERN_COLOR)
+        } else if check_tally.issues > 0 {
+            Some(theme::ACCENT)
+        } else if check_tally.all_passed() {
+            Some(theme::GREEN)
+        } else if operator_accepted == Some(true) {
+            Some(theme::BLUE)
+        } else {
+            None
+        };
+
+        let open_n = strings(&p.body["remaining"]).count();
+        let slips_n = p.body["dispatches"].as_array().map_or(0, Vec::len);
+        let use_dot = if open_n > 0 {
+            Some(theme::ACCENT)
+        } else if slips_n > 0 {
+            Some(TEAL)
+        } else {
+            None
+        };
+
+        let prov_dot = (p.requests.len() + p.briefs.len() > 0).then_some(TEAL);
+        (checks_dot, use_dot, prov_dot)
+    }
+
     pub(super) fn home_package_page(&mut self, ui: &mut Ui) {
         self.finding_return_link(ui);
         self.refresh_delivery_model();
@@ -2295,57 +2583,229 @@ impl App {
         let wide_workbench = !compact && !p.files.is_empty() && avail_w >= 880.0_f32;
 
         if wide_workbench {
-            // Blender-Grade 2-Pane Engineering Folio Workbench:
-            // Top slim command strip (~34px) + Left Folio/Explorer/Ledger Pane (~380-412px)
-            // + Right Full-Height Unobstructed CAD/Gerber/Document/Archive Viewport.
-            self.workbench_command_bar(ui, &p);
-            ui.add_space(8.0_f32);
+            // Ctrl/Cmd+B toggles the collapsible left folio drawer instantly.
+            if !ui.ctx().wants_keyboard_input()
+                && ui
+                    .ctx()
+                    .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::B))
+            {
+                self.delivery_desk.folio_drawer_open = !self.delivery_desk.folio_drawer_open;
+            }
 
-            let pane_h = (ui.available_height() - 4.0_f32).max(260.0_f32);
-            let gap = 12.0_f32;
-            let left_w = (avail_w * 0.34_f32).clamp(372.0_f32, 416.0_f32);
-            let right_w = (avail_w - gap - left_w).max(460.0_f32);
+            // Canvas-First Engineering Workbench:
+            // Top single-line 32px command bar + Collapsible Left Folio Drawer (296-356px or 36px icon rail)
+            // + Full-Height Edge-to-Edge Preview Viewport (70%+ open, 95%+ collapsed).
+            self.workbench_command_bar(ui, &p);
+            ui.add_space(4.0_f32);
+
+            let pane_h = (ui.available_height() - 2.0_f32).max(260.0_f32);
+            let gap = 6.0_f32;
+            let drawer_open = self.delivery_desk.folio_drawer_open;
+            let left_w = if drawer_open {
+                (avail_w * 0.28_f32).clamp(296.0_f32, 356.0_f32)
+            } else {
+                36.0_f32
+            };
+            let right_w = (avail_w - gap - left_w).max(420.0_f32);
             let spacing_x = ui.spacing().item_spacing.x;
+            let (checks_dot, use_dot, prov_dot) = self.drawer_tab_dots(&p);
+            let colors = theme::palette(ui);
 
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
 
-                // Left Pane: Compact Folio Header + Honest Seal + Package Explorer + Tabbed Ledger
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.x = spacing_x;
-                    ui.set_width(left_w);
-                    ui.set_max_width(left_w);
-                    ui.set_min_height(pane_h);
-                    egui::ScrollArea::vertical()
-                        .id_salt(("delivery-workbench-left", &p.reference))
-                        .max_height(pane_h)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            let inner_w = (left_w - 8.0_f32).max(260.0_f32);
-                            ui.set_width(inner_w);
-                            ui.set_max_width(inner_w);
-                            let jump = self.folio_header(ui, &p, true);
-                            match jump {
-                                Some(Jump::UseAndLimits) => {
-                                    self.delivery_desk.detail_tab = DetailTab::UseAndLimits;
-                                }
-                                Some(Jump::Updates) => {
-                                    self.delivery_desk.detail_tab = DetailTab::ChecksAndReviews;
-                                }
-                                Some(Jump::Files) => {
-                                    self.delivery_desk.detail_tab = DetailTab::Provenance;
-                                }
-                                None => {}
-                            }
-                            ui.add_space(8.0_f32);
-                            self.package_file_explorer(ui, &p, true);
-                            ui.add_space(8.0_f32);
-                            self.detail_ledger(ui, &p, true);
-                            ui.add_space(10.0_f32);
-                        });
-                });
+                if drawer_open {
+                    // Open Left Folio Drawer: 4-tab switcher (clicking active tab collapses to 36px rail).
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.x = spacing_x;
+                        ui.set_width(left_w);
+                        ui.set_max_width(left_w);
+                        ui.set_min_height(pane_h);
 
-                // Right Pane: Full-Height Unobstructed CAD / Gerber / CAM / Document / Archive Viewport.
+                        let files_lbl = format!("Files ({})", p.files.len());
+                        let tab_specs = [
+                            (
+                                DrawerPane::Files,
+                                Icon::Folder,
+                                files_lbl.as_str(),
+                                None,
+                                format!(
+                                    "Files ({})\nClick active tab to collapse to 36px rail (Ctrl+B)",
+                                    p.files.len()
+                                ),
+                            ),
+                            (
+                                DrawerPane::ChecksAndReviews,
+                                Icon::Activity,
+                                "Checks",
+                                checks_dot,
+                                "Checks & Reviews\nClick active tab to collapse to 36px rail (Ctrl+B)"
+                                    .to_owned(),
+                            ),
+                            (
+                                DrawerPane::UseAndLimits,
+                                Icon::Task,
+                                "Use",
+                                use_dot,
+                                "Use & Limits\nClick active tab to collapse to 36px rail (Ctrl+B)"
+                                    .to_owned(),
+                            ),
+                            (
+                                DrawerPane::Provenance,
+                                Icon::Files,
+                                "Prov",
+                                prov_dot,
+                                "Provenance & Manifest\nClick active tab to collapse to 36px rail (Ctrl+B)"
+                                    .to_owned(),
+                            ),
+                        ];
+                        let tab_bar_resp = egui::Frame::new()
+                            .fill(colors.header)
+                            .stroke(Stroke::new(1.0_f32, colors.border))
+                            .corner_radius(6)
+                            .inner_margin(egui::Margin::symmetric(3, 3))
+                            .show(ui, |ui| {
+                                ui.set_width((left_w - 8.0_f32).max(200.0_f32));
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0_f32;
+                                    let each_w =
+                                        ((ui.available_width() - 6.0_f32) / 4.0_f32).max(48.0_f32);
+                                    for (pane, icon, lbl, dot, tip) in &tab_specs {
+                                        let active = self.delivery_desk.drawer_pane == *pane;
+                                        if drawer_tab_chip(ui, each_w, *icon, lbl, active, *dot, tip)
+                                        {
+                                            if active {
+                                                self.delivery_desk.folio_drawer_open = false;
+                                            } else {
+                                                self.delivery_desk.drawer_pane = *pane;
+                                                match pane {
+                                                    DrawerPane::ChecksAndReviews => {
+                                                        self.delivery_desk.detail_tab =
+                                                            DetailTab::ChecksAndReviews;
+                                                    }
+                                                    DrawerPane::UseAndLimits => {
+                                                        self.delivery_desk.detail_tab =
+                                                            DetailTab::UseAndLimits;
+                                                    }
+                                                    DrawerPane::Provenance => {
+                                                        self.delivery_desk.detail_tab =
+                                                            DetailTab::Provenance;
+                                                    }
+                                                    DrawerPane::Files => {}
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
+                            })
+                            .response;
+                        ui.add_space(4.0_f32);
+
+                        let body_h = (pane_h - tab_bar_resp.rect.height() - 4.0_f32).max(200.0_f32);
+                        if self.delivery_desk.drawer_pane == DrawerPane::Files {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(left_w, body_h),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    ui.set_width(left_w);
+                                    ui.set_max_width(left_w);
+                                    let jump = self.folio_header(ui, &p, true);
+                                    self.apply_drawer_jump(jump);
+                                    ui.add_space(6.0_f32);
+                                    self.package_file_explorer(ui, &p, true);
+                                },
+                            );
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .id_salt((
+                                    "delivery-workbench-left",
+                                    &p.reference,
+                                    self.delivery_desk.drawer_pane as u8,
+                                ))
+                                .max_height(body_h)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    let inner_w = (left_w - 6.0_f32).max(240.0_f32);
+                                    ui.set_width(inner_w);
+                                    ui.set_max_width(inner_w);
+                                    let jump = self.folio_header(ui, &p, true);
+                                    self.apply_drawer_jump(jump);
+                                    ui.add_space(6.0_f32);
+                                    self.detail_ledger_body(ui, &p);
+                                    ui.add_space(8.0_f32);
+                                });
+                        }
+                    });
+                } else {
+                    // Collapsed 36px Vertical Icon Rail with 4 crisp icon buttons + status dots.
+                    egui::Frame::new()
+                        .fill(colors.panel)
+                        .stroke(Stroke::new(1.0_f32, colors.border))
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(3, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(28.0_f32);
+                            ui.set_min_height((pane_h - 14.0_f32).max(200.0_f32));
+                            ui.vertical_centered(|ui| {
+                                ui.spacing_mut().item_spacing.y = 6.0_f32;
+                                let rail_items = [
+                                    (
+                                        DrawerPane::Files,
+                                        Icon::Folder,
+                                        Some(p.files.len()),
+                                        None,
+                                        format!("Files ({})\nClick to open drawer (Ctrl+B)", p.files.len()),
+                                    ),
+                                    (
+                                        DrawerPane::ChecksAndReviews,
+                                        Icon::Activity,
+                                        None,
+                                        checks_dot,
+                                        "Checks & Reviews\nClick to open drawer (Ctrl+B)".to_owned(),
+                                    ),
+                                    (
+                                        DrawerPane::UseAndLimits,
+                                        Icon::Task,
+                                        None,
+                                        use_dot,
+                                        "Use & Limits\nClick to open drawer (Ctrl+B)".to_owned(),
+                                    ),
+                                    (
+                                        DrawerPane::Provenance,
+                                        Icon::Files,
+                                        None,
+                                        prov_dot,
+                                        "Provenance & Manifest\nClick to open drawer (Ctrl+B)".to_owned(),
+                                    ),
+                                ];
+                                for (pane, icon, count, dot, tip) in &rail_items {
+                                    let last_active = self.delivery_desk.drawer_pane == *pane;
+                                    if drawer_rail_button(ui, *icon, last_active, *count, *dot, tip)
+                                    {
+                                        self.delivery_desk.drawer_pane = *pane;
+                                        match pane {
+                                            DrawerPane::ChecksAndReviews => {
+                                                self.delivery_desk.detail_tab =
+                                                    DetailTab::ChecksAndReviews;
+                                            }
+                                            DrawerPane::UseAndLimits => {
+                                                self.delivery_desk.detail_tab =
+                                                    DetailTab::UseAndLimits;
+                                            }
+                                            DrawerPane::Provenance => {
+                                                self.delivery_desk.detail_tab =
+                                                    DetailTab::Provenance;
+                                            }
+                                            DrawerPane::Files => {}
+                                        }
+                                        self.delivery_desk.folio_drawer_open = true;
+                                    }
+                                }
+                            });
+                        });
+                }
+
+                // Right Pane: Full-Height Edge-to-Edge CAD / Gerber / KiCad / SPICE / Document Viewport.
                 // Do not wrap self-scrolling views in an outer ScrollArea (avoids nested scroll trapping).
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.x = spacing_x;
@@ -2608,9 +3068,14 @@ impl App {
                     .map(|(i, f)| (i, f.path.as_str())),
             );
             ui.add_space(4.0_f32);
+            let explorer_h = if compact_pane {
+                (ui.available_height() - 10.0_f32).max(200.0_f32)
+            } else {
+                420.0_f32
+            };
             egui::ScrollArea::vertical()
                 .id_salt(("delivery-explorer", &p.reference))
-                .max_height(if compact_pane { 196.0_f32 } else { 420.0_f32 })
+                .max_height(explorer_h)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     ui.set_max_width(ui.available_width());
@@ -2757,6 +3222,27 @@ impl App {
         });
     }
 
+    fn apply_drawer_jump(&mut self, jump: Option<Jump>) {
+        match jump {
+            Some(Jump::UseAndLimits) => {
+                self.delivery_desk.folio_drawer_open = true;
+                self.delivery_desk.drawer_pane = DrawerPane::UseAndLimits;
+                self.delivery_desk.detail_tab = DetailTab::UseAndLimits;
+            }
+            Some(Jump::Updates) => {
+                self.delivery_desk.folio_drawer_open = true;
+                self.delivery_desk.drawer_pane = DrawerPane::ChecksAndReviews;
+                self.delivery_desk.detail_tab = DetailTab::ChecksAndReviews;
+            }
+            Some(Jump::Files) => {
+                self.delivery_desk.folio_drawer_open = true;
+                self.delivery_desk.drawer_pane = DrawerPane::Provenance;
+                self.delivery_desk.detail_tab = DetailTab::Provenance;
+            }
+            None => {}
+        }
+    }
+
     fn package_preview(
         &mut self,
         ui: &mut Ui,
@@ -2776,269 +3262,516 @@ impl App {
             BackToDocument(usize),
             Measure(Option<String>),
             Overlay,
+            Origins,
+            CompareZips,
         }
         let desk = &mut self.delivery_desk;
         let status = &self.snapshot.status;
         let colors = theme::palette(ui);
-        let dark = ui.visuals().dark_mode;
+        let has_any_zip = p.files.iter().any(|f| f.format.archive());
         let mut action = None;
-        let frame_margin = if wide_split {
-            egui::Margin::symmetric(12, 10)
-        } else {
-            egui::Margin::same(13)
-        };
+
         let response = egui::Frame::new()
             .fill(colors.panel)
             .stroke(Stroke::new(1.0_f32, colors.border))
-            .inner_margin(frame_margin)
-            .corner_radius(8)
+            .inner_margin(egui::Margin::ZERO)
+            .corner_radius(if wide_split { 6 } else { 8 })
             .show(ui, |ui| {
                 let inner_top = ui.cursor().top();
                 ui.set_width(ui.available_width());
                 if let Some(h) = pane_height {
-                    ui.set_min_height((h - 22.0_f32).max(240.0_f32));
+                    ui.set_min_height((h - 2.0_f32).max(240.0_f32));
                 }
-                desk.selected = desk.selected.min(p.files.len() - 1);
+                desk.selected = desk.selected.min(p.files.len().saturating_sub(1));
                 let has_cam = {
                     let cur = &p.files[desk.selected];
                     desk.archive_has_cam(ui.ctx(), &self.root, &p.reference, cur)
                 };
-                if wide_split {
-                    let cur = &p.files[desk.selected];
-                    let tag = classify_artifact(&cur.path);
-                    let counter = format!("{} / {}", desk.selected + 1, p.files.len());
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0_f32;
-                            if p.files.len() > 1 {
-                                if ui
-                                    .add_enabled(
-                                        desk.selected + 1 < p.files.len(),
-                                        egui::Button::new("›").small(),
-                                    )
-                                    .on_hover_text("Next file")
-                                    .clicked()
-                                {
-                                    desk.selected = (desk.selected + 1).min(p.files.len() - 1);
-                                    desk.document_trail.clear();
-                                }
-                                ui.small(&counter);
-                                if ui
-                                    .add_enabled(desk.selected > 0, egui::Button::new("‹").small())
-                                    .on_hover_text("Previous file")
-                                    .clicked()
-                                {
-                                    desk.selected = desk.selected.saturating_sub(1);
-                                    desk.document_trail.clear();
-                                }
-                            }
-                            if has_cam {
-                                let cam_hue = Color32::from_rgb(82, 206, 152);
-                                let cam_fill = widgets::dual_wash(colors, dark, cam_hue);
-                                let cam_ink = colors.ink_on(cam_hue, cam_fill);
-                                let btn = egui::Button::new(
-                                    RichText::new("Overlay CAM layers…")
-                                        .size(12.5_f32)
-                                        .strong()
-                                        .color(cam_ink),
-                                )
-                                .fill(cam_fill)
-                                .stroke(Stroke::new(
-                                    1.0_f32,
-                                    widgets::dual_border(colors, dark, cam_hue),
-                                ))
-                                .corner_radius(5)
-                                .small();
-                                if ui
-                                    .add(btn)
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text(
-                                        "Overlay Gerber and Excellon drill layers from this issued ZIP. Nothing is uploaded.",
-                                    )
-                                    .clicked()
-                                {
-                                    action = Some(Action::Overlay);
-                                }
-                            }
-                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0_f32;
-                                file_tag_pill(ui, tag.label, tag.color, &cur.format.label);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&cur.path).strong().color(colors.text),
-                                    )
-                                    .truncate(),
-                                )
-                                .on_hover_text(format!("{}\n{}", cur.path, cur.reference));
-                            });
-                        });
-                    });
+                // Sync preview worker before drawing header so verified provenance & PDF detection are live.
+                desk.inline
+                    .sync_and_poll(ui, &self.root, &p.reference, &p.files[desk.selected]);
+
+                let back_index = match desk.document_trail.last() {
+                    Some((from, to)) if *to == p.files[desk.selected].reference => {
+                        p.by_reference.get(from).copied()
+                    }
+                    _ => {
+                        desk.document_trail.clear();
+                        None
+                    }
+                };
+                let back_hover = back_index.map(|i| format!("Back to {}", p.files[i].path));
+
+                // Unified 32px File Bar:
+                // [☰] [TAG] path · ‹ 1/N › | [✓ Verified] [Save…] [···]
+                let mut prev_clicked = false;
+                let mut next_clicked = false;
+                let mut picked_file: Option<usize> = None;
+                let mut back_clicked: Option<usize> = None;
+                let mut toggle_drawer = false;
+                let drawer_open_now = desk.folio_drawer_open;
+                let selected_idx = desk.selected;
+                let file_count = p.files.len();
+                let cur = &p.files[selected_idx];
+                let tag = classify_artifact(&cur.path);
+                let detected_pdf = desk.inline.detected_pdf(&cur.reference);
+                let format_label = if detected_pdf {
+                    "PDF document"
                 } else {
-                    heading(ui, "File preview");
-                    let combo_w = ui.available_width();
-                    egui::ComboBox::from_id_salt(("issued-file-select", &p.reference))
-                        .selected_text(&p.files[desk.selected].path)
-                        .width(combo_w)
-                        .truncate()
-                        .show_ui(ui, |ui| {
-                            if combo_w < 760.0_f32 {
-                                ui.set_max_width(
-                                    combo_w
-                                        .min(ui.ctx().content_rect().width() - 18.0_f32)
-                                        .max(1.0_f32),
-                                );
-                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                            }
-                            for (i, f) in p.files.iter().enumerate() {
-                                ui.selectable_value(&mut desk.selected, i, &f.path)
-                                    .on_hover_text(&f.reference);
-                            }
-                        })
-                        .response
-                        .on_hover_text(&p.files[desk.selected].path);
+                    cur.format.label.as_str()
+                };
+                let author_label = cur.author.as_deref().map(|a| persona_label(status, a));
+                let mut path_hover = format!("{}\n{}", cur.path, format_label);
+                if let Some(rev) = revision(&cur.reference) {
+                    path_hover.push_str(&format!(" · Rev {rev}"));
                 }
-                let file = &p.files[desk.selected];
-                desk.inline.sync_and_poll(ui, &self.root, &p.reference, file);
-                match desk.document_trail.last() {
-                    Some((from, to)) if *to == file.reference => {
-                        if let Some(&i) = p.by_reference.get(from) {
-                            let link = ui
-                                .link("← Back to document")
-                                .on_hover_text(&p.files[i].path);
-                            if link.clicked() {
-                                action = Some(Action::BackToDocument(i));
-                            }
-                        }
-                    }
-                    _ => desk.document_trail.clear(),
+                if let Some(n) = cur.bytes {
+                    path_hover.push_str(&format!(" · {}", size(n)));
                 }
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
-                    ui.small(if desk.inline.detected_pdf(&file.reference) {
-                        "PDF document"
-                    } else {
-                        &file.format.label
-                    });
-                    if let Some(rev) = revision(&file.reference) {
-                        ui.small(format!("·  Revision {rev}"));
-                    }
-                    if let Some(n) = file.bytes {
-                        ui.small(format!("·  {}", size(n)))
-                            .on_hover_text(counted(n, "byte", "bytes"));
-                    }
-                    if let Some(author) = &file.author {
-                        ui.small(format!("·  {}", persona_label(status, author)))
-                            .on_hover_text(format!("Content author: {author}"));
-                    }
-                    // Compact clickable "Verified ✓" popover pill in the preview header
-                    desk.inline.identity_pill(ui);
-                    if !file.qualifications.is_empty() {
-                        let mut q_hover = if file.qualifications.len() == 1 {
-                            "Recorded qualification:".to_owned()
-                        } else {
-                            "Recorded qualifications:".to_owned()
-                        };
-                        for q in &file.qualifications {
-                            q_hover.push_str("\n• ");
-                            q_hover.push_str(q);
-                        }
-                        status_pill(
+                if let Some(author) = &author_label {
+                    path_hover.push_str(&format!("\nAuthor: {author}"));
+                }
+                path_hover.push_str(&format!("\n{}", cur.reference));
+
+                let viewed_member = desk.inline.viewed_member();
+                let selected_zip = desk.inline.selected_member().cloned();
+                let inside_archive = !matches!(&viewed_member, Ok(None));
+                let counter = format!("{}/{}", selected_idx + 1, file_count);
+
+                let bar_resp = egui::Frame::new()
+                    .fill(colors.header)
+                    .inner_margin(egui::Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().interact_size.y = 22.0_f32;
+                        ui.spacing_mut().item_spacing.x = 5.0_f32;
+                        egui::Sides::new().height(24.0_f32).shrink_left().show(
                             ui,
-                            &format!(
-                                "! {}",
-                                counted(
-                                    file.qualifications.len() as u64,
-                                    "qualification",
-                                    "qualifications"
-                                )
-                            ),
-                            theme::ACCENT,
-                            &q_hover,
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                if wide_split
+                                    && paint_drawer_toggle_button(
+                                        ui,
+                                        drawer_open_now,
+                                        if drawer_open_now {
+                                            "Hide folio drawer (Ctrl+B)"
+                                        } else {
+                                            "Show folio drawer (Ctrl+B)"
+                                        },
+                                    )
+                                {
+                                    toggle_drawer = true;
+                                }
+                                if let (Some(idx), Some(tip)) = (back_index, &back_hover) {
+                                    if ui
+                                        .small_button("←")
+                                        .on_hover_text(tip)
+                                        .clicked()
+                                    {
+                                        back_clicked = Some(idx);
+                                    }
+                                }
+                                file_tag_pill(ui, tag.label, tag.color, format_label);
+                                if !wide_split && file_count > 1 {
+                                    let short = widgets::short_text(&cur.path, 38);
+                                    let picker = ui.menu_button(
+                                        RichText::new(format!("{short} ▾"))
+                                            .size(12.0_f32)
+                                            .strong()
+                                            .color(colors.text),
+                                        |ui| {
+                                            ui.set_min_width(240.0_f32);
+                                            egui::ScrollArea::vertical()
+                                                .id_salt(("issued-file-menu", &p.reference))
+                                                .max_height(260.0_f32)
+                                                .show(ui, |ui| {
+                                                    for (i, f) in p.files.iter().enumerate() {
+                                                        if ui
+                                                            .selectable_label(
+                                                                i == selected_idx,
+                                                                &f.path,
+                                                            )
+                                                            .on_hover_text(&f.reference)
+                                                            .clicked()
+                                                        {
+                                                            picked_file = Some(i);
+                                                            ui.close();
+                                                        }
+                                                    }
+                                                });
+                                        },
+                                    );
+                                    picker.response.on_hover_text(&path_hover);
+                                } else {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&cur.path)
+                                                .size(12.5_f32)
+                                                .strong()
+                                                .color(colors.text),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&path_hover);
+                                }
+                                if file_count > 1 {
+                                    ui.label(
+                                        RichText::new("·").small().color(colors.muted),
+                                    );
+                                    if ui
+                                        .add_enabled(
+                                            selected_idx > 0,
+                                            egui::Button::new("‹")
+                                                .min_size(egui::vec2(18.0_f32, 20.0_f32))
+                                                .small(),
+                                        )
+                                        .on_hover_text("Previous file")
+                                        .clicked()
+                                    {
+                                        prev_clicked = true;
+                                    }
+                                    ui.label(
+                                        RichText::new(&counter)
+                                            .monospace()
+                                            .size(11.0_f32)
+                                            .color(colors.muted),
+                                    );
+                                    if ui
+                                        .add_enabled(
+                                            selected_idx + 1 < file_count,
+                                            egui::Button::new("›")
+                                                .min_size(egui::vec2(18.0_f32, 20.0_f32))
+                                                .small(),
+                                        )
+                                        .on_hover_text("Next file")
+                                        .clicked()
+                                    {
+                                        next_clicked = true;
+                                    }
+                                }
+                            },
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                // Right side of egui::Sides is RTL: add rightmost item first.
+                                let more_resp = ui.menu_button(
+                                    RichText::new("···")
+                                        .size(12.0_f32)
+                                        .strong()
+                                        .color(colors.text),
+                                    |ui| {
+                                        ui.set_min_width(216.0_f32);
+                                        // File metadata summary inside menu
+                                        let mut meta_parts = vec![format_label.to_owned()];
+                                        if let Some(rev) = revision(&cur.reference) {
+                                            meta_parts.push(format!("Rev {rev}"));
+                                        }
+                                        if let Some(n) = cur.bytes {
+                                            meta_parts.push(size(n));
+                                        }
+                                        ui.label(
+                                            RichText::new(meta_parts.join(" · "))
+                                                .small()
+                                                .color(colors.muted),
+                                        );
+                                        if let Some(author) = &author_label {
+                                            ui.label(
+                                                RichText::new(format!("Author: {author}"))
+                                                    .small()
+                                                    .color(colors.muted),
+                                            );
+                                        }
+                                        ui.separator();
+
+                                        // Context-aware archive/member actions
+                                        if let Ok(Some(entry)) = &viewed_member {
+                                            if ui
+                                                .button("Inspect member ↗")
+                                                .on_hover_text(entry.name())
+                                                .clicked()
+                                            {
+                                                action = Some(Action::InspectEntry(
+                                                    artifacts::MemberTarget::Viewed(entry.clone()),
+                                                ));
+                                                ui.close();
+                                            }
+                                            if ui
+                                                .button("Save member…")
+                                                .on_hover_text(entry.name())
+                                                .clicked()
+                                            {
+                                                action = Some(Action::SaveViewed(entry.clone()));
+                                                ui.close();
+                                            }
+                                            ui.separator();
+                                        } else if let Some(entry) = &selected_zip {
+                                            if entry.path.to_ascii_lowercase().ends_with(".stl")
+                                                && ui
+                                                    .button("Measure mesh…")
+                                                    .on_hover_text(
+                                                        "Measure this STL at its original path in the issued ZIP",
+                                                    )
+                                                    .clicked()
+                                            {
+                                                action =
+                                                    Some(Action::Measure(Some(entry.path.clone())));
+                                                ui.close();
+                                            }
+                                            if ui.button("Inspect selected file ↗").clicked() {
+                                                action = Some(Action::InspectEntry(
+                                                    artifacts::MemberTarget::Zip(
+                                                        entry.index,
+                                                        entry.path.clone(),
+                                                    ),
+                                                ));
+                                                ui.close();
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    cur.digest.is_some(),
+                                                    egui::Button::new("Save selected file…"),
+                                                )
+                                                .on_hover_text(format!(
+                                                    "Save {} from the issued ZIP",
+                                                    entry.path
+                                                ))
+                                                .clicked()
+                                            {
+                                                action = Some(Action::SaveEntry(entry.clone()));
+                                                ui.close();
+                                            }
+                                            ui.separator();
+                                        } else if cur.path.to_ascii_lowercase().ends_with(".stl")
+                                            && ui.button("Measure mesh…").clicked()
+                                        {
+                                            action = Some(Action::Measure(None));
+                                            ui.close();
+                                        }
+
+                                        let open_lbl = if inside_archive {
+                                            "Open original archive ↗"
+                                        } else if selected_zip.is_some() {
+                                            "Open full ZIP ↗"
+                                        } else {
+                                            "Open full file ↗"
+                                        };
+                                        if ui
+                                            .button(open_lbl)
+                                            .on_hover_text(format!("{}\n{}", cur.path, cur.reference))
+                                            .clicked()
+                                        {
+                                            action = Some(Action::Open);
+                                            ui.close();
+                                        }
+                                        if ui
+                                            .button("File history…")
+                                            .on_hover_text(&cur.reference)
+                                            .clicked()
+                                        {
+                                            action = Some(Action::History);
+                                            ui.close();
+                                        }
+                                        if has_cam
+                                            && ui
+                                                .button("Overlay CAM layers…")
+                                                .on_hover_text(
+                                                    "Overlay Gerber and Excellon drill layers from this issued ZIP. Nothing is uploaded.",
+                                                )
+                                                .clicked()
+                                        {
+                                            action = Some(Action::Overlay);
+                                            ui.close();
+                                        }
+                                        if cur.format.html() && !detected_pdf {
+                                            let print = ui
+                                                .add_enabled(
+                                                    cur.digest.is_some(),
+                                                    egui::Button::new("Print preview…"),
+                                                )
+                                                .on_hover_text(
+                                                    "Lay out this issued HTML and its package files for printing",
+                                                );
+                                            if print.clicked() {
+                                                action = Some(Action::Print(print.id));
+                                                ui.close();
+                                            }
+                                        }
+                                        if cur.digest.is_some() && (inside_archive || selected_zip.is_some()) {
+                                            let archive_save_lbl = if cur.format.archive() {
+                                                "Save this ZIP unchanged…"
+                                            } else {
+                                                "Save original archive…"
+                                            };
+                                            if ui
+                                                .button(archive_save_lbl)
+                                                .on_hover_text(format!(
+                                                    "Save {} from this delivery",
+                                                    cur.path
+                                                ))
+                                                .clicked()
+                                            {
+                                                action = Some(Action::Save);
+                                                ui.close();
+                                            }
+                                        }
+                                        if has_any_zip || !p.files.is_empty() {
+                                            ui.separator();
+                                        }
+                                        if has_any_zip
+                                            && ui
+                                                .button("Compare ZIPs…")
+                                                .on_hover_text(
+                                                    "Compare the file bytes inside two ZIPs from issued editions",
+                                                )
+                                                .clicked()
+                                        {
+                                            action = Some(Action::CompareZips);
+                                            ui.close();
+                                        }
+                                        if !p.files.is_empty()
+                                            && ui
+                                                .button("File origins…")
+                                                .on_hover_text(
+                                                    "See where files came from and which earlier deliveries share them",
+                                                )
+                                                .clicked()
+                                        {
+                                            action = Some(Action::Origins);
+                                            ui.close();
+                                        }
+                                    },
+                                );
+                                more_resp.response.on_hover_text("File actions & metadata");
+
+                                // Primary inline [Save…] button (context-aware for archive member vs issued file).
+                                if let Ok(Some(entry)) = &viewed_member {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Save…")
+                                                    .size(11.5_f32)
+                                                    .color(colors.text),
+                                            )
+                                            .fill(colors.panel)
+                                            .stroke(Stroke::new(0.85_f32, colors.border))
+                                            .corner_radius(egui::CornerRadius::same(5))
+                                            .min_size(egui::vec2(0.0_f32, 20.0_f32))
+                                            .small(),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(format!("Save member {}", entry.name()))
+                                        .clicked()
+                                    {
+                                        action = Some(Action::SaveViewed(entry.clone()));
+                                    }
+                                } else if let Some(entry) = &selected_zip {
+                                    if ui
+                                        .add_enabled(
+                                            cur.digest.is_some(),
+                                            egui::Button::new(
+                                                RichText::new("Save…")
+                                                    .size(11.5_f32)
+                                                    .color(colors.text),
+                                            )
+                                            .fill(colors.panel)
+                                            .stroke(Stroke::new(0.85_f32, colors.border))
+                                            .corner_radius(egui::CornerRadius::same(5))
+                                            .min_size(egui::vec2(0.0_f32, 20.0_f32))
+                                            .small(),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(format!(
+                                            "Save {} from the issued ZIP",
+                                            entry.path
+                                        ))
+                                        .clicked()
+                                    {
+                                        action = Some(Action::SaveEntry(entry.clone()));
+                                    }
+                                } else {
+                                    let save_hover = if cur.format.archive() {
+                                        format!("Save {} unchanged from this delivery", cur.path)
+                                    } else {
+                                        format!("Save {} from this delivery", cur.path)
+                                    };
+                                    if ui
+                                        .add_enabled(
+                                            cur.digest.is_some(),
+                                            egui::Button::new(
+                                                RichText::new("Save…")
+                                                    .size(11.5_f32)
+                                                    .color(colors.text),
+                                            )
+                                            .fill(colors.panel)
+                                            .stroke(Stroke::new(0.85_f32, colors.border))
+                                            .corner_radius(egui::CornerRadius::same(5))
+                                            .min_size(egui::vec2(0.0_f32, 20.0_f32))
+                                            .small(),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(save_hover)
+                                        .on_disabled_hover_text(
+                                            "This edition’s byte reference is unavailable.",
+                                        )
+                                        .clicked()
+                                    {
+                                        action = Some(Action::Save);
+                                    }
+                                }
+
+                                // Compact clickable [✓ Verified] provenance & qualifications popover.
+                                desk.inline.verified_popover_pill(
+                                    ui,
+                                    cur,
+                                    author_label.as_deref(),
+                                );
+
+                                if let Err(reason) = &viewed_member {
+                                    ui.label(
+                                        RichText::new("!")
+                                            .strong()
+                                            .color(ui.visuals().error_fg_color),
+                                    )
+                                    .on_hover_text(reason.as_str());
+                                }
+                            },
                         );
-                    }
-                    if !wide_split
-                        && has_cam
-                        && ui
-                            .button("Overlay CAM layers…")
-                            .on_hover_text(
-                                "Overlay Gerber and Excellon drill layers from this issued ZIP. Nothing is uploaded.",
-                            )
-                            .clicked()
-                    {
-                        action = Some(Action::Overlay);
-                    }
-                    if file.format.html() && !desk.inline.detected_pdf(&file.reference) {
-                        let print = ui
-                            .add_enabled(file.digest.is_some(), egui::Button::new("Print preview").small())
-                            .on_hover_text("Lay out this issued HTML and its package files for printing");
-                        if print.clicked() {
-                            action = Some(Action::Print(print.id));
-                        }
-                    }
-                });
-                ui.add_space(4.0_f32);
+                    })
+                    .response;
+                let line_y = bar_resp.rect.bottom() - 0.5_f32;
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(bar_resp.rect.left(), line_y),
+                        egui::pos2(bar_resp.rect.right(), line_y),
+                    ],
+                    Stroke::new(1.0_f32, colors.hairline),
+                );
+
+                if toggle_drawer {
+                    desk.folio_drawer_open = !desk.folio_drawer_open;
+                }
+                if let Some(idx) = back_clicked {
+                    action = Some(Action::BackToDocument(idx));
+                }
+                if let Some(i) = picked_file {
+                    desk.selected = i.min(p.files.len().saturating_sub(1));
+                    desk.document_trail.clear();
+                } else if prev_clicked {
+                    desk.selected = desk.selected.saturating_sub(1);
+                    desk.document_trail.clear();
+                } else if next_clicked {
+                    desk.selected = (desk.selected + 1).min(p.files.len().saturating_sub(1));
+                    desk.document_trail.clear();
+                }
+
+                let file = &p.files[desk.selected];
                 let header_used = (ui.cursor().top() - inner_top).max(0.0_f32);
-                let stage_height = pane_height.map(|h| {
-                    let inner_total = (h - 24.0_f32).max(240.0_f32);
-                    (inner_total - header_used - 34.0_f32).max(220.0_f32)
-                });
+                let stage_height = pane_height.map(|h| (h - header_used - 2.0_f32).max(220.0_f32));
                 if let Some((path, reference)) =
                     desk.inline
                         .show(ui, &self.root, &p.reference, file, stage_height)
                 {
                     action = Some(Action::FollowDocumentPath(path, reference));
                 }
-                ui.add_space(4.0_f32);
-                ui.horizontal_wrapped(|ui| {
-                    let inner = desk.inline.viewed_member();
-                    let inside = !matches!(&inner, Ok(None));
-                    if let Ok(Some(entry)) = inner {
-                        if ui.link("Inspect member ↗").on_hover_text(entry.name()).clicked() {
-                            action = Some(Action::InspectEntry(artifacts::MemberTarget::Viewed(entry.clone())));
-                        }
-                        if ui.link("Save member…").on_hover_text(entry.name()).clicked() {
-                            action = Some(Action::SaveViewed(entry));
-                        }
-                    } else if let Err(reason) = inner {
-                        ui.colored_label(ui.visuals().error_fg_color, reason);
-                    } else if let Some(entry) = desk.inline.selected_member() {
-                        if entry.path.to_ascii_lowercase().ends_with(".stl") && ui.link("Measure mesh…")
-                            .on_hover_text("Measure this STL at its original path in the issued ZIP").clicked() {
-                            action = Some(Action::Measure(Some(entry.path.clone())));
-                        }
-                        if ui.link("Inspect selected file ↗").clicked() {
-                            action = Some(Action::InspectEntry(artifacts::MemberTarget::Zip(entry.index, entry.path.clone())));
-                        }
-                        if ui.add_enabled(file.digest.is_some(), egui::Link::new("Save selected file…"))
-                            .on_hover_text(format!("Save {} from the issued ZIP", entry.path)).clicked() {
-                            action = Some(Action::SaveEntry(entry.clone()));
-                        }
-                    } else if file.path.to_ascii_lowercase().ends_with(".stl") && ui.link("Measure mesh…").clicked() {
-                        action = Some(Action::Measure(None));
-                    }
-                    if ui
-                        .link(if inside { "Open original archive ↗" } else if desk.inline.selected_member().is_some() { "Open full ZIP ↗" } else { "Open full file ↗" })
-                        .on_hover_text(format!("{}\n{}", file.path, file.reference))
-                        .clicked()
-                    {
-                        action = Some(Action::Open);
-                    }
-                    if ui
-                        .link("File history…")
-                        .on_hover_text(&file.reference)
-                        .clicked()
-                    {
-                        action = Some(Action::History);
-                    }
-                    if ui
-                        .add_enabled(file.digest.is_some(), egui::Link::new(if file.format.archive() { "Save this ZIP unchanged…" } else if inside { "Save original archive…" } else { "Save this file…" }))
-                        .on_hover_text(format!("Save {} from this delivery", file.path))
-                        .on_disabled_hover_text("This edition’s byte reference is unavailable.")
-                        .clicked()
-                    {
-                        action = Some(Action::Save);
-                    }
-                });
             })
             .response;
         if std::mem::take(&mut desk.focus_preview) {
@@ -3076,6 +3809,12 @@ impl App {
             }
             Some(Action::Overlay) => {
                 desk.cam = Some(cam::Window::new(ui.ctx(), &self.root, p, file));
+            }
+            Some(Action::Origins) => {
+                desk.origins = Some(origins::Window::default());
+            }
+            Some(Action::CompareZips) => {
+                self.delivery_desk.compare = Some(compare::Window::new(self, p));
             }
             Some(Action::Measure(member)) => self.mesh_profile.open(
                 ui.ctx(), &self.root, &self.operator, &file.reference, s(&p.body, "work"), member, Some(p.reference.clone()),
@@ -3641,4 +4380,218 @@ fn exact_ref(ui: &mut Ui, reference: &str) {
             ui.ctx().copy_text(reference.into());
         }
     });
+}
+
+/// Vector-painted `[☰]` folio drawer toggle button (zero glyph-fallback risk).
+fn paint_drawer_toggle_button(ui: &mut Ui, open: bool, hover: &str) -> bool {
+    let p = theme::palette(ui);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(22.0_f32, 20.0_f32), egui::Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Button,
+            ui.is_enabled(),
+            open,
+            "Toggle folio drawer",
+        )
+    });
+    let hovered = resp.hovered() || resp.has_focus();
+    let (fill, stroke, fg) = if hovered {
+        (p.hover, Stroke::new(0.8_f32, p.border), p.text)
+    } else if open {
+        (
+            p.selection,
+            Stroke::new(0.8_f32, p.border.lerp_to_gamma(p.accent, 0.45_f32)),
+            p.ink_on(p.accent, p.selection),
+        )
+    } else {
+        (Color32::TRANSPARENT, Stroke::NONE, p.muted)
+    };
+    if fill != Color32::TRANSPARENT || stroke != Stroke::NONE {
+        ui.painter().rect(
+            rect,
+            egui::CornerRadius::same(4),
+            fill,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+    }
+    let cx = rect.center().x;
+    let cy = rect.center().y;
+    let half_w = 5.5_f32;
+    let line_stroke = Stroke::new(1.4_f32, fg);
+    for dy in [-3.5_f32, 0.0_f32, 3.5_f32] {
+        ui.painter().line_segment(
+            [egui::pos2(cx - half_w, cy + dy), egui::pos2(cx + half_w, cy + dy)],
+            line_stroke,
+        );
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(hover)
+        .clicked()
+}
+
+/// Crisp `28×28` icon button with optional status dot & file count for the collapsed `36px` rail.
+fn drawer_rail_button(
+    ui: &mut Ui,
+    icon: Icon,
+    selected: bool,
+    count: Option<usize>,
+    dot: Option<Color32>,
+    hover: &str,
+) -> bool {
+    let p = theme::palette(ui);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0_f32, 28.0_f32), egui::Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), selected, hover)
+    });
+    let hovered = resp.hovered() || resp.has_focus();
+    let (fill, stroke, fg) = if hovered {
+        (p.hover, Stroke::new(0.85_f32, p.border), p.text)
+    } else if selected {
+        (
+            p.panel.lerp_to_gamma(p.selection, 0.55_f32),
+            Stroke::new(0.85_f32, p.border.lerp_to_gamma(p.accent, 0.45_f32)),
+            p.accent,
+        )
+    } else {
+        (Color32::TRANSPARENT, Stroke::NONE, p.muted)
+    };
+    if fill != Color32::TRANSPARENT || stroke != Stroke::NONE {
+        ui.painter().rect(
+            rect,
+            egui::CornerRadius::same(5),
+            fill,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+    }
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(
+            rect.center().x,
+            if count.is_some() {
+                rect.center().y - 3.5_f32
+            } else {
+                rect.center().y
+            },
+        ),
+        egui::vec2(13.0_f32, 13.0_f32),
+    );
+    theme::paint_icon(ui.painter(), icon_rect, icon, fg);
+    if let Some(n) = count {
+        let lbl = if n > 99 { "99+".to_owned() } else { n.to_string() };
+        let galley = egui::WidgetText::from(RichText::new(lbl).monospace().size(8.5_f32).strong())
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::TextStyle::Small,
+            );
+        ui.painter().galley(
+            egui::pos2(
+                rect.center().x - galley.size().x * 0.5_f32,
+                rect.bottom() - galley.size().y - 1.5_f32,
+            ),
+            galley,
+            if selected || hovered { p.text } else { p.muted },
+        );
+    }
+    if let Some(dot_col) = dot {
+        let center = egui::pos2(rect.right() - 5.0_f32, rect.top() + 5.0_f32);
+        ui.painter().circle_filled(center, 3.6_f32, p.panel);
+        ui.painter().circle_filled(center, 2.6_f32, p.ink(dot_col));
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(hover)
+        .clicked()
+}
+
+/// Compact 4-way drawer tab button for the open left folio drawer.
+/// Clicking the active tab collapses the drawer to the `36px` vertical icon rail.
+fn drawer_tab_chip(
+    ui: &mut Ui,
+    width: f32,
+    icon: Icon,
+    label: &str,
+    selected: bool,
+    dot: Option<Color32>,
+    hover: &str,
+) -> bool {
+    let p = theme::palette(ui);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 24.0_f32), egui::Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            ui.is_enabled(),
+            selected,
+            label,
+        )
+    });
+    let hovered = resp.hovered() || resp.has_focus();
+    if selected {
+        let fill = p.panel.lerp_to_gamma(p.selection, 0.60_f32);
+        ui.painter().rect(
+            rect,
+            egui::CornerRadius::same(5),
+            fill,
+            Stroke::new(0.85_f32, p.border.lerp_to_gamma(p.accent, 0.50_f32)),
+            egui::StrokeKind::Inside,
+        );
+        let underline = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 6.0_f32, rect.bottom() - 2.0_f32),
+            egui::pos2(rect.right() - 6.0_f32, rect.bottom() - 0.5_f32),
+        );
+        ui.painter().rect_filled(underline, 1, p.accent);
+    } else if hovered {
+        ui.painter().rect(
+            rect,
+            egui::CornerRadius::same(5),
+            p.hover,
+            Stroke::new(0.75_f32, p.border),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let icon_w = 10.5_f32;
+    let gap = 3.5_f32;
+    let max_lbl_w = (width - icon_w - gap - 10.0_f32).max(16.0_f32);
+    let rich = if selected {
+        RichText::new(label).size(10.5_f32).strong()
+    } else {
+        RichText::new(label).size(10.5_f32)
+    };
+    let galley = egui::WidgetText::from(rich).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        max_lbl_w,
+        egui::TextStyle::Small,
+    );
+    let content_w = icon_w + gap + galley.size().x;
+    let start_x = rect.center().x - content_w * 0.5_f32;
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(start_x + icon_w * 0.5_f32, rect.center().y),
+        egui::vec2(icon_w, icon_w),
+    );
+    let icon_col = if selected {
+        p.accent
+    } else if hovered {
+        p.text
+    } else {
+        p.muted
+    };
+    theme::paint_icon(ui.painter(), icon_rect, icon, icon_col);
+    let text_col = if selected || hovered { p.text } else { p.muted };
+    ui.painter().galley(
+        egui::pos2(
+            start_x + icon_w + gap,
+            rect.center().y - galley.size().y * 0.5_f32,
+        ),
+        galley,
+        text_col,
+    );
+    if let Some(dot_col) = dot {
+        let center = egui::pos2(rect.right() - 4.5_f32, rect.top() + 4.5_f32);
+        ui.painter().circle_filled(center, 2.3_f32, p.ink(dot_col));
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(hover)
+        .clicked()
 }

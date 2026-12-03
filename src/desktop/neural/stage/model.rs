@@ -19,6 +19,51 @@ fn standard_contract() -> &'static FeatureContract {
     CONTRACT.get_or_init(FeatureContract::standard)
 }
 
+/// Cheaply cloneable (`O(1)` `Arc`) read-only vector wrapper preserving
+/// `Deref<Target = Vec<T>>` and `&SharedVec<T>: IntoIterator` so callers can
+/// iterate or index without deep-cloning record tables on stream-only ticks.
+#[derive(Debug)]
+pub(crate) struct SharedVec<T>(Arc<Vec<T>>);
+
+impl<T> SharedVec<T> {
+    fn from_vec(v: Vec<T>) -> Self {
+        Self(Arc::new(v))
+    }
+}
+
+impl<T> Clone for SharedVec<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T> Default for SharedVec<T> {
+    fn default() -> Self {
+        Self(Arc::new(Vec::new()))
+    }
+}
+
+impl<T> std::ops::Deref for SharedVec<T> {
+    type Target = Vec<T>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> AsRef<[T]> for SharedVec<T> {
+    fn as_ref(&self) -> &[T] {
+        self.0.as_slice()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a SharedVec<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
 /// A node on the Stage graph. Every link in the model resolves to one of these.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub(crate) enum Node {
@@ -113,7 +158,7 @@ pub(crate) struct PersonaNow {
     pub draft_truncated: bool,
     /// Active call or effect identifier (used to track real-time byte velocity).
     pub call_id: Option<String>,
-    /// Active execution stage (`"appraisal"`, `"ordinary"`, `"tool"`, `"probe"`, or `""`).
+    /// Active execution stage (`"appraisal"`, `"ordinary"`, `"tool"`, `"probe"`, `"preparing"`, or `""`).
     pub call_stage: String,
     /// Live cumulative bytes streamed for the active dispatched call.
     pub stream_bytes: u64,
@@ -123,6 +168,16 @@ pub(crate) struct PersonaNow {
     pub call_started_at: Option<i64>,
     /// Tool or program in flight.
     pub tool: Option<String>,
+    /// Target file path, command, or resource for the active tool effect.
+    #[allow(dead_code)]
+    pub tool_target: Option<String>,
+    /// `true` when the active tool effect is queued (`outbox.state == "pending"`).
+    #[allow(dead_code)]
+    pub tool_queued: bool,
+    /// Rich human-readable detail for the active live phase (e.g. `"Appraising context"`,
+    /// `"Running workspace.write · inverter.kicad_pcb"`, `"Streaming response"`).
+    #[allow(dead_code)]
+    pub active_phase_detail: Option<String>,
     /// Last 3 non-bookkeeping tool names executed by this persona (oldest → newest).
     pub recent_tools: Vec<String>,
     /// Owned open outcome reference this persona is most actively advancing.
@@ -342,6 +397,14 @@ pub(crate) struct Entry {
     pub full_text: String,
     /// Delivery editions, outcomes, and personas this event points at.
     pub links: Vec<Node>,
+    /// Workspace or asset path produced/touched by a tool result, if any.
+    #[allow(dead_code)]
+    pub file_path: Option<String>,
+    /// Immutable asset or object handle (`asset:...` or `object:...`) for live linking.
+    #[allow(dead_code)]
+    pub file_reference: Option<String>,
+    /// True for internal `persona.*` bookkeeping tool results.
+    quiet_tool: bool,
 }
 
 impl Entry {
@@ -379,6 +442,7 @@ impl Entry {
     /// Model-internal bookkeeping a person rarely wants on the timeline.
     pub(crate) fn is_quiet(&self) -> bool {
         matches!(self.kind.as_str(), "appraisal_selected" | "room_quiescent_wake")
+            || self.quiet_tool
             || (self.kind == "tool_result" && self.summary.starts_with("persona."))
     }
 }
@@ -399,29 +463,38 @@ pub(crate) struct Pulse {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct StageModel {
-    /// Bumps on every rebuild; use it as a cache key.
+    /// Bumps on every rebuild; kept for backwards compatibility with existing caches.
     pub generation: u64,
+    /// Bumps ONLY when new events are appended to `timeline`.
+    #[allow(dead_code)]
+    pub timeline_generation: u64,
+    /// Bumps ONLY when a fresh DB snapshot is ingested.
+    #[allow(dead_code)]
+    pub records_generation: u64,
+    /// Bumps on stream-only ticks (`snapshot == None`).
+    #[allow(dead_code)]
+    pub stream_generation: u64,
     #[allow(dead_code)]
     pub cursor: i64,
     pub personas: Vec<PersonaNow>,
     /// Open works first, then most recent activity.
-    pub works: Vec<WorkNode>,
+    pub works: SharedVec<WorkNode>,
     /// Authored outcome editions.
-    pub outcomes: Vec<OutcomeNode>,
+    pub outcomes: SharedVec<OutcomeNode>,
     /// Newest first.
-    pub deliveries: Vec<DeliveryNode>,
-    pub edges: Vec<Edge>,
-    pub needs: Vec<Need>,
+    pub deliveries: SharedVec<DeliveryNode>,
+    pub edges: SharedVec<Edge>,
+    pub needs: SharedVec<Need>,
     /// Whole workspace timeline, oldest first.
     pub timeline: Arc<Vec<Entry>>,
     pub pulse: Pulse,
     /// Most recently exchanged peer-dialogue `(from_id, to_id, created_unix)`.
     pub hottest_peer_edge: Option<(String, String, i64)>,
     persona_idx: BTreeMap<String, usize>,
-    work_idx: BTreeMap<String, usize>,
-    outcome_idx: BTreeMap<String, usize>,
-    delivery_idx: BTreeMap<String, usize>,
-    need_idx: BTreeMap<String, usize>,
+    work_idx: Arc<BTreeMap<String, usize>>,
+    outcome_idx: Arc<BTreeMap<String, usize>>,
+    delivery_idx: Arc<BTreeMap<String, usize>>,
+    need_idx: Arc<BTreeMap<String, usize>>,
 }
 
 impl StageModel {
@@ -749,6 +822,133 @@ fn check_passed(body: &Value) -> bool {
     }
 }
 
+/// Collapse whitespace into a single line without stripping path/command characters.
+fn truncate_inline(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut space = false;
+    let mut truncated = false;
+    for c in text.chars() {
+        if c.is_whitespace() {
+            space = !out.is_empty();
+            continue;
+        }
+        if space {
+            if count + 1 > max {
+                truncated = true;
+                break;
+            }
+            out.push(' ');
+            count += 1;
+            space = false;
+        }
+        if count + 1 > max {
+            truncated = true;
+            break;
+        }
+        out.push(c);
+        count += 1;
+    }
+    if truncated {
+        format!("{}…", out.trim_end())
+    } else {
+        out
+    }
+}
+
+/// Compact display form for an active tool target (basename for paths, clipped for commands/URLs).
+fn short_tool_target(target: &str) -> String {
+    let trimmed = target.trim();
+    if !trimmed.contains(char::is_whitespace) && !trimmed.contains("://") {
+        let no_slash = trimmed.trim_end_matches('/');
+        if let Some(base) = no_slash.rsplit('/').next().filter(|b| !b.is_empty()) {
+            return truncate_inline(base, 48);
+        }
+    }
+    truncate_inline(trimmed, 48)
+}
+
+/// Human-readable one-line summary for a `tool_result` event using `tool_outcome` metadata.
+fn summarize_tool_result(body: &Value, outcome: &Value) -> String {
+    let tool = s(body, "tool");
+    let label = s(outcome, "label").trim();
+    let file_path = s(outcome, "file_path").trim();
+    let program = outcome["program"]
+        .as_str()
+        .or_else(|| outcome["local_launcher"]["path"].as_str())
+        .map(|p| p.trim().rsplit('/').next().unwrap_or(p.trim()))
+        .filter(|p| !p.is_empty());
+    let problem = outcome["problem"] == true;
+    let err = outcome["error"]
+        .as_str()
+        .or_else(|| outcome["failure"].as_str())
+        .map(str::trim)
+        .filter(|e| !e.is_empty());
+
+    let core = if !label.is_empty() && label != "Recorded" {
+        if label == "Failed" {
+            match (program, err) {
+                (Some(prog), Some(e)) => format!("{tool} ({prog}) failed · {e}"),
+                (Some(prog), None) => format!("{tool} ({prog}) failed"),
+                (None, Some(e)) => format!("{tool} failed · {e}"),
+                (None, None) => format!("{tool} failed"),
+            }
+        } else if matches!(
+            tool,
+            "command.local" | "command.run" | "host.command" | "host.start"
+        ) {
+            match program {
+                Some(prog) if !label.contains(prog) => format!("{label} · {prog}"),
+                _ => label.to_owned(),
+            }
+        } else if !file_path.is_empty() && !label.contains(file_path) {
+            format!("{label} · {file_path}")
+        } else {
+            label.to_owned()
+        }
+    } else if !file_path.is_empty() {
+        let verb = match tool {
+            "asset.register" => "Registered",
+            "asset.save" => "Saved",
+            "asset.import" => "Imported",
+            "asset.organize" => "Updated",
+            "workspace.write" => "Wrote",
+            "workspace.edit" => "Edited",
+            _ => "",
+        };
+        if verb.is_empty() {
+            format!("{tool} · {file_path}")
+        } else {
+            format!("{verb} {file_path}")
+        }
+    } else if let Some(prog) = program {
+        format!("{tool} · {prog}")
+    } else if let Some(e) = err {
+        format!("{tool} · {e}")
+    } else if !label.is_empty() && !tool.is_empty() {
+        format!("{tool} · {label}")
+    } else {
+        tool.to_owned()
+    };
+
+    if !problem {
+        return core;
+    }
+    let lower = core.to_ascii_lowercase();
+    let already_flagged = lower.contains("fail")
+        || lower.contains("error")
+        || lower.contains("timed out")
+        || lower.contains("warning")
+        || lower.contains("signal")
+        || lower.contains("did not start");
+    match err.filter(|e| !core.contains(e)) {
+        Some(e) if already_flagged => format!("{core} · {e}"),
+        Some(e) => format!("⚠ {core} · {e}"),
+        None if already_flagged => core,
+        None => format!("⚠ {core}"),
+    }
+}
+
 /// One readable line per event kind.
 fn summarize(event: &Value) -> String {
     let body = &event["body"];
@@ -760,13 +960,7 @@ fn summarize(event: &Value) -> String {
     let kind = s(event, "kind");
     let line = match kind {
         "message" | "reply" | "user_message" => text(&["text", "message", "summary"]).to_owned(),
-        "tool_result" => {
-            let tool = s(body, "tool");
-            match event["tool_outcome"]["program"].as_str() {
-                Some(program) => format!("{tool} · {program}"),
-                None => tool.to_owned(),
-            }
-        }
+        "tool_result" => summarize_tool_result(body, &event["tool_outcome"]),
         "delivery" => {
             let rec = &body["record"];
             let title_str = body["title"]
@@ -951,25 +1145,32 @@ fn full_text(event: &Value) -> String {
         }
         "appraisal_selected" => text(&["reason"]).to_owned(),
         "tool_result" => {
+            let outcome = &event["tool_outcome"];
+            let head = summarize_tool_result(body, outcome);
             let tool = s(body, "tool");
-            let program = event["tool_outcome"]["program"].as_str().unwrap_or("");
-            let head = if program.is_empty() {
-                tool.to_owned()
-            } else {
-                format!("{tool} · {program}")
-            };
-            let detail = event["tool_outcome"]["summary"]
+            let file_path = s(outcome, "file_path").trim();
+            let detail = outcome["summary"]
                 .as_str()
-                .or(event["tool_outcome"]["error"].as_str())
+                .or(outcome["error"].as_str())
+                .or(outcome["failure"].as_str())
                 .or(body["summary"].as_str())
                 .or(body["error"].as_str())
-                .filter(|t| !t.trim().is_empty())
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
                 .unwrap_or("");
-            if detail.is_empty() {
-                head
-            } else {
-                format!("{head}\n\n{detail}")
+            let mut parts = Vec::new();
+            if !head.is_empty() {
+                parts.push(head);
+            } else if !tool.is_empty() {
+                parts.push(tool.to_owned());
             }
+            if !file_path.is_empty() && !parts.first().is_some_and(|h| h.contains(file_path)) {
+                parts.push(file_path.to_owned());
+            }
+            if !detail.is_empty() && !parts.first().is_some_and(|h| h.contains(detail)) {
+                parts.push(detail.to_owned());
+            }
+            parts.join("\n\n")
         }
         _ => text(&[
             "text",
@@ -1048,6 +1249,9 @@ fn eval_vad(eval: &Evaluation) -> Option<[f32; 3]> {
 #[derive(Default)]
 pub(crate) struct Builder {
     generation: u64,
+    timeline_generation: u64,
+    records_generation: u64,
+    stream_generation: u64,
     cursor: i64,
     timeline: Arc<Vec<Entry>>,
     authored: BTreeMap<String, (usize, i64, i64, String)>,
@@ -1070,15 +1274,17 @@ pub(crate) struct Builder {
     baselines: BTreeMap<String, Evaluation>,
     evaluations: BTreeMap<String, Evaluation>,
     appraisal_provenance: BTreeMap<(String, String), Value>,
-    works: Vec<WorkNode>,
-    outcomes: Vec<OutcomeNode>,
-    deliveries: Vec<DeliveryNode>,
-    edges: Vec<Edge>,
-    needs: Vec<Need>,
-    work_idx: BTreeMap<String, usize>,
-    outcome_idx: BTreeMap<String, usize>,
-    delivery_idx: BTreeMap<String, usize>,
-    need_idx: BTreeMap<String, usize>,
+    works: SharedVec<WorkNode>,
+    outcomes: SharedVec<OutcomeNode>,
+    deliveries: SharedVec<DeliveryNode>,
+    edges: SharedVec<Edge>,
+    needs: SharedVec<Need>,
+    paused_count: usize,
+    open_works: BTreeSet<String>,
+    work_idx: Arc<BTreeMap<String, usize>>,
+    outcome_idx: Arc<BTreeMap<String, usize>>,
+    delivery_idx: Arc<BTreeMap<String, usize>>,
+    need_idx: Arc<BTreeMap<String, usize>>,
     outcomes_by_owner: BTreeMap<String, Vec<String>>,
     deliveries_by_owner: BTreeMap<String, Vec<String>>,
     peers_by_persona: BTreeMap<String, Vec<PeerLink>>,
@@ -1096,8 +1302,13 @@ impl Builder {
         streams: &BTreeMap<String, Progress>,
     ) -> Arc<StageModel> {
         if let Some(snap) = snapshot {
-            self.ingest_events(&snap.events);
+            if self.ingest_events(&snap.events) > 0 {
+                self.timeline_generation = self.timeline_generation.wrapping_add(1);
+            }
             self.ingest_records(snap);
+            self.records_generation = self.records_generation.wrapping_add(1);
+        } else {
+            self.stream_generation = self.stream_generation.wrapping_add(1);
         }
         self.generation = self.generation.wrapping_add(1);
         let personas = self.personas(runner, streams);
@@ -1110,7 +1321,7 @@ impl Builder {
                     ..
                 }
             ),
-            paused: self.needs.iter().filter(|n| n.kind == NeedKind::Paused).count(),
+            paused: self.paused_count,
             ..Default::default()
         };
         for p in &personas {
@@ -1130,6 +1341,9 @@ impl Builder {
         }
         Arc::new(StageModel {
             generation: self.generation,
+            timeline_generation: self.timeline_generation,
+            records_generation: self.records_generation,
+            stream_generation: self.stream_generation,
             cursor: self.cursor,
             personas,
             works: self.works.clone(),
@@ -1137,36 +1351,61 @@ impl Builder {
             deliveries: self.deliveries.clone(),
             edges: self.edges.clone(),
             needs: self.needs.clone(),
-            timeline: self.timeline.clone(),
+            timeline: Arc::clone(&self.timeline),
             pulse,
             hottest_peer_edge: self
                 .hottest_peer_edge
                 .as_ref()
                 .map(|(from, to, created, _)| (from.clone(), to.clone(), *created)),
             persona_idx,
-            work_idx: self.work_idx.clone(),
-            outcome_idx: self.outcome_idx.clone(),
-            delivery_idx: self.delivery_idx.clone(),
-            need_idx: self.need_idx.clone(),
+            work_idx: Arc::clone(&self.work_idx),
+            outcome_idx: Arc::clone(&self.outcome_idx),
+            delivery_idx: Arc::clone(&self.delivery_idx),
+            need_idx: Arc::clone(&self.need_idx),
         })
     }
 
-    fn ingest_events(&mut self, events: &[Value]) {
+    fn ingest_events(&mut self, events: &[Value]) -> usize {
         if events.is_empty() {
-            return;
+            return 0;
         }
-        let timeline = Arc::make_mut(&mut self.timeline);
-        let last = timeline.last().map_or(i64::MIN, |e| e.seq);
+        let mut last = self.timeline.last().map_or(i64::MIN, |e| e.seq);
+        let new_count = events
+            .iter()
+            .filter(|event| event["event"].as_i64().is_some_and(|q| q > last))
+            .count();
+        if new_count == 0 {
+            return 0;
+        }
+        let mut appended = Vec::with_capacity(new_count);
         for event in events {
             let Some(seq) = event["event"].as_i64().filter(|&q| q > last) else {
                 continue;
             };
+            last = seq;
             let (work, actor, kind) = (s(event, "work"), s(event, "actor"), s(event, "kind"));
             let target = match kind {
                 "request_message_sent" | "request_review_sent" => s(&event["body"], "to"),
                 _ => s(event, "target"),
             };
             let created = event["created"].as_i64().unwrap_or(0);
+            let outcome = &event["tool_outcome"];
+            let file_path = outcome["file_path"]
+                .as_str()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_owned);
+            let file_reference = outcome["file_reference"]
+                .as_str()
+                .or_else(|| outcome["pdf"].as_str())
+                .or_else(|| outcome["captured_zip"].as_str())
+                .or_else(|| outcome["page_image"].as_str())
+                .or_else(|| outcome["retrieved_object"].as_str())
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .map(str::to_owned);
+            let quiet_tool =
+                kind == "tool_result" && s(&event["body"], "tool").starts_with("persona.");
             let entry = Entry {
                 seq,
                 created,
@@ -1178,6 +1417,9 @@ impl Builder {
                 summary: summarize(event),
                 full_text: full_text(event),
                 links: links(event),
+                file_path,
+                file_reference,
+                quiet_tool,
             };
             let w = self.work_events.entry(entry.work.clone()).or_insert((0, seq, created));
             *w = (w.0 + 1, seq, created);
@@ -1275,8 +1517,24 @@ impl Builder {
                     self.issued.entry(r.to_owned()).or_insert((seq, created));
                 }
             }
-            timeline.push(entry);
+            appended.push(entry);
         }
+        let count = appended.len();
+        if count == 0 {
+            return 0;
+        }
+        if self.timeline.is_empty() {
+            self.timeline = Arc::new(appended);
+        } else if let Some(timeline) = Arc::get_mut(&mut self.timeline) {
+            timeline.reserve(count);
+            timeline.extend(appended);
+        } else {
+            let mut next = Vec::with_capacity(self.timeline.len() + count);
+            next.extend(self.timeline.iter().cloned());
+            next.extend(appended);
+            self.timeline = Arc::new(next);
+        }
+        count
     }
 
     fn ingest_records(&mut self, snap: &data::Snapshot) {
@@ -1790,15 +2048,21 @@ impl Builder {
                 latest_snippet: None,
             });
         }
-        self.works = works;
-        self.outcomes = outcomes;
-        self.deliveries = deliveries;
-        self.edges = edges;
-        self.needs = needs;
-        self.work_idx = work_idx;
-        self.outcome_idx = outcome_idx;
-        self.delivery_idx = delivery_idx;
-        self.need_idx = need_idx;
+        self.paused_count = needs.iter().filter(|n| n.kind == NeedKind::Paused).count();
+        self.open_works = works
+            .iter()
+            .filter(|w| w.is_open())
+            .map(|w| w.id.clone())
+            .collect();
+        self.works = SharedVec::from_vec(works);
+        self.outcomes = SharedVec::from_vec(outcomes);
+        self.deliveries = SharedVec::from_vec(deliveries);
+        self.edges = SharedVec::from_vec(edges);
+        self.needs = SharedVec::from_vec(needs);
+        self.work_idx = Arc::new(work_idx);
+        self.outcome_idx = Arc::new(outcome_idx);
+        self.delivery_idx = Arc::new(delivery_idx);
+        self.need_idx = Arc::new(need_idx);
         self.outcomes_by_owner = outcomes_by_owner;
         self.deliveries_by_owner = deliveries_by_owner;
         self.peers_by_persona = peers_by_persona;
@@ -1811,13 +2075,8 @@ impl Builder {
             RunnerObservation::Observed { workers, .. } => Some(workers),
             _ => None,
         };
+        let runner_alive = workers.is_some();
         let has_worker = |work: &str, id: &str| workers.is_some_and(|w| w.get(id).is_some_and(|x| x == work));
-        let open: BTreeSet<&str> = self
-            .works
-            .iter()
-            .filter(|w| w.is_open())
-            .map(|w| w.id.as_str())
-            .collect();
         let held = |id: &str, work: &str| {
             self.controls.iter().any(|c| {
                 let scope = s(c, "scope");
@@ -1847,15 +2106,38 @@ impl Builder {
                             "dispatched" | "probe_dispatched" | "prepared" | "probe_prepared" | "responded"
                         )
                 });
-                let effect = self.effects.iter().find(|e| {
-                    e["actor"] == id.as_str()
-                        && e["state"] == "dispatched"
-                        && has_worker(s(e, "work"), id)
-                });
+                let effect = self
+                    .effects
+                    .iter()
+                    .filter(|e| {
+                        e["actor"] == id.as_str()
+                            && matches!(s(e, "state"), "dispatched" | "pending" | "uncertain")
+                            && (has_worker(s(e, "work"), id)
+                                || runner_alive
+                                || (e["job"].is_string() && s(e, "state") == "dispatched"))
+                    })
+                    .min_by_key(|e| {
+                        let on_worker = has_worker(s(e, "work"), id);
+                        let state_rank: u8 = match s(e, "state") {
+                            "dispatched" => 0,
+                            "uncertain" => 1,
+                            "pending" => 2,
+                            _ => 3,
+                        };
+                        let is_bg_job = e["job"].is_string();
+                        (!on_worker, state_rank, is_bg_job)
+                    });
                 let worker_work = workers.and_then(|w| w.get(id)).cloned();
                 let work = call
-                    .map(|c| s(c, "work").to_owned())
-                    .or_else(|| effect.map(|e| s(e, "work").to_owned()))
+                    .map(|c| s(c, "work"))
+                    .filter(|w| !w.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        effect
+                            .map(|e| s(e, "work"))
+                            .filter(|w| !w.is_empty())
+                            .map(str::to_owned)
+                    })
                     .or(worker_work.clone())
                     .or_else(|| works.first().cloned());
                 let part = work
@@ -1880,11 +2162,13 @@ impl Builder {
                     .filter(|cid| !cid.is_empty())
                     .map(str::to_owned);
                 let call_stage = if let Some(c) = call {
-                    if s(c, "state").starts_with("probe_") || s(c, "stage") == "assessment" {
+                    let stage = s(c, "stage");
+                    if stage == "appraisal" {
+                        "appraisal".to_owned()
+                    } else if s(c, "state").starts_with("probe_") || stage == "assessment" {
                         "probe".to_owned()
                     } else {
-                        match s(c, "stage") {
-                            "appraisal" => "appraisal".to_owned(),
+                        match stage {
                             "ordinary" => "ordinary".to_owned(),
                             other if !other.is_empty() && other != "unknown" => other.to_owned(),
                             _ => "ordinary".to_owned(),
@@ -1892,6 +2176,8 @@ impl Builder {
                     }
                 } else if effect.is_some() {
                     "tool".to_owned()
+                } else if worker_work.is_some() {
+                    "preparing".to_owned()
                 } else {
                     String::new()
                 };
@@ -1912,6 +2198,9 @@ impl Builder {
                                 .as_i64()
                                 .filter(|&ts| ts > 0)
                         })
+                        .or_else(|| e["accepted_at"].as_i64().filter(|&ts| ts > 0))
+                        .or_else(|| e["created"].as_i64().filter(|&ts| ts > 0))
+                        .or_else(|| e["updated"].as_i64().filter(|&ts| ts > 0))
                 } else {
                     None
                 };
@@ -1920,6 +2209,9 @@ impl Builder {
                 let mut live_draft = None;
                 let mut draft_truncated = false;
                 let mut tool = None;
+                let mut tool_target = None;
+                let mut tool_queued = false;
+                let mut active_phase_detail = None;
                 let (state, doing) = if let Some(c) = call {
                     if let Some(reply) = progress.and_then(|p| p.reply_draft.as_ref()) {
                         let clean = reply
@@ -1935,7 +2227,28 @@ impl Builder {
                             }
                         }
                     }
-                    let doing = draft.clone().unwrap_or_else(|| match s(c, "stage") {
+                    let stage = s(c, "stage");
+                    let call_state = s(c, "state");
+                    active_phase_detail = Some(if live_draft.is_some() {
+                        "Streaming response".to_owned()
+                    } else if call_stage == "appraisal" {
+                        "Appraising context".to_owned()
+                    } else if call_stage == "probe" {
+                        "Assessing decision".to_owned()
+                    } else if stage == "initialization" {
+                        "Initializing character".to_owned()
+                    } else if stage == "context_recovery" {
+                        "Recovering context".to_owned()
+                    } else if stream_bytes > 0 {
+                        "Streaming decision".to_owned()
+                    } else if call_state == "responded" {
+                        "Adopting decision".to_owned()
+                    } else if call_state == "prepared" || call_state == "probe_prepared" {
+                        "Dispatching call".to_owned()
+                    } else {
+                        "Reasoning".to_owned()
+                    });
+                    let doing = draft.clone().unwrap_or_else(|| match stage {
                         "initialization" => "Initializing character".into(),
                         "assessment" => "Assessing a decision".into(),
                         "appraisal" => "Appraising the moment".into(),
@@ -1945,12 +2258,93 @@ impl Builder {
                     });
                     (NowState::Thinking, doing)
                 } else if let Some(e) = effect {
-                    let name = e["foreground"]["program"]
+                    let raw_tool = s(e, "tool");
+                    let eff_state = s(e, "state");
+                    let is_queued = eff_state == "pending";
+                    let is_uncertain = eff_state == "uncertain";
+                    tool_queued = is_queued;
+                    let target_str = e["target"]
                         .as_str()
-                        .map(|p| format!("{} · {p}", s(e, "tool")))
-                        .unwrap_or_else(|| s(e, "tool").to_owned());
-                    tool = Some(name.clone());
-                    (NowState::Acting, format!("Running {name}"))
+                        .map(|t| truncate_inline(t, 240))
+                        .filter(|t| !t.is_empty())
+                        .or_else(|| {
+                            e["foreground"]["program"]
+                                .as_str()
+                                .map(|t| truncate_inline(t, 240))
+                                .filter(|t| !t.is_empty())
+                        });
+                    let short_target = target_str.as_deref().map(short_tool_target);
+                    tool_target = target_str;
+                    let name = match short_target.as_deref() {
+                        Some(tgt) if !raw_tool.is_empty() => format!("{raw_tool} · {tgt}"),
+                        Some(tgt) => tgt.to_owned(),
+                        None => raw_tool.to_owned(),
+                    };
+                    tool = (!name.is_empty()).then(|| name.clone());
+                    let doing = if is_queued {
+                        if name.is_empty() {
+                            "Queued tool".to_owned()
+                        } else {
+                            format!("Queued {name}")
+                        }
+                    } else if is_uncertain {
+                        if name.is_empty() {
+                            "Verifying tool status".to_owned()
+                        } else {
+                            format!("Verifying {name}")
+                        }
+                    } else if name.is_empty() {
+                        "Running tool".to_owned()
+                    } else {
+                        format!("Running {name}")
+                    };
+                    active_phase_detail = Some(if is_queued {
+                        if name.is_empty() {
+                            "Queued tool".to_owned()
+                        } else {
+                            format!("Queued tool · {name}")
+                        }
+                    } else if is_uncertain {
+                        if name.is_empty() {
+                            "Checking tool outcome".to_owned()
+                        } else {
+                            format!("Checking {name}")
+                        }
+                    } else if e["job"].is_string() {
+                        if name.is_empty() {
+                            "Background job running".to_owned()
+                        } else if name.to_ascii_lowercase().contains("background") {
+                            format!("Running {name}")
+                        } else {
+                            format!("Background · {name}")
+                        }
+                    } else if name.is_empty() {
+                        "Running tool".to_owned()
+                    } else {
+                        format!("Running {name}")
+                    });
+                    (NowState::Acting, doing)
+                } else if worker_work.is_some() {
+                    let intent = part.and_then(|p| {
+                        p["continuation"]["purpose"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|r| !r.is_empty())
+                            .or_else(|| {
+                                p["continuation"]["reason"]
+                                    .as_str()
+                                    .map(str::trim)
+                                    .filter(|r| !r.is_empty())
+                            })
+                    });
+                    let doing = intent
+                        .map_or_else(|| "Preparing next step…".into(), |r| clip(r, 200));
+                    active_phase_detail = Some(if part.is_some_and(|p| p["accepted"] != true) {
+                        "Considering invitation".to_owned()
+                    } else {
+                        "Preparing next step".to_owned()
+                    });
+                    (NowState::Thinking, doing)
                 } else if let Some(p) = part {
                     let purpose = p["continuation"]["purpose"]
                         .as_str()
@@ -1970,11 +2364,6 @@ impl Builder {
                         (NowState::Invited, "Invited, not yet answered".into())
                     } else if held(id, s(p, "work")) {
                         (NowState::Paused, "Scheduling paused".into())
-                    } else if worker_work.as_deref() == Some(s(p, "work")) {
-                        (
-                            NowState::Ready,
-                            intent.map_or_else(|| "Scheduled for its next turn".into(), |r| clip(r, 200)),
-                        )
                     } else {
                         match s(&p["continuation"], "kind") {
                             "wait" | "waiting" => {
@@ -1999,7 +2388,7 @@ impl Builder {
                         }
                     }
                 } else {
-                    let ended = mine.iter().any(|p| !open.contains(s(p, "work")));
+                    let ended = mine.iter().any(|p| !self.open_works.contains(s(p, "work")));
                     (
                         NowState::Idle,
                         if ended {
@@ -2023,7 +2412,7 @@ impl Builder {
                 ordered_parts.sort_by_key(|p| {
                     let w = s(p, "work");
                     let is_primary = work.as_deref() == Some(w);
-                    let is_open = open.contains(w);
+                    let is_open = self.open_works.contains(w);
                     let last_seq = self.work_last_seq.get(w).copied().flatten();
                     (
                         !is_primary,
@@ -2128,7 +2517,7 @@ impl Builder {
                     label: label.clone(),
                     epoch: *epoch,
                     model: model.clone(),
-                    live: state.is_live() || worker_work.is_some(),
+                    live: state.is_live(),
                     state,
                     doing,
                     work,
@@ -2144,6 +2533,9 @@ impl Builder {
                     stream_observed_at,
                     call_started_at,
                     tool,
+                    tool_target,
+                    tool_queued,
+                    active_phase_detail,
                     recent_tools,
                     active_outcome_id,
                     turn,

@@ -646,9 +646,9 @@ impl DiffView {
             return;
         }
         self.active_match = if self.active_match == 0 {
-            self.matches.len() - 1
+            self.matches.len().saturating_sub(1)
         } else {
-            self.active_match - 1
+            self.active_match.saturating_sub(1)
         };
         self.pending_scroll_row = Some(self.matches[self.active_match].display_row);
     }
@@ -697,9 +697,22 @@ impl DiffView {
             .inner_margin(0)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width().max(1.0_f32));
+                ui.spacing_mut().item_spacing.y = 0.0_f32;
+                if !self.show_toolbar && self.parsed.files.len() > 1 {
+                    self.render_multi_file_hairline_bar(ui, p, dark);
+                }
                 self.render_virtualized_body(ui, p, dark);
             });
-        design::specimen_card_chrome(ui.painter(), plate.response.rect, 6.0_f32, None, p, dark);
+        let plate_rect = plate.response.rect;
+        design::specimen_card_chrome(ui.painter(), plate_rect, 6.0_f32, None, p, dark);
+
+        if !self.show_toolbar {
+            if self.parsed.files.len() <= 1 {
+                self.render_floating_single_file_pill(ui, plate_rect, p, dark);
+            } else if !self.query.is_empty() {
+                self.render_floating_find_pill(ui, plate_rect, p, dark);
+            }
+        }
     }
 
     fn rebuild_display_rows(&mut self) {
@@ -1005,85 +1018,15 @@ impl DiffView {
                 // Clickable changed-files jump pills
                 if !self.parsed.files.is_empty() {
                     ui.add_space(6.0_f32);
-                    let pill_add_fg = p.ink_on(theme::GREEN, p.header);
-                    let pill_del_fg = p.ink_on(CORAL, p.header);
-                    let pill_text_fg = p.ink_on(p.text, p.header);
-                    let font = FontId::monospace(11.5_f32);
-
-                    let pills_id = egui::Id::new((&self.id_salt, "file-pills", self.parsed.files.len()));
+                    let pills_id =
+                        egui::Id::new((&self.id_salt, "file-pills", self.parsed.files.len()));
                     egui::ScrollArea::horizontal()
                         .id_salt(pills_id)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0_f32;
-                                for (idx, file) in self.parsed.files.iter().enumerate() {
-                                    let short_name = file
-                                        .display_path
-                                        .rsplit('/')
-                                        .next()
-                                        .filter(|s| !s.is_empty())
-                                        .unwrap_or(&file.display_path);
-                                    let mut job = egui::text::LayoutJob::default();
-                                    if file.status != DiffFileStatus::Modified {
-                                        let st_col = status_color(file.status, p);
-                                        job.append(
-                                            &format!("{} ", file.status.badge()),
-                                            0.0_f32,
-                                            egui::TextFormat {
-                                                font_id: FontId::monospace(10.0_f32),
-                                                color: p.ink_on(st_col, p.header),
-                                                ..Default::default()
-                                            },
-                                        );
-                                    }
-                                    job.append(
-                                        short_name,
-                                        0.0_f32,
-                                        egui::TextFormat {
-                                            font_id: font.clone(),
-                                            color: pill_text_fg,
-                                            ..Default::default()
-                                        },
-                                    );
-                                    if file.added > 0 {
-                                        job.append(
-                                            &format!(" +{}", file.added),
-                                            0.0_f32,
-                                            egui::TextFormat {
-                                                font_id: font.clone(),
-                                                color: pill_add_fg,
-                                                ..Default::default()
-                                            },
-                                        );
-                                    }
-                                    if file.removed > 0 {
-                                        job.append(
-                                            &format!(" −{}", file.removed),
-                                            0.0_f32,
-                                            egui::TextFormat {
-                                                font_id: font.clone(),
-                                                color: pill_del_fg,
-                                                ..Default::default()
-                                            },
-                                        );
-                                    }
-                                    let btn = egui::Button::new(egui::WidgetText::from(job))
-                                        .small()
-                                        .fill(p.header)
-                                        .stroke(Stroke::new(0.75_f32, p.hairline))
-                                        .corner_radius(CornerRadius::same(5));
-                                    if ui
-                                        .add(btn)
-                                        .on_hover_text(format!(
-                                            "{}\n+{} added · −{} removed",
-                                            file.display_path, file.added, file.removed
-                                        ))
-                                        .clicked()
-                                    {
-                                        jump_to = Some(idx);
-                                    }
-                                }
+                                jump_to = self.render_file_jump_pills(ui, p, None);
                             });
                         });
                 }
@@ -1092,6 +1035,480 @@ impl DiffView {
 
         if let Some(idx) = jump_to {
             self.jump_to_file(idx);
+        }
+    }
+
+    fn render_file_jump_pills(
+        &self,
+        ui: &mut Ui,
+        p: theme::Palette,
+        min_height: Option<f32>,
+    ) -> Option<usize> {
+        let mut jump_to: Option<usize> = None;
+        let pill_add_fg = p.ink_on(theme::GREEN, p.header);
+        let pill_del_fg = p.ink_on(CORAL, p.header);
+        let pill_text_fg = p.ink_on(p.text, p.header);
+        let font = FontId::monospace(11.5_f32);
+
+        for (idx, file) in self.parsed.files.iter().enumerate() {
+            let short_name = file
+                .display_path
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&file.display_path);
+            let mut job = egui::text::LayoutJob::default();
+            if file.status != DiffFileStatus::Modified {
+                let st_col = status_color(file.status, p);
+                job.append(
+                    &format!("{} ", file.status.badge()),
+                    0.0_f32,
+                    egui::TextFormat {
+                        font_id: FontId::monospace(10.0_f32),
+                        color: p.ink_on(st_col, p.header),
+                        ..Default::default()
+                    },
+                );
+            }
+            job.append(
+                short_name,
+                0.0_f32,
+                egui::TextFormat {
+                    font_id: font.clone(),
+                    color: pill_text_fg,
+                    ..Default::default()
+                },
+            );
+            if file.added > 0 {
+                job.append(
+                    &format!(" +{}", file.added),
+                    0.0_f32,
+                    egui::TextFormat {
+                        font_id: font.clone(),
+                        color: pill_add_fg,
+                        ..Default::default()
+                    },
+                );
+            }
+            if file.removed > 0 {
+                job.append(
+                    &format!(" −{}", file.removed),
+                    0.0_f32,
+                    egui::TextFormat {
+                        font_id: font.clone(),
+                        color: pill_del_fg,
+                        ..Default::default()
+                    },
+                );
+            }
+            let mut btn = egui::Button::new(egui::WidgetText::from(job))
+                .small()
+                .fill(p.header)
+                .stroke(Stroke::new(0.75_f32, p.hairline))
+                .corner_radius(CornerRadius::same(5));
+            if let Some(h) = min_height {
+                btn = btn.min_size(egui::vec2(0.0_f32, h));
+            }
+            if ui
+                .add(btn)
+                .on_hover_text(format!(
+                    "{}\n+{} added · −{} removed",
+                    file.display_path, file.added, file.removed
+                ))
+                .clicked()
+            {
+                jump_to = Some(idx);
+            }
+        }
+        jump_to
+    }
+
+    /// Slim frameless 28px hairline bar for hosted multi-file diffs:
+    /// `[Compact]` toggle + horizontal scrollable file-jump pills (`+N −M`).
+    fn render_multi_file_hairline_bar(&mut self, ui: &mut Ui, p: theme::Palette, dark: bool) {
+        let mut jump_to: Option<usize> = None;
+        let mut next_compact = self.compact;
+        let bar_w = ui.available_width().max(1.0_f32);
+        let bar_h = 28.0_f32;
+
+        let bar_resp = ui.allocate_ui_with_layout(
+            egui::vec2(bar_w, bar_h),
+            egui::Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.spacing_mut().interact_size.y = 22.0_f32;
+                ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 0.0_f32);
+                ui.spacing_mut().button_padding = egui::vec2(7.0_f32, 1.0_f32);
+
+                ui.add_space(6.0_f32);
+
+                let (c_fill, c_stroke, c_ink) = if self.compact {
+                    let fill = p
+                        .accent
+                        .gamma_multiply(if dark { 0.22_f32 } else { 0.15_f32 });
+                    (
+                        fill,
+                        Stroke::new(0.85_f32, p.accent.gamma_multiply(0.50_f32)),
+                        p.ink_on(p.accent, fill),
+                    )
+                } else {
+                    (
+                        p.panel,
+                        Stroke::new(0.75_f32, p.border),
+                        p.ink_on(p.muted, p.panel),
+                    )
+                };
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Compact").size(11.5_f32).color(c_ink))
+                            .fill(c_fill)
+                            .stroke(c_stroke)
+                            .corner_radius(CornerRadius::same(5))
+                            .min_size(egui::vec2(0.0_f32, 22.0_f32))
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                    )
+                    .on_hover_text(if self.compact {
+                        "Compact hunks active — click for full context"
+                    } else {
+                        "Collapse unchanged context lines"
+                    })
+                    .clicked()
+                {
+                    next_compact = !self.compact;
+                }
+
+                // Hairline vertical divider
+                let (sep_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(3.0_f32, 14.0_f32), egui::Sense::hover());
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(sep_rect.center().x, sep_rect.top()),
+                        egui::pos2(sep_rect.center().x, sep_rect.bottom()),
+                    ],
+                    Stroke::new(1.0_f32, p.hairline),
+                );
+
+                let scroll_w = (ui.available_width() - 6.0_f32).max(40.0_f32);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(scroll_w, 24.0_f32),
+                    egui::Layout::left_to_right(Align::Center),
+                    |ui| {
+                        let pills_id = egui::Id::new((
+                            &self.id_salt,
+                            "hosted-file-pills",
+                            self.parsed.files.len(),
+                        ));
+                        egui::ScrollArea::horizontal()
+                            .id_salt(pills_id)
+                            .max_height(24.0_f32)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().interact_size.y = 22.0_f32;
+                                    ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                    ui.spacing_mut().button_padding = egui::vec2(6.0_f32, 1.0_f32);
+                                    jump_to = self.render_file_jump_pills(ui, p, Some(22.0_f32));
+                                });
+                            });
+                    },
+                );
+            },
+        );
+
+        let r = bar_resp.response.rect;
+        ui.painter().line_segment(
+            [
+                egui::pos2(r.left(), r.bottom() - 0.5_f32),
+                egui::pos2(r.right(), r.bottom() - 0.5_f32),
+            ],
+            Stroke::new(1.0_f32, p.hairline),
+        );
+
+        if next_compact != self.compact {
+            self.set_compact(next_compact);
+        }
+        if let Some(idx) = jump_to {
+            self.jump_to_file(idx);
+        }
+    }
+
+    /// Floating 24px translucent top-right `Full | Compact` pill (plus match counter `2/9 ▲▼`
+    /// when search is active) for hosted single-file diffs (0px top bar).
+    fn render_floating_single_file_pill(
+        &mut self,
+        ui: &mut Ui,
+        plate_rect: Rect,
+        p: theme::Palette,
+        dark: bool,
+    ) {
+        let vis = plate_rect.intersect(ui.clip_rect());
+        if vis.width() < 140.0_f32 || vis.height() < 36.0_f32 {
+            return;
+        }
+        let pill_h = 24.0_f32;
+        let top = vis.top() + 4.0_f32;
+        let pill_rect = Rect::from_min_max(
+            egui::pos2(vis.left() + 8.0_f32, top),
+            egui::pos2(
+                (vis.right() - 16.0_f32).max(vis.left() + 80.0_f32),
+                (top + pill_h).min(vis.bottom()),
+            ),
+        );
+
+        let pill_bg = Color32::from_rgba_unmultiplied(
+            p.panel.r(),
+            p.panel.g(),
+            p.panel.b(),
+            if dark { 232 } else { 240 },
+        );
+        let active_fill = p
+            .accent
+            .gamma_multiply(if dark { 0.24_f32 } else { 0.16_f32 });
+        let active_ink = p.ink_on(p.accent, active_fill);
+        let inactive_ink = p.ink_on(p.muted, pill_bg);
+        let btn_ink = p.ink_on(p.text, pill_bg);
+
+        let mut next_compact = self.compact;
+        let mut prev_hit = false;
+        let mut next_hit = false;
+        let has_query = !self.query.is_empty();
+        let match_count = self.matches.len();
+
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt((&self.id_salt, "floating-single-diff-pill"))
+                .max_rect(pill_rect)
+                .layout(egui::Layout::right_to_left(Align::Center)),
+        );
+        egui::Frame::new()
+            .fill(pill_bg)
+            .stroke(Stroke::new(0.85_f32, p.border))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(egui::Margin::symmetric(6, 2))
+            .show(&mut child, |ui| {
+                ui.spacing_mut().interact_size.y = 18.0_f32;
+                ui.spacing_mut().item_spacing.x = 3.0_f32;
+                ui.spacing_mut().button_padding = egui::vec2(6.0_f32, 0.0_f32);
+
+                // Right-to-left order: Compact, Full, optional [sep, ▼, ▲, count]
+                let (comp_fill, comp_ink) = if self.compact {
+                    (active_fill, active_ink)
+                } else {
+                    (Color32::TRANSPARENT, inactive_ink)
+                };
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Compact").size(11.0_f32).color(comp_ink))
+                            .fill(comp_fill)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(egui::vec2(0.0_f32, 18.0_f32))
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                    )
+                    .on_hover_text("Collapse unchanged context lines")
+                    .clicked()
+                {
+                    next_compact = true;
+                }
+
+                let (full_fill, full_ink) = if !self.compact {
+                    (active_fill, active_ink)
+                } else {
+                    (Color32::TRANSPARENT, inactive_ink)
+                };
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Full").size(11.0_f32).color(full_ink))
+                            .fill(full_fill)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(egui::vec2(0.0_f32, 18.0_f32))
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                    )
+                    .on_hover_text("Show full hunk context")
+                    .clicked()
+                {
+                    next_compact = false;
+                }
+
+                if has_query {
+                    let (sep_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(3.0_f32, 12.0_f32), egui::Sense::hover());
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(sep_rect.center().x, sep_rect.top()),
+                            egui::pos2(sep_rect.center().x, sep_rect.bottom()),
+                        ],
+                        Stroke::new(1.0_f32, p.hairline),
+                    );
+
+                    ui.spacing_mut().button_padding = egui::vec2(2.0_f32, 0.0_f32);
+                    if match_count > 0 {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("▼").size(10.5_f32).color(btn_ink),
+                                )
+                                .frame(false)
+                                .min_size(egui::vec2(16.0_f32, 18.0_f32)),
+                            )
+                            .on_hover_text("Next match")
+                            .clicked()
+                        {
+                            next_hit = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("▲").size(10.5_f32).color(btn_ink),
+                                )
+                                .frame(false)
+                                .min_size(egui::vec2(16.0_f32, 18.0_f32)),
+                            )
+                            .on_hover_text("Previous match")
+                            .clicked()
+                        {
+                            prev_hit = true;
+                        }
+                    }
+
+                    let tone = if match_count == 0 { CORAL } else { p.amber };
+                    let count_ink = p.ink_on(tone, pill_bg);
+                    let label = if match_count == 0 {
+                        "0 matches".to_owned()
+                    } else {
+                        let suffix = if self.matches_capped { "+" } else { "" };
+                        format!(
+                            "{}/{}{}",
+                            self.active_match.saturating_add(1),
+                            match_count,
+                            suffix
+                        )
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(label)
+                                .monospace()
+                                .size(11.0_f32)
+                                .color(count_ink),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Extend)
+                        .selectable(false),
+                    );
+                }
+            });
+
+        if next_compact != self.compact {
+            self.set_compact(next_compact);
+        }
+        if prev_hit {
+            self.prev_match();
+        } else if next_hit {
+            self.next_match();
+        }
+    }
+
+    /// Floating 24px translucent bottom-right match pill (`2/9 ▲▼`) when search is active
+    /// on a hosted multi-file diff.
+    fn render_floating_find_pill(
+        &mut self,
+        ui: &mut Ui,
+        plate_rect: Rect,
+        p: theme::Palette,
+        dark: bool,
+    ) {
+        let vis = plate_rect.intersect(ui.clip_rect());
+        if vis.width() < 140.0_f32 || vis.height() < 56.0_f32 {
+            return;
+        }
+        let pill_h = 24.0_f32;
+        let top = (vis.bottom() - 14.0_f32 - pill_h).max(vis.top() + 32.0_f32);
+        let pill_rect = Rect::from_min_max(
+            egui::pos2(vis.left() + 8.0_f32, top),
+            egui::pos2(
+                (vis.right() - 16.0_f32).max(vis.left() + 80.0_f32),
+                (top + pill_h).min(vis.bottom()),
+            ),
+        );
+
+        let pill_bg = Color32::from_rgba_unmultiplied(
+            p.panel.r(),
+            p.panel.g(),
+            p.panel.b(),
+            if dark { 232 } else { 240 },
+        );
+        let match_count = self.matches.len();
+        let tone = if match_count == 0 { CORAL } else { p.amber };
+        let count_ink = p.ink_on(tone, pill_bg);
+        let btn_ink = p.ink_on(p.text, pill_bg);
+        let label = if match_count == 0 {
+            "0 matches".to_owned()
+        } else {
+            let suffix = if self.matches_capped { "+" } else { "" };
+            format!(
+                "{}/{}{}",
+                self.active_match.saturating_add(1),
+                match_count,
+                suffix
+            )
+        };
+
+        let mut prev_hit = false;
+        let mut next_hit = false;
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt((&self.id_salt, "floating-diff-find-pill"))
+                .max_rect(pill_rect)
+                .layout(egui::Layout::right_to_left(Align::Center)),
+        );
+        egui::Frame::new()
+            .fill(pill_bg)
+            .stroke(Stroke::new(0.85_f32, p.border))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(egui::Margin::symmetric(8, 2))
+            .show(&mut child, |ui| {
+                ui.spacing_mut().interact_size.y = 18.0_f32;
+                ui.spacing_mut().item_spacing.x = 3.0_f32;
+                ui.spacing_mut().button_padding = egui::vec2(2.0_f32, 0.0_f32);
+                if match_count > 0 {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("▼").size(10.5_f32).color(btn_ink))
+                                .frame(false)
+                                .min_size(egui::vec2(16.0_f32, 18.0_f32)),
+                        )
+                        .on_hover_text("Next match")
+                        .clicked()
+                    {
+                        next_hit = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("▲").size(10.5_f32).color(btn_ink))
+                                .frame(false)
+                                .min_size(egui::vec2(16.0_f32, 18.0_f32)),
+                        )
+                        .on_hover_text("Previous match")
+                        .clicked()
+                    {
+                        prev_hit = true;
+                    }
+                }
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(label)
+                            .monospace()
+                            .size(11.0_f32)
+                            .color(count_ink),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Extend)
+                    .selectable(false),
+                );
+            });
+
+        if prev_hit {
+            self.prev_match();
+        } else if next_hit {
+            self.next_match();
         }
     }
 
@@ -1304,16 +1721,32 @@ impl DiffView {
                                 dark,
                             );
                             let galley = ui.fonts_mut(|f| f.layout_job(path_job));
+                            let path_end_x = x + galley.size().x;
                             ui.painter().galley(
                                 egui::pos2(x, cy - galley.size().y * 0.5_f32),
                                 galley,
                                 p.text,
                             );
 
-                            // Right-aligned diffstat (+N / -M + 5-block visual bar)
-                            let mut rx = card_rect.right() - 10.0_f32;
-                            let total_chg = file.added + file.removed;
-                            if total_chg > 0 {
+                            // Right-aligned diffstat (+N / -M + 5-block visual bar), reserving
+                            // space on hosted single-file diffs so it never collides with the
+                            // floating top-right `Full / Compact` pill.
+                            let right_reserve =
+                                if !self.show_toolbar && self.parsed.files.len() == 1 {
+                                    if self.query.is_empty() {
+                                        128.0_f32
+                                    } else {
+                                        228.0_f32
+                                    }
+                                } else {
+                                    10.0_f32
+                                };
+                            let mut rx = card_rect.right() - right_reserve;
+                            let show_diffstat = !(!self.show_toolbar
+                                && self.parsed.files.len() == 1
+                                && rx <= path_end_x + 96.0_f32);
+                            let total_chg = file.added.saturating_add(file.removed);
+                            if show_diffstat && total_chg > 0 {
                                 let blocks = 5_usize;
                                 let mut add_blocks = (file
                                     .added
@@ -1325,9 +1758,9 @@ impl DiffView {
                                     add_blocks = 1;
                                 }
                                 if file.removed > 0 && add_blocks == blocks {
-                                    add_blocks = blocks - 1;
+                                    add_blocks = blocks.saturating_sub(1);
                                 }
-                                let del_blocks = blocks - add_blocks;
+                                let del_blocks = blocks.saturating_sub(add_blocks);
                                 let block_w = 5.0_f32;
                                 let gap = 1.5_f32;
                                 let bar_w = (blocks as f32) * (block_w + gap);
@@ -1352,7 +1785,7 @@ impl DiffView {
                                 }
                                 rx -= 8.0_f32;
                             }
-                            if file.removed > 0 {
+                            if show_diffstat && file.removed > 0 {
                                 let del_s = format!("−{}", file.removed);
                                 let g = ui.painter().layout_no_wrap(
                                     del_s,
@@ -1367,7 +1800,7 @@ impl DiffView {
                                 );
                                 rx -= 7.0_f32;
                             }
-                            if file.added > 0 {
+                            if show_diffstat && file.added > 0 {
                                 let add_s = format!("+{}", file.added);
                                 let g = ui.painter().layout_no_wrap(
                                     add_s,
@@ -1737,6 +2170,28 @@ impl RenderedView for DiffView {
         }
     }
 
+    fn find_next(&mut self) {
+        self.next_match();
+    }
+
+    fn find_prev(&mut self) {
+        self.prev_match();
+    }
+
+    fn find_status(&self) -> Option<(usize, usize)> {
+        if self.query.is_empty() {
+            None
+        } else if self.matches.is_empty() {
+            Some((0, 0))
+        } else {
+            Some((self.active_match.saturating_add(1), self.matches.len()))
+        }
+    }
+
+    fn set_hosted_chrome(&mut self, hosted: bool) {
+        self.show_toolbar = !hosted;
+    }
+
     fn metadata_chips(&self) -> Vec<MetadataChip> {
         let mut chips = vec![
             MetadataChip::plain(format!(
@@ -1827,6 +2282,7 @@ impl FileRenderer for DiffRenderer {
             return Err("File does not contain unified diff hunks.".into());
         }
         let view = DiffView::from_parsed(text, parsed)
+            .with_toolbar(false)
             .with_truncated(truncated)
             .with_id_salt(format!("diff:{}", input.display_name));
         Ok(Box::new(view))

@@ -9,9 +9,12 @@ use ai_personas::{
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock,
+    },
 };
 
 #[derive(Clone)]
@@ -55,6 +58,15 @@ struct CachedAssetMeta {
     created: i64,
 }
 
+const MAX_ACTIVE_SNAP_META: usize = 64;
+
+#[derive(Clone)]
+struct CachedActiveSnapMeta {
+    base_stage: String,
+    persona_revision: Option<i64>,
+    prepared_selection: Option<Option<Value>>,
+}
+
 #[derive(Default)]
 struct SnapshotCache {
     characters: BTreeMap<(String, String), Character>,
@@ -63,6 +75,601 @@ struct SnapshotCache {
     asset_heads: BTreeMap<(String, i64, String), Value>,
     historical_assets: BTreeMap<String, store::Record>,
     assessments: BTreeMap<(String, i64, String), Value>,
+    active_snap_meta: HashMap<(String, String), CachedActiveSnapMeta>,
+}
+
+struct ReadTxGuard<'a> {
+    db: &'a Connection,
+    active: bool,
+}
+
+impl<'a> ReadTxGuard<'a> {
+    fn begin(db: &'a Connection) -> neural::Result<Self> {
+        db.execute_batch("BEGIN DEFERRED")?;
+        Ok(Self { db, active: true })
+    }
+
+    fn commit(mut self) -> neural::Result<()> {
+        self.active = false;
+        if let Err(err) = self.db.execute_batch("COMMIT") {
+            let _ = self.db.execute_batch("ROLLBACK");
+            return Err(err.into());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ReadTxGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.db.execute_batch("ROLLBACK");
+        }
+    }
+}
+
+struct ToolchainInFlightGuard(Arc<AtomicBool>);
+
+impl Drop for ToolchainInFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[derive(Default)]
+enum ModelField {
+    #[default]
+    Missing,
+    Null,
+    Str,
+    Other,
+}
+
+#[derive(Default)]
+struct SnapPayloadMeta {
+    purpose: Option<String>,
+    source_invocation_is_str: bool,
+    context_recovery_is_obj: bool,
+    model: ModelField,
+    invocation: Option<String>,
+    actor: Option<String>,
+    work: Option<String>,
+    persona_revision: Option<i64>,
+}
+
+struct BorrowedKey<'de>(std::borrow::Cow<'de, str>);
+
+impl<'de> serde::Deserialize<'de> for BorrowedKey<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct KeyVisitor;
+        impl<'de> serde::de::Visitor<'de> for KeyVisitor {
+            type Value = BorrowedKey<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object key")
+            }
+            fn visit_borrowed_str<E: serde::de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(BorrowedKey(std::borrow::Cow::Borrowed(v)))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(BorrowedKey(std::borrow::Cow::Owned(v.to_owned())))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(BorrowedKey(std::borrow::Cow::Owned(v)))
+            }
+        }
+        deserializer.deserialize_str(KeyVisitor)
+    }
+}
+
+fn drain_seq<'de, A: serde::de::SeqAccess<'de>>(mut seq: A) -> Result<(), A::Error> {
+    while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+    Ok(())
+}
+
+fn drain_map<'de, A: serde::de::MapAccess<'de>>(mut map: A) -> Result<(), A::Error> {
+    while map
+        .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+        .is_some()
+    {}
+    Ok(())
+}
+
+struct OptStr(Option<String>);
+
+impl<'de> serde::Deserialize<'de> for OptStr {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = OptStr;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(OptStr(Some(v.to_owned())))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(OptStr(Some(v)))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                drain_seq(seq)?;
+                Ok(OptStr(None))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                drain_map(map)?;
+                Ok(OptStr(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct OptI64(Option<i64>);
+
+impl<'de> serde::Deserialize<'de> for OptI64 {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = OptI64;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(OptI64(Some(v)))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(OptI64(i64::try_from(v).ok()))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptI64(None))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptI64(None))
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(OptI64(None))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptI64(None))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptI64(None))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                drain_seq(seq)?;
+                Ok(OptI64(None))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                drain_map(map)?;
+                Ok(OptI64(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct IsStr(bool);
+
+impl<'de> serde::Deserialize<'de> for IsStr {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = IsStr;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(IsStr(true))
+            }
+            fn visit_string<E: serde::de::Error>(self, _: String) -> Result<Self::Value, E> {
+                Ok(IsStr(true))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(IsStr(false))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(IsStr(false))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(IsStr(false))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(IsStr(false))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(IsStr(false))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(IsStr(false))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                drain_seq(seq)?;
+                Ok(IsStr(false))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                drain_map(map)?;
+                Ok(IsStr(false))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct IsObj(bool);
+
+impl<'de> serde::Deserialize<'de> for IsObj {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = IsObj;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                drain_map(map)?;
+                Ok(IsObj(true))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(IsObj(false))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(IsObj(false))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(IsObj(false))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(IsObj(false))
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(IsObj(false))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(IsObj(false))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(IsObj(false))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                drain_seq(seq)?;
+                Ok(IsObj(false))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct DataMeta(bool);
+
+impl<'de> serde::Deserialize<'de> for DataMeta {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = DataMeta;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut found = false;
+                while let Some(BorrowedKey(key)) = map.next_key::<BorrowedKey<'de>>()? {
+                    if key.as_ref() == "context_recovery" {
+                        found = map.next_value::<IsObj>()?.0;
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(DataMeta(found))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(DataMeta(false))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(DataMeta(false))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(DataMeta(false))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(DataMeta(false))
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(DataMeta(false))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(DataMeta(false))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(DataMeta(false))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                drain_seq(seq)?;
+                Ok(DataMeta(false))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ModelField {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = ModelField;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(ModelField::Str)
+            }
+            fn visit_string<E: serde::de::Error>(self, _: String) -> Result<Self::Value, E> {
+                Ok(ModelField::Str)
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(ModelField::Null)
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(ModelField::Null)
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ModelField::Other)
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ModelField::Other)
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ModelField::Other)
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ModelField::Other)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                drain_seq(seq)?;
+                Ok(ModelField::Other)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                drain_map(map)?;
+                Ok(ModelField::Other)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for SnapPayloadMeta {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = SnapPayloadMeta;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("invocation snapshot payload")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut meta = SnapPayloadMeta::default();
+                while let Some(BorrowedKey(key)) = map.next_key::<BorrowedKey<'de>>()? {
+                    match key.as_ref() {
+                        "purpose" => meta.purpose = map.next_value::<OptStr>()?.0,
+                        "source_invocation" => {
+                            meta.source_invocation_is_str = map.next_value::<IsStr>()?.0;
+                        }
+                        "data" => {
+                            meta.context_recovery_is_obj = map.next_value::<DataMeta>()?.0;
+                        }
+                        "model" => meta.model = map.next_value::<ModelField>()?,
+                        "invocation" => meta.invocation = map.next_value::<OptStr>()?.0,
+                        "actor" => meta.actor = map.next_value::<OptStr>()?.0,
+                        "work" => meta.work = map.next_value::<OptStr>()?.0,
+                        "persona_revision" => {
+                            meta.persona_revision = map.next_value::<OptI64>()?.0;
+                        }
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(meta)
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(SnapPayloadMeta::default())
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(SnapPayloadMeta::default())
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(SnapPayloadMeta::default())
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(SnapPayloadMeta::default())
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(SnapPayloadMeta::default())
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(SnapPayloadMeta::default())
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(SnapPayloadMeta::default())
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                drain_seq(seq)?;
+                Ok(SnapPayloadMeta::default())
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+fn clip_target(raw: &str, max_chars: usize) -> Option<String> {
+    let mut cleaned = String::new();
+    let mut prev_ws = false;
+    for ch in raw.trim().chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                cleaned.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            cleaned.push(ch);
+            prev_ws = false;
+        }
+    }
+    if cleaned.is_empty() {
+        return None;
+    }
+    let mut chars = cleaned.chars();
+    let truncated: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let mut out: String = truncated
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect();
+        out.push('…');
+        Some(out)
+    } else {
+        Some(truncated)
+    }
+}
+
+fn first_non_empty_str<'a>(input: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|k| {
+        input
+            .get(*k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    })
+}
+
+fn extract_workspace_open_target(input: &Value) -> Option<String> {
+    if let Some(path) = first_non_empty_str(input, &["path", "source"]) {
+        return clip_target(path, 96);
+    }
+    let paths = input.get("paths").and_then(Value::as_array)?;
+    let mut first: Option<&str> = None;
+    let mut count = 0usize;
+    for entry in paths {
+        let p = entry
+            .as_str()
+            .or_else(|| entry.get("path").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(p) = p {
+            if first.is_none() {
+                first = Some(p);
+            }
+            count += 1;
+        }
+    }
+    let first = first?;
+    if count > 1 {
+        clip_target(&format!("{first} (+{})", count - 1), 96)
+    } else {
+        clip_target(first, 96)
+    }
+}
+
+fn extract_command_target(input: &Value) -> Option<String> {
+    let base = first_non_empty_str(input, &["program", "command", "installation"])?;
+    let args = input
+        .get("arguments")
+        .or_else(|| input.get("args"))
+        .and_then(Value::as_array);
+    let first_arg = args.and_then(|list| {
+        list.iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .find(|a| !a.is_empty())
+    });
+    match first_arg {
+        Some(arg) => {
+            let short = clip_target(arg, 44)?;
+            clip_target(&format!("{base} {short}"), 96)
+        }
+        None => clip_target(base, 96),
+    }
+}
+
+fn extract_effect_target(tool: &str, input: &Value) -> Option<String> {
+    match tool {
+        "workspace.write"
+        | "workspace.edit"
+        | "workspace.read"
+        | "asset.save"
+        | "asset.register"
+        | "asset.import"
+        | "asset.organize"
+        | "image.read" => first_non_empty_str(input, &["path", "source", "host_path", "reference"])
+            .and_then(|s| clip_target(s, 96)),
+        "workspace.open" => extract_workspace_open_target(input),
+        "workspace.list" => {
+            first_non_empty_str(input, &["directory", "path"]).and_then(|s| clip_target(s, 96))
+        }
+        "workspace.find" | "workspace.search" | "asset.find" | "asset.search" => {
+            first_non_empty_str(input, &["query", "pattern", "path_prefix", "reference"])
+                .and_then(|s| clip_target(s, 96))
+        }
+        "command.local" | "command.run" | "host.start" => extract_command_target(input),
+        "web.fetch" | "web.search" => {
+            first_non_empty_str(input, &["url", "query"]).and_then(|s| clip_target(s, 96))
+        }
+        "message.send" | "peer.message" => {
+            first_non_empty_str(input, &["to"]).and_then(|s| clip_target(s, 96))
+        }
+        "peer.invite" => {
+            first_non_empty_str(input, &["persona"]).and_then(|s| clip_target(s, 96))
+        }
+        "geometry.render"
+        | "geometry.inspect_stl"
+        | "geometry.profile_stl"
+        | "image.render_svg" => {
+            first_non_empty_str(input, &["reference", "path"]).and_then(|s| clip_target(s, 96))
+        }
+        t if t.starts_with("document.") => {
+            first_non_empty_str(input, &["reference", "path"]).and_then(|s| clip_target(s, 96))
+        }
+        "compute.run" | "compute.inspect" => {
+            first_non_empty_str(input, &["program", "reference"]).and_then(|s| clip_target(s, 96))
+        }
+        _ => first_non_empty_str(
+            input,
+            &[
+                "path",
+                "source",
+                "reference",
+                "url",
+                "query",
+                "pattern",
+                "to",
+                "program",
+                "command",
+                "directory",
+                "title",
+                "persona",
+            ],
+        )
+        .and_then(|s| clip_target(s, 96)),
+    }
 }
 
 fn decode_verified_json(digest: &str, bytes: Option<Vec<u8>>) -> neural::Result<Value> {
@@ -250,6 +857,9 @@ pub(super) struct Monitor {
     last_toolchain_scan: Option<std::time::Instant>,
     last_toolchain: Option<ai_personas::neural::context::WorkspaceToolchain>,
     toolchain_dirty: bool,
+    toolchain_result:
+        Arc<Mutex<Option<(PathBuf, ai_personas::neural::context::WorkspaceToolchain)>>>,
+    toolchain_in_flight: Arc<AtomicBool>,
 }
 
 pub(super) struct Refresh {
@@ -266,16 +876,42 @@ impl Monitor {
         if self.connection.is_none() {
             let db = Connection::open_with_flags(root.join("neural.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             db.busy_timeout(std::time::Duration::from_secs(5))?;
+            let format: String = db.query_row(
+                "SELECT value FROM metadata WHERE key='format'",
+                [],
+                |row| row.get(0),
+            )?;
+            if format != "neural-runtime-v2" {
+                return Err(neural::failure("Unsupported workspace format"));
+            }
             self.connection = Some(db);
         }
-        let version = self.connection.as_ref().unwrap().query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))?;
+        let version = match self
+            .connection
+            .as_ref()
+            .unwrap()
+            .query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))
+        {
+            Ok(v) => v,
+            Err(err) => {
+                self.connection = None;
+                return Err(err.into());
+            }
+        };
         let version_changed = self.version != Some(version);
         let deadline_reached = self.appraisal_deadline.is_some_and(|time| neural::now() >= time);
         let mut dir_changed = false;
         let snapshot = if !version_changed && !deadline_reached {
             None
         } else {
-            let fresh = snapshot_with_cache(root, after, known, &mut self.cache)?;
+            let db = self.connection.as_ref().unwrap();
+            let fresh = match snapshot_with_cache(db, after, known, &mut self.cache) {
+                Ok(fresh) => fresh,
+                Err(err) => {
+                    self.connection = None;
+                    return Err(err);
+                }
+            };
             self.appraisal_deadline = fresh.appraisal_provenance.values()
                 .map(|provenance| &provenance["reconsideration"])
                 .filter(|review| review["time_reached"] == false)
@@ -291,33 +927,63 @@ impl Monitor {
         if version_changed || dir_changed {
             self.toolchain_dirty = true;
         }
-        let should_scan_toolchain = dir_changed
-            || match self.last_toolchain_scan {
+        if dir_changed {
+            self.last_toolchain_scan = None;
+        }
+        let mut toolchain = None;
+        if self.working_directory.as_os_str().is_empty() {
+            let empty = ai_personas::neural::context::WorkspaceToolchain::default();
+            if dir_changed || self.last_toolchain.as_ref() != Some(&empty) {
+                self.last_toolchain = Some(empty.clone());
+                toolchain = Some(empty);
+            }
+            self.toolchain_dirty = false;
+        } else {
+            if let Ok(mut guard) = self.toolchain_result.try_lock() {
+                if let Some((scanned_dir, scanned)) = guard.take() {
+                    if scanned_dir == self.working_directory
+                        && self.last_toolchain.as_ref() != Some(&scanned)
+                    {
+                        self.last_toolchain = Some(scanned.clone());
+                        toolchain = Some(scanned);
+                    }
+                }
+            }
+            let should_spawn = match self.last_toolchain_scan {
                 None => true,
                 Some(last) => {
                     let elapsed = last.elapsed();
-                    (self.toolchain_dirty && elapsed >= std::time::Duration::from_secs(3))
+                    (self.toolchain_dirty && elapsed >= std::time::Duration::from_secs(5))
                         || elapsed >= std::time::Duration::from_secs(30)
                 }
             };
-        let toolchain = if should_scan_toolchain {
-            self.last_toolchain_scan = Some(std::time::Instant::now());
-            self.toolchain_dirty = false;
-            let scanned = if self.working_directory.as_os_str().is_empty() {
-                ai_personas::neural::context::WorkspaceToolchain::default()
-            } else {
-                ai_personas::neural::context::scan_workspace_toolchain(&self.working_directory)
-                    .unwrap_or_default()
-            };
-            if dir_changed || self.last_toolchain.as_ref() != Some(&scanned) {
-                self.last_toolchain = Some(scanned.clone());
-                Some(scanned)
-            } else {
-                None
+            if should_spawn
+                && self
+                    .toolchain_in_flight
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                self.last_toolchain_scan = Some(std::time::Instant::now());
+                self.toolchain_dirty = false;
+                let dir = self.working_directory.clone();
+                let slot = Arc::clone(&self.toolchain_result);
+                let in_flight = Arc::clone(&self.toolchain_in_flight);
+                let spawned = std::thread::Builder::new()
+                    .name("toolchain-scan".into())
+                    .spawn(move || {
+                        let _guard = ToolchainInFlightGuard(in_flight);
+                        let scanned =
+                            ai_personas::neural::context::scan_workspace_toolchain(&dir)
+                                .unwrap_or_default();
+                        if let Ok(mut guard) = slot.lock() {
+                            *guard = Some((dir, scanned));
+                        }
+                    });
+                if spawned.is_err() {
+                    self.toolchain_in_flight.store(false, Ordering::Release);
+                }
             }
-        } else {
-            None
-        };
+        }
         let calls = snapshot.as_ref().map_or(active, |s| &s.active);
         let db = self.connection.as_ref().unwrap();
         let runner = neural::live::observe_runner(root, db);
@@ -340,7 +1006,7 @@ impl Monitor {
     }
 }
 
-pub(super) fn open(root: &Path) -> neural::Result<Connection> {
+pub(crate) fn open(root: &Path) -> neural::Result<Connection> {
     store::open_inspection(root)
 }
 fn wake_check(db: &Connection, body: &Value) -> neural::Result<Value> {
@@ -361,21 +1027,21 @@ fn wake_check(db: &Connection, body: &Value) -> neural::Result<Value> {
 }
 
 fn snapshot_with_cache(
-    root: &Path,
+    db: &Connection,
     after: i64,
     known_decisions: &BTreeSet<String>,
     cache: &mut SnapshotCache,
 ) -> neural::Result<Snapshot> {
-    let db = open(root)?;
-    let mut status = store::status(&db)?;
-    provider_failures::for_holds(&db, &mut status)?;
+    let tx = ReadTxGuard::begin(db)?;
+    let mut status = store::status(db)?;
+    provider_failures::for_holds(db, &mut status)?;
     // Enrich the local inspector, not the participation body or the runner.
     // Use its actual arrival predicate at this same read transaction. Timers
     // and controls are independent; a match does not assert admission.
     for r in status["participation"].as_array_mut().into_iter().flatten() {
         if r["body"]["continuation"]["kind"] == "wait" && r["body"]["departure"].is_null()
             && r["body"]["closed_by_activity"].is_null() && r["body"]["declined"] == false {
-            r["wake_check"] = wake_check(&db, &r["body"]).unwrap_or_else(|error| json!({"error":error.to_string()}));
+            r["wake_check"] = wake_check(db, &r["body"]).unwrap_or_else(|error| json!({"error":error.to_string()}));
         }
     }
     if let Some(parts) = status["participation"].as_array_mut().filter(|parts| parts.len() > 1) {
@@ -793,54 +1459,86 @@ fn snapshot_with_cache(
         character_decisions.push(entry);
     }
     let mut q = db.prepare(
-        "SELECT i.id,i.actor,i.work,i.state,i.created,i.updated,o.bytes
-        FROM invocations i JOIN objects o ON o.digest=i.snapshot
+        "SELECT i.id,i.actor,i.work,i.state,i.created,i.updated,i.snapshot
+        FROM invocations i
         WHERE i.state IN ('prepared','dispatched','responded','probe_prepared','probe_dispatched','uncertain')
         ORDER BY i.created,i.rowid",
     )?;
-    let calls = q.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, i64>(4)?,
-            r.get::<_, i64>(5)?,
-            r.get::<_, Vec<u8>>(6)?,
-        ))
-    })?;
+    let calls = q
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, String>(6)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
     let mut active = Vec::new();
     let mut uncertain_calls = Vec::new();
-    for call in calls {
-        let (id, actor, work, state, created, updated, bytes) = call?;
-        let payload = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
-        let stage = if payload.get("purpose").and_then(Value::as_str) == Some("pre_decision_appraisal") {
+    let mut active_snap_keys: HashSet<(String, String)> = HashSet::with_capacity(calls.len());
+    for (id, actor, work, state, created, updated, snapshot_digest) in calls {
+        let key = (id.clone(), snapshot_digest.clone());
+        if !cache.active_snap_meta.contains_key(&key) {
+            let mut obj_stmt = db.prepare_cached("SELECT bytes FROM objects WHERE digest=?1")?;
+            let Some(bytes): Option<Vec<u8>> = obj_stmt
+                .query_row([&snapshot_digest], |r| r.get::<_, Vec<u8>>(0))
+                .optional()?
+            else {
+                continue;
+            };
+            let meta = serde_json::from_slice::<SnapPayloadMeta>(&bytes).unwrap_or_default();
+            let base_stage = if meta.purpose.as_deref() == Some("pre_decision_appraisal") {
+                "appraisal"
+            } else if meta.source_invocation_is_str {
+                "assessment"
+            } else if meta.context_recovery_is_obj {
+                "context_recovery"
+            } else if matches!(meta.model, ModelField::Str) {
+                "ordinary"
+            } else if matches!(meta.model, ModelField::Null) {
+                "initialization"
+            } else {
+                "unknown"
+            };
+            let persona_revision = if meta.invocation.as_deref() == Some(id.as_str())
+                && meta.actor.as_deref() == Some(actor.as_str())
+                && meta.work.as_deref() == Some(work.as_str())
+            {
+                meta.persona_revision
+            } else {
+                None
+            };
+            if cache.active_snap_meta.len() >= MAX_ACTIVE_SNAP_META {
+                cache
+                    .active_snap_meta
+                    .retain(|existing, _| active_snap_keys.contains(existing));
+                if cache.active_snap_meta.len() >= MAX_ACTIVE_SNAP_META {
+                    if let Some(evict) = cache.active_snap_meta.keys().next().cloned() {
+                        cache.active_snap_meta.remove(&evict);
+                    }
+                }
+            }
+            cache.active_snap_meta.insert(
+                key.clone(),
+                CachedActiveSnapMeta {
+                    base_stage: base_stage.to_owned(),
+                    persona_revision,
+                    prepared_selection: None,
+                },
+            );
+        }
+        active_snap_keys.insert(key.clone());
+        let cached = cache.active_snap_meta.get_mut(&key).unwrap();
+        let stage = if cached.base_stage == "appraisal" {
             "appraisal"
-        } else if state.starts_with("probe_")
-            || payload.get("source_invocation").is_some_and(Value::is_string)
-        {
+        } else if state.starts_with("probe_") {
             "assessment"
-        } else if payload
-            .get("data")
-            .and_then(|d| d.get("context_recovery"))
-            .is_some_and(Value::is_object)
-        {
-            "context_recovery"
-        } else if payload.get("model").is_some_and(Value::is_string) {
-            "ordinary"
-        } else if payload.get("model").is_some_and(Value::is_null) {
-            "initialization"
         } else {
-            "unknown"
-        };
-        let revision = if state != "uncertain"
-            && payload.get("invocation").and_then(Value::as_str) == Some(id.as_str())
-            && payload.get("actor").and_then(Value::as_str) == Some(actor.as_str())
-            && payload.get("work").and_then(Value::as_str) == Some(work.as_str())
-        {
-            payload.get("persona_revision").and_then(Value::as_i64)
-        } else {
-            None
+            cached.base_stage.as_str()
         };
         let mut call = json!({
             "id": id,
@@ -857,20 +1555,41 @@ fn snapshot_with_cache(
         }
         // Never substitute the current persona settings or infer an assessment
         // arm's selection from its owner's latest ordinary decision.
-        if let (Some(actor), Some(rev)) = (call["actor"].as_str(), revision) {
-            let reference = format!("persona:{actor}@{rev}");
-            if let Ok(person) = store::exact(&db, &reference) {
-                let provider = &person.body["provider"];
-                if person.body["id"] == actor {
-                    call["prepared_selection"] = json!({"source":reference,"model":provider["model"],
-                        "effort":provider["effort"],"transport_profile":provider["evidence"]["transport_profile"]});
+        if let Some(rev) = cached.persona_revision {
+            let selection = cached.prepared_selection.get_or_insert_with(|| {
+                let reference = format!("persona:{actor}@{rev}");
+                let person = read_exact_record(db, &reference).ok()?;
+                if person.body["id"] != actor {
+                    return None;
                 }
+                let provider = &person.body["provider"];
+                Some(json!({
+                    "source": reference,
+                    "model": provider["model"],
+                    "effort": provider["effort"],
+                    "transport_profile": provider["evidence"]["transport_profile"],
+                }))
+            });
+            if let Some(sel) = selection {
+                call["prepared_selection"] = sel.clone();
             }
         }
         active.push(call);
     }
+    if cache.active_snap_meta.len() > MAX_ACTIVE_SNAP_META {
+        cache
+            .active_snap_meta
+            .retain(|existing, _| active_snap_keys.contains(existing));
+        while cache.active_snap_meta.len() > MAX_ACTIVE_SNAP_META {
+            if let Some(evict) = cache.active_snap_meta.keys().next().cloned() {
+                cache.active_snap_meta.remove(&evict);
+            } else {
+                break;
+            }
+        }
+    }
     let mut q = db.prepare(
-        "SELECT o.id,o.actor,o.work,o.state,o.operation,i.id,i.updated FROM outbox o
+        "SELECT o.id,o.actor,o.work,o.state,o.operation,o.ordinal,i.id,i.updated FROM outbox o
          LEFT JOIN invocations i ON i.id=o.invocation AND i.actor=o.actor AND i.work=o.work AND i.state='accepted'
          WHERE o.state IN ('pending','dispatched','uncertain') ORDER BY o.rowid",
     )?;
@@ -882,17 +1601,33 @@ fn snapshot_with_cache(
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
-                r.get::<_, Option<String>>(5)?,
-                r.get::<_, Option<i64>>(6)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<i64>>(7)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     let mut active_effects = Vec::new();
-    for (id, actor, work, state, digest, choice, accepted) in effects {
-        let operation: Value = store::object(&db, &digest)?;
-        let mut effect = json!({"id":id,"actor":actor,"work":work,"state":state,"tool":operation["tool"],"operation":format!("object:{digest}")});
-        if operation["tool"] == "command.local" {
-            let input = &operation["input"];
+    for (id, actor, work, state, digest, ordinal, choice, accepted) in effects {
+        let operation = read_verified_json(db, &digest)?;
+        let tool = operation["tool"].as_str().unwrap_or("");
+        let input = &operation["input"];
+        let mut effect = json!({
+            "id": id,
+            "actor": actor,
+            "work": work,
+            "state": state,
+            "tool": operation["tool"],
+            "operation": format!("object:{digest}"),
+            "ordinal": ordinal,
+        });
+        if let Some(target) = extract_effect_target(tool, input) {
+            effect["target"] = json!(target);
+        }
+        if let Some(at) = accepted {
+            effect["accepted_at"] = json!(at);
+        }
+        if tool == "command.local" {
             if let (Some(call), Some(at), Some(program)) = (choice, accepted, input["program"].as_str()) {
                 // This is the persona's accepted request. It may be queued behind
                 // another effect; the decision time is not the process start time.
@@ -910,14 +1645,23 @@ fn snapshot_with_cache(
             Some("uncertain") => "uncertain",
             _ => continue,
         };
-        active_effects.push(json!({"id":job["reference"],"actor":job["owner"],"work":job["work"],
+        let mut effect = json!({"id":job["reference"],"actor":job["owner"],"work":job["work"],
             "state":state,"tool":"host.start (background)","operation":job["input"],
-            "job":job["reference"],"started":job["started"],"cancellation":job["cancellation"]}));
+            "job":job["reference"],"started":job["started"],"cancellation":job["cancellation"]});
+        let target = extract_effect_target("host.start", &job["input"])
+            .or_else(|| extract_effect_target("host.start", job));
+        if let Some(target) = target {
+            effect["target"] = json!(target);
+        }
+        if let Some(started) = job["started"].as_i64() {
+            effect["accepted_at"] = json!(started);
+        }
+        active_effects.push(effect);
     }
-    let directory = store::head(&db, "config", "runtime")?
+    let directory = store::head(db, "config", "runtime")?
         .and_then(|r| r.body["working_directory"].as_str().map(PathBuf::from))
         .unwrap_or_default();
-    db.execute_batch("COMMIT")?;
+    tx.commit()?;
     Ok(Snapshot {
         status,
         events,

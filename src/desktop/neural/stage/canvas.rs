@@ -11,7 +11,14 @@ use super::{
     stream::{self, StreamMonitorState},
     Action, Actions, Focus, View,
 };
-use crate::desktop::{design, theme};
+use crate::desktop::{
+    delta::{
+        service::{DeltaService, Priority},
+        ui::{self as delta_ui, DeltaInspectorState},
+        ChangeKind, DeltaResult, FileRevision, FileRevisionLedger,
+    },
+    design, theme,
+};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Margin, Pos2, Rect,
     RichText, Sense, Shape, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, UiBuilder, Vec2,
@@ -19,20 +26,78 @@ use eframe::egui::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    sync::Arc,
     time::Duration,
 };
 
 const CORAL_ISSUE: Color32 = Color32::from_rgb(237, 133, 130);
 const HEADER_H: f32 = 22.0_f32;
+const DELTA_HEADER_H: f32 = 24.0_f32;
 const HEADER_GAP: f32 = 8.0_f32;
 const DOT_SPACING: f32 = 28.0_f32;
 const SIGIL_SIZE: f32 = 48.0_f32;
 const PERSONA_MIN_H: f32 = 106.0_f32;
-const DELIVERY_CARD_H: f32 = 102.0_f32;
+const DELIVERY_CARD_H: f32 = 110.0_f32;
+const DELTA_FILMSTRIP_H: f32 = 98.0_f32;
+const DELTA_STEP_W: f32 = 132.0_f32;
+const DELTA_STEP_H: f32 = 84.0_f32;
+const DELTA_STEP_GAP: f32 = 14.0_f32;
+const DELTA_PLAY_INTERVAL_SECS: f64 = 1.5_f64;
 const PEER_PILL_MIN_DY: f32 = 19.0_f32;
 const MAX_OUTCOME_ROWS: usize = 6;
 const MAX_PEER_PILLS: usize = 6;
 const MAX_FORMAT_PILLS: usize = 4;
+const MAX_DELTA_FILE_CHIPS: usize = 3;
+
+/// Shared in-place Visual Delta Stage state coordinated across Canvas, Focus Drawer, and Live Dock.
+pub(crate) struct StageDeltaView {
+    pub expanded: bool,
+    pub selected_rev_id: Option<u64>,
+    pub persona_filter: Option<String>,
+    pub file_filter: Option<String>,
+    pub follow_live: bool,
+    pub playing: bool,
+    pub last_step_at: f64,
+    pub inspector: DeltaInspectorState,
+}
+
+impl Default for StageDeltaView {
+    fn default() -> Self {
+        Self {
+            expanded: false,
+            selected_rev_id: None,
+            persona_filter: None,
+            file_filter: None,
+            follow_live: true,
+            playing: false,
+            last_step_at: 0.0,
+            inspector: Default::default(),
+        }
+    }
+}
+
+impl StageDeltaView {
+    pub(crate) fn open_revision(
+        &mut self,
+        rev_id: u64,
+        persona_id: Option<String>,
+        expand: bool,
+    ) {
+        self.selected_rev_id = Some(rev_id);
+        self.persona_filter = persona_id;
+        self.file_filter = None;
+        self.follow_live = false;
+        self.playing = false;
+        if expand {
+            self.expanded = true;
+        }
+    }
+
+    pub(crate) fn collapse(&mut self) {
+        self.expanded = false;
+        self.playing = false;
+    }
+}
 
 #[derive(Clone, Copy)]
 struct DeliveryCardMetrics {
@@ -82,6 +147,8 @@ pub(crate) struct State {
     pub delivery_filter: DeliveryFilter,
     hovered: Option<Node>,
     last_delivery_scroll_key: (Focus, DeliveryFilter, Option<String>),
+    last_filmstrip_rev_id: Option<u64>,
+    last_filmstrip_expanded: bool,
 }
 
 struct LayoutMetrics {
@@ -137,12 +204,16 @@ impl LayoutMetrics {
     }
 }
 
-/// Paint the Connected Living Stage into the central panel.
-pub(super) fn show(
+/// Paint the Connected Living Stage (or In-Place Visual Delta Stage) into the central panel.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn show(
     ui: &mut Ui,
     view: &View,
     state: &mut State,
     stream: &StreamMonitorState,
+    ledger: &FileRevisionLedger,
+    delta_service: &mut DeltaService,
+    delta_view: &mut StageDeltaView,
     focus: &mut Focus,
     actions: &mut Actions,
 ) {
@@ -150,19 +221,26 @@ pub(super) fn show(
     let dark = widgets::palette_is_dark(p);
     let model = view.model;
 
-    if *focus != Focus::None
-        && !ui.ctx().wants_keyboard_input()
+    let keyboard_free = !ui.ctx().wants_keyboard_input()
         && !egui::Popup::is_any_open(ui.ctx())
-        && ui.ctx().memory(|m| m.top_modal_layer().is_none())
+        && ui.ctx().memory(|m| m.top_modal_layer().is_none());
+
+    if (delta_view.expanded || *focus != Focus::None)
+        && keyboard_free
         && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     {
-        *focus = Focus::None;
+        if delta_view.expanded {
+            delta_view.collapse();
+        } else {
+            *focus = Focus::None;
+        }
     }
 
     let stage_rect = ui.available_rect_before_wrap();
     paint_dot_grid(ui.painter(), stage_rect, p, dark);
 
     if model.personas.is_empty() {
+        delta_view.playing = false;
         paint_empty_workspace(ui, stage_rect, p, dark, actions);
         ui.expand_to_include_rect(stage_rect);
         return;
@@ -201,21 +279,44 @@ pub(super) fn show(
     };
 
     // Only animate when at least one persona is live or settling (strict 0.0 Hz when idle).
+    // Single animation repaint coordinator lives in `stage.rs` — zero redundant repaint here.
     let ui_now = ui.ctx().input(|i| i.time);
     let any_live = scoped_personas.iter().any(|person| person.state.is_live());
     let animating = any_live || stream.is_animating(model, ui_now);
-    let time = if animating {
-        ui.ctx().request_repaint_after(Duration::from_millis(33));
-        ui_now
-    } else {
-        0.0_f64
-    };
+    let time = if animating { ui_now } else { 0.0_f64 };
+
+    if delta_view.expanded {
+        paint_expanded_delta_stage(
+            ui,
+            view,
+            state,
+            stream,
+            ledger,
+            delta_service,
+            delta_view,
+            &scoped_personas,
+            stage_rect,
+            ui_now,
+            time,
+            animating,
+            keyboard_free,
+            focus,
+            actions,
+            p,
+            dark,
+        );
+        ui.expand_to_include_rect(stage_rect);
+        return;
+    }
+
+    state.last_filmstrip_expanded = false;
+    delta_view.playing = false;
 
     let layout = LayoutMetrics::compute(stage_rect);
     let has_focus = *focus != Focus::None;
     let active_lit = resolve_active_lit(view, focus, state.hovered.as_ref());
 
-    paint_micro_header(ui, view, &layout, focus, actions, p, dark);
+    paint_micro_header(ui, view, ledger, delta_view, &layout, focus, actions, p, dark);
 
     let mut next_hovered: Option<Node> = None;
     let mut persona_order: Vec<(String, Rect)> = Vec::new();
@@ -234,12 +335,16 @@ pub(super) fn show(
                 ui,
                 view,
                 stream,
+                ledger,
+                delta_service,
+                delta_view,
                 &scoped_personas,
                 layout.col1,
                 &active_lit,
                 has_focus,
                 state.hovered.as_ref(),
                 time,
+                false,
                 focus,
                 actions,
                 &mut next_hovered,
@@ -287,6 +392,9 @@ pub(super) fn show(
             paint_deliveries_column(
                 ui,
                 view,
+                ledger,
+                delta_service,
+                delta_view,
                 &scoped_deliveries,
                 scoped_personas.len(),
                 layout.col3,
@@ -534,15 +642,46 @@ fn paint_empty_workspace(
         },
     );
     let actual_h = card.inner.response.rect.height();
-    if actual_h.is_finite() && (actual_h - prev_h).abs() > 1.0_f32 {
-        ui.ctx().data_mut(|d| d.insert_temp(height_id, actual_h));
-        ui.ctx().request_repaint();
+    update_layout_height_bounded(ui.ctx(), height_id, Some(prev_h), actual_h);
+}
+
+/// Cap layout-convergence repaints to at most 2 consecutive frames per key so
+/// fractional scrollbar heights can never oscillate and break 0.0 Hz idle.
+fn update_layout_height_bounded(
+    ctx: &egui::Context,
+    key: egui::Id,
+    prev: Option<f32>,
+    measured: f32,
+) {
+    if !measured.is_finite() {
+        return;
+    }
+    if prev.is_some_and(|p| (p - measured).abs() <= 1.0_f32) {
+        return;
+    }
+    let frame = ctx.cumulative_frame_nr();
+    let streak_id = key.with("layout-conv-streak");
+    let (prev_frame, prev_streak) = ctx
+        .data(|d| d.get_temp::<(u64, u8)>(streak_id))
+        .unwrap_or((0, 0));
+    let streak = if frame <= prev_frame.saturating_add(1) {
+        prev_streak.saturating_add(1)
+    } else {
+        1
+    };
+    ctx.data_mut(|d| d.insert_temp(streak_id, (frame, streak)));
+    if streak <= 2 {
+        ctx.data_mut(|d| d.insert_temp(key, measured));
+        ctx.request_repaint();
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_micro_header(
     ui: &mut Ui,
     view: &View,
+    ledger: &FileRevisionLedger,
+    delta_view: &mut StageDeltaView,
     layout: &LayoutMetrics,
     focus: &mut Focus,
     actions: &mut Actions,
@@ -550,17 +689,72 @@ fn paint_micro_header(
     dark: bool,
 ) {
     let cy = layout.header.center().y;
+    let eyebrow_font = FontId::monospace(10.0_f32);
+    let col3_full_w = WidgetText::from(
+        RichText::new("03 DELIVERABLES")
+            .font(eyebrow_font.clone())
+            .color(p.muted)
+            .extra_letter_spacing(1.2_f32),
+    )
+    .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small)
+    .size()
+    .x
+    .ceil()
+        + 1.0_f32;
 
     // Right-aligned calm control pills first, adapting label length so "03 DELIVERABLES" stays visible.
     let mut right_x = layout.header.right();
+    let has_focus = *focus != Focus::None;
+    let has_scope = view.scope_work.is_some();
+    let has_other_pills = has_focus || has_scope;
     let narrow_col3 = layout.col3.width() < 260.0_f32;
     let very_narrow_col3 = layout.col3.width() < 195.0_f32;
-    if *focus != Focus::None {
-        let esc_label = if very_narrow_col3 || (narrow_col3 && view.scope_work.is_some()) {
-            "Esc ×"
-        } else {
-            "Esc · show all"
-        };
+    if !ledger.revisions.is_empty() && right_x - layout.col3.left() > 132.0_f32 {
+        let rev_n = ledger.revisions.len();
+        let compact_delta = format!("Δ {rev_n} ↗");
+        let solo_delta = format!("Δ {rev_n} diffs ↗");
+        let solo_fits = !has_other_pills
+            && !narrow_col3
+            && (right_x - layout.col3.left())
+                >= col3_full_w + 12.0_f32 + measure_header_pill_width(ui, &solo_delta);
+        let delta_label = if solo_fits { solo_delta } else { compact_delta };
+        if let Some(res) = paint_header_pill(
+            ui,
+            right_x,
+            cy,
+            &delta_label,
+            TEAL,
+            "Open In-Place Visual Delta Stage",
+            "stage-open-delta-stage",
+            p,
+            dark,
+        ) {
+            if res.clicked {
+                let focus_persona = match &*focus {
+                    Focus::Persona(pid) if !ledger.persona_revisions(pid).is_empty() => {
+                        Some(pid.clone())
+                    }
+                    _ => None,
+                };
+                delta_view.persona_filter = focus_persona;
+                delta_view.file_filter = None;
+                delta_view.follow_live = true;
+                delta_view.playing = false;
+                delta_view.expanded = true;
+            }
+            right_x = res.rect.left() - 6.0_f32;
+        }
+    }
+    if has_focus {
+        let esc_full = "Esc · show all";
+        let scope_reserve = if has_scope { 76.0_f32 } else { 0.0_f32 };
+        let esc_full_fits = !very_narrow_col3
+            && (right_x - layout.col3.left())
+                >= col3_full_w
+                    + 12.0_f32
+                    + measure_header_pill_width(ui, esc_full)
+                    + scope_reserve;
+        let esc_label = if esc_full_fits { esc_full } else { "Esc ×" };
         if let Some(res) = paint_header_pill(
             ui,
             right_x,
@@ -579,12 +773,15 @@ fn paint_micro_header(
         }
     }
     if let Some(wid) = view.scope_work {
-        let label = if very_narrow_col3 {
-            "Scope ×".to_owned()
-        } else if narrow_col3 {
-            format!("{} ×", clip(view.model.work_title(wid), 10))
+        let rem_for_scope = right_x - layout.col3.left() - col3_full_w - 12.0_f32;
+        let full_scope = format!("Scope: {} ×", clip(view.model.work_title(wid), 20));
+        let med_scope = format!("{} ×", clip(view.model.work_title(wid), 10));
+        let label = if !narrow_col3 && measure_header_pill_width(ui, &full_scope) <= rem_for_scope {
+            full_scope
+        } else if !very_narrow_col3 && measure_header_pill_width(ui, &med_scope) <= rem_for_scope {
+            med_scope
         } else {
-            format!("Scope: {} ×", clip(view.model.work_title(wid), 20))
+            "Scope ×".to_owned()
         };
         if let Some(res) = paint_header_pill(
             ui,
@@ -605,10 +802,9 @@ fn paint_micro_header(
     }
 
     let painter = ui.painter().with_clip_rect(layout.header);
-    let eyebrow_font = FontId::monospace(10.0_f32);
     let col3_avail = (right_x - layout.col3.left() - 6.0_f32).max(28.0_f32);
     let col3_label_max = col3_avail.min((layout.col3.width() - 4.0_f32).max(28.0_f32));
-    let col3_text = if col3_label_max >= 104.0_f32 {
+    let col3_text = if col3_label_max >= col3_full_w {
         "03 DELIVERABLES"
     } else if col3_label_max >= 56.0_f32 {
         "03 DELIV"
@@ -646,6 +842,19 @@ fn paint_micro_header(
 struct PillResult {
     rect: Rect,
     clicked: bool,
+}
+
+fn measure_header_pill_width(ui: &Ui, label: &str) -> f32 {
+    WidgetText::from(
+        RichText::new(label)
+            .monospace()
+            .size(10.0_f32)
+            .extra_letter_spacing(0.3_f32),
+    )
+    .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small)
+    .size()
+    .x
+        + 14.0_f32
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -705,12 +914,16 @@ fn paint_personas_column(
     ui: &mut Ui,
     view: &View,
     stream: &StreamMonitorState,
+    ledger: &FileRevisionLedger,
+    delta_service: &mut DeltaService,
+    delta_view: &mut StageDeltaView,
     personas: &[&PersonaNow],
     col_rect: Rect,
     active_lit: &BTreeSet<Node>,
     has_focus: bool,
     hovered_node: Option<&Node>,
     time: f64,
+    in_delta_rail: bool,
     focus: &mut Focus,
     actions: &mut Actions,
     next_hovered: &mut Option<Node>,
@@ -735,7 +948,11 @@ fn paint_personas_column(
 
     let card_w = (col_rect.width() - 8.0_f32).max(80.0_f32);
     egui::ScrollArea::vertical()
-        .id_salt("stage-personas")
+        .id_salt(if in_delta_rail {
+            "stage-personas-delta-rail"
+        } else {
+            "stage-personas"
+        })
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.set_min_width(card_w);
@@ -745,12 +962,16 @@ fn paint_personas_column(
                     ui,
                     view,
                     stream,
+                    ledger,
+                    delta_service,
+                    delta_view,
                     person,
                     card_w,
                     active_lit,
                     has_focus,
                     hovered_node,
                     time,
+                    in_delta_rail,
                     focus,
                     next_hovered,
                     p,
@@ -772,24 +993,44 @@ fn paint_persona_card(
     ui: &mut Ui,
     view: &View,
     stream: &StreamMonitorState,
+    ledger: &FileRevisionLedger,
+    delta_service: &mut DeltaService,
+    delta_view: &mut StageDeltaView,
     person: &PersonaNow,
     card_w: f32,
     active_lit: &BTreeSet<Node>,
     has_focus: bool,
     hovered_node: Option<&Node>,
     time: f64,
+    in_delta_rail: bool,
     focus: &mut Focus,
     next_hovered: &mut Option<Node>,
     p: theme::Palette,
     dark: bool,
 ) -> Rect {
     let node = Node::Persona(person.id.clone());
-    let selected = *focus == Focus::Persona(person.id.clone());
+    let delta_filtered_self =
+        in_delta_rail && delta_view.persona_filter.as_deref() == Some(person.id.as_str());
+    let selected = *focus == Focus::Persona(person.id.clone()) || delta_filtered_self;
     let hovered = hovered_node == Some(&node);
     let is_lit = active_lit.contains(&node);
-    let alpha = node_opacity(dark, &node, active_lit, has_focus);
+    let alpha = if in_delta_rail {
+        if delta_view.persona_filter.is_none() || delta_filtered_self || hovered {
+            1.0_f32
+        } else if dark {
+            0.62_f32
+        } else {
+            0.74_f32
+        }
+    } else {
+        node_opacity(dark, &node, active_lit, has_focus)
+    };
     let persona_col = view.color(&person.id);
     let state_tone = state_color(person.state, p);
+
+    let revs = ledger.persona_revisions(&person.id);
+    let rev_count = revs.len();
+    let latest_rev = revs.last().copied();
 
     let fill = if selected {
         p.panel.lerp_to_gamma(persona_col, if dark { 0.14_f32 } else { 0.08_f32 })
@@ -830,6 +1071,11 @@ fn paint_persona_card(
         let content_w = (inner_w - SIGIL_SIZE - 11.0_f32).max(48.0_f32);
         let corner = CornerRadius::same(10);
 
+        let mut delta_pill_hit: Option<(Rect, u64, String)> = None;
+        let mut micro_tile_hits: Vec<(Rect, u64, String)> = Vec::new();
+        let mut expand_btn_hit: Option<(Rect, u64)> = None;
+        let mut tool_tip_hit: Option<(Rect, String)> = None;
+
         let frame_resp = egui::Frame::new()
             .fill(fill)
             .stroke(Stroke::new(1.0_f32, base_border))
@@ -843,12 +1089,93 @@ fn paint_persona_card(
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 11.0_f32;
 
-                    // Astrolabe Sigil (48px) — persona_sigil renders its own calm breathing halo when live.
+                    // Astrolabe Sigil (48px) + under-sigil `Δ N` pill well (zero extra height)
                     ui.vertical(|ui| {
-                        ui.add_space(4.0_f32);
+                        ui.set_width(SIGIL_SIZE);
+                        ui.spacing_mut().item_spacing.y = 5.0_f32;
+                        ui.add_space(3.0_f32);
                         let (sigil_rect, _) =
                             ui.allocate_exact_size(Vec2::splat(SIGIL_SIZE), Sense::hover());
                         view.paint_sigil(ui, sigil_rect, &person.id);
+
+                        if let Some(newest) = latest_rev {
+                            let (pill_rect, _) =
+                                ui.allocate_exact_size(vec2(SIGIL_SIZE, 19.0_f32), Sense::hover());
+                            if ui.is_rect_visible(pill_rect) {
+                                let pill_hovered = ui.rect_contains_pointer(pill_rect);
+                                let pill_tone = if person.state.is_live() { TEAL } else { persona_col };
+                                let pill_fill = if pill_hovered {
+                                    p.panel.lerp_to_gamma(
+                                        pill_tone,
+                                        if dark { 0.26_f32 } else { 0.16_f32 },
+                                    )
+                                } else {
+                                    widgets::dual_wash(p, dark, pill_tone)
+                                };
+                                let pill_ink = p.ink_on(pill_tone, pill_fill);
+                                let fmt_dot_col =
+                                    p.ink_on(revision_format_tone(newest, p), pill_fill);
+                                let count_txt = if rev_count > 99 {
+                                    "Δ99+".to_owned()
+                                } else {
+                                    format!("Δ {rev_count}")
+                                };
+                                let font_sz = if rev_count >= 100 { 8.5_f32 } else { 9.5_f32 };
+                                let galley = WidgetText::from(
+                                    RichText::new(&count_txt)
+                                        .monospace()
+                                        .size(font_sz)
+                                        .strong()
+                                        .color(pill_ink),
+                                )
+                                .into_galley(
+                                    ui,
+                                    Some(TextWrapMode::Extend),
+                                    f32::INFINITY,
+                                    TextStyle::Small,
+                                );
+
+                                let painter = ui.painter().with_clip_rect(pill_rect);
+                                painter.rect_filled(pill_rect, CornerRadius::same(9), pill_fill);
+                                painter.rect_stroke(
+                                    pill_rect,
+                                    CornerRadius::same(9),
+                                    Stroke::new(
+                                        if pill_hovered { 1.1_f32 } else { 0.8_f32 },
+                                        pill_ink.gamma_multiply(if pill_hovered {
+                                            0.82_f32
+                                        } else {
+                                            0.42_f32
+                                        }),
+                                    ),
+                                    StrokeKind::Inside,
+                                );
+                                let dot_r = 2.3_f32;
+                                let total_w = dot_r * 2.0_f32 + 3.5_f32 + galley.size().x;
+                                let start_x = (pill_rect.center().x - total_w * 0.5_f32)
+                                    .max(pill_rect.left() + 3.5_f32);
+                                painter.circle_filled(
+                                    pos2(start_x + dot_r, pill_rect.center().y),
+                                    dot_r,
+                                    fmt_dot_col,
+                                );
+                                painter.galley(
+                                    pos2(
+                                        start_x + dot_r * 2.0_f32 + 3.5_f32,
+                                        pill_rect.center().y - galley.size().y * 0.5_f32,
+                                    ),
+                                    galley,
+                                    pill_ink,
+                                );
+                            }
+                            let tip = format!(
+                                "{rev_count} visual change{} · latest: {} ({})\nClick to inspect · Double-click to expand",
+                                if rev_count == 1 { "" } else { "s" },
+                                newest.short_name(),
+                                newest.rev_badge(),
+                            );
+                            delta_pill_hit = Some((pill_rect, newest.id, tip));
+                        }
                     });
 
                     // Right content stack (desired height 0.0 so card grows naturally inside ScrollArea)
@@ -901,17 +1228,45 @@ fn paint_persona_card(
                                 );
                             }
 
-                            // Inline live telemetry micro-bar: active tool/phase pill + 7-bar cadence sparkline + bytes/elapsed chip
+                            // Inline live telemetry micro-bar: active tool+target / phase pill + 7-bar cadence sparkline + bytes/elapsed chip
                             if person.state.is_live() {
+                                let pill_max_w = (content_w - 92.0_f32).max(76.0_f32);
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0_f32;
-                                    if let Some(tool) =
-                                        person.tool.as_deref().filter(|t| !t.trim().is_empty())
+                                    if let Some((pill_txt, tip)) =
+                                        format_persona_tool_label(person, 38)
                                     {
-                                        paint_tool_pill(ui, &clip(tool, 24), TEAL, p, dark);
-                                    } else if let Some(phase) = stream::MindPhase::from_persona(person)
+                                        let pill_r =
+                                            paint_tool_pill(ui, &pill_txt, pill_max_w, TEAL, p, dark);
+                                        if let Some(t) = tip {
+                                            tool_tip_hit = Some((pill_r, t));
+                                        }
+                                    } else if let Some(detail) = person
+                                        .active_phase_detail
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
                                     {
-                                        paint_phase_micro_chip(ui, phase.label(), persona_col, p, dark);
+                                        let phase_r = paint_phase_micro_chip(
+                                            ui,
+                                            &clip(detail, 26),
+                                            pill_max_w,
+                                            persona_col,
+                                            p,
+                                            dark,
+                                        );
+                                        tool_tip_hit = Some((phase_r, detail.to_owned()));
+                                    } else if let Some(phase) =
+                                        stream::MindPhase::from_persona(person)
+                                    {
+                                        paint_phase_micro_chip(
+                                            ui,
+                                            phase.label(),
+                                            pill_max_w,
+                                            persona_col,
+                                            p,
+                                            dark,
+                                        );
                                     }
                                     stream::paint_micro_cadence_spark(
                                         ui,
@@ -947,10 +1302,207 @@ fn paint_persona_card(
                                         );
                                     }
                                 });
-                            } else if let Some(tool) =
-                                person.tool.as_deref().filter(|t| !t.trim().is_empty())
+                            } else if let Some((pill_txt, tip)) =
+                                format_persona_tool_label(person, 44)
                             {
-                                paint_tool_pill(ui, &clip(tool, 34), TEAL, p, dark);
+                                let pill_r = paint_tool_pill(
+                                    ui,
+                                    &pill_txt,
+                                    (content_w - 4.0_f32).max(76.0_f32),
+                                    TEAL,
+                                    p,
+                                    dark,
+                                );
+                                if let Some(t) = tip {
+                                    tool_tip_hit = Some((pill_r, t));
+                                }
+                            }
+
+                            // Inline Visual Change Micro-Filmstrip Row (28px tall, ONLY when `!revs.is_empty()`)
+                            if !revs.is_empty() {
+                                let (strip_rect, _) =
+                                    ui.allocate_exact_size(vec2(content_w, 28.0_f32), Sense::hover());
+                                if ui.is_rect_visible(strip_rect) {
+                                    let tile_w = 38.0_f32;
+                                    let tile_h = 24.0_f32;
+                                    let tile_gap = 4.0_f32;
+                                    let expand_sz = 20.0_f32;
+                                    let max_tiles = if content_w >= 216.0_f32 {
+                                        3
+                                    } else if content_w >= 144.0_f32 {
+                                        2
+                                    } else {
+                                        1
+                                    };
+                                    let tile_count = revs.len().min(max_tiles);
+                                    let start_idx = revs.len().saturating_sub(tile_count);
+                                    let visible_revs = &revs[start_idx..];
+
+                                    let mut tile_x = strip_rect.left();
+                                    let tile_y = strip_rect.center().y - tile_h * 0.5_f32;
+                                    let mut latest_delta: Option<Arc<DeltaResult>> = None;
+
+                                    for (idx, rev) in visible_revs.iter().enumerate() {
+                                        let tile_rect = Rect::from_min_size(
+                                            pos2(tile_x, tile_y),
+                                            vec2(tile_w, tile_h),
+                                        );
+                                        let delta = delta_service
+                                            .get_or_request(rev.delta_key(), Priority::Visible);
+                                        delta_ui::paint_delta_mini_thumb(
+                                            ui,
+                                            tile_rect,
+                                            rev,
+                                            delta.as_deref(),
+                                            delta_service,
+                                            persona_col,
+                                            p,
+                                            dark,
+                                        );
+
+                                        let is_sel_rev = delta_view.selected_rev_id == Some(rev.id);
+                                        let is_hov_tile = ui.rect_contains_pointer(tile_rect);
+                                        if is_sel_rev || is_hov_tile {
+                                            let ring_col = if is_sel_rev {
+                                                p.ink_on(persona_col, p.panel)
+                                            } else {
+                                                p.ink(TEAL)
+                                            };
+                                            ui.painter().rect_stroke(
+                                                tile_rect,
+                                                CornerRadius::same(4),
+                                                Stroke::new(
+                                                    if is_sel_rev { 1.4_f32 } else { 1.1_f32 },
+                                                    ring_col,
+                                                ),
+                                                StrokeKind::Inside,
+                                            );
+                                        }
+
+                                        let headline = revision_headline(rev, delta.as_deref());
+                                        let tip = format!(
+                                            "{} · {}\n{}\nClick to inspect · Double-click to expand",
+                                            rev.short_name(),
+                                            rev.rev_badge(),
+                                            headline,
+                                        );
+                                        micro_tile_hits.push((tile_rect, rev.id, tip));
+
+                                        if idx + 1 == visible_revs.len() {
+                                            latest_delta = delta;
+                                        }
+                                        tile_x += tile_w + tile_gap;
+                                    }
+
+                                    // Right-pinned `↗` expand icon (20×20px)
+                                    let expand_rect = Rect::from_min_size(
+                                        pos2(
+                                            strip_rect.right() - expand_sz,
+                                            strip_rect.center().y - expand_sz * 0.5_f32,
+                                        ),
+                                        vec2(expand_sz, expand_sz),
+                                    );
+                                    let expand_hov = ui.rect_contains_pointer(expand_rect);
+                                    let exp_fill = if expand_hov {
+                                        p.panel.lerp_to_gamma(
+                                            TEAL,
+                                            if dark { 0.24_f32 } else { 0.14_f32 },
+                                        )
+                                    } else {
+                                        p.field
+                                    };
+                                    let exp_ink = if expand_hov {
+                                        p.ink_on(TEAL, exp_fill)
+                                    } else {
+                                        p.muted
+                                    };
+                                    let painter = ui.painter().with_clip_rect(strip_rect);
+                                    painter.rect_filled(expand_rect, CornerRadius::same(5), exp_fill);
+                                    painter.rect_stroke(
+                                        expand_rect,
+                                        CornerRadius::same(5),
+                                        Stroke::new(
+                                            0.8_f32,
+                                            if expand_hov {
+                                                exp_ink.gamma_multiply(0.75_f32)
+                                            } else {
+                                                p.border
+                                            },
+                                        ),
+                                        StrokeKind::Inside,
+                                    );
+                                    painter.text(
+                                        expand_rect.center(),
+                                        Align2::CENTER_CENTER,
+                                        "↗",
+                                        FontId::proportional(11.0_f32),
+                                        exp_ink,
+                                    );
+                                    if let Some(newest) = latest_rev {
+                                        expand_btn_hit = Some((expand_rect, newest.id));
+                                    }
+
+                                    // Right-side truncated latest filename & rev_badge + headline
+                                    let text_left = tile_x + 3.0_f32;
+                                    let text_right = expand_rect.left() - 5.0_f32;
+                                    let text_w = (text_right - text_left).max(0.0_f32);
+                                    if text_w >= 34.0_f32 {
+                                        if let Some(newest) = latest_rev {
+                                            let top_line = format!(
+                                                "{} · {}",
+                                                newest.short_name(),
+                                                newest.rev_badge()
+                                            );
+                                            let top_galley = WidgetText::from(
+                                                RichText::new(top_line)
+                                                    .monospace()
+                                                    .size(9.8_f32)
+                                                    .strong()
+                                                    .color(p.text),
+                                            )
+                                            .into_galley(
+                                                ui,
+                                                Some(TextWrapMode::Truncate),
+                                                text_w,
+                                                TextStyle::Small,
+                                            );
+
+                                            let headline =
+                                                revision_headline(newest, latest_delta.as_deref());
+                                            let bot_galley = WidgetText::from(
+                                                RichText::new(headline)
+                                                    .size(9.5_f32)
+                                                    .color(p.muted),
+                                            )
+                                            .into_galley(
+                                                ui,
+                                                Some(TextWrapMode::Truncate),
+                                                text_w,
+                                                TextStyle::Small,
+                                            );
+
+                                            let top_y = strip_rect.top() + 1.0_f32;
+                                            let bot_y = (strip_rect.bottom()
+                                                - bot_galley.size().y
+                                                - 0.5_f32)
+                                                .max(top_y + top_galley.size().y + 1.0_f32);
+                                            painter.galley(
+                                                pos2(text_left, top_y),
+                                                top_galley,
+                                                p.text,
+                                            );
+                                            if bot_y + bot_galley.size().y
+                                                <= strip_rect.bottom() + 2.0_f32
+                                            {
+                                                painter.galley(
+                                                    pos2(text_left, bot_y),
+                                                    bot_galley,
+                                                    p.muted,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
                             }
 
                             // Row 3: Connected footer line (Next · ... / last_line | counts)
@@ -992,15 +1544,113 @@ fn paint_persona_card(
         );
         ui.painter().rect_filled(spine_rect, CornerRadius::same(2), spine_col);
 
-        let resp = frame_resp
-            .response
-            .interact(Sense::click())
+        // Register parent card interaction FIRST, then child widgets AFTER so egui's
+        // reverse-order hit-test ALWAYS gives priority to child pills/tiles/buttons!
+        let card_resp = ui
+            .interact(
+                card_rect,
+                ui.id().with(("persona-card", &person.id, in_delta_rail)),
+                Sense::click(),
+            )
             .on_hover_cursor(CursorIcon::PointingHand);
-        if resp.hovered() {
+
+        if let Some((tip_rect, tip_txt)) = tool_tip_hit {
+            ui.interact(
+                tip_rect,
+                ui.id().with(("persona-tool-tip", &person.id)),
+                Sense::hover(),
+            )
+            .on_hover_text(tip_txt);
+        }
+
+        let mut child_acted = false;
+        let mut child_hovered = false;
+
+        if let Some((pill_rect, newest_id, tip)) = delta_pill_hit {
+            let resp = ui
+                .interact(
+                    pill_rect,
+                    ui.id().with(("persona-delta-pill", &person.id, in_delta_rail)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(tip);
+            if resp.hovered() {
+                child_hovered = true;
+            }
+            if resp.double_clicked() {
+                *focus = Focus::Persona(person.id.clone());
+                delta_view.open_revision(newest_id, Some(person.id.clone()), true);
+                child_acted = true;
+            } else if resp.clicked() {
+                *focus = Focus::Persona(person.id.clone());
+                delta_view.open_revision(newest_id, Some(person.id.clone()), in_delta_rail);
+                child_acted = true;
+            }
+        }
+
+        for (tile_idx, (tile_rect, rev_id, tip)) in micro_tile_hits.into_iter().enumerate() {
+            let resp = ui
+                .interact(
+                    tile_rect,
+                    ui.id().with(("persona-delta-tile", &person.id, rev_id, tile_idx, in_delta_rail)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(tip);
+            if resp.hovered() {
+                child_hovered = true;
+            }
+            if resp.double_clicked() {
+                *focus = Focus::Persona(person.id.clone());
+                delta_view.open_revision(rev_id, Some(person.id.clone()), true);
+                child_acted = true;
+            } else if resp.clicked() {
+                *focus = Focus::Persona(person.id.clone());
+                delta_view.open_revision(rev_id, Some(person.id.clone()), in_delta_rail);
+                child_acted = true;
+            }
+        }
+
+        if let Some((expand_rect, newest_id)) = expand_btn_hit {
+            let resp = ui
+                .interact(
+                    expand_rect,
+                    ui.id().with(("persona-delta-expand", &person.id, in_delta_rail)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("Expand Visual Delta Stage for this persona");
+            if resp.hovered() {
+                child_hovered = true;
+            }
+            if resp.clicked() {
+                *focus = Focus::Persona(person.id.clone());
+                delta_view.open_revision(newest_id, Some(person.id.clone()), true);
+                child_acted = true;
+            }
+        }
+
+        if card_resp.hovered() || child_hovered {
             *next_hovered = Some(node);
         }
-        if resp.clicked() {
-            if selected {
+        if !child_acted && card_resp.clicked() {
+            if in_delta_rail {
+                if delta_filtered_self && *focus == Focus::Persona(person.id.clone()) {
+                    delta_view.persona_filter = None;
+                    delta_view.file_filter = None;
+                    delta_view.playing = false;
+                    *focus = Focus::None;
+                } else {
+                    *focus = Focus::Persona(person.id.clone());
+                    delta_view.persona_filter = Some(person.id.clone());
+                    delta_view.file_filter = None;
+                    delta_view.playing = false;
+                    if let Some(newest) = latest_rev {
+                        delta_view.selected_rev_id = Some(newest.id);
+                    }
+                }
+            } else if selected {
                 *focus = Focus::None;
             } else {
                 *focus = Focus::Persona(person.id.clone());
@@ -1257,18 +1907,21 @@ fn paint_status_pill(
     );
 }
 
-fn paint_tool_pill(ui: &mut Ui, label: &str, tone: Color32, p: theme::Palette, dark: bool) {
+fn paint_tool_pill(
+    ui: &mut Ui,
+    label: &str,
+    max_w: f32,
+    tone: Color32,
+    p: theme::Palette,
+    dark: bool,
+) -> Rect {
     let fill = widgets::dual_wash(p, dark, tone);
     let ink = p.ink_on(tone, fill);
-    let galley = WidgetText::from(RichText::new(label).monospace().size(10.0_f32).color(ink))
-        .into_galley(
-            ui,
-            Some(TextWrapMode::Truncate),
-            (ui.available_width() - 22.0_f32).max(40.0_f32),
-            TextStyle::Small,
-        );
-    let sz = galley.size();
     let icon_zone = 13.0_f32;
+    let text_max = (max_w.min(ui.available_width()) - icon_zone - 11.0_f32).max(40.0_f32);
+    let galley = WidgetText::from(RichText::new(label).monospace().size(10.0_f32).color(ink))
+        .into_galley(ui, Some(TextWrapMode::Truncate), text_max, TextStyle::Small);
+    let sz = galley.size();
     let (rect, _) = ui.allocate_exact_size(
         vec2(sz.x + icon_zone + 11.0_f32, (sz.y + 4.0_f32).max(17.0_f32)),
         Sense::hover(),
@@ -1295,13 +1948,22 @@ fn paint_tool_pill(ui: &mut Ui, label: &str, tone: Color32, p: theme::Palette, d
         galley,
         ink,
     );
+    rect
 }
 
-fn paint_phase_micro_chip(ui: &mut Ui, label: &str, tone: Color32, p: theme::Palette, dark: bool) {
+fn paint_phase_micro_chip(
+    ui: &mut Ui,
+    label: &str,
+    max_w: f32,
+    tone: Color32,
+    p: theme::Palette,
+    dark: bool,
+) -> Rect {
     let fill = widgets::dual_wash(p, dark, tone);
     let ink = p.ink_on(tone, fill);
+    let text_max = (max_w.min(ui.available_width()) - 12.0_f32).max(36.0_f32);
     let galley = WidgetText::from(RichText::new(label).monospace().size(9.5_f32).strong().color(ink))
-        .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+        .into_galley(ui, Some(TextWrapMode::Truncate), text_max, TextStyle::Small);
     let sz = galley.size();
     let (rect, _) = ui.allocate_exact_size(
         vec2(sz.x + 12.0_f32, (sz.y + 4.0_f32).max(16.0_f32)),
@@ -1320,6 +1982,7 @@ fn paint_phase_micro_chip(ui: &mut Ui, label: &str, tone: Color32, p: theme::Pal
         galley,
         ink,
     );
+    rect
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1439,10 +2102,7 @@ fn paint_works_column(
             }
             let content_h = (ui.cursor().min.y - start_y).max(0.0_f32);
             if can_center {
-                ui.ctx().data_mut(|d| d.insert_temp(height_key, content_h));
-                if prev_measured.is_none_or(|prev| (prev - content_h).abs() > 1.0_f32) {
-                    ui.ctx().request_repaint();
-                }
+                update_layout_height_bounded(ui.ctx(), height_key, prev_measured, content_h);
             }
             ui.add_space(8.0_f32);
         });
@@ -1662,7 +2322,7 @@ fn paint_work_card(
                     }
 
                     if work.outcomes.len() > MAX_OUTCOME_ROWS {
-                        let extra = work.outcomes.len() - MAX_OUTCOME_ROWS;
+                        let extra = work.outcomes.len().saturating_sub(MAX_OUTCOME_ROWS);
                         let more_resp = ui
                             .add(
                                 egui::Label::new(
@@ -2144,6 +2804,9 @@ fn paint_delivery_filters(
 fn paint_deliveries_column(
     ui: &mut Ui,
     view: &View,
+    ledger: &FileRevisionLedger,
+    delta_service: &mut DeltaService,
+    delta_view: &mut StageDeltaView,
     scoped_deliveries: &[&DeliveryNode],
     scoped_persona_count: usize,
     col_rect: Rect,
@@ -2282,6 +2945,9 @@ fn paint_deliveries_column(
                 let card_rect = paint_delivery_card(
                     ui,
                     view,
+                    ledger,
+                    delta_service,
+                    delta_view,
                     d,
                     card_w,
                     card_metrics,
@@ -2404,6 +3070,9 @@ fn paint_filter_pill(
 fn paint_delivery_card(
     ui: &mut Ui,
     view: &View,
+    ledger: &FileRevisionLedger,
+    delta_service: &mut DeltaService,
+    delta_view: &mut StageDeltaView,
     d: &DeliveryNode,
     card_w: f32,
     metrics: DeliveryCardMetrics,
@@ -2492,20 +3161,34 @@ fn paint_delivery_card(
         let header_rect = Rect::from_min_size(inner_rect.min, vec2(inner_w, metrics.header_h));
         paint_delivery_header(ui, view, d, header_rect, owner_col, fill, p, dark);
 
+        // Optional right-pinned 72×60px visual thumbnail well when width >= 215px & revision matches
+        let matched_rev = if inner_w >= 215.0_f32 {
+            match_delivery_revision(d, ledger)
+        } else {
+            None
+        };
+        let thumb_w = 72.0_f32;
+        let thumb_gap = 8.0_f32;
+        let left_w = if matched_rev.is_some() {
+            (inner_w - thumb_w - thumb_gap).max(120.0_f32)
+        } else {
+            inner_w
+        };
+
         // Row 2: Crisp 2-line wrapped Delivery Title (height scaled to active text line height)
         let title_rect = Rect::from_min_size(
-            pos2(inner_rect.left(), inner_rect.top() + metrics.header_h + 2.0_f32),
-            vec2(inner_w, metrics.title_h),
+            pos2(inner_rect.left(), inner_rect.top() + metrics.header_h + 3.0_f32),
+            vec2(left_w, metrics.title_h),
         );
         let title_clip = title_rect.intersect(ui.clip_rect());
         if title_clip.is_positive() {
-            let budget = (((inner_w / 7.1_f32).floor() as usize).clamp(20, 64)) * 2;
+            let budget = (((left_w / 7.1_f32).floor() as usize).clamp(16, 64)) * 2;
             let title_galley = WidgetText::from(
                 RichText::new(clip(&d.title, budget))
                     .size(12.5_f32)
                     .color(p.text),
             )
-            .into_galley(ui, Some(TextWrapMode::Wrap), inner_w, TextStyle::Body);
+            .into_galley(ui, Some(TextWrapMode::Wrap), left_w, TextStyle::Body);
             ui.painter()
                 .with_clip_rect(title_clip)
                 .galley(title_rect.min, title_galley, p.text);
@@ -2514,17 +3197,117 @@ fn paint_delivery_card(
         // Row 3: Bottom-pinned artifact format pills (up to 4 unique) + right-aligned file count
         let footer_rect = Rect::from_min_size(
             pos2(inner_rect.left(), inner_rect.bottom() - metrics.footer_h),
-            vec2(inner_w, metrics.footer_h),
+            vec2(left_w, metrics.footer_h),
         );
         paint_delivery_artifacts_row(ui, d, footer_rect, p, dark);
 
+        // Paint right-pinned 72×60px visual delta thumbnail well below the header row
+        let mut thumb_hit: Option<(Rect, u64, String)> = None;
+        if let Some(rev) = matched_rev {
+            let body_top = inner_rect.top() + metrics.header_h + 4.0_f32;
+            let body_h = (inner_rect.bottom() - body_top).max(24.0_f32);
+            let thumb_h = 60.0_f32.min(body_h);
+            let thumb_rect = Rect::from_min_size(
+                pos2(
+                    inner_rect.right() - thumb_w,
+                    body_top + ((body_h - thumb_h) * 0.5_f32).max(0.0_f32),
+                ),
+                vec2(thumb_w, thumb_h),
+            );
+            let delta = delta_service.get_or_request(rev.delta_key(), Priority::Visible);
+            delta_ui::paint_delta_mini_thumb(
+                ui,
+                thumb_rect,
+                rev,
+                delta.as_deref(),
+                delta_service,
+                owner_col,
+                p,
+                dark,
+            );
+
+            // Tiny `Δ` corner chip (top-right inside thumbnail well, clear of bottom-right diff pill)
+            let chip_rect = Rect::from_min_size(
+                pos2(thumb_rect.right() - 16.0_f32, thumb_rect.top() + 3.0_f32),
+                vec2(13.0_f32, 13.0_f32),
+            );
+            let chip_bg = if dark {
+                Color32::from_rgba_unmultiplied(23, 25, 28, 224)
+            } else {
+                Color32::from_rgba_unmultiplied(253, 252, 248, 232)
+            };
+            let chip_ink = p.ink_on(owner_col, chip_bg);
+            let painter = ui.painter().with_clip_rect(thumb_rect);
+            painter.rect_filled(chip_rect, CornerRadius::same(3), chip_bg);
+            painter.rect_stroke(
+                chip_rect,
+                CornerRadius::same(3),
+                Stroke::new(0.7_f32, chip_ink.gamma_multiply(0.55_f32)),
+                StrokeKind::Inside,
+            );
+            painter.text(
+                chip_rect.center(),
+                Align2::CENTER_CENTER,
+                "Δ",
+                FontId::monospace(8.5_f32),
+                chip_ink,
+            );
+
+            if ui.rect_contains_pointer(thumb_rect) {
+                ui.painter().rect_stroke(
+                    thumb_rect,
+                    CornerRadius::same(4),
+                    Stroke::new(1.25_f32, p.ink_on(owner_col, fill)),
+                    StrokeKind::Inside,
+                );
+            }
+
+            let headline = revision_headline(rev, delta.as_deref());
+            let tip = format!(
+                "{} · {}\n{}\nClick to inspect delivery · Double-click to expand diff",
+                rev.short_name(),
+                rev.rev_badge(),
+                headline,
+            );
+            thumb_hit = Some((thumb_rect, rev.id, tip));
+        }
+
+        // Register parent card FIRST, then thumbnail AFTER so thumbnail hit-tests cleanly on top
         let resp = ui
             .interact(rect, ui.id().with(("del-card", &d.reference)), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
-        if resp.hovered() {
+
+        let mut thumb_acted = false;
+        let mut thumb_hovered = false;
+        if let Some((thumb_rect, rev_id, tip)) = thumb_hit {
+            let tresp = ui
+                .interact(
+                    thumb_rect,
+                    ui.id().with(("del-card-thumb", &d.reference, rev_id)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(tip);
+            if tresp.hovered() {
+                thumb_hovered = true;
+            }
+            if tresp.double_clicked() {
+                *focus = Focus::Delivery(d.reference.clone());
+                let owner_opt = (!d.owner.is_empty()).then(|| d.owner.clone());
+                delta_view.open_revision(rev_id, owner_opt, true);
+                thumb_acted = true;
+            } else if tresp.clicked() {
+                *focus = Focus::Delivery(d.reference.clone());
+                delta_view.selected_rev_id = Some(rev_id);
+                delta_view.follow_live = false;
+                thumb_acted = true;
+            }
+        }
+
+        if resp.hovered() || thumb_hovered {
             *next_hovered = Some(node);
         }
-        if resp.clicked() {
+        if !thumb_acted && resp.clicked() {
             if selected {
                 *focus = Focus::None;
             } else {
@@ -2849,7 +3632,7 @@ fn paint_peer_arcs(
         let frac = if persona_order.len() == 2 {
             0.85_f32
         } else {
-            let span = (arc.idx_b - arc.idx_a) as f32;
+            let span = arc.idx_b.saturating_sub(arc.idx_a) as f32;
             let stagger = ((arc.idx_a % 3) as f32) * 0.06_f32;
             (0.55_f32 + 0.22_f32 * (span - 1.0_f32).min(3.0_f32) + stagger).clamp(0.55_f32, 1.25_f32)
         };
@@ -3393,4 +4176,1473 @@ fn phase_for(id: &str) -> f64 {
         h = h.wrapping_mul(31).wrapping_add(u64::from(b));
     }
     (h % 1000) as f64 / 1000.0_f64
+}
+
+// ---------------------------------------------------------------------------
+// Visual Delta Helpers (Persona Badges, Micro-Filmstrips & Delivery Matching)
+// ---------------------------------------------------------------------------
+
+fn shorten_tool_target(target: &str) -> &str {
+    let trimmed = target.trim();
+    if !trimmed.contains(char::is_whitespace) && (trimmed.contains('/') || trimmed.contains('\\')) {
+        let stripped = trimmed.trim_end_matches(['/', '\\']);
+        stripped
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(trimmed)
+    } else {
+        trimmed
+    }
+}
+
+fn format_persona_tool_label(
+    person: &PersonaNow,
+    max_chars: usize,
+) -> Option<(String, Option<String>)> {
+    let tool = person.tool.as_deref().map(str::trim).filter(|t| !t.is_empty())?;
+    let queued_prefix = if person.tool_queued { "Queued · " } else { "" };
+    if let Some(target) = person
+        .tool_target
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        let short_target = shorten_tool_target(target);
+        let full = format!("{queued_prefix}{tool} · {target}");
+        let display = clip(&format!("{queued_prefix}{tool} · {short_target}"), max_chars);
+        return Some((display, Some(full)));
+    }
+    if let Some(detail) = person
+        .active_phase_detail
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+    {
+        return Some((clip(detail, max_chars), Some(detail.to_owned())));
+    }
+    Some((clip(&format!("{queued_prefix}{tool}"), max_chars), None))
+}
+
+fn revision_format_tone(rev: &FileRevision, p: theme::Palette) -> Color32 {
+    let ext = rev.ext();
+    match ext.as_str() {
+        "kicad_pcb" | "kicad_sch" | "kicad_mod" | "kicad_sym" | "kicad_pro" | "spice" | "cir"
+        | "net" => p.teal,
+        "json" | "jsonl" | "csv" | "tsv" | "yaml" | "yml" | "toml" | "xml" | "rpt" | "drc"
+        | "erc" => p.amber,
+        "py" | "rs" | "ts" | "tsx" | "js" | "jsx" | "c" | "h" | "cpp" | "hpp" | "cc" | "go"
+        | "sh" | "bash" | "sql" | "html" | "css" => p.blue,
+        "md" | "markdown" | "txt" | "ipynb" | "pdf" => p.purple,
+        "svg" | "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "stl" | "obj" | "glb"
+        | "gltf" => p.accent,
+        _ => {
+            let media = rev.current.media.to_ascii_lowercase();
+            if media.contains("json") {
+                p.amber
+            } else if media.contains("svg") || media.starts_with("image/") {
+                p.accent
+            } else if media.contains("markdown") {
+                p.purple
+            } else if media.starts_with("text/") {
+                p.blue
+            } else {
+                p.muted
+            }
+        }
+    }
+}
+
+fn revision_headline(rev: &FileRevision, delta: Option<&DeltaResult>) -> String {
+    if let Some(d) = delta {
+        let h = d.headline.trim();
+        if !h.is_empty() {
+            return h.to_owned();
+        }
+    }
+    let desc = rev.description.trim();
+    if !desc.is_empty() {
+        return desc.to_owned();
+    }
+    match rev.change_kind {
+        ChangeKind::Created => "Created file".to_owned(),
+        ChangeKind::PathRecreated => "Recreated file".to_owned(),
+        ChangeKind::Retired => "Retired file".to_owned(),
+        ChangeKind::MetadataOnly => "Updated metadata".to_owned(),
+        ChangeKind::Modified => "Updated file".to_owned(),
+    }
+}
+
+fn revision_visual_rank(rev: &FileRevision) -> u8 {
+    let ext = rev.ext();
+    match ext.as_str() {
+        "kicad_pcb" | "kicad_sch" => 0,
+        "svg" | "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" => 1,
+        "json" | "jsonl" | "csv" | "tsv" | "yaml" | "yml" | "toml" | "rpt" | "drc" | "erc" => 2,
+        "rs" | "py" | "ts" | "tsx" | "js" | "jsx" | "c" | "h" | "cpp" | "go" | "md" | "markdown" => {
+            3
+        }
+        _ => {
+            let media = rev.current.media.to_ascii_lowercase();
+            if media.contains("svg") || media.starts_with("image/") {
+                1
+            } else if media.contains("json") {
+                2
+            } else if media.starts_with("text/") {
+                3
+            } else {
+                4
+            }
+        }
+    }
+}
+
+fn consider_delivery_revision<'a>(
+    best: &mut Option<((bool, u8, bool, i64), &'a FileRevision)>,
+    rev: &'a FileRevision,
+    exact_match: bool,
+) {
+    let rank = revision_visual_rank(rev);
+    let has_prev = rev.previous.is_some();
+    let score = (exact_match, u8::MAX.saturating_sub(rank), has_prev, rev.sort_order);
+    if best.as_ref().is_none_or(|(b_score, _)| score > *b_score) {
+        *best = Some((score, rev));
+    }
+}
+
+fn match_delivery_revision<'a>(
+    d: &DeliveryNode,
+    ledger: &'a FileRevisionLedger,
+) -> Option<&'a FileRevision> {
+    let mut best: Option<((bool, u8, bool, i64), &'a FileRevision)> = None;
+
+    for art in &d.artifacts {
+        if art.path.is_empty() {
+            continue;
+        }
+        let idxs = ledger.by_path.get(&art.path).or_else(|| {
+            art.path
+                .strip_prefix("./")
+                .and_then(|stripped| ledger.by_path.get(stripped))
+        });
+        let Some(idxs) = idxs else {
+            continue;
+        };
+        let exact = idxs
+            .iter()
+            .rev()
+            .filter_map(|&idx| ledger.revisions.get(idx))
+            .find(|rev| {
+                (!art.reference.is_empty() && rev.current.reference == art.reference)
+                    || rev.delivery_refs.iter().any(|r| r == &d.reference)
+            });
+        if let Some(rev) = exact {
+            consider_delivery_revision(&mut best, rev, true);
+        } else if let Some(latest) = idxs.last().and_then(|&idx| ledger.revisions.get(idx)) {
+            consider_delivery_revision(&mut best, latest, false);
+        }
+    }
+
+    if best.is_none() && !d.owner.is_empty() {
+        if let Some(idxs) = ledger.by_persona.get(&d.owner) {
+            for &idx in idxs.iter().rev().take(64) {
+                let Some(rev) = ledger.revisions.get(idx) else {
+                    continue;
+                };
+                let matches_del = rev.delivery_refs.iter().any(|r| r == &d.reference)
+                    || d.artifacts
+                        .iter()
+                        .any(|a| !a.reference.is_empty() && a.reference == rev.current.reference);
+                if matches_del {
+                    consider_delivery_revision(&mut best, rev, true);
+                }
+            }
+        }
+    }
+
+    best.map(|(_, rev)| rev)
+}
+
+// ---------------------------------------------------------------------------
+// Enhancement B: In-Place Visual Delta Stage (ZERO Popup Windows!)
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn paint_expanded_delta_stage(
+    ui: &mut Ui,
+    view: &View,
+    state: &mut State,
+    stream: &StreamMonitorState,
+    ledger: &FileRevisionLedger,
+    delta_service: &mut DeltaService,
+    delta_view: &mut StageDeltaView,
+    scoped_personas: &[&PersonaNow],
+    stage_rect: Rect,
+    ui_now: f64,
+    time: f64,
+    animating: bool,
+    keyboard_free: bool,
+    focus: &mut Focus,
+    actions: &mut Actions,
+    p: theme::Palette,
+    dark: bool,
+) {
+    let show_left_rail = stage_rect.width() >= 760.0_f32;
+    let delta_rect = if show_left_rail {
+        let gutter_w = 28.0_f32;
+        let rail_w = 256.0_f32;
+        let divider_w = 14.0_f32;
+        let col1_x0 = stage_rect.left() + gutter_w;
+        let col1_x1 = col1_x0 + rail_w;
+        let divider_x = col1_x1 + divider_w * 0.5_f32;
+        let delta_x0 = col1_x1 + divider_w;
+
+        let rail_header = Rect::from_min_max(
+            pos2(stage_rect.left(), stage_rect.top()),
+            pos2(col1_x1, stage_rect.top() + DELTA_HEADER_H),
+        );
+        let body_top = rail_header.bottom() + HEADER_GAP;
+        let body_bottom = stage_rect.bottom().max(body_top + 64.0_f32);
+        let col1_rect = Rect::from_min_max(pos2(col1_x0, body_top), pos2(col1_x1, body_bottom));
+        let body_clip =
+            Rect::from_min_max(pos2(stage_rect.left(), body_top), pos2(col1_x1, body_bottom));
+
+        // Left Rail micro-header (`01 PERSONAS` + optional `All` filter reset pill)
+        let cy = rail_header.center().y;
+        let mut right_edge = col1_x1;
+        if delta_view.persona_filter.is_some() {
+            if let Some(res) = paint_header_pill(
+                ui,
+                right_edge,
+                cy,
+                "All personas",
+                TEAL,
+                "Show visual deltas across all personas",
+                "delta-rail-all-personas",
+                p,
+                dark,
+            ) {
+                if res.clicked {
+                    delta_view.persona_filter = None;
+                    delta_view.file_filter = None;
+                    delta_view.playing = false;
+                }
+                right_edge = res.rect.left() - 6.0_f32;
+            }
+        }
+        let hdr_max_w = (right_edge - col1_x0 - 4.0_f32).max(40.0_f32);
+        let hdr_galley = WidgetText::from(
+            RichText::new("01 PERSONAS")
+                .font(FontId::monospace(10.0_f32))
+                .color(p.muted)
+                .extra_letter_spacing(1.2_f32),
+        )
+        .into_galley(ui, Some(TextWrapMode::Truncate), hdr_max_w, TextStyle::Small);
+        ui.painter().with_clip_rect(rail_header).galley(
+            pos2(col1_x0, cy - hdr_galley.size().y * 0.5_f32),
+            hdr_galley,
+            p.muted,
+        );
+        ui.painter().hline(
+            col1_x0..=col1_x1,
+            rail_header.bottom() + 2.0_f32,
+            Stroke::new(
+                0.75_f32,
+                p.hairline.gamma_multiply(if dark { 0.7_f32 } else { 0.85_f32 }),
+            ),
+        );
+
+        let has_focus = *focus != Focus::None;
+        let active_lit = resolve_active_lit(view, focus, state.hovered.as_ref());
+        let mut next_hovered: Option<Node> = None;
+        let mut persona_order: Vec<(String, Rect)> = Vec::new();
+        let mut persona_rects: BTreeMap<String, Rect> = BTreeMap::new();
+
+        ui.scope_builder(
+            UiBuilder::new()
+                .id_salt("stage-delta-left-rail")
+                .max_rect(col1_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+            |ui| {
+                paint_personas_column(
+                    ui,
+                    view,
+                    stream,
+                    ledger,
+                    delta_service,
+                    delta_view,
+                    scoped_personas,
+                    col1_rect,
+                    &active_lit,
+                    has_focus,
+                    state.hovered.as_ref(),
+                    time,
+                    true,
+                    focus,
+                    actions,
+                    &mut next_hovered,
+                    &mut persona_order,
+                    &mut persona_rects,
+                    p,
+                    dark,
+                );
+            },
+        );
+
+        let rail_layout = LayoutMetrics {
+            stage: stage_rect,
+            header: rail_header,
+            body_clip,
+            gutter_x0: stage_rect.left(),
+            col1: col1_rect,
+            col2: Rect::NOTHING,
+            col3: Rect::NOTHING,
+        };
+        let conn_painter = ui.painter().with_clip_rect(body_clip);
+        paint_peer_arcs(
+            ui,
+            &conn_painter,
+            view,
+            &rail_layout,
+            &persona_order,
+            &active_lit,
+            time,
+            animating,
+            focus,
+            p,
+            dark,
+        );
+
+        if next_hovered != state.hovered {
+            state.hovered = next_hovered;
+            ui.ctx().request_repaint();
+        }
+
+        // Clean architectural vertical divider separating Col 1 Rail and Expanded Visual Delta Stage
+        ui.painter().vline(
+            divider_x,
+            stage_rect.top()..=stage_rect.bottom(),
+            Stroke::new(
+                1.0_f32,
+                p.hairline.gamma_multiply(if dark { 0.85_f32 } else { 0.95_f32 }),
+            ),
+        );
+
+        Rect::from_min_max(
+            pos2(delta_x0, stage_rect.top()),
+            pos2(stage_rect.right().max(delta_x0 + 240.0_f32), stage_rect.bottom()),
+        )
+    } else {
+        stage_rect
+    };
+
+    // Right Expanded Delta Surface (occupies Col 2 + Col 3, or full width on < 760px)
+    ui.scope_builder(
+        UiBuilder::new()
+            .id_salt("stage-visual-delta-surface")
+            .max_rect(delta_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+        |ui| {
+            paint_delta_surface(
+                ui,
+                view,
+                state,
+                ledger,
+                delta_service,
+                delta_view,
+                scoped_personas,
+                delta_rect,
+                ui_now,
+                keyboard_free,
+                p,
+                dark,
+            );
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_delta_surface(
+    ui: &mut Ui,
+    view: &View,
+    state: &mut State,
+    ledger: &FileRevisionLedger,
+    delta_service: &mut DeltaService,
+    delta_view: &mut StageDeltaView,
+    scoped_personas: &[&PersonaNow],
+    delta_rect: Rect,
+    ui_now: f64,
+    keyboard_free: bool,
+    p: theme::Palette,
+    dark: bool,
+) {
+    let surface_w = delta_rect.width().max(240.0_f32);
+    ui.set_width(surface_w);
+    ui.spacing_mut().item_spacing.y = 6.0_f32;
+
+    // Drop stale persona filter if persona no longer exists and has no ledger entries
+    if delta_view.persona_filter.as_deref().is_some_and(|pid| {
+        view.model.persona(pid).is_none() && ledger.persona_revisions(pid).is_empty()
+    }) {
+        delta_view.persona_filter = None;
+    }
+
+    let scoped_persona_ids: BTreeSet<&str> =
+        scoped_personas.iter().map(|pr| pr.id.as_str()).collect();
+
+    // 1. Collect chronological revisions filtered by work scope and persona_filter
+    let persona_revs: Vec<&FileRevision> = ledger
+        .revisions
+        .iter()
+        .filter(|rev| {
+            let work_ok = match view.scope_work {
+                Some(wid) => {
+                    rev.work_id == wid
+                        || (rev.work_id.is_empty()
+                            && scoped_persona_ids.contains(rev.persona_id.as_str()))
+                }
+                None => true,
+            };
+            if !work_ok {
+                return false;
+            }
+            match delta_view.persona_filter.as_deref() {
+                Some(pid) => rev.persona_id == pid,
+                None => true,
+            }
+        })
+        .collect();
+
+    // 2. Identify top 3 highest-signal file paths before applying file_filter
+    let top_files = collect_top_delta_files(&persona_revs, delta_view.file_filter.as_deref(), p);
+
+    // 3. Apply optional file_filter (auto-clearing if stale)
+    let filtered_revs: Vec<&FileRevision> = match delta_view.file_filter.as_deref() {
+        Some(fpath) => {
+            let matched: Vec<&FileRevision> = persona_revs
+                .iter()
+                .copied()
+                .filter(|r| r.current.path == fpath)
+                .collect();
+            if matched.is_empty() && !persona_revs.is_empty() {
+                delta_view.file_filter = None;
+                persona_revs
+            } else {
+                matched
+            }
+        }
+        None => persona_revs,
+    };
+
+    let total = filtered_revs.len();
+    let mut selected_idx = if total == 0 {
+        0
+    } else if delta_view.follow_live && !delta_view.playing {
+        total.saturating_sub(1)
+    } else {
+        delta_view
+            .selected_rev_id
+            .and_then(|id| filtered_revs.iter().position(|r| r.id == id))
+            .unwrap_or_else(|| total.saturating_sub(1))
+    };
+
+    // Keyboard stepping (`←` / `→`) when no text box or popup has focus
+    if keyboard_free && total > 1 {
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft))
+            && selected_idx > 0
+        {
+            selected_idx = selected_idx.saturating_sub(1);
+            delta_view.selected_rev_id = Some(filtered_revs[selected_idx].id);
+            delta_view.follow_live = false;
+            delta_view.playing = false;
+        } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight))
+            && selected_idx.saturating_add(1) < total
+        {
+            selected_idx = selected_idx.saturating_add(1);
+            delta_view.selected_rev_id = Some(filtered_revs[selected_idx].id);
+            delta_view.follow_live = false;
+            delta_view.playing = false;
+        }
+    }
+
+    // Auto-play stepping every 1.5s (strictly stops at final step -> 0.0 Hz idle)
+    if total <= 1 {
+        delta_view.playing = false;
+    } else if delta_view.playing {
+        if delta_view.last_step_at <= 0.0_f64 || ui_now < delta_view.last_step_at {
+            delta_view.last_step_at = ui_now;
+        }
+        let elapsed = ui_now - delta_view.last_step_at;
+        if elapsed >= DELTA_PLAY_INTERVAL_SECS {
+            if selected_idx.saturating_add(1) < total {
+                selected_idx = selected_idx.saturating_add(1);
+                delta_view.selected_rev_id = Some(filtered_revs[selected_idx].id);
+                delta_view.last_step_at = ui_now;
+            } else {
+                delta_view.playing = false;
+            }
+        }
+        if delta_view.playing {
+            let rem = (DELTA_PLAY_INTERVAL_SECS - (ui_now - delta_view.last_step_at))
+                .clamp(0.05_f64, DELTA_PLAY_INTERVAL_SECS);
+            ui.ctx().request_repaint_after(Duration::from_secs_f64(rem));
+        }
+    }
+
+    if total > 0 {
+        delta_view.selected_rev_id = Some(filtered_revs[selected_idx].id);
+    }
+
+    // Zone 1: Micro-header (`24px`, height-bounded `egui::Sides`)
+    paint_delta_micro_header(
+        ui,
+        view,
+        delta_view,
+        &top_files,
+        &filtered_revs,
+        &mut selected_idx,
+        surface_w,
+        ui_now,
+        p,
+        dark,
+    );
+
+    // Subtle calibration rule beneath the micro-header
+    let rule_y = ui.cursor().min.y - 4.0_f32;
+    ui.painter().hline(
+        delta_rect.left()..=delta_rect.right(),
+        rule_y,
+        Stroke::new(
+            0.75_f32,
+            p.hairline.gamma_multiply(if dark { 0.7_f32 } else { 0.85_f32 }),
+        ),
+    );
+
+    if total == 0 {
+        let empty_h = (delta_rect.bottom() - ui.cursor().min.y).max(180.0_f32);
+        paint_delta_empty_surface(ui, delta_view, surface_w, empty_h, p, dark);
+        return;
+    }
+
+    // Zone 2: Chronological Visual Filmstrip (`98px` tall `ScrollArea::horizontal`)
+    paint_delta_filmstrip(
+        ui,
+        view,
+        state,
+        delta_service,
+        delta_view,
+        &filtered_revs,
+        &mut selected_idx,
+        surface_w,
+        p,
+        dark,
+    );
+
+    // Prefetch adjacent revisions so ←/→ and playback stepping feel instantaneous
+    if selected_idx > 0 {
+        if let Some(prev_rev) = filtered_revs.get(selected_idx.saturating_sub(1)) {
+            delta_service.request(prev_rev.delta_key(), Priority::Prefetch);
+        }
+    }
+    if selected_idx.saturating_add(1) < total {
+        if let Some(next_rev) = filtered_revs.get(selected_idx.saturating_add(1)) {
+            delta_service.request(next_rev.delta_key(), Priority::Prefetch);
+        }
+    }
+
+    // Zone 3: Full Interactive Visual Diff Canvas (fills all remaining height, ~460–540px+)
+    let selected_rev = filtered_revs[selected_idx.min(total.saturating_sub(1))];
+    let delta = delta_service.get_or_request(selected_rev.delta_key(), Priority::Interactive);
+
+    let remaining_h = (delta_rect.bottom() - ui.cursor().min.y).max(180.0_f32);
+    let inner_margin = Margin::symmetric(10, 8);
+    let inner_w =
+        (surface_w - f32::from(inner_margin.left + inner_margin.right) - 2.0_f32).max(180.0_f32);
+    let inner_h =
+        (remaining_h - f32::from(inner_margin.top + inner_margin.bottom) - 2.0_f32).max(150.0_f32);
+
+    let folio_resp = egui::Frame::new()
+        .fill(p.panel)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(CornerRadius::same(10))
+        .shadow(widgets::folio_shadow(dark))
+        .inner_margin(inner_margin)
+        .show(ui, |ui| {
+            ui.set_width(inner_w);
+            ui.set_min_height(inner_h);
+            delta_ui::paint_delta_inspector(
+                ui,
+                selected_rev,
+                delta.as_deref(),
+                delta_service,
+                &mut delta_view.inspector,
+                inner_h,
+                false,
+                p,
+                dark,
+            );
+        });
+    if dark {
+        let fr = folio_resp.response.rect;
+        ui.painter().line_segment(
+            [
+                pos2(fr.left() + 12.0_f32, fr.top() + 1.0_f32),
+                pos2(fr.right() - 12.0_f32, fr.top() + 1.0_f32),
+            ],
+            Stroke::new(1.0_f32, p.specular),
+        );
+    }
+}
+
+struct DeltaFileChipInfo {
+    full_path: String,
+    short_name: String,
+    count: usize,
+    tone: Color32,
+}
+
+fn delta_file_chip_rank(rev: &FileRevision) -> u8 {
+    let name_lc = rev.short_name().to_ascii_lowercase();
+    if name_lc.starts_with('.') || name_lc.starts_with('~') {
+        return 8;
+    }
+    let ext = rev.ext();
+    match ext.as_str() {
+        "kicad_pcb" => 0,
+        "kicad_sch" => 1,
+        "drc" | "erc" | "rpt" => 2,
+        "json" if name_lc.contains("drc") || name_lc.contains("erc") => 2,
+        "svg" | "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" => 3,
+        "py" | "rs" | "ts" | "tsx" | "js" | "jsx" | "c" | "h" | "cpp" | "hpp" | "cc" | "go"
+        | "sh" | "bash" => 4,
+        "json" | "jsonl" | "csv" | "tsv" | "yaml" | "yml" | "toml" | "xml" => 5,
+        "kicad_mod" | "kicad_sym" | "kicad_pro" | "spice" | "cir" | "net" => 6,
+        "md" | "markdown" | "txt" | "ipynb" | "pdf" => 7,
+        _ => {
+            let media = rev.current.media.to_ascii_lowercase();
+            if media.contains("svg") || media.starts_with("image/") {
+                3
+            } else if media.contains("json") {
+                5
+            } else if media.starts_with("text/") {
+                7
+            } else {
+                8
+            }
+        }
+    }
+}
+
+fn collect_top_delta_files(
+    revs: &[&FileRevision],
+    active_filter: Option<&str>,
+    p: theme::Palette,
+) -> Vec<DeltaFileChipInfo> {
+    let mut stats: BTreeMap<&str, (usize, i64, &FileRevision)> = BTreeMap::new();
+    for &rev in revs {
+        stats
+            .entry(rev.current.path.as_str())
+            .and_modify(|(cnt, max_ord, latest)| {
+                *cnt = cnt.saturating_add(1);
+                if rev.sort_order >= *max_ord {
+                    *max_ord = rev.sort_order;
+                    *latest = rev;
+                }
+            })
+            .or_insert((1, rev.sort_order, rev));
+    }
+    let mut ranked: Vec<(&str, usize, u8, i64, &FileRevision)> = stats
+        .into_iter()
+        .map(|(path, (cnt, ord, rev))| (path, cnt, delta_file_chip_rank(rev), ord, rev))
+        .collect();
+    ranked.sort_by(|a, b| {
+        (b.1 > 1)
+            .cmp(&(a.1 > 1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.3.cmp(&a.3))
+            .then_with(|| a.0.cmp(b.0))
+    });
+
+    let mut chosen: Vec<(&str, usize, &FileRevision)> = Vec::with_capacity(MAX_DELTA_FILE_CHIPS);
+    let mut seen_ranks = [false; 5];
+    for &(path, cnt, rank, _, rev) in &ranked {
+        if chosen.len() >= MAX_DELTA_FILE_CHIPS {
+            break;
+        }
+        if cnt > 1 && (rank as usize) < seen_ranks.len() && !seen_ranks[rank as usize] {
+            seen_ranks[rank as usize] = true;
+            chosen.push((path, cnt, rev));
+        }
+    }
+    for &(path, cnt, _, _, rev) in &ranked {
+        if chosen.len() >= MAX_DELTA_FILE_CHIPS {
+            break;
+        }
+        if !chosen.iter().any(|(p_existing, _, _)| *p_existing == path) {
+            chosen.push((path, cnt, rev));
+        }
+    }
+
+    if let Some(active) = active_filter {
+        if !chosen.iter().any(|(path, _, _)| *path == active) {
+            if let Some(&(path, cnt, _, _, rev)) =
+                ranked.iter().find(|(path, _, _, _, _)| *path == active)
+            {
+                if chosen.len() >= MAX_DELTA_FILE_CHIPS {
+                    chosen.pop();
+                }
+                chosen.push((path, cnt, rev));
+            }
+        }
+    }
+
+    chosen
+        .into_iter()
+        .map(|(path, count, rev)| DeltaFileChipInfo {
+            full_path: path.to_owned(),
+            short_name: rev.short_name().to_owned(),
+            count,
+            tone: revision_format_tone(rev, p),
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_delta_micro_header(
+    ui: &mut Ui,
+    view: &View,
+    delta_view: &mut StageDeltaView,
+    top_files: &[DeltaFileChipInfo],
+    filtered_revs: &[&FileRevision],
+    selected_idx: &mut usize,
+    surface_w: f32,
+    ui_now: f64,
+    p: theme::Palette,
+    dark: bool,
+) {
+    let total = filtered_revs.len();
+    let compact_controls = surface_w < 540.0_f32;
+    let compact_title =
+        surface_w < 780.0_f32 || (top_files.len() > 1 && surface_w < 1080.0_f32);
+
+    let scope_name = match delta_view.persona_filter.as_deref() {
+        Some(pid) => view.model.label(pid),
+        None => "All",
+    };
+    let title_txt = if compact_title {
+        format!("02–03 VISUAL DELTA · {scope_name} ({total})")
+    } else {
+        format!("02–03 VISUAL DELTA STAGE · {scope_name} ({total})")
+    };
+
+    let has_persona_filter = delta_view.persona_filter.is_some();
+    let cur_file_filter = delta_view.file_filter.clone();
+    let mut clear_persona_filter = false;
+    let mut next_file_filter: Option<Option<String>> = None;
+
+    egui::Sides::new()
+        .height(DELTA_HEADER_H)
+        .spacing(8.0_f32)
+        .shrink_left()
+        .show(
+            ui,
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 5.0_f32;
+                let title_galley = WidgetText::from(
+                    RichText::new(&title_txt)
+                        .font(FontId::monospace(10.0_f32))
+                        .strong()
+                        .extra_letter_spacing(0.8_f32)
+                        .color(p.muted),
+                )
+                .into_galley(
+                    ui,
+                    Some(TextWrapMode::Truncate),
+                    if top_files.len() > 1 && surface_w >= 680.0_f32 {
+                        (ui.available_width() * 0.44_f32).max(110.0_f32)
+                    } else {
+                        ui.available_width().max(64.0_f32)
+                    },
+                    TextStyle::Small,
+                );
+                let tsz = title_galley.size();
+                let (tr, _) =
+                    ui.allocate_exact_size(vec2(tsz.x, DELTA_HEADER_H), Sense::hover());
+                ui.painter().galley(
+                    pos2(tr.left(), tr.center().y - tsz.y * 0.5_f32),
+                    title_galley,
+                    p.muted,
+                );
+
+                if has_persona_filter && ui.available_width() >= 22.0_f32 {
+                    if paint_delta_chip_btn(
+                        ui,
+                        "×",
+                        "Clear persona filter and show all personas",
+                        p.accent,
+                        true,
+                        true,
+                        p,
+                        dark,
+                    ) {
+                        clear_persona_filter = true;
+                    }
+                }
+
+                // Compact file-path filter chips (All + up to 3 high-signal files) when room permits
+                if top_files.len() > 1 && ui.available_width() >= 90.0_f32 {
+                    let all_sel = cur_file_filter.is_none();
+                    if paint_delta_chip_btn(
+                        ui,
+                        "All",
+                        "Show changes across all files",
+                        TEAL,
+                        all_sel,
+                        true,
+                        p,
+                        dark,
+                    ) {
+                        next_file_filter = Some(None);
+                    }
+                    for f in top_files {
+                        let is_sel =
+                            cur_file_filter.as_deref() == Some(f.full_path.as_str());
+                        let label = clip(&f.short_name, 18);
+                        let est_w = measure_delta_chip_width(ui, &label);
+                        if est_w > ui.available_width() {
+                            if !is_sel {
+                                continue;
+                            }
+                            if est_w > ui.available_width() + 8.0_f32 {
+                                break;
+                            }
+                        }
+                        let tip = format!(
+                            "{} ({} revision{})",
+                            f.full_path,
+                            f.count,
+                            if f.count == 1 { "" } else { "s" }
+                        );
+                        if paint_delta_chip_btn(ui, &label, &tip, f.tone, is_sel, true, p, dark) {
+                            if is_sel {
+                                next_file_filter = Some(None);
+                            } else {
+                                next_file_filter = Some(Some(f.full_path.clone()));
+                            }
+                        }
+                    }
+                }
+            },
+            |ui| {
+                // `egui::Sides` right closure lays out right-to-left: add rightmost widgets FIRST.
+                ui.spacing_mut().item_spacing.x = 4.0_f32;
+
+                // Rightmost: `[↙ Stage graph]` button
+                let back_label = if compact_controls {
+                    "↙ Graph"
+                } else {
+                    "↙ Stage graph"
+                };
+                if paint_delta_chip_btn(
+                    ui,
+                    back_label,
+                    "Return to 3-column Stage graph (Esc)",
+                    p.accent,
+                    true,
+                    true,
+                    p,
+                    dark,
+                ) {
+                    delta_view.collapse();
+                }
+
+                // `[Live ●]` toggle
+                let live_label = if delta_view.follow_live {
+                    "Live ●"
+                } else {
+                    "Live ○"
+                };
+                if paint_delta_chip_btn(
+                    ui,
+                    live_label,
+                    if delta_view.follow_live {
+                        "Following newest file changes live (click to lock step)"
+                    } else {
+                        "Jump to newest change and follow live updates"
+                    },
+                    TEAL,
+                    delta_view.follow_live,
+                    true,
+                    p,
+                    dark,
+                ) {
+                    delta_view.follow_live = !delta_view.follow_live;
+                    if delta_view.follow_live {
+                        delta_view.playing = false;
+                        if total > 0 {
+                            *selected_idx = total.saturating_sub(1);
+                            delta_view.selected_rev_id = Some(filtered_revs[*selected_idx].id);
+                        }
+                    }
+                }
+
+                // `[▶ Play]` / `[⏸ Pause]`
+                let play_label = if delta_view.playing {
+                    if compact_controls { "⏸" } else { "⏸ Pause" }
+                } else if compact_controls {
+                    "▶"
+                } else {
+                    "▶ Play"
+                };
+                if paint_delta_chip_btn(
+                    ui,
+                    play_label,
+                    if delta_view.playing {
+                        "Pause visual diff playback"
+                    } else {
+                        "Auto-advance chronological diffs every 1.5s"
+                    },
+                    p.amber,
+                    delta_view.playing,
+                    total > 1,
+                    p,
+                    dark,
+                ) {
+                    if delta_view.playing {
+                        delta_view.playing = false;
+                    } else if total > 1 {
+                        delta_view.playing = true;
+                        delta_view.follow_live = false;
+                        delta_view.last_step_at = ui_now;
+                        if selected_idx.saturating_add(1) >= total {
+                            *selected_idx = 0;
+                            delta_view.selected_rev_id = Some(filtered_revs[0].id);
+                        }
+                    }
+                }
+
+                // `[▶]` step next
+                let can_next = total > 0 && selected_idx.saturating_add(1) < total;
+                if paint_delta_chip_btn(
+                    ui,
+                    "▶",
+                    "Next revision (→)",
+                    p.muted,
+                    false,
+                    can_next,
+                    p,
+                    dark,
+                ) && can_next
+                {
+                    *selected_idx = selected_idx.saturating_add(1);
+                    delta_view.selected_rev_id = Some(filtered_revs[*selected_idx].id);
+                    delta_view.follow_live = false;
+                    delta_view.playing = false;
+                }
+
+                // `Step K/N` readout
+                let step_txt = if total == 0 {
+                    "Step 0/0".to_owned()
+                } else {
+                    format!("Step {}/{total}", selected_idx.saturating_add(1))
+                };
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(step_txt)
+                            .monospace()
+                            .size(10.0_f32)
+                            .color(p.muted),
+                    )
+                    .extend()
+                    .selectable(false),
+                );
+
+                // `[◀]` step prev
+                let can_prev = total > 0 && *selected_idx > 0;
+                if paint_delta_chip_btn(
+                    ui,
+                    "◀",
+                    "Previous revision (←)",
+                    p.muted,
+                    false,
+                    can_prev,
+                    p,
+                    dark,
+                ) && can_prev
+                {
+                    *selected_idx = selected_idx.saturating_sub(1);
+                    delta_view.selected_rev_id = Some(filtered_revs[*selected_idx].id);
+                    delta_view.follow_live = false;
+                    delta_view.playing = false;
+                }
+            },
+        );
+
+    if clear_persona_filter {
+        delta_view.persona_filter = None;
+        delta_view.file_filter = None;
+        delta_view.playing = false;
+    } else if let Some(new_filter) = next_file_filter {
+        delta_view.file_filter = new_filter;
+        delta_view.playing = false;
+    }
+}
+
+fn measure_delta_chip_width(ui: &Ui, label: &str) -> f32 {
+    WidgetText::from(RichText::new(label).monospace().size(9.8_f32).strong())
+        .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small)
+        .size()
+        .x
+        .ceil()
+        + 12.0_f32
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_delta_chip_btn(
+    ui: &mut Ui,
+    label: &str,
+    tip: &str,
+    tone: Color32,
+    active: bool,
+    enabled: bool,
+    p: theme::Palette,
+    dark: bool,
+) -> bool {
+    let galley = WidgetText::from(RichText::new(label).monospace().size(9.8_f32).strong())
+        .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+    let sz = galley.size();
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(
+        vec2(sz.x + 11.0_f32, (sz.y + 5.0_f32).clamp(19.0_f32, DELTA_HEADER_H)),
+        sense,
+    );
+    let hovered = enabled && resp.hovered();
+    let fill = if !enabled {
+        p.field.gamma_multiply(0.55_f32)
+    } else if active {
+        p.panel.lerp_to_gamma(tone, if dark { 0.24_f32 } else { 0.14_f32 })
+    } else if hovered {
+        p.hover
+    } else {
+        p.field
+    };
+    let ink = if !enabled {
+        p.muted.gamma_multiply(0.45_f32)
+    } else if active {
+        p.ink_on(tone, fill)
+    } else if tone == p.muted {
+        if hovered { p.text } else { p.muted }
+    } else {
+        p.ink_on(tone, fill)
+    };
+    let stroke_col = if !enabled {
+        p.hairline
+    } else if active {
+        ink.gamma_multiply(0.72_f32)
+    } else if hovered {
+        p.border.lerp_to_gamma(ink, 0.45_f32)
+    } else {
+        p.border
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(7), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(7),
+        Stroke::new(if active { 1.0_f32 } else { 0.75_f32 }, stroke_col),
+        StrokeKind::Inside,
+    );
+    painter.galley(
+        pos2(rect.center().x - sz.x * 0.5_f32, rect.center().y - sz.y * 0.5_f32),
+        galley,
+        ink,
+    );
+    let resp = if enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+    resp.on_hover_text(tip).clicked() && enabled
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_delta_filmstrip(
+    ui: &mut Ui,
+    view: &View,
+    state: &mut State,
+    delta_service: &mut DeltaService,
+    delta_view: &mut StageDeltaView,
+    filtered_revs: &[&FileRevision],
+    selected_idx: &mut usize,
+    surface_w: f32,
+    p: theme::Palette,
+    dark: bool,
+) {
+    let total = filtered_revs.len();
+    let frame_margin = Margin::symmetric(6, 4);
+    let inner_w =
+        (surface_w - f32::from(frame_margin.left + frame_margin.right) - 2.0_f32).max(160.0_f32);
+    let scroll_h =
+        (DELTA_FILMSTRIP_H - f32::from(frame_margin.top + frame_margin.bottom) - 2.0_f32)
+            .max(DELTA_STEP_H);
+
+    egui::Frame::new()
+        .fill(p.plinth)
+        .stroke(Stroke::new(0.85_f32, p.hairline))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(frame_margin)
+        .show(ui, |ui| {
+            ui.set_width(inner_w);
+            ui.set_min_height(scroll_h);
+            ui.set_max_height(scroll_h);
+
+            let stride = DELTA_STEP_W + DELTA_STEP_GAP;
+            let total_w = if total == 0 {
+                1.0_f32
+            } else {
+                (total as f32) * DELTA_STEP_W
+                    + (total.saturating_sub(1) as f32) * DELTA_STEP_GAP
+            };
+
+            egui::ScrollArea::horizontal()
+                .id_salt((
+                    "stage-delta-filmstrip",
+                    delta_view.persona_filter.as_deref(),
+                    delta_view.file_filter.as_deref(),
+                ))
+                .max_height(scroll_h)
+                .min_scrolled_height(scroll_h)
+                .auto_shrink([false, false])
+                .show_viewport(ui, |ui, viewport| {
+                    let (content_rect, _) =
+                        ui.allocate_exact_size(vec2(total_w, DELTA_STEP_H), Sense::hover());
+
+                    // Auto-scroll to active card ONLY on initial open or selection change (0.0 Hz idle)
+                    let active_rev_id = filtered_revs.get(*selected_idx).map(|r| r.id);
+                    let selection_changed = !state.last_filmstrip_expanded
+                        || state.last_filmstrip_rev_id != active_rev_id;
+                    if selection_changed {
+                        state.last_filmstrip_expanded = true;
+                        state.last_filmstrip_rev_id = active_rev_id;
+                        if total > 0 {
+                            let sel_x = content_rect.left() + (*selected_idx as f32) * stride;
+                            let sel_rect = Rect::from_min_size(
+                                pos2(sel_x, content_rect.top()),
+                                vec2(DELTA_STEP_W, DELTA_STEP_H),
+                            );
+                            let align = if delta_view.follow_live {
+                                Some(Align::Max)
+                            } else {
+                                None
+                            };
+                            ui.scroll_to_rect(sel_rect.expand2(vec2(12.0_f32, 0.0_f32)), align);
+                        }
+                    }
+
+                    let vis_start = ((viewport.min.x / stride).floor().max(0.0_f32) as usize)
+                        .saturating_sub(1)
+                        .min(total);
+                    let vis_end = (((viewport.max.x / stride).ceil().max(0.0_f32) as usize)
+                        .saturating_add(2))
+                    .max(vis_start)
+                    .min(total);
+
+                    for i in vis_start..vis_end {
+                        let rev = filtered_revs[i];
+                        let card_x = content_rect.left() + (i as f32) * stride;
+                        let card_rect = Rect::from_min_size(
+                            pos2(card_x, content_rect.top()),
+                            vec2(DELTA_STEP_W, DELTA_STEP_H),
+                        );
+                        let is_selected = i == *selected_idx;
+                        let person_col = if rev.persona_id.is_empty() {
+                            TEAL
+                        } else {
+                            view.color(&rev.persona_id)
+                        };
+                        let hovered = ui.rect_contains_pointer(card_rect);
+                        let card_fill = if is_selected {
+                            p.panel.lerp_to_gamma(
+                                person_col,
+                                if dark { 0.16_f32 } else { 0.09_f32 },
+                            )
+                        } else if hovered {
+                            p.panel.lerp_to_gamma(p.hover, if dark { 0.50_f32 } else { 0.55_f32 })
+                        } else {
+                            p.panel
+                        };
+                        let card_border = if is_selected {
+                            p.ink_on(person_col, card_fill)
+                        } else if hovered {
+                            p.border.lerp_to_gamma(p.ink_on(person_col, card_fill), 0.5_f32)
+                        } else {
+                            p.border
+                        };
+
+                        let painter = ui.painter().with_clip_rect(card_rect.intersect(ui.clip_rect()));
+                        painter.rect_filled(card_rect, CornerRadius::same(7), card_fill);
+                        painter.rect_stroke(
+                            card_rect,
+                            CornerRadius::same(7),
+                            Stroke::new(if is_selected { 1.45_f32 } else { 0.85_f32 }, card_border),
+                            StrokeKind::Inside,
+                        );
+
+                        // Row 1 (top 15px): `#k · rev_badge` | time
+                        let row1_y = card_rect.top() + 4.0_f32;
+                        let time_txt = clock(rev.created);
+                        let time_g = WidgetText::from(
+                            RichText::new(&time_txt)
+                                .monospace()
+                                .size(8.8_f32)
+                                .color(p.muted),
+                        )
+                        .into_galley(
+                            ui,
+                            Some(TextWrapMode::Extend),
+                            f32::INFINITY,
+                            TextStyle::Small,
+                        );
+                        let time_w = time_g.size().x;
+                        let left_max = (DELTA_STEP_W - 12.0_f32 - time_w - 4.0_f32).max(28.0_f32);
+                        let step_hdr = format!("#{} · {}", i.saturating_add(1), rev.rev_badge());
+                        let step_col = if is_selected {
+                            p.ink_on(person_col, card_fill)
+                        } else {
+                            p.muted
+                        };
+                        let hdr_g = WidgetText::from(
+                            RichText::new(&step_hdr)
+                                .monospace()
+                                .size(9.0_f32)
+                                .strong()
+                                .color(step_col),
+                        )
+                        .into_galley(
+                            ui,
+                            Some(TextWrapMode::Truncate),
+                            left_max,
+                            TextStyle::Small,
+                        );
+                        painter.galley(pos2(card_rect.left() + 6.0_f32, row1_y), hdr_g, step_col);
+                        painter.galley(
+                            pos2(card_rect.right() - 6.0_f32 - time_w, row1_y + 0.5_f32),
+                            time_g,
+                            p.muted,
+                        );
+
+                        // Row 2 (middle 120×44px): mini visual delta thumbnail
+                        let thumb_rect = Rect::from_min_size(
+                            pos2(card_rect.left() + 6.0_f32, card_rect.top() + 20.0_f32),
+                            vec2(120.0_f32, 44.0_f32),
+                        );
+                        let delta =
+                            delta_service.get_or_request(rev.delta_key(), Priority::Visible);
+                        delta_ui::paint_delta_mini_thumb(
+                            ui,
+                            thumb_rect,
+                            rev,
+                            delta.as_deref(),
+                            delta_service,
+                            person_col,
+                            p,
+                            dark,
+                        );
+
+                        // Row 3 (bottom 15px): persona dot + truncated filename
+                        let row3_cy = card_rect.bottom() - 9.5_f32;
+                        let dot_col = p.ink_on(person_col, card_fill);
+                        painter.circle_filled(
+                            pos2(card_rect.left() + 8.5_f32, row3_cy),
+                            2.3_f32,
+                            dot_col,
+                        );
+                        let name_x = card_rect.left() + 14.0_f32;
+                        let name_max_w = (card_rect.right() - 6.0_f32 - name_x).max(24.0_f32);
+                        let name_rt = if is_selected {
+                            RichText::new(rev.short_name())
+                                .size(10.0_f32)
+                                .strong()
+                                .color(p.text)
+                        } else {
+                            RichText::new(rev.short_name()).size(10.0_f32).color(p.text)
+                        };
+                        let name_g = WidgetText::from(name_rt).into_galley(
+                            ui,
+                            Some(TextWrapMode::Truncate),
+                            name_max_w,
+                            TextStyle::Small,
+                        );
+                        painter.galley(
+                            pos2(name_x, row3_cy - name_g.size().y * 0.5_f32),
+                            name_g,
+                            p.text,
+                        );
+
+                        // Subtle connecting chevron between consecutive step cards
+                        if i.saturating_add(1) < total {
+                            let cx = card_rect.right() + DELTA_STEP_GAP * 0.5_f32;
+                            let cy = card_rect.center().y;
+                            let chev_col = if is_selected || i.saturating_add(1) == *selected_idx {
+                                p.ink(TEAL).gamma_multiply(0.85_f32)
+                            } else {
+                                p.muted.gamma_multiply(0.42_f32)
+                            };
+                            let chev_st = Stroke::new(1.2_f32, chev_col);
+                            let cp = ui.painter();
+                            cp.line_segment(
+                                [pos2(cx - 2.2_f32, cy - 4.0_f32), pos2(cx + 2.2_f32, cy)],
+                                chev_st,
+                            );
+                            cp.line_segment(
+                                [pos2(cx + 2.2_f32, cy), pos2(cx - 2.2_f32, cy + 4.0_f32)],
+                                chev_st,
+                            );
+                        }
+
+                        // Clickable step interaction
+                        let who = if rev.persona_id.is_empty() {
+                            "Workspace"
+                        } else {
+                            view.model.label(&rev.persona_id)
+                        };
+                        let headline = revision_headline(rev, delta.as_deref());
+                        let tip = format!(
+                            "#{} {} ({})\nBy {who} · {time_txt}\n{headline}",
+                            i.saturating_add(1),
+                            rev.current.path,
+                            rev.rev_badge(),
+                        );
+                        let resp = ui
+                            .interact(
+                                card_rect,
+                                ui.id().with(("delta-filmstrip-step", rev.id)),
+                                Sense::click(),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(tip);
+                        if resp.clicked() {
+                            *selected_idx = i;
+                            delta_view.selected_rev_id = Some(rev.id);
+                            delta_view.follow_live = false;
+                            delta_view.playing = false;
+                            state.last_filmstrip_rev_id = Some(rev.id);
+                        }
+                    }
+                });
+        });
+}
+
+fn paint_delta_empty_surface(
+    ui: &mut Ui,
+    delta_view: &mut StageDeltaView,
+    surface_w: f32,
+    avail_h: f32,
+    p: theme::Palette,
+    dark: bool,
+) {
+    let has_filter = delta_view.persona_filter.is_some() || delta_view.file_filter.is_some();
+    let inner_w = (surface_w - 32.0_f32).max(160.0_f32);
+    egui::Frame::new()
+        .fill(p.panel)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(CornerRadius::same(10))
+        .shadow(widgets::folio_shadow(dark))
+        .inner_margin(Margin::symmetric(16, 20))
+        .show(ui, |ui| {
+            ui.set_width(inner_w);
+            ui.set_min_height((avail_h - 42.0_f32).max(120.0_f32));
+            ui.add_space(((avail_h - 140.0_f32) * 0.35_f32).clamp(8.0_f32, 96.0_f32));
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new("VISUAL DELTA STAGE")
+                        .monospace()
+                        .size(10.0_f32)
+                        .extra_letter_spacing(1.2_f32)
+                        .color(p.muted),
+                );
+                ui.add_space(4.0_f32);
+                ui.label(
+                    RichText::new(if has_filter {
+                        "No file revisions match this filter"
+                    } else {
+                        "No file revisions yet"
+                    })
+                    .size(16.0_f32)
+                    .strong()
+                    .color(p.text),
+                );
+                ui.add_space(4.0_f32);
+                ui.label(
+                    RichText::new(
+                        "As personas write or edit workspace files and assets, live visual before→after diffs appear here.",
+                    )
+                    .size(12.0_f32)
+                    .color(p.muted),
+                );
+                ui.add_space(12.0_f32);
+                let btn_pad_x = ui.spacing().button_padding.x * 2.0_f32 + 2.0_f32;
+                let btn_gap = 8.0_f32;
+                let back_w = (WidgetText::from("↙ Stage graph")
+                    .into_galley(
+                        ui,
+                        Some(TextWrapMode::Extend),
+                        f32::INFINITY,
+                        TextStyle::Button,
+                    )
+                    .size()
+                    .x
+                    + btn_pad_x)
+                    .ceil();
+                let reset_w = if has_filter {
+                    (WidgetText::from(RichText::new("Show all changes").strong())
+                        .into_galley(
+                            ui,
+                            Some(TextWrapMode::Extend),
+                            f32::INFINITY,
+                            TextStyle::Button,
+                        )
+                        .size()
+                        .x
+                        + btn_pad_x)
+                        .ceil()
+                } else {
+                    0.0_f32
+                };
+                let row_w = if has_filter {
+                    reset_w + btn_gap + back_w
+                } else {
+                    back_w
+                };
+                let row_h = ui.spacing().interact_size.y;
+                ui.allocate_ui_with_layout(
+                    vec2(row_w.min(inner_w), row_h),
+                    egui::Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = btn_gap;
+                        if has_filter
+                            && ui
+                                .add_sized([reset_w, row_h], theme::primary("Show all changes"))
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                        {
+                            delta_view.persona_filter = None;
+                            delta_view.file_filter = None;
+                        }
+                        if ui
+                            .add_sized(
+                                [back_w, row_h],
+                                egui::Button::new("↙ Stage graph")
+                                    .wrap_mode(TextWrapMode::Extend),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            delta_view.collapse();
+                        }
+                    },
+                );
+            });
+        });
 }

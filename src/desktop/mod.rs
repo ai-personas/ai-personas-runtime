@@ -1,5 +1,6 @@
 mod artifacts;
 pub(crate) mod renderers;
+pub(crate) mod delta;
 mod folder_nav;
 mod file_desk;
 mod page_view;

@@ -10,10 +10,12 @@
 pub mod code;
 pub mod diagram;
 pub mod diff;
+pub mod kicad;
 pub mod notebook;
 pub mod plugins;
 pub mod probe;
 pub mod shell;
+pub mod spice;
 pub mod structured;
 pub mod visual;
 
@@ -37,8 +39,16 @@ pub enum RendererGroup {
     Binary,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ChromeMode {
+    Standalone,
+    #[default]
+    CanvasFirst,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum RenderProfile {
+    #[default]
     FullDesk,
     InlineBounded { max_bytes: u64 },
 }
@@ -49,6 +59,17 @@ impl RenderProfile {
             Self::FullDesk => None,
             Self::InlineBounded { max_bytes } => Some(max_bytes),
         }
+    }
+
+    pub fn chrome_mode(&self) -> ChromeMode {
+        match self {
+            Self::FullDesk => ChromeMode::CanvasFirst,
+            Self::InlineBounded { .. } => ChromeMode::CanvasFirst,
+        }
+    }
+
+    pub fn hosted_chrome(&self) -> bool {
+        matches!(self.chrome_mode(), ChromeMode::CanvasFirst)
     }
 }
 
@@ -261,6 +282,12 @@ pub trait RenderedView: Send {
         ViewCapabilities::default()
     }
     fn on_command(&mut self, _cmd: ViewCommand, _ctx: &egui::Context) {}
+    fn find_next(&mut self) {}
+    fn find_prev(&mut self) {}
+    fn find_status(&self) -> Option<(usize, usize)> {
+        None
+    }
+    fn set_hosted_chrome(&mut self, _hosted: bool) {}
     fn metadata_chips(&self) -> Vec<MetadataChip> {
         Vec::new()
     }
@@ -315,6 +342,8 @@ impl RendererRegistry {
                 notebook::register(&mut reg);
                 diagram::register(&mut reg);
                 visual::register(&mut reg);
+                kicad::register(&mut reg);
+                spice::register(&mut reg);
                 plugins::register_discovered(&mut reg);
                 Arc::new(reg)
             })
@@ -382,7 +411,8 @@ impl RendererRegistry {
         for id in order {
             if let Some(renderer) = self.renderers.iter().find(|r| r.descriptor().id == id) {
                 match renderer.render(input) {
-                    Ok(view) => {
+                    Ok(mut view) => {
+                        view.set_hosted_chrome(profile.hosted_chrome());
                         let fallback_note = if errors.is_empty() {
                             None
                         } else {

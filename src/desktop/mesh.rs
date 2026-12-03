@@ -1,5 +1,5 @@
 //! Solid geometry preview for produced models. No CAD scripts are executed.
-use super::{design, theme};
+use super::theme;
 use eframe::{
     egui,
     glow::{self, HasContext},
@@ -618,106 +618,44 @@ fn format_count(n: usize) -> String {
     out
 }
 
-fn stat_pill(
+fn mesh_hud_btn(
     ui: &mut egui::Ui,
-    text: &str,
+    label: &str,
     color: egui::Color32,
-    p: theme::Palette,
+    active: bool,
+    active_bg: egui::Color32,
+    mono: bool,
 ) -> egui::Response {
-    let fg = p.ink_on(color, p.plinth);
-    let font = egui::FontId::monospace(11.5_f32);
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, fg);
-    let size = galley.size() + egui::vec2(14.0_f32, 4.0_f32);
-    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
-    if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        painter.rect_filled(rect, 5, p.plinth);
-        painter.rect_stroke(
-            rect,
-            5,
-            egui::Stroke::new(0.75_f32, p.hairline),
-            egui::StrokeKind::Inside,
-        );
-        painter.galley(
-            egui::pos2(
-                rect.left() + 7.0_f32,
-                rect.center().y - galley.size().y * 0.5_f32,
-            ),
-            galley,
-            fg,
-        );
+    let mut rt = egui::RichText::new(label).size(11.0_f32).color(color);
+    if mono {
+        rt = rt.monospace();
     }
-    response
+    ui.add(
+        egui::Button::new(rt)
+            .fill(if active {
+                active_bg
+            } else {
+                egui::Color32::TRANSPARENT
+            })
+            .stroke(egui::Stroke::NONE)
+            .corner_radius(egui::CornerRadius::same(5))
+            .min_size(egui::vec2(18.0_f32, 20.0_f32)),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn toolbar_divider(ui: &mut egui::Ui, color: egui::Color32) {
+fn mesh_hud_divider(ui: &mut egui::Ui, border: egui::Color32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(5.0_f32, 16.0_f32), egui::Sense::hover());
     if ui.is_rect_visible(rect) {
         let x = rect.center().x;
         ui.painter().line_segment(
             [
-                egui::pos2(x, rect.top() + 2.0_f32),
-                egui::pos2(x, rect.bottom() - 2.0_f32),
+                egui::pos2(x, rect.top() + 2.5_f32),
+                egui::pos2(x, rect.bottom() - 2.5_f32),
             ],
-            egui::Stroke::new(1.0_f32, color),
+            egui::Stroke::new(1.0_f32, border.gamma_multiply(0.75_f32)),
         );
     }
-}
-
-fn paint_hud_pill(
-    painter: &egui::Painter,
-    anchor: egui::Pos2,
-    align: egui::Align2,
-    text: &str,
-    dark_stage: bool,
-) {
-    let fg = if dark_stage {
-        egui::Color32::from_rgb(218, 220, 224)
-    } else {
-        egui::Color32::from_rgb(44, 46, 42)
-    };
-    let (bg, border) = if dark_stage {
-        (
-            egui::Color32::from_rgba_unmultiplied(20, 22, 26, 224),
-            egui::Color32::from_rgba_unmultiplied(82, 86, 94, 185),
-        )
-    } else {
-        (
-            egui::Color32::from_rgba_unmultiplied(249, 247, 241, 232),
-            egui::Color32::from_rgba_unmultiplied(156, 152, 142, 185),
-        )
-    };
-    let font = egui::FontId::monospace(11.0_f32);
-    let galley = painter.layout_no_wrap(text.to_owned(), font, fg);
-    let size = galley.size() + egui::vec2(14.0_f32, 6.0_f32);
-    let min = egui::pos2(
-        match align.x() {
-            egui::Align::Min => anchor.x,
-            egui::Align::Center => anchor.x - size.x * 0.5_f32,
-            egui::Align::Max => anchor.x - size.x,
-        },
-        match align.y() {
-            egui::Align::Min => anchor.y,
-            egui::Align::Center => anchor.y - size.y * 0.5_f32,
-            egui::Align::Max => anchor.y - size.y,
-        },
-    );
-    let pill = egui::Rect::from_min_size(min, size);
-    painter.rect_filled(pill, 5, bg);
-    painter.rect_stroke(
-        pill,
-        5,
-        egui::Stroke::new(0.75_f32, border),
-        egui::StrokeKind::Inside,
-    );
-    painter.galley(
-        egui::pos2(
-            pill.left() + 7.0_f32,
-            pill.center().y - galley.size().y * 0.5_f32,
-        ),
-        galley,
-        fg,
-    );
 }
 
 pub struct Viewport {
@@ -731,6 +669,9 @@ pub struct Viewport {
     ortho: bool,
     grid: bool,
     stage_dark: Option<bool>,
+    prev_ctrl_rect: Option<egui::Rect>,
+    prev_stats_rect: Option<egui::Rect>,
+    copied_until: f64,
 }
 impl Viewport {
     pub fn new(gl: Option<&Arc<glow::Context>>) -> Self {
@@ -755,6 +696,9 @@ impl Viewport {
             ortho: false,
             grid: true,
             stage_dark: None,
+            prev_ctrl_rect: None,
+            prev_stats_rect: None,
+            copied_until: 0.0,
         }
     }
     pub fn reset(&mut self) {
@@ -772,6 +716,11 @@ impl Viewport {
         }
     }
     pub fn ui(&mut self, ui: &mut egui::Ui, mesh: &Arc<Mesh>) {
+        if let Some(e) = &self.error {
+            ui.label(e);
+            return;
+        }
+
         let app_dark = ui.visuals().dark_mode;
         let p = theme::palette(ui);
         let dark_stage = self.stage_dark.unwrap_or(app_dark);
@@ -779,250 +728,14 @@ impl Viewport {
         let dim_x = format_dim(mesh.extent[0]);
         let dim_y = format_dim(mesh.extent[1]);
         let dim_z = format_dim(mesh.extent[2]);
-        let dim_summary = format!("{dim_x} × {dim_y} × {dim_z} {}", mesh.units);
         let tri_summary = format!("{} tri", format_count(mesh.triangles));
-
-        let selected_ink = p.ink_on(p.accent, p.selection);
-        let stage_label = if dark_stage { "Dark" } else { "Paper" };
         let dim_hover = if mesh.units == "m" {
             "Scene bounds in Studio’s Z-up view (X × Y × Z)"
         } else {
             "Bounding envelope X × Y × Z in file units"
         };
 
-        let bar = egui::Frame::new()
-            .fill(p.header)
-            .stroke(egui::Stroke::new(1.0_f32, p.border))
-            .corner_radius(6)
-            .inner_margin(egui::Margin::symmetric(10, 6))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width().max(1.0_f32));
-                ui.spacing_mut().button_padding = egui::vec2(7.0_f32, 3.0_f32);
-                ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 4.0_f32);
-                ui.spacing_mut().interact_size.y = 20.0_f32;
-
-                let btn_font = egui::FontId::proportional(theme::SMALL_TEXT);
-                let pill_font = egui::FontId::monospace(11.5_f32);
-                let measure_btn = |text: &str| -> f32 {
-                    ui.painter()
-                        .layout_no_wrap(text.to_owned(), btn_font.clone(), p.text)
-                        .size()
-                        .x
-                        + 16.0_f32
-                };
-                let measure_pill = |text: &str| -> f32 {
-                    ui.painter()
-                        .layout_no_wrap(text.to_owned(), pill_font.clone(), p.text)
-                        .size()
-                        .x
-                        + 14.0_f32
-                };
-                let left_w: f32 = [
-                    "Iso",
-                    "Top",
-                    "Front",
-                    "Right",
-                    "Fit",
-                    "Persp",
-                    "Ortho",
-                    "Shaded",
-                    "Edges",
-                    "Wire",
-                    "Grid",
-                    stage_label,
-                ]
-                .iter()
-                .map(|label| measure_btn(label))
-                .sum::<f32>()
-                    + 3.0_f32 * 5.0_f32
-                    + 14.0_f32 * 4.0_f32;
-                let right_w: f32 = measure_pill(&dim_summary)
-                    + measure_pill(&tri_summary)
-                    + measure_btn("Copy dimensions")
-                    + 2.0_f32 * 4.0_f32;
-                let avail_w = ui.available_width();
-                let single_row = avail_w >= left_w + right_w + 20.0_f32;
-
-                let mut draw_controls = |ui: &mut egui::Ui| {
-                    let preset_btn = |ui: &mut egui::Ui, label: &str, active: bool| -> bool {
-                        ui.add(
-                            egui::Button::new(
-                                egui::RichText::new(label)
-                                    .size(theme::SMALL_TEXT)
-                                    .color(if active { selected_ink } else { p.text }),
-                            )
-                            .small()
-                            .selected(active),
-                        )
-                        .clicked()
-                    };
-
-                    let is_iso = (self.yaw + 0.8_f32).abs() < 0.04_f32
-                        && (self.pitch - 0.55_f32).abs() < 0.04_f32;
-                    let is_top = (self.pitch - 1.565_f32).abs() < 0.04_f32;
-                    let is_front = (self.yaw + std::f32::consts::FRAC_PI_2).abs() < 0.04_f32
-                        && self.pitch.abs() < 0.04_f32;
-                    let is_right = self.yaw.abs() < 0.04_f32 && self.pitch.abs() < 0.04_f32;
-
-                    if preset_btn(ui, "Iso", is_iso) {
-                        self.yaw = -0.8_f32;
-                        self.pitch = 0.55_f32;
-                        self.target = Vec3::ZERO;
-                    }
-                    if preset_btn(ui, "Top", is_top) {
-                        self.yaw = -std::f32::consts::FRAC_PI_2;
-                        self.pitch = 1.565_f32;
-                        self.target = Vec3::ZERO;
-                    }
-                    if preset_btn(ui, "Front", is_front) {
-                        self.yaw = -std::f32::consts::FRAC_PI_2;
-                        self.pitch = 0.0_f32;
-                        self.target = Vec3::ZERO;
-                    }
-                    if preset_btn(ui, "Right", is_right) {
-                        self.yaw = 0.0_f32;
-                        self.pitch = 0.0_f32;
-                        self.target = Vec3::ZERO;
-                    }
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new("Fit")
-                                    .size(theme::SMALL_TEXT)
-                                    .color(p.text),
-                            )
-                            .small(),
-                        )
-                        .on_hover_text("Reset camera and fit model to viewport")
-                        .clicked()
-                    {
-                        self.reset();
-                    }
-
-                    toolbar_divider(ui, p.hairline);
-
-                    if preset_btn(ui, "Persp", !self.ortho) {
-                        self.ortho = false;
-                    }
-                    if preset_btn(ui, "Ortho", self.ortho) {
-                        self.ortho = true;
-                    }
-
-                    toolbar_divider(ui, p.hairline);
-
-                    if preset_btn(ui, "Shaded", self.mode == RenderMode::Shaded) {
-                        self.mode = RenderMode::Shaded;
-                    }
-                    if preset_btn(ui, "Edges", self.mode == RenderMode::Edges) {
-                        self.mode = RenderMode::Edges;
-                    }
-                    if preset_btn(ui, "Wire", self.mode == RenderMode::Wire) {
-                        self.mode = RenderMode::Wire;
-                    }
-
-                    toolbar_divider(ui, p.hairline);
-
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new("Grid")
-                                    .size(theme::SMALL_TEXT)
-                                    .color(if self.grid { selected_ink } else { p.text }),
-                            )
-                            .small()
-                            .selected(self.grid),
-                        )
-                        .on_hover_text("Toggle ground reference grid seated at mesh base")
-                        .clicked()
-                    {
-                        self.grid = !self.grid;
-                    }
-
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new(stage_label)
-                                    .size(theme::SMALL_TEXT)
-                                    .color(p.text),
-                            )
-                            .small(),
-                        )
-                        .on_hover_text("Toggle 3D stage mat between Dark Studio and Light Paper")
-                        .clicked()
-                    {
-                        self.stage_dark = Some(!dark_stage);
-                    }
-                };
-
-                let copy_dimensions_btn = |ui: &mut egui::Ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new("Copy dimensions")
-                                    .size(theme::SMALL_TEXT)
-                                    .color(p.text),
-                            )
-                            .small(),
-                        )
-                        .on_hover_text("Copy bounding envelope and triangle count")
-                        .clicked()
-                    {
-                        ui.ctx().copy_text(format!(
-                            "Envelope: X {dim_x} × Y {dim_y} × Z {dim_z} {}\nTriangles: {}",
-                            mesh.units,
-                            format_count(mesh.triangles),
-                        ));
-                    }
-                };
-
-                if single_row {
-                    egui::Sides::new().height(20.0_f32).spacing(10.0_f32).show(
-                        ui,
-                        |ui| draw_controls(ui),
-                        |ui| {
-                            copy_dimensions_btn(ui);
-                            stat_pill(ui, &tri_summary, p.muted, p);
-                            stat_pill(ui, &dim_summary, p.text, p).on_hover_text(dim_hover);
-                        },
-                    );
-                } else {
-                    ui.horizontal_wrapped(|ui| draw_controls(ui));
-                    let (sep_rect, _) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width().max(1.0_f32), 1.0_f32),
-                        egui::Sense::hover(),
-                    );
-                    if ui.is_rect_visible(sep_rect) {
-                        ui.painter().hline(
-                            sep_rect.x_range(),
-                            sep_rect.center().y,
-                            egui::Stroke::new(0.75_f32, p.hairline),
-                        );
-                    }
-                    if avail_w >= right_w + 8.0_f32 {
-                        egui::Sides::new().height(20.0_f32).spacing(8.0_f32).show(
-                            ui,
-                            |ui| {
-                                stat_pill(ui, &dim_summary, p.text, p).on_hover_text(dim_hover);
-                                stat_pill(ui, &tri_summary, p.muted, p);
-                            },
-                            |ui| copy_dimensions_btn(ui),
-                        );
-                    } else {
-                        ui.horizontal_wrapped(|ui| {
-                            stat_pill(ui, &dim_summary, p.text, p).on_hover_text(dim_hover);
-                            stat_pill(ui, &tri_summary, p.muted, p);
-                            copy_dimensions_btn(ui);
-                        });
-                    }
-                }
-            });
-        design::specimen_card_chrome(ui.painter(), bar.response.rect, 6.0_f32, None, p, app_dark);
-        ui.add_space(6.0_f32);
-
-        if let Some(e) = &self.error {
-            ui.label(e);
-            return;
-        }
+        // Edge-to-edge 3D OpenGL viewport (0px top chrome).
         let (rect, response) = ui.allocate_exact_size(
             ui.available_size().max(egui::vec2(80.0_f32, 120.0_f32)),
             egui::Sense::click_and_drag(),
@@ -1034,9 +747,24 @@ impl Viewport {
         };
         ui.painter().rect_filled(rect, 8, stage_bg);
 
+        // Exclude floating HUD capsules from orbit, pan, wheel zoom, and double-click fit.
+        let pointer_pos = ui.input(|i| i.pointer.hover_pos());
+        let press_origin = ui.input(|i| i.pointer.press_origin());
+        let interact_pos = response.interact_pointer_pos();
+        let popup_open = egui::Popup::is_any_open(ui.ctx());
+        let in_hud = |pos: egui::Pos2| {
+            self.prev_ctrl_rect.is_some_and(|r| r.contains(pos))
+                || self.prev_stats_rect.is_some_and(|r| r.contains(pos))
+        };
+        let pointer_over_hud = popup_open || pointer_pos.is_some_and(in_hud);
+        let press_in_hud = popup_open
+            || press_origin.is_some_and(in_hud)
+            || interact_pos.is_some_and(in_hud);
+
         let delta = ui.input(|i| i.pointer.delta());
-        let pan = response.dragged_by(egui::PointerButton::Secondary)
-            || (response.dragged() && ui.input(|i| i.modifiers.shift));
+        let pan = !press_in_hud
+            && (response.dragged_by(egui::PointerButton::Secondary)
+                || (response.dragged() && ui.input(|i| i.modifiers.shift)));
         let compute_basis = |yaw: f32, pitch: f32| -> (Vec3, Vec3, Vec3) {
             let eye_dir = Vec3::new(
                 yaw.cos() * pitch.cos(),
@@ -1055,16 +783,16 @@ impl Viewport {
         let (_, right_pre, up_pre) = compute_basis(self.yaw, self.pitch);
         if pan {
             self.target += (-right_pre * delta.x + up_pre * delta.y) * self.distance * 0.0015_f32;
-        } else if response.dragged() {
+        } else if response.dragged() && !press_in_hud {
             self.yaw -= delta.x * 0.009_f32;
             self.pitch = (self.pitch + delta.y * 0.009_f32).clamp(-1.565_f32, 1.565_f32);
         }
-        if response.hovered() {
+        if response.hovered() && !pointer_over_hud {
             self.distance = (self.distance
                 * (-ui.input(|i| i.smooth_scroll_delta.y) * 0.003_f32).exp())
             .clamp(0.3_f32, 100.0_f32);
         }
-        if response.double_clicked() {
+        if response.double_clicked() && !press_in_hud && !pointer_over_hud {
             self.reset();
         }
         let (eye_dir, right, up) = compute_basis(self.yaw, self.pitch);
@@ -1102,18 +830,6 @@ impl Viewport {
             8,
             egui::Stroke::new(1.0_f32, p.border),
             egui::StrokeKind::Inside,
-        );
-
-        let proj_tag = if self.ortho { "Ortho" } else { "Persp" };
-        let hud_text = format!(
-            "{proj_tag}  ·  Drag: orbit  ·  Shift/Right-drag: pan  ·  Scroll: zoom  ·  Double-click: fit"
-        );
-        paint_hud_pill(
-            &painter,
-            rect.left_bottom() + egui::vec2(10.0_f32, -10.0_f32),
-            egui::Align2::LEFT_BOTTOM,
-            &hud_text,
-            dark_stage,
         );
 
         // Crisp top-right orientation triad with circular backdrop and offset labels.
@@ -1173,6 +889,374 @@ impl Viewport {
                 egui::Color32::from_rgb(80, 82, 78)
             },
         );
+
+        // Floating translucent glass HUD overlays inside the 3D viewport rect.
+        if rect.width() >= 140.0_f32 && rect.height() >= 76.0_f32 {
+            let inset = 10.0_f32;
+            let gap = 8.0_f32;
+            let hud_h = 26.0_f32;
+            let now = ui.input(|i| i.time);
+            let show_copied = now < self.copied_until;
+            if show_copied {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(120));
+            }
+
+            let (hud_bg, hud_border, hud_text, hud_muted, hud_accent, hud_active_bg, hud_hover_bg) =
+                if dark_stage {
+                    (
+                        egui::Color32::from_rgba_unmultiplied(22, 24, 28, 215),
+                        egui::Color32::from_rgba_unmultiplied(92, 96, 106, 175),
+                        egui::Color32::from_rgb(236, 234, 228),
+                        egui::Color32::from_rgb(164, 166, 172),
+                        egui::Color32::from_rgb(244, 174, 139),
+                        egui::Color32::from_rgba_unmultiplied(244, 174, 139, 36),
+                        egui::Color32::from_rgba_unmultiplied(255, 252, 246, 24),
+                    )
+                } else {
+                    (
+                        egui::Color32::from_rgba_unmultiplied(248, 246, 240, 230),
+                        egui::Color32::from_rgba_unmultiplied(166, 162, 152, 190),
+                        egui::Color32::from_rgb(34, 35, 32),
+                        egui::Color32::from_rgb(96, 97, 90),
+                        egui::Color32::from_rgb(144, 63, 41),
+                        egui::Color32::from_rgba_unmultiplied(144, 63, 41, 28),
+                        egui::Color32::from_rgba_unmultiplied(34, 32, 28, 18),
+                    )
+                };
+
+            let stats_label = if show_copied {
+                "Copied dimensions ✓".to_owned()
+            } else {
+                format!("{dim_x}×{dim_y}×{dim_z} {} · {tri_summary}", mesh.units)
+            };
+            let est_stats_w = painter
+                .layout_no_wrap(
+                    stats_label.clone(),
+                    egui::FontId::monospace(11.0_f32),
+                    hud_text,
+                )
+                .size()
+                .x
+                + 24.0_f32;
+            let max_avail_w = (rect.width() - inset * 2.0_f32).max(80.0_f32);
+            let prev_ctrl_w = self.prev_ctrl_rect.map(|r| r.width());
+            let prev_stats_w = self.prev_stats_rect.map(|r| r.width());
+            let ctrl_w = prev_ctrl_w.unwrap_or(364.0_f32).min(max_avail_w);
+            let stats_w = prev_stats_w.unwrap_or(est_stats_w).min(max_avail_w);
+
+            let bottom_y = rect.bottom() - inset;
+            let stats_left = (rect.right() - inset - stats_w).max(rect.left() + inset);
+            let ideal_ctrl_left = rect.center().x - ctrl_w * 0.5_f32;
+            let same_row = ctrl_w + gap + stats_w <= max_avail_w;
+            let ctrl_left = if same_row {
+                if ideal_ctrl_left + ctrl_w + gap <= stats_left
+                    && ideal_ctrl_left >= rect.left() + inset
+                {
+                    ideal_ctrl_left
+                } else {
+                    (stats_left - gap - ctrl_w).max(rect.left() + inset)
+                }
+            } else {
+                ideal_ctrl_left.clamp(
+                    rect.left() + inset,
+                    (rect.right() - inset - ctrl_w).max(rect.left() + inset),
+                )
+            };
+            let ctrl_max = egui::Rect::from_min_max(
+                egui::pos2(ctrl_left, bottom_y - hud_h),
+                egui::pos2(
+                    (rect.right() - inset).max(ctrl_left + 40.0_f32),
+                    bottom_y,
+                ),
+            );
+            let stats_bottom = if same_row {
+                bottom_y
+            } else {
+                bottom_y - hud_h - 6.0_f32
+            };
+            let stats_max = egui::Rect::from_min_max(
+                egui::pos2(stats_left, stats_bottom - hud_h),
+                egui::pos2(
+                    (rect.right() - inset).max(stats_left + 40.0_f32),
+                    stats_bottom,
+                ),
+            );
+
+            let mut hud_changed = false;
+
+            // 1. Bottom-center translucent floating glass control capsule:
+            // [ Iso | Top | Front | Right | Fit ] · [ Persp/Ortho ] · [ Shaded/Edges/Wire ] · [ Grid ] · [ Dark/Paper ]
+            let ctrl_resp = ui.scope_builder(
+                egui::UiBuilder::new()
+                    .id_salt("mesh-viewport-ctrl-hud")
+                    .max_rect(ctrl_max)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                |ui| {
+                    ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+                    {
+                        let w = &mut ui.visuals_mut().widgets;
+                        w.hovered.weak_bg_fill = hud_hover_bg;
+                        w.hovered.bg_fill = hud_hover_bg;
+                        w.hovered.bg_stroke = egui::Stroke::NONE;
+                        w.active.weak_bg_fill = hud_active_bg;
+                        w.active.bg_fill = hud_active_bg;
+                        w.active.bg_stroke = egui::Stroke::NONE;
+                    }
+                    egui::Frame::new()
+                        .fill(hud_bg)
+                        .stroke(egui::Stroke::new(1.0_f32, hud_border))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(7, 3))
+                        .show(ui, |ui| {
+                            ui.set_height(20.0_f32);
+                            let tight = rect.width() < 410.0_f32;
+                            ui.spacing_mut().item_spacing =
+                                egui::vec2(if tight { 1.0_f32 } else { 2.0_f32 }, 0.0_f32);
+                            ui.spacing_mut().button_padding =
+                                egui::vec2(if tight { 3.5_f32 } else { 5.0_f32 }, 1.0_f32);
+                            ui.spacing_mut().interact_size = egui::vec2(18.0_f32, 20.0_f32);
+
+                            let is_iso = (self.yaw + 0.8_f32).abs() < 0.04_f32
+                                && (self.pitch - 0.55_f32).abs() < 0.04_f32;
+                            let is_top = (self.pitch - 1.565_f32).abs() < 0.04_f32;
+                            let is_front = (self.yaw + std::f32::consts::FRAC_PI_2).abs() < 0.04_f32
+                                && self.pitch.abs() < 0.04_f32;
+                            let is_right = self.yaw.abs() < 0.04_f32 && self.pitch.abs() < 0.04_f32;
+
+                            if mesh_hud_btn(
+                                ui,
+                                "Iso",
+                                if is_iso { hud_accent } else { hud_text },
+                                is_iso,
+                                hud_active_bg,
+                                false,
+                            )
+                            .on_hover_text("Isometric camera preset")
+                            .clicked()
+                            {
+                                self.yaw = -0.8_f32;
+                                self.pitch = 0.55_f32;
+                                self.target = Vec3::ZERO;
+                                hud_changed = true;
+                            }
+                            if mesh_hud_btn(
+                                ui,
+                                "Top",
+                                if is_top { hud_accent } else { hud_text },
+                                is_top,
+                                hud_active_bg,
+                                false,
+                            )
+                            .on_hover_text("Top camera preset")
+                            .clicked()
+                            {
+                                self.yaw = -std::f32::consts::FRAC_PI_2;
+                                self.pitch = 1.565_f32;
+                                self.target = Vec3::ZERO;
+                                hud_changed = true;
+                            }
+                            if mesh_hud_btn(
+                                ui,
+                                "Front",
+                                if is_front { hud_accent } else { hud_text },
+                                is_front,
+                                hud_active_bg,
+                                false,
+                            )
+                            .on_hover_text("Front camera preset")
+                            .clicked()
+                            {
+                                self.yaw = -std::f32::consts::FRAC_PI_2;
+                                self.pitch = 0.0_f32;
+                                self.target = Vec3::ZERO;
+                                hud_changed = true;
+                            }
+                            if mesh_hud_btn(
+                                ui,
+                                "Right",
+                                if is_right { hud_accent } else { hud_text },
+                                is_right,
+                                hud_active_bg,
+                                false,
+                            )
+                            .on_hover_text("Right side camera preset")
+                            .clicked()
+                            {
+                                self.yaw = 0.0_f32;
+                                self.pitch = 0.0_f32;
+                                self.target = Vec3::ZERO;
+                                hud_changed = true;
+                            }
+                            if mesh_hud_btn(ui, "Fit", hud_text, false, hud_active_bg, false)
+                                .on_hover_text("Reset camera and fit model to viewport (double-click)")
+                                .clicked()
+                            {
+                                self.reset();
+                                hud_changed = true;
+                            }
+
+                            mesh_hud_divider(ui, hud_border);
+
+                            let proj_label = if self.ortho { "Ortho" } else { "Persp" };
+                            if mesh_hud_btn(
+                                ui,
+                                proj_label,
+                                if self.ortho { hud_accent } else { hud_text },
+                                self.ortho,
+                                hud_active_bg,
+                                false,
+                            )
+                            .on_hover_text("Toggle Perspective / Orthographic projection")
+                            .clicked()
+                            {
+                                self.ortho = !self.ortho;
+                                hud_changed = true;
+                            }
+
+                            mesh_hud_divider(ui, hud_border);
+
+                            let mode_label = match self.mode {
+                                RenderMode::Shaded => "Shaded",
+                                RenderMode::Edges => "Edges",
+                                RenderMode::Wire => "Wire",
+                            };
+                            let mode_alt = self.mode != RenderMode::Shaded;
+                            if mesh_hud_btn(
+                                ui,
+                                mode_label,
+                                if mode_alt { hud_accent } else { hud_text },
+                                mode_alt,
+                                hud_active_bg,
+                                false,
+                            )
+                            .on_hover_text("Cycle render mode: Shaded → Edges → Wire")
+                            .clicked()
+                            {
+                                self.mode = match self.mode {
+                                    RenderMode::Shaded => RenderMode::Edges,
+                                    RenderMode::Edges => RenderMode::Wire,
+                                    RenderMode::Wire => RenderMode::Shaded,
+                                };
+                                hud_changed = true;
+                            }
+
+                            mesh_hud_divider(ui, hud_border);
+
+                            if mesh_hud_btn(
+                                ui,
+                                "Grid",
+                                if self.grid { hud_accent } else { hud_muted },
+                                self.grid,
+                                hud_active_bg,
+                                false,
+                            )
+                            .on_hover_text("Toggle ground reference grid seated at mesh base")
+                            .clicked()
+                            {
+                                self.grid = !self.grid;
+                                hud_changed = true;
+                            }
+
+                            mesh_hud_divider(ui, hud_border);
+
+                            let stage_label = if dark_stage { "Dark" } else { "Paper" };
+                            if mesh_hud_btn(
+                                ui,
+                                stage_label,
+                                hud_text,
+                                false,
+                                hud_active_bg,
+                                false,
+                            )
+                            .on_hover_text("Toggle 3D stage mat between Dark Studio and Light Paper")
+                            .clicked()
+                            {
+                                self.stage_dark = Some(!dark_stage);
+                                hud_changed = true;
+                            }
+                        })
+                        .response
+                        .rect
+                },
+            );
+            let actual_ctrl = ctrl_resp.inner;
+            let ctrl_shifted =
+                prev_ctrl_w.is_none_or(|w| (w - actual_ctrl.width()).abs() > 0.5_f32);
+            self.prev_ctrl_rect = Some(actual_ctrl);
+
+            // 2. Bottom-right compact clickable stats pill (`X×Y×Z · N tri`).
+            let show_stats = same_row || stats_bottom - hud_h > rect.top() + 86.0_f32;
+            let mut stats_shifted = false;
+            if show_stats {
+                let stats_tip = format!(
+                    "Click to copy dimensions · {dim_hover}\nDrag: orbit · Shift/Right-drag: pan · Scroll: zoom · Double-click: fit"
+                );
+                let stats_resp = ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .id_salt("mesh-viewport-stats-hud")
+                        .max_rect(stats_max)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    |ui| {
+                        ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+                        {
+                            let w = &mut ui.visuals_mut().widgets;
+                            w.hovered.weak_bg_fill = hud_hover_bg;
+                            w.hovered.bg_fill = hud_hover_bg;
+                            w.hovered.bg_stroke = egui::Stroke::NONE;
+                            w.active.weak_bg_fill = hud_active_bg;
+                            w.active.bg_fill = hud_active_bg;
+                            w.active.bg_stroke = egui::Stroke::NONE;
+                        }
+                        egui::Frame::new()
+                            .fill(hud_bg)
+                            .stroke(egui::Stroke::new(1.0_f32, hud_border))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(5, 3))
+                            .show(ui, |ui| {
+                                ui.set_height(20.0_f32);
+                                ui.spacing_mut().button_padding = egui::vec2(5.0_f32, 1.0_f32);
+                                ui.spacing_mut().interact_size = egui::vec2(18.0_f32, 20.0_f32);
+
+                                if mesh_hud_btn(
+                                    ui,
+                                    &stats_label,
+                                    if show_copied { hud_accent } else { hud_muted },
+                                    show_copied,
+                                    hud_active_bg,
+                                    true,
+                                )
+                                .on_hover_text(stats_tip)
+                                .clicked()
+                                {
+                                    ui.ctx().copy_text(format!(
+                                        "Envelope: X {dim_x} × Y {dim_y} × Z {dim_z} {}\nTriangles: {}",
+                                        mesh.units,
+                                        format_count(mesh.triangles),
+                                    ));
+                                    self.copied_until = now + 1.2;
+                                    hud_changed = true;
+                                }
+                            })
+                            .response
+                            .rect
+                    },
+                );
+                let actual_stats = stats_resp.inner;
+                stats_shifted =
+                    prev_stats_w.is_none_or(|w| (w - actual_stats.width()).abs() > 0.5_f32);
+                self.prev_stats_rect = Some(actual_stats);
+            } else {
+                self.prev_stats_rect = None;
+            }
+
+            if hud_changed || ctrl_shifted || stats_shifted {
+                ui.ctx().request_repaint();
+            }
+        } else {
+            self.prev_ctrl_rect = None;
+            self.prev_stats_rect = None;
+        }
     }
 }
 

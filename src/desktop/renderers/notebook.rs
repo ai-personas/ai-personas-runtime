@@ -807,10 +807,38 @@ impl RenderedView for NotebookView {
         }
     }
 
+    fn find_status(&self) -> Option<(usize, usize)> {
+        let q_lower = self.search_query.trim().to_lowercase();
+        if q_lower.is_empty() {
+            return None;
+        }
+        let count = self
+            .nb
+            .cells
+            .iter()
+            .filter(|cell| {
+                let kind_ok = match self.filter {
+                    CellFilter::All => true,
+                    CellFilter::Code => cell.kind == CellKind::Code,
+                    CellFilter::Markdown => cell.kind == CellKind::Markdown,
+                    CellFilter::WithOutputs => !cell.outputs.is_empty(),
+                };
+                kind_ok && cell.matches_query(&q_lower)
+            })
+            .count();
+        Some((usize::from(count > 0), count))
+    }
+
     fn metadata_chips(&self) -> Vec<MetadataChip> {
+        let lang_badge = document::language_label(&self.nb.language);
+        let lang_text = if let Some(ver) = &self.nb.language_version {
+            format!("{lang_badge} {ver}")
+        } else {
+            lang_badge
+        };
         let mut chips = vec![
             MetadataChip::tinted(self.nb.kernel_name.clone(), theme::BLUE),
-            MetadataChip::tinted(document::language_label(&self.nb.language), theme::ACCENT),
+            MetadataChip::tinted(lang_text, theme::ACCENT),
             MetadataChip::plain(format!("nbformat {}", self.nb.nbformat)),
             MetadataChip::plain(format!(
                 "{} cells · {} code · {} md",
@@ -828,78 +856,67 @@ impl RenderedView for NotebookView {
     fn ui(&mut self, ui: &mut Ui, _actions: &mut Vec<ShellAction>) {
         let p = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
-        let lang_badge = document::language_label(&self.nb.language);
-        let lang_text = if let Some(ver) = &self.nb.language_version {
-            format!("{lang_badge} {ver}")
+        let q_lower = self.search_query.trim().to_lowercase();
+
+        let match_count = if q_lower.is_empty() {
+            0
         } else {
-            lang_badge
+            self.nb
+                .cells
+                .iter()
+                .filter(|cell| {
+                    let kind_ok = match self.filter {
+                        CellFilter::All => true,
+                        CellFilter::Code => cell.kind == CellKind::Code,
+                        CellFilter::Markdown => cell.kind == CellKind::Markdown,
+                        CellFilter::WithOutputs => !cell.outputs.is_empty(),
+                    };
+                    kind_ok && cell.matches_query(&q_lower)
+                })
+                .count()
         };
 
-        // Top summary & controls strip
-        let top_bar = egui::Frame::new()
-            .fill(p.header)
-            .stroke(Stroke::new(1.0_f32, p.border))
-            .corner_radius(6)
-            .inner_margin(egui::Margin::symmetric(10, 6))
-            .show(ui, |ui| {
-                let bar_w = ui.available_width().max(1.0_f32);
-                ui.vertical(|ui| {
-                    ui.set_width(bar_w);
-
-                    // Row 1: Kernel, Language, nbformat, cell breakdown + global actions
-                    let nb_format_label = format!("nb {}", self.nb.nbformat);
-                    let mut stats = format!(
-                        "{} cells · {} code · {} md",
-                        self.nb.cells.len(),
-                        self.nb.code_count,
-                        self.nb.markdown_count
-                    );
-                    if self.nb.raw_count > 0 {
-                        stats.push_str(&format!(" · {} raw", self.nb.raw_count));
-                    }
-                    render_header_strip(
+        // ONE sleek 28px frameless hairline strip: cell filter pills left + Collapse outputs / match pill right.
+        let filter_items = [
+            (CellFilter::All, format!("All ({})", self.nb.cells.len())),
+            (CellFilter::Code, format!("Code ({})", self.nb.code_count)),
+            (
+                CellFilter::Markdown,
+                format!("Markdown ({})", self.nb.markdown_count),
+            ),
+            (
+                CellFilter::WithOutputs,
+                format!("Outputs ({})", self.nb.with_outputs_count),
+            ),
+        ];
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0_f32;
+            ui.add_space(2.0_f32);
+            ui.scope(|ui| {
+                ui.spacing_mut().interact_size.y = 22.0_f32;
+                ui.spacing_mut().item_spacing.x = 4.0_f32;
+                egui::Sides::new()
+                    .shrink_left()
+                    .height(24.0_f32)
+                    .spacing(8.0_f32)
+                    .show(
                         ui,
-                        bar_w,
-                        720.0_f32,
-                        24.0_f32,
                         |ui| {
-                            tinted_pill(ui, &self.nb.kernel_name, theme::BLUE, p);
-                            tinted_pill(ui, &lang_text, p.accent, p);
-                            neutral_pill(ui, &nb_format_label, p.muted, p);
-                            neutral_pill(ui, &stats, p.muted, p);
+                            for (kind, label) in &filter_items {
+                                let active = self.filter == *kind;
+                                if compact_seg_button(ui, label, active, p).clicked() {
+                                    self.filter = *kind;
+                                }
+                            }
                         },
                         |ui| {
-                            let copy_all_id = ui.id().with("nb-copy-all-code");
-                            copy_button_with_feedback(
-                                ui,
-                                copy_all_id,
-                                "Copy code",
-                                "Copy all code cells in notebook order",
-                                || self.nb.all_code_source(),
-                            );
-                            let wrap_label = RichText::new("Wrap")
-                                .size(theme::SMALL_TEXT)
-                                .color(if self.wrap_code { p.ink(p.accent) } else { p.text });
-                            if ui
-                                .add(egui::Button::new(wrap_label).small().selected(self.wrap_code))
-                                .on_hover_text("Toggle soft line wrapping in code cells")
-                                .clicked()
-                            {
-                                self.wrap_code = !self.wrap_code;
-                            }
                             if self.nb.with_outputs_count > 0 {
                                 let toggle_text = if self.outputs_expanded {
                                     "Collapse outputs"
                                 } else {
                                     "Expand outputs"
                                 };
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(toggle_text).size(theme::SMALL_TEXT),
-                                        )
-                                        .small(),
-                                    )
+                                if compact_seg_button(ui, toggle_text, !self.outputs_expanded, p)
                                     .on_hover_text("Expand or collapse outputs for all code cells")
                                     .clicked()
                                 {
@@ -907,63 +924,20 @@ impl RenderedView for NotebookView {
                                     self.cell_output_overrides.clear();
                                 }
                             }
-                        },
-                    );
-
-                    ui.add_space(4.0_f32);
-
-                    // Row 2: Cell filter pills + inline Find
-                    let filter_items = [
-                        (CellFilter::All, format!("All ({})", self.nb.cells.len())),
-                        (CellFilter::Code, format!("Code ({})", self.nb.code_count)),
-                        (
-                            CellFilter::Markdown,
-                            format!("Markdown ({})", self.nb.markdown_count),
-                        ),
-                        (
-                            CellFilter::WithOutputs,
-                            format!("With outputs ({})", self.nb.with_outputs_count),
-                        ),
-                    ];
-                    let find_w = if bar_w >= 580.0_f32 {
-                        190.0_f32
-                    } else {
-                        (bar_w - 36.0_f32).clamp(110.0_f32, 220.0_f32)
-                    };
-                    render_header_strip(
-                        ui,
-                        bar_w,
-                        580.0_f32,
-                        28.0_f32,
-                        |ui| {
-                            for (kind, label) in filter_items {
-                                let active = self.filter == kind;
-                                let txt = RichText::new(label)
-                                    .size(theme::SMALL_TEXT)
-                                    .color(if active { p.ink(p.accent) } else { p.text });
-                                if ui.add(egui::Button::new(txt).small().selected(active)).clicked() {
-                                    self.filter = kind;
-                                }
+                            if !q_lower.is_empty() {
+                                let tone = if match_count == 0 {
+                                    p.muted
+                                } else {
+                                    p.ink(p.amber)
+                                };
+                                neutral_pill(ui, &format!("match {match_count}"), tone, p);
                             }
                         },
-                        |ui| {
-                            if !self.search_query.is_empty()
-                                && ui.small_button("×").on_hover_text("Clear search").clicked()
-                            {
-                                self.search_query.clear();
-                            }
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.search_query)
-                                    .desired_width(find_w)
-                                    .hint_text("Find in cells & outputs…"),
-                            );
-                        },
                     );
-                });
             });
-        design::specimen_card_chrome(ui.painter(), top_bar.response.rect, 6.0_f32, None, p, dark);
-
-        ui.add_space(6.0_f32);
+            ui.add_space(1.0_f32);
+            design::divider_h(ui);
+        });
 
         if self.nb.truncated_cells > 0 {
             ui.label(
@@ -977,7 +951,6 @@ impl RenderedView for NotebookView {
             ui.add_space(4.0_f32);
         }
 
-        let q_lower = self.search_query.trim().to_lowercase();
         let visible_indices: Vec<usize> = self
             .nb
             .cells
@@ -994,31 +967,6 @@ impl RenderedView for NotebookView {
             })
             .map(|(i, _)| i)
             .collect();
-
-        if !q_lower.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                let tone = if visible_indices.is_empty() {
-                    p.muted
-                } else {
-                    p.ink(p.amber)
-                };
-                neutral_pill(
-                    ui,
-                    &format!(
-                        "{} matching {}",
-                        visible_indices.len(),
-                        if visible_indices.len() == 1 {
-                            "cell"
-                        } else {
-                            "cells"
-                        }
-                    ),
-                    tone,
-                    p,
-                );
-            });
-            ui.add_space(4.0_f32);
-        }
 
         if visible_indices.is_empty() {
             render_notebook_notice(
@@ -1953,9 +1901,11 @@ impl FileRenderer for OfficeRenderer {
         } else {
             office_view::Book::document(&bytes, ext)?
         };
+        let mut view = office_view::View::default();
+        view.set_hosted_chrome(true);
         Ok(Box::new(OfficeRenderedView {
             book,
-            view: office_view::View::default(),
+            view,
             table: data_view::TableView::default(),
         }))
     }
@@ -1985,9 +1935,22 @@ impl RenderedView for OfficeRenderedView {
         }
     }
 
+    fn set_hosted_chrome(&mut self, hosted: bool) {
+        self.view.set_hosted_chrome(hosted);
+    }
+
+    fn find_status(&self) -> Option<(usize, usize)> {
+        self.book
+            .find_match_count(&self.view)
+            .map(|count| (usize::from(count > 0), count))
+    }
+
     fn on_command(&mut self, cmd: ViewCommand, ctx: &egui::Context) {
         match cmd {
-            ViewCommand::Find(query) => self.view.set_search(query),
+            ViewCommand::Find(query) => {
+                self.view.set_search(query.clone());
+                self.table.set_filter(query);
+            }
             ViewCommand::Copy => {
                 if let Some(text) = self.book.active_plain_text(&self.view) {
                     ctx.copy_text(text);
@@ -1999,16 +1962,48 @@ impl RenderedView for OfficeRenderedView {
 
     fn metadata_chips(&self) -> Vec<MetadataChip> {
         let count = self.book.page_count();
-        let unit = match self.book.kind {
-            "Spreadsheet" => if count == 1 { "sheet" } else { "sheets" },
-            "Slide deck" => if count == 1 { "slide" } else { "slides" },
-            _ => if count == 1 { "section" } else { "sections" },
+        let badge_tone = match self.book.kind {
+            "Spreadsheet" => theme::GREEN,
+            "Slide deck" => theme::ACCENT,
+            _ => theme::BLUE,
         };
-        vec![
-            MetadataChip::tinted(self.book.format_badge(), theme::GREEN),
-            MetadataChip::plain(format!("{count} {unit}")),
-            MetadataChip::plain("Passive"),
-        ]
+        let mut chips = vec![MetadataChip::tinted(self.book.format_badge(), badge_tone)];
+        match self.book.kind {
+            "Spreadsheet" => {
+                chips.push(MetadataChip::plain(format!(
+                    "{count} {}",
+                    if count == 1 { "sheet" } else { "sheets" }
+                )));
+                if let Some(cap) = self.book.active_caption(&self.view) {
+                    chips.push(MetadataChip::plain(cap));
+                }
+            }
+            "Slide deck" => {
+                chips.push(MetadataChip::plain(format!(
+                    "{count} {}",
+                    if count == 1 { "slide" } else { "slides" }
+                )));
+            }
+            _ => {
+                if count > 1 {
+                    chips.push(MetadataChip::plain(format!("{count} sections")));
+                }
+                if let Some((words, tables)) = self.book.document_stats(&self.view) {
+                    chips.push(MetadataChip::plain(format!(
+                        "{words} {}",
+                        if words == 1 { "word" } else { "words" }
+                    )));
+                    if tables > 0 {
+                        chips.push(MetadataChip::plain(format!(
+                            "{tables} {}",
+                            if tables == 1 { "table" } else { "tables" }
+                        )));
+                    }
+                }
+            }
+        }
+        chips.push(MetadataChip::plain("Passive"));
+        chips
     }
 
     fn ui(&mut self, ui: &mut Ui, _actions: &mut Vec<ShellAction>) {
@@ -2019,6 +2014,36 @@ impl RenderedView for OfficeRenderedView {
 // ---------------------------------------------------------------------------
 // Shared Notebook UI Helpers
 // ---------------------------------------------------------------------------
+
+fn compact_seg_button(
+    ui: &mut Ui,
+    label: &str,
+    active: bool,
+    p: theme::Palette,
+) -> egui::Response {
+    let fill = if active { p.selection } else { Color32::TRANSPARENT };
+    let fg = if active {
+        p.ink_on(p.accent, fill)
+    } else {
+        p.muted
+    };
+    let mut rt = RichText::new(label).size(11.5_f32).color(fg);
+    if active {
+        rt = rt.strong();
+    }
+    let mut btn = egui::Button::new(rt)
+        .small()
+        .corner_radius(4)
+        .wrap_mode(egui::TextWrapMode::Extend);
+    if active {
+        btn = btn
+            .fill(fill)
+            .stroke(Stroke::new(0.75_f32, p.accent.gamma_multiply(0.45_f32)));
+    } else {
+        btn = btn.frame_when_inactive(false);
+    }
+    ui.add(btn)
+}
 
 /// Single-row left/right header strip using `egui::Sides`, falling back to
 /// stacked rows on very narrow panes so pills and action buttons never overlap.

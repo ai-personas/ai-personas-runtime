@@ -10,7 +10,10 @@ use crate::desktop::{
     page_view::{self, Orientation},
     theme,
 };
-use eframe::egui::{self, Color32, CursorIcon, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
+use eframe::egui::{
+    self, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, RichText, Sense, Stroke,
+    StrokeKind, Ui, UiBuilder, Vec2,
+};
 use std::{
     io::Cursor,
     path::Path,
@@ -71,6 +74,7 @@ pub struct ImageCanvasState {
     /// Pixel grid overlay toggle (renders 1px source-pixel grid at `>= 400%` zoom).
     pub show_grid: bool,
     orientation: Orientation,
+    prev_hud_rect: Option<Rect>,
 }
 
 impl Default for ImageCanvasState {
@@ -88,6 +92,7 @@ impl ImageCanvasState {
             backdrop: ImageBackdrop::Checker,
             show_grid: false,
             orientation: Orientation::Original,
+            prev_hud_rect: None,
         }
     }
 
@@ -134,9 +139,10 @@ impl ImageCanvasState {
     }
 }
 
-/// Render the reusable studio `ImageCanvas` widget with toolbar, pointer-anchored zoom,
-/// clamped drag pan, 90° rotation, 3-way backdrop mat switcher, optional pixel grid at
-/// `>= 400%` zoom, keyboard shortcuts, and floating bottom-right HUD pill.
+/// Render the reusable studio `ImageCanvas` widget edge-to-edge (0px top chrome) with
+/// pointer-anchored zoom, clamped drag pan, 90° rotation, 3-way backdrop mat switcher,
+/// optional pixel grid at `>= 400%` zoom, keyboard shortcuts, live `(x, y)` hover readout,
+/// and an interactive floating translucent glass HUD capsule inside the canvas rect.
 pub fn show(
     ui: &mut Ui,
     texture: &egui::TextureHandle,
@@ -145,23 +151,27 @@ pub fn show(
 ) -> egui::Response {
     let dark = ui.visuals().dark_mode;
     let p = theme::palette(ui);
-
     let tex_size = texture.size_vec2();
-    let oriented_tex = state.orientation.size(tex_size);
-    let est_avail = ui.available_size();
-    let est_stage_w = (est_avail.x - 32.0_f32).max(40.0_f32);
-    let est_stage_h = (est_avail.y - 72.0_f32).max(40.0_f32);
-    let est_fit = (est_stage_w / oriented_tex.x.max(1.0_f32))
-        .min(est_stage_h / oriented_tex.y.max(1.0_f32))
-        .max(0.01_f32);
 
+    // Edge-to-edge viewport canvas allocation (0px top chrome).
+    let (rect, mut response) = ui.allocate_exact_size(
+        ui.available_size().max(egui::vec2(64.0_f32, 64.0_f32)),
+        Sense::click_and_drag(),
+    );
+
+    let pad = (rect.width().min(rect.height()) * 0.04_f32).clamp(12.0_f32, 24.0_f32);
+    let stage = rect.shrink(pad);
+
+    // Compute pre-shortcut fit scale from actual canvas dimensions for keyboard `+`/`-`.
+    let pre_oriented = state.orientation.size(tex_size);
+    let pre_fit = (stage.width() / pre_oriented.x.max(1.0_f32))
+        .min(stage.height() / pre_oriented.y.max(1.0_f32))
+        .max(0.01_f32);
     let preview_scale = if state.fit_mode {
-        est_fit
+        pre_fit
     } else {
-        state.zoom.clamp(MIN_ZOOM.min(est_fit), MAX_ZOOM)
+        state.zoom.clamp(MIN_ZOOM.min(pre_fit), MAX_ZOOM)
     };
-    let is_fit_now = state.fit_mode && state.pan.length_sq() < 4.0_f32;
-    let is_actual_now = !state.fit_mode && (state.zoom - 1.0_f32).abs() < 0.015_f32;
 
     // Keyboard shortcuts (guarded against focused text boxes and open popups).
     if !ui.ctx().wants_keyboard_input() && !egui::Popup::is_any_open(ui.ctx()) {
@@ -210,164 +220,24 @@ pub fn show(
         }
     }
 
-    // Studio canvas toolbar.
-    let bar = egui::Frame::new()
-        .fill(p.header)
-        .stroke(Stroke::new(1.0_f32, p.border))
-        .corner_radius(6)
-        .inner_margin(egui::Margin::symmetric(10, 5))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width().max(1.0_f32));
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("Fit")
-                                .size(theme::SMALL_TEXT)
-                                .color(if is_fit_now { p.accent } else { p.text }),
-                        )
-                        .small()
-                        .selected(is_fit_now),
-                    )
-                    .on_hover_text("Fit image inside viewport (0)")
-                    .clicked()
-                {
-                    state.reset();
-                }
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("100%")
-                                .monospace()
-                                .size(12.0_f32)
-                                .color(if is_actual_now { p.accent } else { p.text }),
-                        )
-                        .small()
-                        .selected(is_actual_now),
-                    )
-                    .on_hover_text("Inspect at 1:1 pixel scale (1)")
-                    .clicked()
-                {
-                    state.fit_mode = false;
-                    state.zoom = 1.0_f32;
-                    state.pan = Vec2::ZERO;
-                }
-                if ui
-                    .small_button("−")
-                    .on_hover_text("Zoom out (-)")
-                    .clicked()
-                {
-                    let base = if state.fit_mode { preview_scale } else { state.zoom };
-                    state.fit_mode = false;
-                    state.zoom = (base / 1.25_f32).clamp(MIN_ZOOM, MAX_ZOOM);
-                }
-                if ui
-                    .small_button("+")
-                    .on_hover_text("Zoom in (+)")
-                    .clicked()
-                {
-                    let base = if state.fit_mode { preview_scale } else { state.zoom };
-                    state.fit_mode = false;
-                    state.zoom = (base * 1.25_f32).clamp(MIN_ZOOM, MAX_ZOOM);
-                }
+    // Exclude floating HUD area from canvas pan, wheel zoom, double-click, and grab cursor.
+    let pointer_pos = ui.input(|i| i.pointer.hover_pos());
+    let press_origin = ui.input(|i| i.pointer.press_origin());
+    let interact_pos = response.interact_pointer_pos();
+    let popup_open = egui::Popup::is_any_open(ui.ctx());
+    let hud_contains = |pos: Pos2| state.prev_hud_rect.is_some_and(|r| r.contains(pos));
+    let pointer_over_hud = popup_open || pointer_pos.is_some_and(hud_contains);
+    let press_in_hud = popup_open
+        || press_origin.is_some_and(hud_contains)
+        || interact_pos.is_some_and(hud_contains);
 
-                ui.separator();
-
-                if ui
-                    .add(egui::Button::new(RichText::new("⟲").size(theme::SMALL_TEXT)).small())
-                    .on_hover_text("Rotate 90° counter-clockwise (Shift+R)")
-                    .clicked()
-                {
-                    state.rotate_ccw();
-                }
-                if ui
-                    .add(egui::Button::new(RichText::new("⟳").size(theme::SMALL_TEXT)).small())
-                    .on_hover_text("Rotate 90° clockwise (R)")
-                    .clicked()
-                {
-                    state.rotate_cw();
-                }
-                if state.rotation_degrees() != 0 {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(format!("{}°", state.rotation_degrees()))
-                                    .monospace()
-                                    .size(11.5_f32)
-                                    .color(p.accent),
-                            )
-                            .small()
-                            .selected(true),
-                        )
-                        .on_hover_text("Reset rotation to 0°")
-                        .clicked()
-                    {
-                        state.reset_orientation();
-                    }
-                }
-
-                ui.separator();
-
-                // 3-way backdrop mat switcher: Checker | Paper | Dark.
-                for mat in [ImageBackdrop::Checker, ImageBackdrop::Paper, ImageBackdrop::Dark] {
-                    let active = state.backdrop == mat;
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(mat.label())
-                                    .size(theme::SMALL_TEXT)
-                                    .color(if active { p.accent } else { p.text }),
-                            )
-                            .small()
-                            .selected(active),
-                        )
-                        .on_hover_text(match mat {
-                            ImageBackdrop::Checker => "Neutral checkerboard backdrop for transparency",
-                            ImageBackdrop::Paper => "Archival warm paper backdrop",
-                            ImageBackdrop::Dark => "Dark studio backdrop",
-                        })
-                        .clicked()
-                    {
-                        state.backdrop = mat;
-                    }
-                }
-
-                ui.separator();
-
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("Grid")
-                                .size(theme::SMALL_TEXT)
-                                .color(if state.show_grid { p.accent } else { p.text }),
-                        )
-                        .small()
-                        .selected(state.show_grid),
-                    )
-                    .on_hover_text("Toggle source pixel grid overlay at ≥ 400% zoom (G)")
-                    .clicked()
-                {
-                    state.show_grid = !state.show_grid;
-                }
-            });
-        });
-    design::specimen_card_chrome(ui.painter(), bar.response.rect, 6.0_f32, None, p, dark);
-    ui.add_space(5.0_f32);
-
-    // Viewport canvas allocation.
-    let (rect, mut response) = ui.allocate_exact_size(
-        ui.available_size().max(egui::vec2(64.0_f32, 64.0_f32)),
-        Sense::click_and_drag(),
-    );
-    if response.dragged() {
+    if response.dragged() && !press_in_hud {
         response = response.on_hover_cursor(CursorIcon::Grabbing);
-    } else if response.hovered() {
+    } else if response.hovered() && !pointer_over_hud {
         response = response.on_hover_cursor(CursorIcon::Grab);
     }
 
     let oriented_size = state.orientation.size(tex_size);
-    let pad = (rect.width().min(rect.height()) * 0.04_f32).clamp(12.0_f32, 24.0_f32);
-    let stage = rect.shrink(pad);
     let fit_scale = (stage.width() / oriented_size.x.max(1.0_f32))
         .min(stage.height() / oriented_size.y.max(1.0_f32))
         .max(0.01_f32);
@@ -379,13 +249,13 @@ pub fn show(
         state.zoom.clamp(min_zoom, MAX_ZOOM)
     };
 
-    // Drag pan.
-    if response.dragged() {
+    // Drag pan (excluded when drag started on HUD).
+    if response.dragged() && !press_in_hud {
         state.pan += ui.input(|i| i.pointer.delta());
     }
 
-    // Pointer-anchored Ctrl+scroll / wheel zoom (10%..1600%).
-    if response.hovered() {
+    // Pointer-anchored Ctrl+scroll / wheel zoom (10%..1600%, excluded over HUD).
+    if response.hovered() && !pointer_over_hud {
         let (zoom_delta, scroll_y) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta.y));
         let wheel_factor = if (zoom_delta - 1.0_f32).abs() > 1e-4_f32 {
             zoom_delta
@@ -407,8 +277,8 @@ pub fn show(
         }
     }
 
-    // Double-click toggles Fit / 100%.
-    if response.double_clicked() {
+    // Double-click toggles Fit / 100% (excluded over HUD).
+    if response.double_clicked() && !press_in_hud && !pointer_over_hud {
         let near_fit = state.fit_mode
             || ((scale - fit_scale).abs() < 0.025_f32 * fit_scale
                 && state.pan.length_sq() < 16.0_f32);
@@ -481,7 +351,7 @@ pub fn show(
         target,
         0,
         Stroke::new(0.85_f32, specimen_border),
-        egui::StrokeKind::Outside,
+        StrokeKind::Outside,
     );
 
     // Pixel grid overlay at >= 400% zoom when toggled on.
@@ -494,30 +364,18 @@ pub fn show(
         rect,
         7,
         Stroke::new(1.0_f32, p.border),
-        egui::StrokeKind::Inside,
+        StrokeKind::Inside,
     );
     design::specimen_card_chrome(&painter, rect, 7.0_f32, None, p, dark);
 
-    // Optional live pixel coordinate readout on bottom-left when hovering inside image at high zoom or grid mode.
-    if let Some(cursor) = response.hover_pos() {
-        if target.contains(cursor) && scale > 1e-4_f32 && (state.show_grid || scale >= 2.0_f32) {
-            let px = ((cursor.x - target.left()) / scale)
-                .floor()
-                .clamp(0.0_f32, (oriented_size.x - 1.0_f32).max(0.0_f32)) as u32;
-            let py = ((cursor.y - target.top()) / scale)
-                .floor()
-                .clamp(0.0_f32, (oriented_size.y - 1.0_f32).max(0.0_f32)) as u32;
-            paint_hud_pill(
-                &painter,
-                egui::pos2(rect.left() + 10.0_f32, rect.bottom() - 10.0_f32),
-                egui::Align2::LEFT_BOTTOM,
-                &format!("x: {px}  y: {py}"),
-                state.backdrop == ImageBackdrop::Paper,
-            );
-        }
-    }
+    // Glass surface palette matching the active stage backdrop.
+    let light_glass = match state.backdrop {
+        ImageBackdrop::Paper => true,
+        ImageBackdrop::Dark => false,
+        ImageBackdrop::Checker => !dark,
+    };
 
-    // Floating bottom-right HUD pill (`W × H px · 100%`).
+    // Dimensions for the floating HUD readout.
     let (base_w, base_h) = source_dims.unwrap_or((
         tex_size.x.round().max(1.0_f32) as u32,
         tex_size.y.round().max(1.0_f32) as u32,
@@ -527,20 +385,407 @@ pub fn show(
         Orientation::Original | Orientation::Half => (base_w, base_h),
     };
     let zoom_pct = (scale * 100.0_f32).round().max(1.0_f32) as u32;
-    let hud_text = if state.show_grid && scale < PIXEL_GRID_ZOOM_THRESHOLD {
-        format!("{hud_w} × {hud_h} px · {zoom_pct}% · Grid ≥400%")
+
+    // Interactive floating translucent glass HUD capsule anchored at bottom-center.
+    let mut active_hud_rect: Option<Rect> = None;
+    if rect.width() >= 140.0_f32 && rect.height() >= 56.0_f32 {
+        let inset = 10.0_f32;
+        let capsule_h = 26.0_f32;
+        let show_dims = rect.width() >= 340.0_f32;
+        let show_extended = rect.width() >= 256.0_f32;
+        let est_w = 138.0_f32
+            + if show_extended { 96.0_f32 } else { 0.0_f32 }
+            + if show_dims { 74.0_f32 } else { 0.0_f32 }
+            + if state.rotation_degrees() != 0 {
+                34.0_f32
+            } else {
+                0.0_f32
+            };
+        let max_avail_w = (rect.width() - inset * 2.0_f32).max(80.0_f32);
+        let prev_w = state.prev_hud_rect.map(|r| r.width());
+        let desired_w = prev_w.unwrap_or(est_w).min(max_avail_w);
+        let left = (rect.center().x - desired_w * 0.5_f32)
+            .clamp(rect.left() + inset, (rect.right() - inset - desired_w).max(rect.left() + inset));
+        let hud_max = Rect::from_min_max(
+            egui::pos2(left, rect.bottom() - inset - capsule_h),
+            egui::pos2((rect.right() - inset).max(left + 40.0_f32), rect.bottom() - inset),
+        );
+
+        let (hud_bg, hud_border, hud_text, hud_muted, hud_accent, hud_active_bg, hud_hover_bg) =
+            if light_glass {
+                (
+                    Color32::from_rgba_unmultiplied(248, 246, 240, 230),
+                    Color32::from_rgba_unmultiplied(166, 162, 152, 190),
+                    Color32::from_rgb(34, 35, 32),
+                    Color32::from_rgb(96, 97, 90),
+                    Color32::from_rgb(144, 63, 41),
+                    Color32::from_rgba_unmultiplied(144, 63, 41, 28),
+                    Color32::from_rgba_unmultiplied(34, 32, 28, 18),
+                )
+            } else {
+                (
+                    Color32::from_rgba_unmultiplied(22, 24, 28, 215),
+                    Color32::from_rgba_unmultiplied(92, 96, 106, 175),
+                    Color32::from_rgb(236, 234, 228),
+                    Color32::from_rgb(164, 166, 172),
+                    Color32::from_rgb(244, 174, 139),
+                    Color32::from_rgba_unmultiplied(244, 174, 139, 36),
+                    Color32::from_rgba_unmultiplied(255, 252, 246, 24),
+                )
+            };
+
+        let is_fit_now = state.fit_mode
+            || ((scale - fit_scale).abs() < 0.025_f32 * fit_scale
+                && state.pan.length_sq() < 16.0_f32);
+        let mut hud_changed = false;
+
+        let hud_resp = ui.scope_builder(
+            UiBuilder::new()
+                .id_salt(("visual-canvas-hud", texture.id()))
+                .max_rect(hud_max)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| {
+                ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+                {
+                    let w = &mut ui.visuals_mut().widgets;
+                    w.hovered.weak_bg_fill = hud_hover_bg;
+                    w.hovered.bg_fill = hud_hover_bg;
+                    w.hovered.bg_stroke = Stroke::NONE;
+                    w.active.weak_bg_fill = hud_active_bg;
+                    w.active.bg_fill = hud_active_bg;
+                    w.active.bg_stroke = Stroke::NONE;
+                }
+                egui::Frame::new()
+                    .fill(hud_bg)
+                    .stroke(Stroke::new(1.0_f32, hud_border))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(8, 3))
+                    .show(ui, |ui| {
+                        ui.set_height(20.0_f32);
+                        ui.spacing_mut().item_spacing = egui::vec2(2.0_f32, 0.0_f32);
+                        ui.spacing_mut().button_padding = egui::vec2(5.0_f32, 1.0_f32);
+                        ui.spacing_mut().interact_size = egui::vec2(18.0_f32, 20.0_f32);
+
+                        // [ − | 100% (click: Fit/1:1) | + ]
+                        if hud_btn(ui, "−", hud_text, false, hud_active_bg, true)
+                            .on_hover_text("Zoom out (-)")
+                            .clicked()
+                        {
+                            state.fit_mode = false;
+                            state.zoom = (scale / 1.25_f32).clamp(MIN_ZOOM, MAX_ZOOM);
+                            hud_changed = true;
+                        }
+                        let zoom_label = format!("{zoom_pct}%");
+                        let zoom_tip = if is_fit_now {
+                            "Fit active — click for 1:1 actual size (1)"
+                        } else {
+                            "Click to fit image inside viewport (0)"
+                        };
+                        if hud_btn(
+                            ui,
+                            &zoom_label,
+                            if is_fit_now { hud_text } else { hud_accent },
+                            false,
+                            hud_active_bg,
+                            true,
+                        )
+                        .on_hover_text(zoom_tip)
+                        .clicked()
+                        {
+                            if is_fit_now {
+                                state.fit_mode = false;
+                                state.zoom = 1.0_f32;
+                                state.pan = Vec2::ZERO;
+                            } else {
+                                state.reset();
+                            }
+                            hud_changed = true;
+                        }
+                        if hud_btn(ui, "+", hud_text, false, hud_active_bg, true)
+                            .on_hover_text("Zoom in (+)")
+                            .clicked()
+                        {
+                            state.fit_mode = false;
+                            state.zoom = (scale * 1.25_f32).clamp(MIN_ZOOM, MAX_ZOOM);
+                            hud_changed = true;
+                        }
+
+                        // [ ⟲ ⟳ ]
+                        if show_extended {
+                            hud_divider(ui, hud_border);
+                            if hud_btn(ui, "⟲", hud_text, false, hud_active_bg, false)
+                                .on_hover_text("Rotate 90° counter-clockwise (Shift+R)")
+                                .clicked()
+                            {
+                                state.rotate_ccw();
+                                hud_changed = true;
+                            }
+                            if hud_btn(ui, "⟳", hud_text, false, hud_active_bg, false)
+                                .on_hover_text("Rotate 90° clockwise (R)")
+                                .clicked()
+                            {
+                                state.rotate_cw();
+                                hud_changed = true;
+                            }
+                            if state.rotation_degrees() != 0 {
+                                let deg_lbl = format!("{}°", state.rotation_degrees());
+                                if hud_btn(ui, &deg_lbl, hud_accent, true, hud_active_bg, true)
+                                    .on_hover_text("Reset rotation to 0°")
+                                    .clicked()
+                                {
+                                    state.reset_orientation();
+                                    hud_changed = true;
+                                }
+                            }
+                        }
+
+                        // [ Paper / Checker / Dark swatch dots ]
+                        hud_divider(ui, hud_border);
+                        for mat in [
+                            ImageBackdrop::Paper,
+                            ImageBackdrop::Checker,
+                            ImageBackdrop::Dark,
+                        ] {
+                            let active = state.backdrop == mat;
+                            let tip = match mat {
+                                ImageBackdrop::Paper => {
+                                    format!("{} backdrop — archival warm mat", mat.label())
+                                }
+                                ImageBackdrop::Checker => {
+                                    format!("{} backdrop — neutral transparency grid", mat.label())
+                                }
+                                ImageBackdrop::Dark => {
+                                    format!("{} backdrop — deep studio mat", mat.label())
+                                }
+                            };
+                            if backdrop_swatch_dot(ui, mat, active, hud_accent, light_glass)
+                                .on_hover_text(tip)
+                                .clicked()
+                            {
+                                state.backdrop = mat;
+                                hud_changed = true;
+                            }
+                        }
+
+                        // [ Grid ]
+                        if show_extended {
+                            hud_divider(ui, hud_border);
+                            let grid_tip = if state.show_grid && scale < PIXEL_GRID_ZOOM_THRESHOLD {
+                                "Pixel grid armed — appears at ≥ 400% zoom (G)"
+                            } else {
+                                "Toggle source pixel grid overlay at ≥ 400% zoom (G)"
+                            };
+                            if hud_btn(
+                                ui,
+                                "Grid",
+                                if state.show_grid {
+                                    hud_accent
+                                } else {
+                                    hud_muted
+                                },
+                                state.show_grid,
+                                hud_active_bg,
+                                false,
+                            )
+                            .on_hover_text(grid_tip)
+                            .clicked()
+                            {
+                                state.show_grid = !state.show_grid;
+                                hud_changed = true;
+                            }
+                        }
+
+                        // W×H readout
+                        if show_dims {
+                            hud_divider(ui, hud_border);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("{hud_w}×{hud_h}"))
+                                        .monospace()
+                                        .size(11.0_f32)
+                                        .color(hud_muted),
+                                )
+                                .selectable(false),
+                            )
+                            .on_hover_text(format!("{hud_w} × {hud_h} px"));
+                        }
+                    })
+                    .response
+                    .rect
+            },
+        );
+
+        let actual_rect = hud_resp.inner;
+        active_hud_rect = Some(actual_rect);
+        let width_shifted = prev_w.is_none_or(|w| (w - actual_rect.width()).abs() > 0.5_f32);
+        state.prev_hud_rect = Some(actual_rect);
+        if hud_changed || width_shifted {
+            ui.ctx().request_repaint();
+        }
     } else {
-        format!("{hud_w} × {hud_h} px · {zoom_pct}%")
-    };
-    paint_hud_pill(
-        &painter,
-        egui::pos2(rect.right() - 10.0_f32, rect.bottom() - 10.0_f32),
-        egui::Align2::RIGHT_BOTTOM,
-        &hud_text,
-        state.backdrop == ImageBackdrop::Paper,
-    );
+        state.prev_hud_rect = None;
+    }
+
+    // Optional live pixel coordinate readout on bottom-left when hovering inside image
+    // at high zoom or grid mode (stacks cleanly above HUD on narrow viewports).
+    if !pointer_over_hud {
+        if let Some(cursor) = response.hover_pos() {
+            if target.contains(cursor)
+                && scale > 1e-4_f32
+                && (state.show_grid || scale >= 2.0_f32)
+            {
+                let px = ((cursor.x - target.left()) / scale)
+                    .floor()
+                    .clamp(0.0_f32, (oriented_size.x - 1.0_f32).max(0.0_f32))
+                    as u32;
+                let py = ((cursor.y - target.top()) / scale)
+                    .floor()
+                    .clamp(0.0_f32, (oriented_size.y - 1.0_f32).max(0.0_f32))
+                    as u32;
+                let coord_y = match active_hud_rect {
+                    Some(hr) if rect.left() + 10.0_f32 + 96.0_f32 > hr.left() - 6.0_f32 => {
+                        hr.top() - 6.0_f32
+                    }
+                    _ => rect.bottom() - 10.0_f32,
+                };
+                paint_hud_pill(
+                    &painter,
+                    egui::pos2(rect.left() + 10.0_f32, coord_y),
+                    egui::Align2::LEFT_BOTTOM,
+                    &format!("x: {px}  y: {py}"),
+                    light_glass,
+                );
+            }
+        }
+    }
 
     response
+}
+
+fn hud_btn(
+    ui: &mut Ui,
+    label: &str,
+    color: Color32,
+    active: bool,
+    active_bg: Color32,
+    mono: bool,
+) -> egui::Response {
+    let mut rt = RichText::new(label).size(11.0_f32).color(color);
+    if mono {
+        rt = rt.monospace();
+    }
+    ui.add(
+        egui::Button::new(rt)
+            .fill(if active {
+                active_bg
+            } else {
+                Color32::TRANSPARENT
+            })
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(5))
+            .min_size(Vec2::new(18.0_f32, 20.0_f32)),
+    )
+    .on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn hud_divider(ui: &mut Ui, border: Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(5.0_f32, 16.0_f32), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let x = rect.center().x;
+        ui.painter().line_segment(
+            [
+                egui::pos2(x, rect.top() + 2.5_f32),
+                egui::pos2(x, rect.bottom() - 2.5_f32),
+            ],
+            Stroke::new(1.0_f32, border.gamma_multiply(0.75_f32)),
+        );
+    }
+}
+
+fn backdrop_swatch_dot(
+    ui: &mut Ui,
+    mat: ImageBackdrop,
+    active: bool,
+    accent: Color32,
+    light_glass: bool,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(18.0_f32, 20.0_f32), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let c = rect.center();
+        let rad = 5.0_f32;
+        let ring_col = if active {
+            accent
+        } else if resp.hovered() {
+            if light_glass {
+                Color32::from_rgba_unmultiplied(34, 35, 32, 120)
+            } else {
+                Color32::from_rgba_unmultiplied(236, 234, 228, 130)
+            }
+        } else {
+            Color32::TRANSPARENT
+        };
+        if ring_col != Color32::TRANSPARENT {
+            painter.circle_stroke(
+                c,
+                rad + 2.0_f32,
+                Stroke::new(if active { 1.5_f32 } else { 1.0_f32 }, ring_col),
+            );
+        }
+        match mat {
+            ImageBackdrop::Paper => {
+                painter.circle_filled(c, rad, Color32::from_rgb(248, 245, 236));
+                painter.circle_stroke(
+                    c,
+                    rad,
+                    Stroke::new(0.85_f32, Color32::from_rgba_unmultiplied(134, 128, 118, 210)),
+                );
+            }
+            ImageBackdrop::Checker => {
+                let sq = Rect::from_center_size(c, egui::vec2(10.0_f32, 10.0_f32));
+                painter.rect_filled(sq, CornerRadius::same(3), Color32::from_rgb(202, 206, 212));
+                let dark_tile = Color32::from_rgb(92, 96, 104);
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        egui::pos2(c.x, sq.top() + 0.5_f32),
+                        egui::pos2(sq.right() - 0.5_f32, c.y),
+                    ),
+                    CornerRadius {
+                        ne: 2,
+                        ..CornerRadius::ZERO
+                    },
+                    dark_tile,
+                );
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        egui::pos2(sq.left() + 0.5_f32, c.y),
+                        egui::pos2(c.x, sq.bottom() - 0.5_f32),
+                    ),
+                    CornerRadius {
+                        sw: 2,
+                        ..CornerRadius::ZERO
+                    },
+                    dark_tile,
+                );
+                painter.rect_stroke(
+                    sq,
+                    CornerRadius::same(3),
+                    Stroke::new(0.85_f32, Color32::from_rgba_unmultiplied(134, 138, 146, 205)),
+                    StrokeKind::Inside,
+                );
+            }
+            ImageBackdrop::Dark => {
+                painter.circle_filled(c, rad, Color32::from_rgb(24, 26, 30));
+                painter.circle_stroke(
+                    c,
+                    rad,
+                    Stroke::new(0.85_f32, Color32::from_rgba_unmultiplied(146, 150, 158, 200)),
+                );
+            }
+        }
+    }
+    resp
 }
 
 /// Paint a crisp neutral mid-tone transparency checkerboard in a single GPU mesh draw call.
@@ -643,14 +888,14 @@ fn paint_hud_pill(
 ) {
     let (bg, border, fg) = if light_mat {
         (
-            Color32::from_rgba_unmultiplied(248, 246, 240, 232),
-            Color32::from_rgba_unmultiplied(154, 150, 140, 185),
-            Color32::from_rgb(38, 37, 34),
+            Color32::from_rgba_unmultiplied(248, 246, 240, 230),
+            Color32::from_rgba_unmultiplied(166, 162, 152, 190),
+            Color32::from_rgb(34, 35, 32),
         )
     } else {
         (
-            Color32::from_rgba_unmultiplied(20, 22, 26, 226),
-            Color32::from_rgba_unmultiplied(84, 88, 96, 185),
+            Color32::from_rgba_unmultiplied(22, 24, 28, 215),
+            Color32::from_rgba_unmultiplied(92, 96, 106, 175),
             Color32::from_rgb(236, 234, 228),
         )
     };
@@ -669,12 +914,12 @@ fn paint_hud_pill(
         },
     );
     let pill = Rect::from_min_size(min, size);
-    painter.rect_filled(pill, 5, bg);
+    painter.rect_filled(pill, CornerRadius::same(8), bg);
     painter.rect_stroke(
         pill,
-        5,
-        Stroke::new(0.75_f32, border),
-        egui::StrokeKind::Inside,
+        CornerRadius::same(8),
+        Stroke::new(1.0_f32, border),
+        StrokeKind::Inside,
     );
     painter.galley(
         egui::pos2(pill.left() + 7.0_f32, pill.center().y - galley.size().y * 0.5_f32),

@@ -71,7 +71,7 @@ enum RasterMat {
 impl RasterMat {
     fn label(self) -> &'static str {
         match self {
-            Self::Checker => "Check",
+            Self::Checker => "Checker",
             Self::Paper => "Paper",
             Self::Dark => "Dark",
         }
@@ -141,6 +141,7 @@ impl ImageZoom {
 pub(super) struct Format {
     pub label: String,
     kind: Kind,
+    format_id: &'static str,
 }
 
 impl Format {
@@ -183,14 +184,14 @@ impl Format {
                 "txt" | "json" | "jsonl" | "geojson" | "gbrjob" | "yaml" | "yml" | "xml"
                 | "toml" | "ini" | "cfg" | "conf" | "net" | "kicad_pro" | "kicad_sch"
                 | "kicad_pcb" | "kicad_mod" | "kicad_sym" | "kicad_wks" | "cir" | "sp"
-                | "spice" | "py" | "rs" | "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh"
-                | "v" | "sv" | "vh" | "sh" | "bash" | "zsh" | "js" | "jsx" | "mjs" | "cjs"
-                | "ts" | "tsx" | "diff" | "patch" | "ipynb" | "dot" | "gv" | "mmd" | "mermaid"
-                | "puml" | "plantuml" | "d2" | "scad" | "docx" | "xlsx" | "pptx" | "odt"
-                | "ods" | "odp" | "epub" | "sql" | "css" | "scss" | "rst" | "log" | "sha256"
-                | "go" | "java" | "kt" | "swift" | "zig" | "rb" | "pl" | "r" | "nix" | "tf"
-                | "makefile" | "mk" | "cmake" | "dockerfile" | "glsl" | "wgsl" | "s" | "asm"
-                | "ld",
+                | "spice" | "ckt" | "py" | "rs" | "c" | "h" | "cc" | "cpp" | "cxx" | "hpp"
+                | "hh" | "v" | "sv" | "vh" | "sh" | "bash" | "zsh" | "js" | "jsx" | "mjs"
+                | "cjs" | "ts" | "tsx" | "diff" | "patch" | "ipynb" | "dot" | "gv" | "mmd"
+                | "mermaid" | "puml" | "plantuml" | "d2" | "scad" | "docx" | "xlsx" | "pptx"
+                | "odt" | "ods" | "odp" | "epub" | "sql" | "css" | "scss" | "rst" | "log"
+                | "sha256" | "go" | "java" | "kt" | "swift" | "zig" | "rb" | "pl" | "r"
+                | "nix" | "tf" | "makefile" | "mk" | "cmake" | "dockerfile" | "glsl" | "wgsl"
+                | "s" | "asm" | "ld",
                 _,
             ) => Kind::Registry,
             (_, mime)
@@ -203,6 +204,14 @@ impl Format {
                 Kind::Registry
             }
             _ => Kind::Other,
+        };
+        let format_id: &'static str = match ext.as_str() {
+            "kicad_sch" => "kicad_sch",
+            "kicad_pcb" => "kicad_pcb",
+            "kicad_mod" => "kicad_mod",
+            "kicad_sym" => "kicad_sym",
+            "cir" | "sp" | "spice" | "ckt" => "spice",
+            _ => "",
         };
         let probed = probe_path(path, (!mime.is_empty()).then_some(mime.as_str()));
         let label = match (kind, ext.as_str()) {
@@ -221,6 +230,8 @@ impl Format {
             (Kind::Registry, "kicad_pro") => "KiCad project".into(),
             (Kind::Registry, "kicad_sch") => "KiCad schematic".into(),
             (Kind::Registry, "kicad_pcb") => "KiCad PCB".into(),
+            (Kind::Registry, "kicad_mod") => "KiCad footprint".into(),
+            (Kind::Registry, "kicad_sym") => "KiCad symbol library".into(),
             (Kind::Registry, "ipynb") => "Jupyter notebook".into(),
             (Kind::Registry, "diff" | "patch") => "Diff / patch".into(),
             (Kind::Registry, "dot" | "gv") => "Graphviz diagram".into(),
@@ -233,7 +244,7 @@ impl Format {
             (Kind::Registry, "h") => "C header".into(),
             (Kind::Registry, "v") => "Verilog source".into(),
             (Kind::Registry, "sv") => "SystemVerilog source".into(),
-            (Kind::Registry, "cir" | "sp" | "spice") => "SPICE netlist".into(),
+            (Kind::Registry, "cir" | "sp" | "spice" | "ckt") => "SPICE netlist".into(),
             (Kind::Registry, "xml") => "XML document".into(),
             (Kind::Registry, "yaml" | "yml") => "YAML document".into(),
             (Kind::Registry, "toml") => "TOML document".into(),
@@ -251,18 +262,29 @@ impl Format {
             }
             (_, ext) => format!("{} file", ext.to_uppercase()),
         };
-        Self { label, kind }
+        Self {
+            label,
+            kind,
+            format_id,
+        }
     }
 
     pub fn visual(&self) -> bool {
         matches!(
             self.kind,
             Kind::Vector | Kind::Raster | Kind::Pdf | Kind::Cam(_)
+        ) || matches!(
+            self.format_id,
+            "kicad_sch" | "kicad_pcb" | "kicad_mod" | "kicad_sym" | "spice"
         )
     }
 
     pub fn inline(&self) -> bool {
         !matches!(self.kind, Kind::Other)
+            || matches!(
+                self.format_id,
+                "kicad_sch" | "kicad_pcb" | "kicad_mod" | "kicad_sym" | "spice"
+            )
     }
 
     pub fn html(&self) -> bool {
@@ -413,79 +435,82 @@ impl HexData {
         let p = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
         let total_pages = self.len.div_ceil(HEX_PAGE_BYTES).max(1);
-        let mut target = self.page + 1;
+        let mut target = self.page.saturating_add(1);
         if let Some(reason) = &self.reason {
             let wash = widgets::dual_wash(p, dark, theme::ACCENT);
             let ink = p.ink_on(theme::ACCENT, wash);
-            egui::Frame::new()
+            let banner = egui::Frame::new()
                 .fill(wash)
-                .stroke(Stroke::new(0.85_f32, widgets::dual_border(p, dark, theme::ACCENT)))
-                .corner_radius(5)
-                .inner_margin(egui::Margin::symmetric(8, 4))
+                .inner_margin(egui::Margin::symmetric(8, 3))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.add(
                         egui::Label::new(RichText::new(reason).small().color(ink)).wrap(),
                     );
-                });
-            ui.add_space(4.0_f32);
+                })
+                .response;
+            paint_bottom_hairline(ui, banner.rect, widgets::dual_border(p, dark, theme::ACCENT));
         }
-        egui::Frame::new()
-            .fill(p.header)
-            .stroke(Stroke::new(1.0_f32, p.border))
-            .corner_radius(5)
-            .inner_margin(egui::Margin::symmetric(8, 4))
+        let bar_resp = egui::Frame::new()
+            .fill(if dark { p.plinth } else { p.header })
+            .inner_margin(egui::Margin::symmetric(8, 3))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0_f32;
-                    ui.selectable_value(&mut self.show_text, false, "Hexadecimal");
-                    ui.selectable_value(&mut self.show_text, true, "Decoded text");
-                    ui.separator();
-                    if ui
-                        .add_enabled(target > 1, egui::Button::new("Previous").small())
-                        .clicked()
-                    {
-                        target -= 1;
-                    }
-                    ui.small("Page");
-                    ui.add(egui::DragValue::new(&mut target).range(1..=total_pages));
-                    ui.small(format!("of {total_pages}"));
-                    if ui
-                        .add_enabled(target < total_pages, egui::Button::new("Next").small())
-                        .clicked()
-                    {
-                        target += 1;
-                    }
-                    ui.label(
-                        RichText::new(format!("·  {}", size(self.len)))
-                            .monospace()
-                            .small()
-                            .color(p.muted),
-                    )
-                    .on_hover_text(counted(self.len, "byte", "bytes"));
-                });
-            });
+                ui.spacing_mut().interact_size.y = 20.0_f32;
+                ui.spacing_mut().item_spacing.x = 5.0_f32;
+                egui::Sides::new().height(22.0_f32).shrink_left().show(
+                    ui,
+                    |ui| {
+                        ui.selectable_value(&mut self.show_text, false, "Hex");
+                        ui.selectable_value(&mut self.show_text, true, "Decoded text");
+                        ui.label(
+                            RichText::new(format!("·  {}", size(self.len)))
+                                .monospace()
+                                .small()
+                                .color(p.muted),
+                        )
+                        .on_hover_text(counted(self.len, "byte", "bytes"));
+                    },
+                    |ui| {
+                        if ui
+                            .add_enabled(target < total_pages, egui::Button::new("›").small())
+                            .on_hover_text("Next page")
+                            .clicked()
+                        {
+                            target = target.saturating_add(1);
+                        }
+                        ui.small(format!("/ {total_pages}"));
+                        ui.add(egui::DragValue::new(&mut target).range(1..=total_pages));
+                        ui.small("Page");
+                        if ui
+                            .add_enabled(target > 1, egui::Button::new("‹").small())
+                            .on_hover_text("Previous page")
+                            .clicked()
+                        {
+                            target = target.saturating_sub(1);
+                        }
+                    },
+                );
+            })
+            .response;
+        paint_bottom_hairline(ui, bar_resp.rect, p.hairline);
         let next_page = target.saturating_sub(1);
         if next_page != self.page {
             self.ensure_page(next_page);
         }
-        ui.add_space(4.0_f32);
-        let chrome_deduct = if self.reason.is_some() { 96.0_f32 } else { 62.0_f32 };
+        let chrome_deduct = if self.reason.is_some() { 54.0_f32 } else { 29.0_f32 };
         let height = stage_height
-            .map(|h| (h - chrome_deduct).clamp(200.0_f32, 920.0_f32))
+            .map(|h| (h - chrome_deduct).max(200.0_f32))
             .unwrap_or(360.0_f32);
         egui::Frame::new()
             .fill(p.field)
-            .stroke(Stroke::new(1.0_f32, p.border))
-            .corner_radius(6)
-            .inner_margin(10)
+            .inner_margin(egui::Margin::symmetric(8, 6))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 egui::ScrollArea::both()
                     .id_salt(("delivery-hex-preview", reference, self.page, self.show_text))
-                    .min_scrolled_height(height)
-                    .max_height(height)
+                    .min_scrolled_height((height - 12.0_f32).max(160.0_f32))
+                    .max_height((height - 12.0_f32).max(160.0_f32))
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         if self.cached_bytes.is_empty() {
@@ -620,7 +645,9 @@ struct RegistryState {
     has_text_source: bool,
     find_query: String,
     find_open: bool,
-    toast: Option<String>,
+    find_just_opened: bool,
+    wrap_on: bool,
+    toast: Option<(String, f64)>,
 }
 
 enum Content {
@@ -680,78 +707,6 @@ impl Identity {
             ));
         }
         details
-    }
-
-    fn show_pill(&self, ui: &mut Ui, inner_open: bool) {
-        let p = theme::palette(ui);
-        let dark = ui.visuals().dark_mode;
-        let wash = widgets::dual_wash(p, dark, theme::GREEN);
-        let ink = p.ink_on(theme::GREEN, wash);
-        let border = widgets::dual_border(p, dark, theme::GREEN);
-        let label = if inner_open {
-            "Archive verified ✓"
-        } else {
-            "Verified ✓"
-        };
-        let btn = ui
-            .add(
-                egui::Button::new(RichText::new(label).monospace().size(10.5_f32).strong().color(ink))
-                    .fill(wash)
-                    .stroke(Stroke::new(0.85_f32, border))
-                    .corner_radius(egui::CornerRadius::same(10))
-                    .small(),
-            )
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(
-                "Checked against the issuing decision, original write, and retained bytes.\nClick for full verified identity and SHA-256.",
-            );
-        let popup_w = 420.0_f32.min((ui.ctx().content_rect().width() - 24.0_f32).max(200.0_f32));
-        egui::Popup::from_toggle_button_response(&btn)
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .width(popup_w)
-            .show(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(if inner_open {
-                            "Verified enclosing archive"
-                        } else {
-                            "Verified file identity"
-                        })
-                        .strong()
-                        .color(p.text),
-                    );
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(
-                                "Checked against the issuing decision, the original file write and the retained bytes. Not a quality verdict or physical receipt.",
-                            )
-                            .small()
-                            .color(p.muted),
-                        )
-                        .wrap(),
-                    );
-                    ui.add_space(4.0_f32);
-                    let details = self.details_text();
-                    egui::Frame::new()
-                        .fill(p.field)
-                        .stroke(Stroke::new(0.75_f32, p.border))
-                        .corner_radius(5)
-                        .inner_margin(8)
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.add(
-                                egui::Label::new(RichText::new(&details).small().monospace())
-                                    .wrap()
-                                    .selectable(true),
-                            );
-                        });
-                    ui.add_space(5.0_f32);
-                    if ui.small_button("Copy file identity").clicked() {
-                        ui.ctx().copy_text(details);
-                        ui.close();
-                    }
-                });
-            });
     }
 }
 
@@ -841,6 +796,8 @@ pub(super) struct Inline {
     source_wrap: bool,
     source_page: usize,
     raster_mat: RasterMat,
+    image_grid: bool,
+    prev_image_hud_rect: Option<egui::Rect>,
     preferred_renderer: Option<String>,
     image_zoom: ImageZoom,
     view: View,
@@ -888,6 +845,7 @@ impl Inline {
         self.source_page = 0;
         self.preferred_renderer = None;
         self.image_zoom.reset();
+        self.prev_image_hud_rect = None;
         self.view = View::Pending;
         self.member = None;
         self.directory = None;
@@ -905,12 +863,206 @@ impl Inline {
         !matches!(self.view, View::Note(_))
     }
 
-    pub fn identity_pill(&self, ui: &mut Ui) {
-        if let Some(identity) = &self.identity {
-            let inner_open = matches!(self.view, View::Studio)
-                && self.studio.as_ref().is_some_and(|v| v.inside_archive());
-            identity.show_pill(ui, inner_open);
+    /// Compact clickable `[✓ Verified]` provenance + qualifications popover button
+    /// for the unified 32px file header bar.
+    pub fn verified_popover_pill(
+        &self,
+        ui: &mut Ui,
+        file: &File,
+        author_label: Option<&str>,
+    ) {
+        let p = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
+        let has_quals = !file.qualifications.is_empty();
+        if self.identity.is_none() && !has_quals {
+            return;
         }
+        let inner_open = matches!(self.view, View::Studio)
+            && self.studio.as_ref().is_some_and(|v| v.inside_archive());
+        let (label, tone) = match (&self.identity, has_quals) {
+            (Some(_), true) => (
+                format!("✓ Verified · !{}", file.qualifications.len()),
+                theme::GREEN,
+            ),
+            (Some(_), false) => (
+                if inner_open {
+                    "✓ Archive".to_owned()
+                } else {
+                    "✓ Verified".to_owned()
+                },
+                theme::GREEN,
+            ),
+            (None, true) => (
+                format!("! {} qual", file.qualifications.len()),
+                theme::ACCENT,
+            ),
+            (None, false) => return,
+        };
+        let wash = widgets::dual_wash(p, dark, tone);
+        let ink = p.ink_on(tone, wash);
+        let border = widgets::dual_border(p, dark, tone);
+        let mut hover = if self.identity.is_some() {
+            "Checked against the issuing decision, original write, and retained bytes.\nClick for verified provenance, metadata, and SHA-256.".to_owned()
+        } else {
+            "Click for recorded file qualifications and metadata.".to_owned()
+        };
+        if has_quals {
+            hover.push_str(&format!(
+                "\n{} recorded.",
+                counted(file.qualifications.len() as u64, "qualification", "qualifications")
+            ));
+        }
+        let btn = ui
+            .add(
+                egui::Button::new(
+                    RichText::new(&label)
+                        .monospace()
+                        .size(10.5_f32)
+                        .strong()
+                        .color(ink),
+                )
+                .fill(wash)
+                .stroke(Stroke::new(0.85_f32, border))
+                .corner_radius(egui::CornerRadius::same(10))
+                .min_size(egui::vec2(0.0_f32, 20.0_f32))
+                .small(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(hover);
+
+        let popup_w = 420.0_f32.min((ui.ctx().content_rect().width() - 24.0_f32).max(220.0_f32));
+        egui::Popup::from_toggle_button_response(&btn)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .width(popup_w)
+            .show(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(if self.identity.is_some() {
+                            if inner_open {
+                                "Verified enclosing archive"
+                            } else {
+                                "Verified file provenance"
+                            }
+                        } else {
+                            "File metadata & qualifications"
+                        })
+                        .strong()
+                        .color(p.text),
+                    );
+                    let mut meta_parts: Vec<String> = Vec::new();
+                    meta_parts.push(if self.detected_pdf(&file.reference) {
+                        "PDF document".to_owned()
+                    } else {
+                        file.format.label.clone()
+                    });
+                    if let Some(rev) = super::revision(&file.reference) {
+                        meta_parts.push(format!("Rev {rev}"));
+                    }
+                    if let Some(n) = file.bytes {
+                        meta_parts.push(size(n));
+                    }
+                    if let Some(author) = author_label {
+                        meta_parts.push(author.to_owned());
+                    }
+                    ui.label(
+                        RichText::new(meta_parts.join(" · "))
+                            .small()
+                            .color(p.muted),
+                    );
+                    if self.reference == file.reference {
+                        if let View::Registry(state) = &self.view {
+                            let chips = state.outcome.view.metadata_chips();
+                            if !chips.is_empty() {
+                                let summary = chips
+                                    .iter()
+                                    .map(|c| c.label.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(" · ");
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(summary)
+                                            .monospace()
+                                            .small()
+                                            .color(p.text),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        }
+                    }
+                    if has_quals {
+                        ui.add_space(5.0_f32);
+                        let q_wash = widgets::dual_wash(p, dark, theme::ACCENT);
+                        let q_ink = p.ink_on(theme::ACCENT, q_wash);
+                        egui::Frame::new()
+                            .fill(q_wash)
+                            .stroke(Stroke::new(
+                                0.8_f32,
+                                widgets::dual_border(p, dark, theme::ACCENT),
+                            ))
+                            .corner_radius(5)
+                            .inner_margin(egui::Margin::symmetric(8, 5))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new(if file.qualifications.len() == 1 {
+                                        "Recorded qualification"
+                                    } else {
+                                        "Recorded qualifications"
+                                    })
+                                    .small()
+                                    .strong()
+                                    .color(q_ink),
+                                );
+                                for q in &file.qualifications {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("• {q}"))
+                                                .small()
+                                                .color(p.text),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            });
+                    }
+                    if let Some(identity) = &self.identity {
+                        ui.add_space(5.0_f32);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Checked against the issuing decision, the original file write and the retained bytes. Not a quality verdict or physical receipt.",
+                                )
+                                .small()
+                                .color(p.muted),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(4.0_f32);
+                        let details = identity.details_text();
+                        egui::Frame::new()
+                            .fill(p.field)
+                            .stroke(Stroke::new(0.75_f32, p.border))
+                            .corner_radius(5)
+                            .inner_margin(8)
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&details).small().monospace(),
+                                    )
+                                    .wrap()
+                                    .selectable(true),
+                                );
+                            });
+                        ui.add_space(5.0_f32);
+                        if ui.small_button("Copy file identity").clicked() {
+                            ui.ctx().copy_text(details);
+                            ui.close();
+                        }
+                    }
+                });
+            });
     }
 
     /// The embedded reader can descend farther than the delivery’s first
@@ -1080,6 +1232,8 @@ impl Inline {
                         has_text_source,
                         find_query: String::new(),
                         find_open: false,
+                        find_just_opened: false,
+                        wrap_on: false,
                         toast: None,
                     }),
                     Ok(Content::Hex(hex)) => View::Hex(hex),
@@ -1121,39 +1275,48 @@ impl Inline {
             && self.studio.as_ref().is_some_and(|v| v.inside_archive());
         let member_key = self.member.as_ref().map(|m| m.key(&file.reference));
         let reference = member_key.as_deref().unwrap_or(&file.reference);
-        let (path, kind) = match &self.member {
+        let (path, kind, member_h) = match &self.member {
             Some(m) => {
                 let p_col = theme::palette(ui);
+                let dark = ui.visuals().dark_mode;
                 let tag = super::classify_artifact(&m.path);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0_f32;
-                    // Avoid duplicate back button when embedded Studio viewer is already
-                    // displaying its own "← Back to archive" for a nested archive.
-                    if !studio_inside_archive
-                        && ui
-                            .small_button("← Archive")
-                            .on_hover_text("Return to ZIP archive directory")
-                            .clicked()
-                    {
-                        back_to_archive = true;
-                    }
-                    super::file_tag_pill(ui, tag.label, tag.color, "");
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&m.path)
-                                .monospace()
-                                .size(12.0_f32)
-                                .strong()
-                                .color(p_col.text),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(&m.path);
-                });
-                ui.add_space(3.0_f32);
-                (m.path.clone(), m.kind)
+                let resp = egui::Frame::new()
+                    .fill(if dark { p_col.plinth } else { p_col.header })
+                    .inner_margin(egui::Margin::symmetric(8, 2))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().interact_size.y = 20.0_f32;
+                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                        ui.horizontal(|ui| {
+                            // Avoid duplicate back button when embedded Studio viewer is already
+                            // displaying its own "← Back to archive" for a nested archive.
+                            if !studio_inside_archive
+                                && ui
+                                    .small_button("← Archive")
+                                    .on_hover_text("Return to ZIP archive directory")
+                                    .clicked()
+                            {
+                                back_to_archive = true;
+                            }
+                            super::file_tag_pill(ui, tag.label, tag.color, "");
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&m.path)
+                                        .monospace()
+                                        .size(11.5_f32)
+                                        .strong()
+                                        .color(p_col.text),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&m.path);
+                        });
+                    })
+                    .response;
+                paint_bottom_hairline(ui, resp.rect, p_col.hairline);
+                (m.path.clone(), m.kind, resp.rect.height())
             }
-            None => (file.path.clone(), file.format.kind),
+            None => (file.path.clone(), file.format.kind, 0.0_f32),
         };
         if back_to_archive {
             self.latest.fetch_add(1, Ordering::Relaxed);
@@ -1168,16 +1331,18 @@ impl Inline {
             self.source_page = 0;
             self.preferred_renderer = None;
             self.image_zoom.reset();
+            self.prev_image_hud_rect = None;
             self.request(ui, root, file);
         }
 
+        let stage_height = stage_height.map(|h| (h - member_h).max(200.0_f32));
         let document = file.bytes.is_some_and(|n| n <= SOURCE_LIMIT)
             && (matches!(kind, Kind::Pdf) || self.pages.count.is_some());
         if document && self.pages.navigation(ui, reference) {
             self.request(ui, root, file);
         }
         // Pass live stage height into PDF viewport so PDFs fill the tall workbench pane.
-        self.pages.height_limit = stage_height.map(|h| (h - 46.0_f32).max(240.0_f32));
+        self.pages.height_limit = stage_height.map(|h| (h - 38.0_f32).max(240.0_f32));
 
         let p = theme::palette(ui);
         let mut selected = None;
@@ -1187,10 +1352,14 @@ impl Inline {
         match &mut self.view {
             View::Pending if document => self.pages.loading(ui),
             View::Pending => {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spinner();
-                    ui.weak("Loading exact file…");
-                });
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spinner();
+                            ui.weak("Loading exact file…");
+                        });
+                    });
             }
             View::Pdf(texture) => self.pages.show(ui, texture, &path, reference),
             View::Html {
@@ -1213,26 +1382,42 @@ impl Inline {
                         accent: theme::BLUE,
                     },
                 ];
-                if let Some(picked) = view_switcher_bar(ui, &pills, active_id) {
+                let show_source = self.html_source;
+                let mut copy_clicked = false;
+                let picked = view_bar(ui, &pills, active_id, false, |ui| {
+                    if show_source {
+                        if !source_text.is_empty() && hairline_action_btn(ui, "Copy", false, "Copy full HTML source") {
+                            copy_clicked = true;
+                        }
+                        if hairline_action_btn(ui, "Wrap", self.source_wrap, "Toggle soft line wrapping") {
+                            self.source_wrap = !self.source_wrap;
+                        }
+                    }
+                });
+                if let Some(picked) = picked {
                     self.html_source = picked == "source";
                 }
-                ui.add_space(4.0_f32);
-                let inner_h = stage_height.map(|h| (h - 36.0_f32).max(200.0_f32));
+                if copy_clicked {
+                    ui.ctx().copy_text(source_text.clone());
+                }
+                let inner_h = stage_height.map(|h| (h - 31.0_f32).max(200.0_f32));
                 if self.html_source {
                     render_code_document(
                         ui,
                         reference,
-                        &path,
                         source_text,
                         "html",
                         *meta,
-                        "HTML source",
-                        &mut self.source_wrap,
+                        self.source_wrap,
                         &mut self.source_page,
                         inner_h,
                     );
                 } else {
-                    preview.show(ui, reference, &mut self.html_source);
+                    egui::Frame::NONE
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            preview.show(ui, reference, &mut self.html_source);
+                        });
                 }
             }
             View::Archive(listing) => selected = listing.show(ui, stage_height),
@@ -1257,11 +1442,39 @@ impl Inline {
                         accent: theme::BLUE,
                     },
                 ];
-                if let Some(picked) = view_switcher_bar(ui, &pills, active_id) {
+                let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+                let dims = format!("{} × {}", number(rows.len() as u64), number(cols as u64));
+                let show_source = self.table_source;
+                let mut copy_clicked = false;
+                let picked = view_bar(ui, &pills, active_id, false, |ui| {
+                    if show_source {
+                        if !source_text.is_empty() && hairline_action_btn(ui, "Copy", false, "Copy full delimited source") {
+                            copy_clicked = true;
+                        }
+                        if hairline_action_btn(ui, "Wrap", self.source_wrap, "Toggle soft line wrapping") {
+                            self.source_wrap = !self.source_wrap;
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new(&dims)
+                                .monospace()
+                                .size(11.0_f32)
+                                .color(p.muted),
+                        )
+                        .on_hover_text(format!(
+                            "{} · {}",
+                            counted(rows.len() as u64, "row", "rows"),
+                            counted(cols as u64, "column", "columns")
+                        ));
+                    }
+                });
+                if let Some(picked) = picked {
                     self.table_source = picked == "source";
                 }
-                ui.add_space(4.0_f32);
-                let inner_h = stage_height.map(|h| (h - 36.0_f32).max(200.0_f32));
+                if copy_clicked {
+                    ui.ctx().copy_text(source_text.clone());
+                }
+                let inner_h = stage_height.map(|h| (h - 31.0_f32).max(200.0_f32));
                 if self.table_source {
                     let lang = if matches!(kind, Kind::Table(true)) {
                         "tsv"
@@ -1271,35 +1484,20 @@ impl Inline {
                     render_code_document(
                         ui,
                         reference,
-                        &path,
                         source_text,
                         lang,
                         *meta,
-                        if matches!(kind, Kind::Table(true)) {
-                            "TSV source"
-                        } else {
-                            "CSV source"
-                        },
-                        &mut self.source_wrap,
+                        self.source_wrap,
                         &mut self.source_page,
                         inner_h,
                     );
                 } else {
-                    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
-                    let dims = format!("{} × {}", number(rows.len() as u64), number(cols as u64));
-                    let status = if matches!(kind, Kind::Table(true)) {
-                        "TSV table"
-                    } else {
-                        "CSV table"
-                    };
-                    text_preview_header(ui, &path, *meta, status, Some(&dims), None, None);
-                    ui.add_space(4.0_f32);
                     ui.push_id(("issued-table", reference), |ui| {
                         let height = inner_h
-                            .map(|h| (h - 42.0_f32).clamp(220.0_f32, 900.0_f32))
+                            .map(|h| h.max(220.0_f32))
                             .unwrap_or_else(|| {
                                 let viewport_h = ui.ctx().content_rect().height();
-                                460.0_f32.min((viewport_h * 0.56_f32).max(1.0_f32))
+                                480.0_f32.min((viewport_h * 0.62_f32).max(1.0_f32))
                             });
                         let area = egui::vec2(ui.available_width(), height);
                         ui.allocate_ui(area, |ui| table.ui(ui, rows));
@@ -1317,6 +1515,7 @@ impl Inline {
             } => {
                 // Multi-view switcher bar for SVG ([As drawn | Centerlines | Source])
                 let mut switcher_h = 0.0_f32;
+                let mut copy_svg_clicked = false;
                 if source_text.is_some() || drawing.is_some() {
                     let mut pills = Vec::with_capacity(3);
                     pills.push(ViewPill {
@@ -1346,7 +1545,18 @@ impl Inline {
                         ImageMode::Centerlines => "centerlines",
                         ImageMode::Source => "source",
                     };
-                    if let Some(picked) = view_switcher_bar(ui, &pills, active_id) {
+                    let in_source = *mode == ImageMode::Source;
+                    let has_src_text = source_text.as_deref().is_some_and(|s| !s.is_empty());
+                    if let Some(picked) = view_bar(ui, &pills, active_id, false, |ui| {
+                        if in_source {
+                            if has_src_text && hairline_action_btn(ui, "Copy", false, "Copy full SVG source") {
+                                copy_svg_clicked = true;
+                            }
+                            if hairline_action_btn(ui, "Wrap", self.source_wrap, "Toggle soft line wrapping") {
+                                self.source_wrap = !self.source_wrap;
+                            }
+                        }
+                    }) {
                         let next_mode = match picked.as_str() {
                             "centerlines" => ImageMode::Centerlines,
                             "source" => ImageMode::Source,
@@ -1355,10 +1565,15 @@ impl Inline {
                         if next_mode != *mode {
                             *mode = next_mode;
                             self.image_zoom.reset();
+                            self.prev_image_hud_rect = None;
                         }
                     }
-                    ui.add_space(4.0_f32);
-                    switcher_h = 34.0_f32;
+                    if copy_svg_clicked {
+                        if let Some(src) = source_text.as_deref() {
+                            ui.ctx().copy_text(src.to_owned());
+                        }
+                    }
+                    switcher_h = 31.0_f32;
                 }
 
                 if *mode == ImageMode::Source {
@@ -1367,41 +1582,43 @@ impl Inline {
                         render_code_document(
                             ui,
                             reference,
-                            &path,
                             src,
                             "svg",
                             meta,
-                            "SVG source",
-                            &mut self.source_wrap,
+                            self.source_wrap,
                             &mut self.source_page,
                             inner_h,
                         );
                     }
                 } else {
                     let centerlines_active = *mode == ImageMode::Centerlines && drawing.is_some();
+                    let mut extra_bar_h = 0.0_f32;
                     if centerlines_active {
                         if let Some(drawing) = drawing.as_ref() {
-                            drawing.info_bar(ui, &path);
-                            ui.add_space(3.0_f32);
+                            let info_resp = egui::Frame::new()
+                                .fill(if ui.visuals().dark_mode { p.plinth } else { p.header })
+                                .inner_margin(egui::Margin::symmetric(8, 3))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    drawing.info_bar(ui, &path);
+                                })
+                                .response;
+                            paint_bottom_hairline(ui, info_resp.rect, p.hairline);
+                            extra_bar_h += info_resp.rect.height();
                         }
                     }
                     if let Some(cam_meta) = cam.as_ref() {
-                        cam_preview_header(ui, cam_meta);
-                        ui.add_space(4.0_f32);
+                        extra_bar_h += cam_preview_header(ui, cam_meta);
                     }
-                    let available = ui.available_width();
-                    let chrome_deduct = if cam.is_some() { 96.0_f32 } else { 54.0_f32 }
-                        + switcher_h
-                        + if note.is_some() { 22.0_f32 } else { 0.0_f32 }
-                        + if centerlines_active { 26.0_f32 } else { 0.0_f32 }
-                        + if self.member.is_some() { 28.0_f32 } else { 0.0_f32 };
+                    let available = ui.available_width().max(1.0_f32);
+                    let note_h = if note.is_some() { 20.0_f32 } else { 0.0_f32 };
                     let height = stage_height
-                        .map(|h| (h - chrome_deduct).clamp(240.0_f32, 900.0_f32))
+                        .map(|h| (h - switcher_h - extra_bar_h - note_h).max(220.0_f32))
                         .unwrap_or_else(|| {
                             let viewport_h = ui.ctx().content_rect().height();
                             (available * 0.72_f32)
-                                .clamp(180.0_f32, 480.0_f32)
-                                .min((viewport_h * 0.58_f32).max(1.0_f32))
+                                .clamp(220.0_f32, 540.0_f32)
+                                .min((viewport_h * 0.62_f32).max(1.0_f32))
                         });
                     let resolution = texture.size_vec2();
                     let basis = if centerlines_active {
@@ -1409,121 +1626,11 @@ impl Inline {
                     } else {
                         resolution
                     };
-                    let inner_w = (available - 12.0_f32).max(1.0_f32);
-                    let inner_h = (height - 12.0_f32).max(1.0_f32);
+                    let inner_w = (available - 16.0_f32).max(1.0_f32);
+                    let inner_h = (height - 16.0_f32).max(1.0_f32);
                     let fit_scale = (inner_w / basis.x.max(1.0_f32))
                         .min(inner_h / basis.y.max(1.0_f32))
                         .max(0.01_f32);
-                    let current_scale = self.image_zoom.effective(fit_scale);
-
-                    egui::Frame::new()
-                        .fill(p.header)
-                        .stroke(Stroke::new(1.0_f32, p.border))
-                        .corner_radius(5)
-                        .inner_margin(egui::Margin::symmetric(8, 4))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0_f32;
-                                ui.spacing_mut().button_padding = egui::vec2(6.0_f32, 2.5_f32);
-                                if zoom_toolbar_button(
-                                    ui,
-                                    "−",
-                                    current_scale > MIN_IMAGE_ZOOM + 1e-3_f32,
-                                    false,
-                                    24.0_f32,
-                                    "Zoom out",
-                                    "Minimum zoom reached",
-                                ) {
-                                    self.image_zoom.zoom_by(
-                                        current_scale,
-                                        1.0_f32 / IMAGE_ZOOM_STEP,
-                                        egui::Vec2::ZERO,
-                                    );
-                                }
-                                let at_actual = !self.image_zoom.fit
-                                    && (self.image_zoom.scale - 1.0_f32).abs() < 0.01_f32;
-                                if zoom_toolbar_button(
-                                    ui,
-                                    "100%",
-                                    true,
-                                    at_actual,
-                                    42.0_f32,
-                                    "Reset to 100%",
-                                    "",
-                                ) {
-                                    self.image_zoom.set_actual();
-                                }
-                                if zoom_toolbar_button(
-                                    ui,
-                                    "+",
-                                    current_scale < MAX_IMAGE_ZOOM - 1e-3_f32,
-                                    false,
-                                    24.0_f32,
-                                    "Zoom in",
-                                    "Maximum zoom reached",
-                                ) {
-                                    self.image_zoom.zoom_by(
-                                        current_scale,
-                                        IMAGE_ZOOM_STEP,
-                                        egui::Vec2::ZERO,
-                                    );
-                                }
-                                if zoom_toolbar_button(
-                                    ui,
-                                    "Fit",
-                                    true,
-                                    self.image_zoom.fit,
-                                    34.0_f32,
-                                    "Fit to viewport",
-                                    "",
-                                ) {
-                                    self.image_zoom.reset();
-                                }
-                                let shown_scale = self.image_zoom.effective(fit_scale);
-                                let pct = (shown_scale * 100.0_f32).round() as u32;
-                                ui.add_space(2.0_f32);
-                                ui.label(
-                                    RichText::new(if self.image_zoom.fit {
-                                        format!("Fit · {pct}%")
-                                    } else {
-                                        format!("{pct}%")
-                                    })
-                                    .monospace()
-                                    .small()
-                                    .color(p.text),
-                                )
-                                .on_hover_text(ZOOM_GESTURE_HINT);
-                                ui.label(
-                                    RichText::new(format!(
-                                        "·  {} × {} px",
-                                        resolution.x.round() as u32,
-                                        resolution.y.round() as u32
-                                    ))
-                                    .monospace()
-                                    .small()
-                                    .color(p.muted),
-                                )
-                                .on_hover_text(ZOOM_GESTURE_HINT);
-                                if cam.is_none() && !centerlines_active {
-                                    ui.separator();
-                                    for mat in [RasterMat::Checker, RasterMat::Paper, RasterMat::Dark] {
-                                        if zoom_toolbar_button(
-                                            ui,
-                                            mat.label(),
-                                            true,
-                                            self.raster_mat == mat,
-                                            0.0_f32,
-                                            mat.hover(),
-                                            "",
-                                        ) {
-                                            self.raster_mat = mat;
-                                        }
-                                    }
-                                }
-                            });
-                        });
-                    ui.add_space(4.0_f32);
 
                     let (rect, response) = ui.allocate_exact_size(
                         egui::vec2(available, height),
@@ -1536,14 +1643,18 @@ impl Inline {
                             format!("Preview of {path}"),
                         )
                     });
-                    if response.dragged() {
+                    let pointer_in_hud = egui::Popup::is_any_open(ui.ctx())
+                        || ui.input(|i| i.pointer.hover_pos()).is_some_and(|pos| {
+                            self.prev_image_hud_rect.is_some_and(|r| r.expand(2.0_f32).contains(pos))
+                        });
+                    if response.dragged() && !pointer_in_hud {
                         if self.image_zoom.fit {
                             self.image_zoom.scale = fit_scale;
                             self.image_zoom.fit = false;
                         }
                         self.image_zoom.pan += response.drag_delta();
                     }
-                    if response.hovered() {
+                    if response.hovered() && !pointer_in_hud {
                         let zoom_delta = ui.input(|i| i.zoom_delta());
                         if zoom_delta.is_finite() && (zoom_delta - 1.0_f32).abs() > 1e-3_f32 {
                             let cur = self.image_zoom.effective(fit_scale);
@@ -1553,7 +1664,7 @@ impl Inline {
                             self.image_zoom.zoom_by(cur, zoom_delta, anchor);
                         }
                     }
-                    if response.double_clicked() {
+                    if response.double_clicked() && !pointer_in_hud {
                         if self.image_zoom.fit {
                             let target =
                                 1.0_f32.max((fit_scale * 2.0_f32).min(MAX_IMAGE_ZOOM));
@@ -1578,12 +1689,14 @@ impl Inline {
                         self.image_zoom.pan.x = self.image_zoom.pan.x.clamp(-max_x, max_x);
                         self.image_zoom.pan.y = self.image_zoom.pan.y.clamp(-max_y, max_y);
                     }
-                    if response.dragged() {
+                    if response.dragged() && !pointer_in_hud {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                    } else if response.hovered() && !self.image_zoom.fit {
+                    } else if response.hovered() && !pointer_in_hud && !self.image_zoom.fit {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
                     }
-                    response.on_hover_text(ZOOM_GESTURE_HINT);
+                    if !pointer_in_hud {
+                        response.on_hover_text(ZOOM_GESTURE_HINT);
+                    }
 
                     let dark_canvas = cam.is_some();
                     let painter = ui.painter_at(rect);
@@ -1593,7 +1706,7 @@ impl Inline {
                         if dark_canvas {
                             painter.rect_filled(
                                 rect,
-                                5.0_f32,
+                                0.0_f32,
                                 Color32::from_rgb(
                                     DARK_PCB_BG[0],
                                     DARK_PCB_BG[1],
@@ -1619,24 +1732,195 @@ impl Inline {
                         );
                         painter.image(texture.id(), bounds, uv, Color32::WHITE);
                     }
-                    let frame_stroke = if dark_canvas {
-                        if ui.visuals().dark_mode {
-                            Color32::from_rgb(54, 72, 78)
-                        } else {
-                            Color32::from_rgb(44, 58, 66)
-                        }
+                    if self.image_grid {
+                        let grid_on_dark = dark_canvas
+                            || matches!(self.raster_mat, RasterMat::Dark)
+                            || (matches!(self.raster_mat, RasterMat::Checker)
+                                && ui.visuals().dark_mode);
+                        paint_image_grid(&painter, rect, grid_on_dark);
+                    }
+
+                    // Sleek 26px bottom-center translucent floating glass HUD inside canvas rect.
+                    let show_mats = cam.is_none() && !centerlines_active;
+                    if rect.width() >= 180.0_f32 && rect.height() >= 72.0_f32 {
+                        let hud_on_dark = dark_canvas
+                            || matches!(self.raster_mat, RasterMat::Dark)
+                            || (matches!(self.raster_mat, RasterMat::Checker)
+                                && ui.visuals().dark_mode);
+                        let (hud_bg, hud_border, hud_text, hud_muted, hud_accent, hud_active_bg) =
+                            if hud_on_dark {
+                                (
+                                    Color32::from_rgba_unmultiplied(24, 27, 32, 224),
+                                    Color32::from_rgba_unmultiplied(116, 126, 138, 120),
+                                    Color32::from_rgb(240, 238, 232),
+                                    Color32::from_rgb(168, 174, 182),
+                                    Color32::from_rgb(244, 174, 139),
+                                    Color32::from_rgba_unmultiplied(244, 174, 139, 44),
+                                )
+                            } else {
+                                (
+                                    Color32::from_rgba_unmultiplied(252, 250, 245, 236),
+                                    Color32::from_rgba_unmultiplied(172, 166, 154, 175),
+                                    Color32::from_rgb(32, 34, 30),
+                                    Color32::from_rgb(92, 94, 86),
+                                    p.accent,
+                                    Color32::from_rgba_unmultiplied(144, 63, 41, 32),
+                                )
+                            };
+                        let hud_h = 26.0_f32;
+                        let est_w = self
+                            .prev_image_hud_rect
+                            .map(|r| r.width())
+                            .unwrap_or(if show_mats { 338.0_f32 } else { 196.0_f32 });
+                        let max_hud_w = (rect.width() - 16.0_f32).max(120.0_f32);
+                        let hud_w = est_w.min(max_hud_w);
+                        let hud_left = (rect.center().x - hud_w * 0.5_f32)
+                            .clamp(rect.left() + 8.0_f32, (rect.right() - 8.0_f32 - hud_w).max(rect.left() + 8.0_f32));
+                        let hud_rect = egui::Rect::from_min_size(
+                            egui::pos2(hud_left, rect.bottom() - 8.0_f32 - hud_h),
+                            egui::vec2((rect.right() - 8.0_f32 - hud_left).max(120.0_f32), hud_h),
+                        );
+                        let current_scale = self.image_zoom.effective(fit_scale);
+                        let pct = (current_scale * 100.0_f32).round().max(1.0_f32) as u32;
+                        let at_actual = !self.image_zoom.fit
+                            && (self.image_zoom.scale - 1.0_f32).abs() < 0.01_f32;
+                        let px_info = format!(
+                            "{} × {} px · Click for 100%",
+                            resolution.x.round() as u32,
+                            resolution.y.round() as u32
+                        );
+                        let dock_resp = ui.scope_builder(
+                            egui::UiBuilder::new()
+                                .id_salt(("delivery-image-hud", reference))
+                                .max_rect(hud_rect)
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            |ui| {
+                                egui::Frame::new()
+                                    .fill(hud_bg)
+                                    .stroke(Stroke::new(0.9_f32, hud_border))
+                                    .corner_radius(egui::CornerRadius::same(13))
+                                    .inner_margin(egui::Margin::symmetric(8, 2))
+                                    .show(ui, |ui| {
+                                        ui.set_height(22.0_f32);
+                                        ui.spacing_mut().item_spacing.x = 3.0_f32;
+                                        if hud_pill_btn(
+                                            ui,
+                                            "−",
+                                            current_scale > MIN_IMAGE_ZOOM + 1e-3_f32,
+                                            false,
+                                            hud_text,
+                                            hud_muted,
+                                            hud_accent,
+                                            hud_active_bg,
+                                            "Zoom out",
+                                        ) {
+                                            self.image_zoom.zoom_by(
+                                                current_scale,
+                                                1.0_f32 / IMAGE_ZOOM_STEP,
+                                                egui::Vec2::ZERO,
+                                            );
+                                        }
+                                        let pct_lbl = format!("{pct}%");
+                                        if hud_pill_btn(
+                                            ui,
+                                            &pct_lbl,
+                                            true,
+                                            at_actual,
+                                            hud_text,
+                                            hud_muted,
+                                            hud_accent,
+                                            hud_active_bg,
+                                            &px_info,
+                                        ) {
+                                            self.image_zoom.set_actual();
+                                        }
+                                        if hud_pill_btn(
+                                            ui,
+                                            "+",
+                                            current_scale < MAX_IMAGE_ZOOM - 1e-3_f32,
+                                            false,
+                                            hud_text,
+                                            hud_muted,
+                                            hud_accent,
+                                            hud_active_bg,
+                                            "Zoom in",
+                                        ) {
+                                            self.image_zoom.zoom_by(
+                                                current_scale,
+                                                IMAGE_ZOOM_STEP,
+                                                egui::Vec2::ZERO,
+                                            );
+                                        }
+                                        if hud_pill_btn(
+                                            ui,
+                                            "Fit",
+                                            true,
+                                            self.image_zoom.fit,
+                                            hud_text,
+                                            hud_muted,
+                                            hud_accent,
+                                            hud_active_bg,
+                                            "Fit to viewport",
+                                        ) {
+                                            self.image_zoom.reset();
+                                        }
+                                        if show_mats {
+                                            ui.label(
+                                                RichText::new("·")
+                                                    .size(11.0_f32)
+                                                    .color(hud_muted),
+                                            );
+                                            for mat in
+                                                [RasterMat::Paper, RasterMat::Checker, RasterMat::Dark]
+                                            {
+                                                if hud_pill_btn(
+                                                    ui,
+                                                    mat.label(),
+                                                    true,
+                                                    self.raster_mat == mat,
+                                                    hud_text,
+                                                    hud_muted,
+                                                    hud_accent,
+                                                    hud_active_bg,
+                                                    mat.hover(),
+                                                ) {
+                                                    self.raster_mat = mat;
+                                                }
+                                            }
+                                        }
+                                        ui.label(
+                                            RichText::new("·")
+                                                .size(11.0_f32)
+                                                .color(hud_muted),
+                                        );
+                                        if hud_pill_btn(
+                                            ui,
+                                            "Grid",
+                                            true,
+                                            self.image_grid,
+                                            hud_text,
+                                            hud_muted,
+                                            hud_accent,
+                                            hud_active_bg,
+                                            "Toggle reference alignment grid",
+                                        ) {
+                                            self.image_grid = !self.image_grid;
+                                        }
+                                    })
+                                    .response
+                            },
+                        );
+                        self.prev_image_hud_rect = Some(dock_resp.inner.rect);
                     } else {
-                        p.border
-                    };
-                    painter.rect_stroke(
-                        rect,
-                        5.0_f32,
-                        Stroke::new(1.0_f32, frame_stroke),
-                        egui::StrokeKind::Inside,
-                    );
+                        self.prev_image_hud_rect = None;
+                    }
+
                     if let Some(note) = note {
-                        ui.add_space(2.0_f32);
-                        ui.label(RichText::new(note.as_str()).small().color(p.muted));
+                        egui::Frame::NONE
+                            .inner_margin(egui::Margin::symmetric(8, 2))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(note.as_str()).small().color(p.muted));
+                            });
                     }
                 }
             }
@@ -1656,11 +1940,10 @@ impl Inline {
                         accent: theme::BLUE,
                     },
                 ];
-                if let Some(picked) = view_switcher_bar(ui, &pills, active_id) {
+                if let Some(picked) = view_bar(ui, &pills, active_id, false, |_| {}) {
                     self.doc_source = picked == "source";
                 }
-                ui.add_space(4.0_f32);
-                let inner_h = stage_height.map(|h| (h - 34.0_f32).max(200.0_f32));
+                let inner_h = stage_height.map(|h| (h - 31.0_f32).max(200.0_f32));
                 if let Some(identity) = &self.identity {
                     let hash = identity
                         .member
@@ -1670,6 +1953,61 @@ impl Inline {
                 }
             }
             View::Registry(state) => {
+                let now = ui.ctx().input(|i| i.time);
+                if state.toast.as_ref().is_some_and(|(_, until)| now >= *until) {
+                    state.toast = None;
+                }
+                if state.toast.is_some() {
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(250));
+                }
+                let caps = state.outcome.view.capabilities();
+                let active_toast = state.toast.as_ref().map(|(msg, _)| msg.clone());
+                let fallback_note = state.outcome.fallback_note.clone();
+                let chips_summary = if spatial_canvas_has_own_hud(state.outcome.active_id.as_str())
+                {
+                    None
+                } else {
+                    let chips = state.outcome.view.metadata_chips();
+                    if chips.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            chips
+                                .iter()
+                                .map(|c| c.label.as_str())
+                                .collect::<Vec<_>>()
+                                .join(" · "),
+                        )
+                    }
+                };
+
+                // Keyboard shortcuts for floating Find overlay: Ctrl/Cmd+F and Esc.
+                let allow_find_shortcut =
+                    caps.searchable && (state.find_open || ui.ui_contains_pointer());
+                if allow_find_shortcut
+                    && ui
+                        .ctx()
+                        .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
+                {
+                    state.find_open = true;
+                    state.find_just_opened = true;
+                }
+                if state.find_open
+                    && ui
+                        .ctx()
+                        .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                {
+                    state.find_open = false;
+                    if !state.find_query.is_empty() {
+                        state.find_query.clear();
+                        state
+                            .outcome
+                            .view
+                            .on_command(ViewCommand::Find(String::new()), ui.ctx());
+                    }
+                }
+
                 let mut pills: Vec<ViewPill<'_>> = state
                     .outcome
                     .offers
@@ -1708,133 +2046,139 @@ impl Inline {
                         accent: p.muted,
                     });
                 }
+
+                let has_right_actions = caps.searchable
+                    || caps.copyable
+                    || caps.zoomable
+                    || caps.wrappable
+                    || fallback_note.is_some()
+                    || active_toast.is_some();
+                let show_bar = pills.len() > 1 || has_right_actions;
+                let find_open_now = state.find_open;
+                let wrap_on_now = state.wrap_on;
+                let mut toggle_find = false;
+                let mut toggle_wrap = false;
+                let mut click_fit = false;
+                let mut click_copy = false;
                 let mut chrome_h = 0.0_f32;
-                if pills.len() > 1 {
-                    if let Some(picked) =
-                        view_switcher_bar(ui, &pills, state.outcome.active_id.as_str())
-                    {
+
+                if show_bar {
+                    if let Some(picked) = view_bar(
+                        ui,
+                        &pills,
+                        state.outcome.active_id.as_str(),
+                        has_right_actions,
+                        |ui| {
+                            // Right side of egui::Sides lays out RTL (first = rightmost).
+                            if caps.copyable
+                                && hairline_action_btn(ui, "Copy", false, "Copy content")
+                            {
+                                click_copy = true;
+                            }
+                            if caps.zoomable
+                                && hairline_action_btn(ui, "Fit", false, "Reset zoom / fit view")
+                            {
+                                click_fit = true;
+                            }
+                            if caps.wrappable
+                                && hairline_action_btn(
+                                    ui,
+                                    "Wrap",
+                                    wrap_on_now,
+                                    "Toggle soft line wrapping",
+                                )
+                            {
+                                toggle_wrap = true;
+                            }
+                            if caps.searchable
+                                && hairline_icon_btn(
+                                    ui,
+                                    Icon::Search,
+                                    find_open_now,
+                                    "Find in view (Ctrl+F)",
+                                )
+                            {
+                                toggle_find = true;
+                            }
+                            if let Some(note) = &fallback_note {
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    egui::vec2(18.0_f32, 20.0_f32),
+                                    egui::Sense::hover(),
+                                );
+                                paint_info_glyph(
+                                    ui.painter(),
+                                    rect.center(),
+                                    p.ink(theme::ACCENT),
+                                );
+                                resp.on_hover_text(note.as_str());
+                            } else if let Some(summary) = &chips_summary {
+                                if ui.available_width() > 260.0_f32 {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(summary.as_str())
+                                                .monospace()
+                                                .size(10.5_f32)
+                                                .color(p.muted),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(summary.as_str());
+                                }
+                            }
+                            if let Some(toast) = &active_toast {
+                                ui.label(
+                                    RichText::new(toast.as_str())
+                                        .small()
+                                        .strong()
+                                        .color(p.ink(TEAL)),
+                                );
+                            }
+                        },
+                    ) {
                         if picked != state.outcome.active_id {
                             switch_renderer = Some(picked);
                         }
                     }
-                    ui.add_space(4.0_f32);
-                    chrome_h += 34.0_f32;
+                    chrome_h = 31.0_f32;
                 }
                 drop(pills);
-                let chips = state.outcome.view.metadata_chips();
-                let caps = state.outcome.view.capabilities();
-                let has_cmd_bar = !chips.is_empty()
-                    || caps.searchable
-                    || caps.copyable
-                    || caps.zoomable
-                    || caps.wrappable
-                    || state.outcome.fallback_note.is_some()
-                    || state.toast.is_some();
-                if has_cmd_bar {
-                    let dark = ui.visuals().dark_mode;
-                    egui::Frame::new()
-                        .fill(p.header)
-                        .stroke(Stroke::new(1.0_f32, p.border))
-                        .corner_radius(5)
-                        .inner_margin(egui::Margin::symmetric(8, 4))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
-                                for chip in &chips {
-                                    let tone = chip.tone.unwrap_or(p.muted);
-                                    let fill = widgets::dual_wash(p, dark, tone);
-                                    let ink = p.ink_on(tone, fill);
-                                    egui::Frame::new()
-                                        .fill(fill)
-                                        .stroke(Stroke::new(
-                                            0.75_f32,
-                                            widgets::dual_border(p, dark, tone),
-                                        ))
-                                        .corner_radius(4)
-                                        .inner_margin(egui::Margin::symmetric(5, 1))
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new(&chip.label)
-                                                    .monospace()
-                                                    .size(10.5_f32)
-                                                    .color(ink),
-                                            );
-                                        });
-                                }
-                                if caps.searchable {
-                                    if ui
-                                        .add(
-                                            egui::Button::new("Find")
-                                                .small()
-                                                .selected(state.find_open),
-                                        )
-                                        .clicked()
-                                    {
-                                        state.find_open = !state.find_open;
-                                        if !state.find_open && !state.find_query.is_empty() {
-                                            state.find_query.clear();
-                                            state
-                                                .outcome
-                                                .view
-                                                .on_command(ViewCommand::Find(String::new()), ui.ctx());
-                                        }
-                                    }
-                                    if state.find_open
-                                        && ui
-                                            .add(
-                                                egui::TextEdit::singleline(&mut state.find_query)
-                                                    .hint_text("Find…")
-                                                    .desired_width(140.0_f32),
-                                            )
-                                            .changed()
-                                    {
-                                        state.outcome.view.on_command(
-                                            ViewCommand::Find(state.find_query.clone()),
-                                            ui.ctx(),
-                                        );
-                                    }
-                                }
-                                if caps.wrappable && ui.small_button("Wrap").clicked() {
-                                    state
-                                        .outcome
-                                        .view
-                                        .on_command(ViewCommand::ToggleWrap, ui.ctx());
-                                }
-                                if caps.zoomable && ui.small_button("Reset zoom").clicked() {
-                                    state
-                                        .outcome
-                                        .view
-                                        .on_command(ViewCommand::ResetZoom, ui.ctx());
-                                }
-                                if caps.copyable && ui.small_button("Copy").clicked() {
-                                    state
-                                        .outcome
-                                        .view
-                                        .on_command(ViewCommand::Copy, ui.ctx());
-                                }
-                                if let Some(toast) = &state.toast {
-                                    ui.label(
-                                        RichText::new(toast.as_str())
-                                            .small()
-                                            .color(p.ink(TEAL)),
-                                    );
-                                } else if let Some(note) = &state.outcome.fallback_note {
-                                    ui.label(
-                                        RichText::new(note.as_str())
-                                            .small()
-                                            .color(p.muted),
-                                    );
-                                }
-                            });
-                        });
-                    ui.add_space(4.0_f32);
-                    chrome_h += 34.0_f32;
+
+                if toggle_find {
+                    state.find_open = !state.find_open;
+                    if state.find_open {
+                        state.find_just_opened = true;
+                    } else if !state.find_query.is_empty() {
+                        state.find_query.clear();
+                        state
+                            .outcome
+                            .view
+                            .on_command(ViewCommand::Find(String::new()), ui.ctx());
+                    }
                 }
+                if toggle_wrap {
+                    state.wrap_on = !state.wrap_on;
+                    state
+                        .outcome
+                        .view
+                        .on_command(ViewCommand::ToggleWrap, ui.ctx());
+                }
+                if click_fit {
+                    state
+                        .outcome
+                        .view
+                        .on_command(ViewCommand::ResetZoom, ui.ctx());
+                }
+                if click_copy {
+                    state
+                        .outcome
+                        .view
+                        .on_command(ViewCommand::Copy, ui.ctx());
+                }
+
                 let height = stage_height
-                    .map(|h| (h - chrome_h - 6.0_f32).clamp(220.0_f32, 920.0_f32))
+                    .map(|h| (h - chrome_h).max(220.0_f32))
                     .unwrap_or_else(|| {
-                        (ui.ctx().content_rect().height() * 0.54_f32).clamp(240.0_f32, 560.0_f32)
+                        (ui.ctx().content_rect().height() * 0.58_f32).clamp(240.0_f32, 620.0_f32)
                     });
                 let mut actions = Vec::new();
                 let reg_view_id = egui::Id::new((
@@ -1842,26 +2186,136 @@ impl Inline {
                     reference,
                     state.outcome.active_id.as_str(),
                 ));
-                egui::Frame::new()
-                    .fill(p.canvas)
-                    .stroke(Stroke::new(1.0_f32, p.border))
-                    .corner_radius(6)
-                    .inner_margin(8)
-                    .show(ui, |ui| {
-                        let inner_w = ui.available_width().max(1.0_f32);
-                        let inner_h = (height - 16.0_f32).max(180.0_f32);
-                        ui.push_id(reg_view_id, |ui| {
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(inner_w, inner_h),
-                                egui::Layout::top_down(egui::Align::Min),
-                                |ui| {
-                                    ui.set_width(inner_w);
-                                    ui.set_min_height(inner_h);
-                                    state.outcome.view.ui(ui, &mut actions);
-                                },
-                            );
-                        });
-                    });
+                let inner_w = ui.available_width().max(1.0_f32);
+                let view_rect = ui
+                    .push_id(reg_view_id, |ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(inner_w, height),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_width(inner_w);
+                                ui.set_min_height(height);
+                                state.outcome.view.ui(ui, &mut actions);
+                            },
+                        )
+                        .response
+                        .rect
+                    })
+                    .inner;
+
+                // Floating top-right Find overlay inside view_rect (0px layout shift!).
+                if caps.searchable && state.find_open && view_rect.width() >= 180.0_f32 {
+                    let dark = ui.visuals().dark_mode;
+                    let overlay_bg = if dark {
+                        Color32::from_rgba_unmultiplied(30, 33, 38, 240)
+                    } else {
+                        Color32::from_rgba_unmultiplied(253, 251, 246, 244)
+                    };
+                    let overlay_w = 276.0_f32.min((view_rect.width() - 16.0_f32).max(168.0_f32));
+                    let overlay_h = 30.0_f32;
+                    let overlay_rect = egui::Rect::from_min_size(
+                        egui::pos2(
+                            view_rect.right() - overlay_w - 8.0_f32,
+                            view_rect.top() + 8.0_f32,
+                        ),
+                        egui::vec2(overlay_w, overlay_h),
+                    );
+                    let match_status = state.outcome.view.find_status();
+                    let mut close_find = false;
+                    let mut go_prev = false;
+                    let mut go_next = false;
+                    let mut query_changed = false;
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .id_salt(("delivery-reg-find-overlay", reference))
+                            .max_rect(overlay_rect)
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        |ui| {
+                            egui::Frame::new()
+                                .fill(overlay_bg)
+                                .stroke(Stroke::new(1.0_f32, p.border))
+                                .corner_radius(egui::CornerRadius::same(7))
+                                .inner_margin(egui::Margin::symmetric(7, 3))
+                                .show(ui, |ui| {
+                                    ui.set_height(24.0_f32);
+                                    ui.spacing_mut().item_spacing.x = 4.0_f32;
+                                    ui.spacing_mut().interact_size.y = 20.0_f32;
+                                    let (ic_r, _) = ui.allocate_exact_size(
+                                        egui::vec2(12.0_f32, 12.0_f32),
+                                        egui::Sense::hover(),
+                                    );
+                                    theme::paint_icon(ui.painter(), ic_r, Icon::Search, p.muted);
+                                    let edit_w = (overlay_w - 118.0_f32).max(64.0_f32);
+                                    let edit = ui.add(
+                                        egui::TextEdit::singleline(&mut state.find_query)
+                                            .hint_text("Find…")
+                                            .desired_width(edit_w),
+                                    );
+                                    if state.find_just_opened {
+                                        edit.request_focus();
+                                        state.find_just_opened = false;
+                                    }
+                                    if edit.changed() {
+                                        query_changed = true;
+                                    }
+                                    if edit.has_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                    {
+                                        if ui.input(|i| i.modifiers.shift) {
+                                            go_prev = true;
+                                        } else {
+                                            go_next = true;
+                                        }
+                                    }
+                                    if let Some((cur, total)) = match_status {
+                                        let lbl = if total == 0 {
+                                            "0/0".to_owned()
+                                        } else {
+                                            format!("{cur}/{total}")
+                                        };
+                                        ui.label(
+                                            RichText::new(lbl)
+                                                .monospace()
+                                                .size(10.5_f32)
+                                                .color(p.muted),
+                                        );
+                                    }
+                                    if hairline_action_btn(ui, "‹", false, "Previous match") {
+                                        go_prev = true;
+                                    }
+                                    if hairline_action_btn(ui, "›", false, "Next match") {
+                                        go_next = true;
+                                    }
+                                    if hairline_action_btn(ui, "×", false, "Close find (Esc)") {
+                                        close_find = true;
+                                    }
+                                });
+                        },
+                    );
+                    if query_changed {
+                        state.outcome.view.on_command(
+                            ViewCommand::Find(state.find_query.clone()),
+                            ui.ctx(),
+                        );
+                    }
+                    if go_prev {
+                        state.outcome.view.find_prev();
+                    }
+                    if go_next {
+                        state.outcome.view.find_next();
+                    }
+                    if close_find {
+                        state.find_open = false;
+                        if !state.find_query.is_empty() {
+                            state.find_query.clear();
+                            state
+                                .outcome
+                                .view
+                                .on_command(ViewCommand::Find(String::new()), ui.ctx());
+                        }
+                    }
+                }
+
                 for action in actions {
                     match action {
                         ShellAction::SwitchRenderer(id) => {
@@ -1869,10 +2323,10 @@ impl Inline {
                         }
                         ShellAction::CopyText(text) => {
                             ui.ctx().copy_text(text);
-                            state.toast = Some("Copied".into());
+                            state.toast = Some(("Copied".into(), now + 1.8_f64));
                         }
                         ShellAction::Toast(msg) => {
-                            state.toast = Some(msg);
+                            state.toast = Some((msg, now + 2.2_f64));
                         }
                         ShellAction::OpenMember { .. }
                         | ShellAction::OpenExternal
@@ -1926,14 +2380,23 @@ impl Inline {
                 } else {
                     BUILTIN_SOURCE_ID
                 };
-                let picked = if pills.len() > 1 {
-                    let res = view_switcher_bar(ui, &pills, active_id);
-                    ui.add_space(4.0_f32);
-                    res
-                } else {
-                    None
-                };
+                let in_source = !(doc.is_large_markdown && doc.markdown_reading);
+                let has_body = !doc.body.is_empty();
+                let mut copy_clicked = false;
+                let picked = view_bar(ui, &pills, active_id, in_source, |ui| {
+                    if in_source {
+                        if has_body && hairline_action_btn(ui, "Copy", false, "Copy full file text") {
+                            copy_clicked = true;
+                        }
+                        if hairline_action_btn(ui, "Wrap", self.source_wrap, "Toggle soft line wrapping") {
+                            self.source_wrap = !self.source_wrap;
+                        }
+                    }
+                });
                 drop(pills);
+                if copy_clicked {
+                    ui.ctx().copy_text(doc.body.clone());
+                }
                 if let Some(picked) = picked {
                     if picked == "__large_md_doc" {
                         doc.markdown_reading = true;
@@ -1943,7 +2406,7 @@ impl Inline {
                         switch_renderer = Some(picked);
                     }
                 }
-                let inner_h = stage_height.map(|h| (h - 36.0_f32).max(200.0_f32));
+                let inner_h = stage_height.map(|h| (h - 31.0_f32).max(200.0_f32));
                 if doc.is_large_markdown && doc.markdown_reading {
                     if doc.body.len() > LARGE_MARKDOWN_READ_LIMIT {
                         ui.small(
@@ -1951,34 +2414,21 @@ impl Inline {
                         );
                         doc.markdown_reading = false;
                     } else {
-                        let md_h = inner_h
-                            .map(|h| (h - 14.0_f32).clamp(220.0_f32, 920.0_f32))
-                            .unwrap_or(420.0_f32);
-                        let plate = egui::Frame::new()
+                        let md_h = inner_h.map(|h| h.max(220.0_f32)).unwrap_or(420.0_f32);
+                        egui::Frame::new()
                             .fill(p.canvas)
-                            .stroke(Stroke::new(1.0_f32, p.border))
-                            .corner_radius(6)
-                            .inner_margin(10)
+                            .inner_margin(egui::Margin::symmetric(14, 10))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 egui::ScrollArea::vertical()
                                     .id_salt(("delivery-large-md", reference))
-                                    .min_scrolled_height(md_h)
-                                    .max_height(md_h)
+                                    .min_scrolled_height((md_h - 20.0_f32).max(160.0_f32))
+                                    .max_height((md_h - 20.0_f32).max(160.0_f32))
                                     .auto_shrink([false, true])
                                     .show(ui, |ui| {
                                         document::markdown(ui, &doc.body);
                                     });
-                            })
-                            .response;
-                        design::specimen_card_chrome(
-                            ui.painter(),
-                            plate.rect,
-                            6.0_f32,
-                            Some(p.accent),
-                            p,
-                            ui.visuals().dark_mode,
-                        );
+                            });
                     }
                 }
                 if !(doc.is_large_markdown && doc.markdown_reading) {
@@ -1989,12 +2439,10 @@ impl Inline {
                     render_code_document(
                         ui,
                         reference,
-                        &path,
                         &doc.body,
                         lang,
                         doc.meta,
-                        "Source view",
-                        &mut self.source_wrap,
+                        self.source_wrap,
                         &mut self.source_page,
                         inner_h,
                     );
@@ -2035,13 +2483,12 @@ impl Inline {
                     });
                 }
                 let inner_h = if pills.len() > 1 {
-                    if let Some(picked) = view_switcher_bar(ui, &pills, hex_pill_id) {
+                    if let Some(picked) = view_bar(ui, &pills, hex_pill_id, false, |_| {}) {
                         if picked != hex_pill_id {
                             switch_renderer = Some(picked);
                         }
                     }
-                    ui.add_space(4.0_f32);
-                    stage_height.map(|h| (h - 36.0_f32).max(200.0_f32))
+                    stage_height.map(|h| (h - 31.0_f32).max(200.0_f32))
                 } else {
                     stage_height
                 };
@@ -2051,10 +2498,10 @@ impl Inline {
             View::Studio => {
                 if let Some(viewer) = &mut self.studio {
                     let height = stage_height
-                        .map(|h| (h - 16.0_f32).clamp(240.0_f32, 920.0_f32))
+                        .map(|h| h.max(240.0_f32))
                         .unwrap_or_else(|| {
-                            (ui.ctx().content_rect().height() * 0.50_f32)
-                                .clamp(220.0_f32, 460.0_f32)
+                            (ui.ctx().content_rect().height() * 0.56_f32)
+                                .clamp(240.0_f32, 540.0_f32)
                         });
                     let area = egui::vec2(ui.available_width(), height);
                     ui.push_id(("delivery-studio-preview", reference), |ui| {
@@ -2063,17 +2510,25 @@ impl Inline {
                 }
             }
             View::Note(text) => {
-                ui.weak(text.as_str());
-                if file.digest.is_some()
-                    && file.bytes.is_some_and(|n| n <= HEX_READ_LIMIT)
-                    && ui
-                        .small_button(if document {
-                            "Retry page"
-                        } else {
-                            "Retry preview"
-                        })
-                        .clicked()
-                {
+                let mut retry_clicked = false;
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.weak(text.as_str());
+                        if file.digest.is_some()
+                            && file.bytes.is_some_and(|n| n <= HEX_READ_LIMIT)
+                            && ui
+                                .small_button(if document {
+                                    "Retry page"
+                                } else {
+                                    "Retry preview"
+                                })
+                                .clicked()
+                        {
+                            retry_clicked = true;
+                        }
+                    });
+                if retry_clicked {
                     self.request(ui, root, file);
                 }
             }
@@ -2095,6 +2550,7 @@ impl Inline {
             self.source_page = 0;
             self.preferred_renderer = None;
             self.image_zoom.reset();
+            self.prev_image_hud_rect = None;
             self.request(ui, root, file);
         }
         follow
@@ -2108,6 +2564,27 @@ struct ViewPill<'a> {
     accent: Color32,
 }
 
+/// Spatial visual canvases paint their own floating summary HUD directly on the canvas,
+/// so the 30px switcher bar skips duplicating `metadata_chips()` inline.
+fn spatial_canvas_has_own_hud(active_id: &str) -> bool {
+    matches!(
+        active_id,
+        "builtin.kicad_canvas" | "builtin.spice_circuit" | "builtin.diagram"
+    )
+}
+
+fn paint_info_glyph(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
+    painter.circle_stroke(center, 5.2_f32, Stroke::new(1.1_f32, color));
+    painter.circle_filled(egui::pos2(center.x, center.y - 2.3_f32), 0.9_f32, color);
+    painter.line_segment(
+        [
+            egui::pos2(center.x, center.y - 0.5_f32),
+            egui::pos2(center.x, center.y + 2.8_f32),
+        ],
+        Stroke::new(1.2_f32, color),
+    );
+}
+
 fn group_accent(group: RendererGroup, p: theme::Palette) -> Color32 {
     match group {
         RendererGroup::Primary => TEAL,
@@ -2118,104 +2595,311 @@ fn group_accent(group: RendererGroup, p: theme::Palette) -> Color32 {
     }
 }
 
-/// Calm Stage multi-view switcher pill bar with guaranteed `p.ink_on` contrast.
-fn view_switcher_bar(ui: &mut Ui, pills: &[ViewPill<'_>], active_id: &str) -> Option<String> {
-    if pills.len() <= 1 {
+fn paint_bottom_hairline(ui: &Ui, rect: egui::Rect, color: Color32) {
+    let y = rect.bottom() - 0.5_f32;
+    ui.painter()
+        .line_segment([egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)], Stroke::new(1.0_f32, color));
+}
+
+fn paint_view_pill(ui: &mut Ui, pill: &ViewPill<'_>, active: bool) -> bool {
+    let p = theme::palette(ui);
+    let dark = ui.visuals().dark_mode;
+    let fill = if active {
+        widgets::dual_wash(p, dark, pill.accent)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let ink = if active {
+        p.ink_on(pill.accent, fill)
+    } else {
+        p.muted
+    };
+    let rich = if active {
+        RichText::new(pill.label).size(11.5_f32).strong()
+    } else {
+        RichText::new(pill.label).size(11.5_f32)
+    };
+    let galley = egui::WidgetText::from(rich).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Small,
+    );
+    let pad = egui::vec2(7.0_f32, 2.0_f32);
+    let size = egui::vec2(
+        galley.size().x + pad.x * 2.0_f32,
+        (galley.size().y + pad.y * 2.0_f32).max(20.0_f32),
+    );
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            true,
+            active,
+            pill.label,
+        )
+    });
+    let hovered = resp.hovered() || resp.has_focus();
+    let (draw_fill, draw_stroke, draw_ink) = if active {
+        (
+            fill,
+            Stroke::new(0.9_f32, widgets::dual_border(p, dark, pill.accent)),
+            ink,
+        )
+    } else if hovered {
+        (
+            p.hover,
+            Stroke::new(0.75_f32, p.border),
+            p.ink_on(p.text, p.hover),
+        )
+    } else {
+        (Color32::TRANSPARENT, Stroke::NONE, p.muted)
+    };
+    if draw_fill != Color32::TRANSPARENT || draw_stroke != Stroke::NONE {
+        ui.painter().rect(
+            rect,
+            egui::CornerRadius::same(4),
+            draw_fill,
+            draw_stroke,
+            egui::StrokeKind::Inside,
+        );
+    }
+    ui.painter().galley(
+        egui::pos2(
+            rect.left() + pad.x,
+            rect.center().y - galley.size().y * 0.5_f32,
+        ),
+        galley,
+        draw_ink,
+    );
+    let mut resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if !pill.description.is_empty() {
+        resp = resp.on_hover_text(pill.description);
+    }
+    resp.clicked()
+}
+
+fn hairline_action_btn(ui: &mut Ui, label: &str, selected: bool, hover: &str) -> bool {
+    let p = theme::palette(ui);
+    let (fill, stroke, fg) = if selected {
+        let ink = p.ink_on(p.accent, p.selection);
+        (
+            p.selection,
+            Stroke::new(0.85_f32, p.border.lerp_to_gamma(p.accent, 0.55_f32)),
+            ink,
+        )
+    } else {
+        (Color32::TRANSPARENT, Stroke::NONE, p.muted)
+    };
+    let mut rich = RichText::new(label).size(11.5_f32).color(fg);
+    if selected {
+        rich = rich.strong();
+    }
+    let btn = egui::Button::new(rich)
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(egui::CornerRadius::same(4))
+        .min_size(egui::vec2(20.0_f32, 20.0_f32))
+        .small();
+    let mut resp = ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand);
+    if !hover.is_empty() {
+        resp = resp.on_hover_text(hover);
+    }
+    resp.clicked()
+}
+
+fn hairline_icon_btn(ui: &mut Ui, icon: Icon, selected: bool, hover: &str) -> bool {
+    let p = theme::palette(ui);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(22.0_f32, 20.0_f32), egui::Sense::click());
+    let hovered = resp.hovered() || resp.has_focus();
+    let (fill, stroke, fg) = if selected {
+        (
+            p.selection,
+            Stroke::new(0.85_f32, p.border.lerp_to_gamma(p.accent, 0.55_f32)),
+            p.ink_on(p.accent, p.selection),
+        )
+    } else if hovered {
+        (p.hover, Stroke::new(0.75_f32, p.border), p.text)
+    } else {
+        (Color32::TRANSPARENT, Stroke::NONE, p.muted)
+    };
+    if fill != Color32::TRANSPARENT || stroke != Stroke::NONE {
+        ui.painter().rect(
+            rect,
+            egui::CornerRadius::same(4),
+            fill,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+    }
+    let icon_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(12.0_f32, 12.0_f32));
+    theme::paint_icon(ui.painter(), icon_rect, icon, fg);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(hover)
+        .clicked()
+}
+
+/// Unified 30px hairline view switcher + action bar (`Sides::new().height(24.0)`).
+/// Shows up to 4 inline view pills + overflow `▾` on the left, capability actions on the right.
+fn view_bar(
+    ui: &mut Ui,
+    pills: &[ViewPill<'_>],
+    active_id: &str,
+    show_if_single: bool,
+    right_ui: impl FnOnce(&mut Ui),
+) -> Option<String> {
+    if pills.len() <= 1 && !show_if_single {
         return None;
     }
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
     let mut chosen = None;
-    egui::Frame::new()
+    let bar_resp = egui::Frame::new()
         .fill(if dark { p.plinth } else { p.header })
-        .stroke(Stroke::new(0.85_f32, p.hairline))
-        .corner_radius(6)
-        .inner_margin(egui::Margin::symmetric(5, 3))
+        .inner_margin(egui::Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 3.0_f32);
-                for pill in pills {
-                    let active = pill.id == active_id;
-                    let fill = if active {
-                        widgets::dual_wash(p, dark, pill.accent)
+            ui.spacing_mut().interact_size.y = 22.0_f32;
+            ui.spacing_mut().item_spacing.x = 4.0_f32;
+            egui::Sides::new().height(24.0_f32).shrink_left().show(
+                ui,
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0_f32;
+                    if pills.len() <= 4 {
+                        for pill in pills {
+                            let active = pill.id == active_id;
+                            if paint_view_pill(ui, pill, active) {
+                                chosen = Some(pill.id.to_owned());
+                            }
+                        }
                     } else {
-                        Color32::TRANSPARENT
-                    };
-                    let ink = if active {
-                        p.ink_on(pill.accent, fill)
-                    } else {
-                        p.muted
-                    };
-                    let rich = if active {
-                        RichText::new(pill.label).size(12.0_f32).strong()
-                    } else {
-                        RichText::new(pill.label).size(12.0_f32)
-                    };
-                    let galley = egui::WidgetText::from(rich).into_galley(
-                        ui,
-                        Some(egui::TextWrapMode::Extend),
-                        f32::INFINITY,
-                        egui::TextStyle::Small,
-                    );
-                    let pad = egui::vec2(8.0_f32, 3.0_f32);
-                    let size = egui::vec2(
-                        galley.size().x + pad.x * 2.0_f32,
-                        (galley.size().y + pad.y * 2.0_f32).max(20.0_f32),
-                    );
-                    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
-                    resp.widget_info(|| {
-                        egui::WidgetInfo::selected(
-                            egui::WidgetType::SelectableLabel,
-                            true,
-                            active,
-                            pill.label,
-                        )
-                    });
-                    let hovered = resp.hovered() || resp.has_focus();
-                    let (draw_fill, draw_stroke, draw_ink) = if active {
-                        (
-                            fill,
-                            Stroke::new(1.0_f32, widgets::dual_border(p, dark, pill.accent)),
-                            ink,
-                        )
-                    } else if hovered {
-                        (
-                            p.hover,
-                            Stroke::new(0.8_f32, p.border),
-                            p.ink_on(p.text, p.hover),
-                        )
-                    } else {
-                        (Color32::TRANSPARENT, Stroke::NONE, p.muted)
-                    };
-                    if draw_fill != Color32::TRANSPARENT || draw_stroke != Stroke::NONE {
-                        ui.painter().rect(
-                            rect,
-                            egui::CornerRadius::same(5),
-                            draw_fill,
-                            draw_stroke,
-                            egui::StrokeKind::Inside,
+                        let active_idx = pills
+                            .iter()
+                            .position(|p| p.id == active_id)
+                            .unwrap_or(0);
+                        let inline_indices: [usize; 4] = if active_idx < 4 {
+                            [0, 1, 2, 3]
+                        } else {
+                            [0, 1, 2, active_idx]
+                        };
+                        for idx in inline_indices {
+                            if let Some(pill) = pills.get(idx) {
+                                let active = pill.id == active_id;
+                                if paint_view_pill(ui, pill, active) {
+                                    chosen = Some(pill.id.to_owned());
+                                }
+                            }
+                        }
+                        let overflow_count = pills.len().saturating_sub(4);
+                        ui.menu_button(
+                            RichText::new(format!("+{overflow_count} ▾"))
+                                .size(11.5_f32)
+                                .color(p.muted),
+                            |ui| {
+                                for (idx, pill) in pills.iter().enumerate() {
+                                    if inline_indices.contains(&idx) {
+                                        continue;
+                                    }
+                                    let active = pill.id == active_id;
+                                    let mut btn =
+                                        ui.selectable_label(active, pill.label);
+                                    if !pill.description.is_empty() {
+                                        btn = btn.on_hover_text(pill.description);
+                                    }
+                                    if btn.clicked() {
+                                        chosen = Some(pill.id.to_owned());
+                                        ui.close();
+                                    }
+                                }
+                            },
                         );
                     }
-                    ui.painter().galley(
-                        egui::pos2(
-                            rect.left() + pad.x,
-                            rect.center().y - galley.size().y * 0.5_f32,
-                        ),
-                        galley,
-                        draw_ink,
-                    );
-                    let mut resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if !pill.description.is_empty() {
-                        resp = resp.on_hover_text(pill.description);
-                    }
-                    if resp.clicked() {
-                        chosen = Some(pill.id.to_owned());
-                    }
-                }
-            });
-        });
+                },
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0_f32;
+                    right_ui(ui);
+                },
+            );
+        })
+        .response;
+    paint_bottom_hairline(ui, bar_resp.rect, p.hairline);
     chosen
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hud_pill_btn(
+    ui: &mut Ui,
+    label: &str,
+    enabled: bool,
+    active: bool,
+    hud_text: Color32,
+    hud_muted: Color32,
+    hud_accent: Color32,
+    hud_active_bg: Color32,
+    hover: &str,
+) -> bool {
+    let fg = if !enabled {
+        hud_muted.gamma_multiply(0.5_f32)
+    } else if active {
+        hud_accent
+    } else {
+        hud_text
+    };
+    let fill = if active && enabled {
+        hud_active_bg
+    } else {
+        Color32::TRANSPARENT
+    };
+    let mut rich = RichText::new(label).monospace().size(11.0_f32).color(fg);
+    if active && enabled {
+        rich = rich.strong();
+    }
+    let btn = egui::Button::new(rich)
+        .fill(fill)
+        .stroke(Stroke::NONE)
+        .corner_radius(egui::CornerRadius::same(9))
+        .min_size(egui::vec2(18.0_f32, 18.0_f32))
+        .small();
+    let mut resp = ui.add_enabled(enabled, btn);
+    if !hover.is_empty() {
+        resp = resp.on_hover_text(hover);
+    }
+    if enabled {
+        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
+
+fn paint_image_grid(painter: &egui::Painter, rect: egui::Rect, on_dark: bool) {
+    let step = 32.0_f32;
+    let minor = if on_dark {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 22)
+    } else {
+        Color32::from_rgba_unmultiplied(0, 0, 0, 20)
+    };
+    let major = if on_dark {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 48)
+    } else {
+        Color32::from_rgba_unmultiplied(0, 0, 0, 44)
+    };
+    let cols = (rect.width() / step).ceil() as usize;
+    for i in 1..cols {
+        let x = rect.left() + (i as f32) * step;
+        let col = if i % 4 == 0 { major } else { minor };
+        painter.line_segment(
+            [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+            Stroke::new(1.0_f32, col),
+        );
+    }
+    let rows = (rect.height() / step).ceil() as usize;
+    for j in 1..rows {
+        let y = rect.top() + (j as f32) * step;
+        let col = if j % 4 == 0 { major } else { minor };
+        painter.line_segment(
+            [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+            Stroke::new(1.0_f32, col),
+        );
+    }
 }
 
 fn paint_raster_mat(
@@ -2227,10 +2911,10 @@ fn paint_raster_mat(
 ) {
     match mat {
         RasterMat::Paper => {
-            painter.rect_filled(rect, 5.0_f32, Color32::from_rgb(248, 246, 240));
+            painter.rect_filled(rect, 0.0_f32, Color32::from_rgb(248, 246, 240));
         }
         RasterMat::Dark => {
-            painter.rect_filled(rect, 5.0_f32, Color32::from_rgb(20, 23, 27));
+            painter.rect_filled(rect, 0.0_f32, Color32::from_rgb(20, 23, 27));
         }
         RasterMat::Checker => {
             let (c0, c1) = if dark {
@@ -2238,22 +2922,21 @@ fn paint_raster_mat(
             } else {
                 (p.panel, p.header)
             };
-            painter.rect_filled(rect, 5.0_f32, c0);
-            let inner = rect.shrink(1.0_f32);
-            if !(inner.width() > 0.0_f32 && inner.height() > 0.0_f32) {
+            painter.rect_filled(rect, 0.0_f32, c0);
+            if !(rect.width() > 0.0_f32 && rect.height() > 0.0_f32) {
                 return;
             }
-            let clip_painter = painter.with_clip_rect(inner);
+            let clip_painter = painter.with_clip_rect(rect);
             let tile = 16.0_f32;
-            let cols = (inner.width() / tile).ceil() as usize;
-            let rows = (inner.height() / tile).ceil() as usize;
+            let cols = (rect.width() / tile).ceil() as usize;
+            let rows = (rect.height() / tile).ceil() as usize;
             for r in 0..rows {
-                let y0 = inner.top() + (r as f32) * tile;
-                let y1 = (y0 + tile).min(inner.bottom());
+                let y0 = rect.top() + (r as f32) * tile;
+                let y1 = (y0 + tile).min(rect.bottom());
                 for c in 0..cols {
                     if (r + c) % 2 == 1 {
-                        let x0 = inner.left() + (c as f32) * tile;
-                        let x1 = (x0 + tile).min(inner.right());
+                        let x0 = rect.left() + (c as f32) * tile;
+                        let x1 = (x0 + tile).min(rect.right());
                         clip_painter.rect_filled(
                             egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1)),
                             0.0_f32,
@@ -2269,7 +2952,7 @@ fn paint_raster_mat(
 fn line_page_slice(text: &str, page: usize, per_page: usize) -> (&str, usize, usize) {
     let total_lines = text.split('\n').count().max(1);
     let total_pages = total_lines.div_ceil(per_page).max(1);
-    let page = page.min(total_pages - 1);
+    let page = page.min(total_pages.saturating_sub(1));
     let start_line_idx = page * per_page;
     let end_line_idx = (start_line_idx + per_page).min(total_lines);
     let mut start_byte = 0usize;
@@ -2305,38 +2988,22 @@ fn line_page_slice(text: &str, page: usize, per_page: usize) -> (&str, usize, us
 fn render_code_document(
     ui: &mut Ui,
     reference: &str,
-    path: &str,
     body: &str,
     language: &str,
     meta: TextMeta,
-    status: &str,
-    wrap: &mut bool,
+    wrap: bool,
     page: &mut usize,
     stage_height: Option<f32>,
 ) {
     let p = theme::palette(ui);
-    let dark = ui.visuals().dark_mode;
-    let lang_badge = document::language_label(language);
-    text_preview_header(
-        ui,
-        path,
-        meta,
-        status,
-        Some(&lang_badge),
-        Some(body),
-        Some(wrap),
-    );
-    ui.add_space(4.0_f32);
     let (chunk, start_line, total_pages) = line_page_slice(body, *page, SOURCE_LINES_PER_PAGE);
     *page = (*page).min(total_pages.saturating_sub(1));
-    let pager_h = if total_pages > 1 { 30.0_f32 } else { 0.0_f32 };
+    let pager_h = if total_pages > 1 { 26.0_f32 } else { 0.0_f32 };
     let code_max_h = stage_height
-        .map(|h| (h - 46.0_f32 - pager_h).clamp(200.0_f32, 920.0_f32))
-        .unwrap_or(390.0_f32);
-    let plate = egui::Frame::new()
+        .map(|h| (h - pager_h).max(200.0_f32))
+        .unwrap_or(420.0_f32);
+    egui::Frame::new()
         .fill(p.field)
-        .stroke(Stroke::new(1.0_f32, p.border))
-        .corner_radius(6)
         .inner_margin(0)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -2344,7 +3011,7 @@ fn render_code_document(
                 egui::Frame::NONE.inner_margin(10).show(ui, |ui| {
                     ui.weak("Empty file");
                 });
-            } else if *wrap {
+            } else if wrap {
                 egui::ScrollArea::vertical()
                     .id_salt(("delivery-code-preview", reference, *page, true))
                     .min_scrolled_height(code_max_h)
@@ -2363,86 +3030,52 @@ fn render_code_document(
                         document::code_view(ui, chunk, language, false, start_line);
                     });
             }
-        })
-        .response;
-    design::specimen_card_chrome(ui.painter(), plate.rect, 6.0_f32, None, p, dark);
-    if total_pages > 1 {
-        ui.add_space(4.0_f32);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0_f32;
-            let end_line = (start_line + SOURCE_LINES_PER_PAGE - 1).min(meta.total_lines.max(1));
-            ui.label(
-                RichText::new(format!(
-                    "Lines {}–{} of {}",
-                    number(start_line as u64),
-                    number(end_line as u64),
-                    number(meta.total_lines.max(1) as u64)
-                ))
-                .monospace()
-                .small()
-                .color(p.muted),
-            );
-            if ui
-                .add_enabled(*page > 0, egui::Button::new("Previous").small())
-                .clicked()
-            {
-                *page -= 1;
-            }
-            if ui
-                .add_enabled(*page + 1 < total_pages, egui::Button::new("Next").small())
-                .clicked()
-            {
-                *page += 1;
-            }
         });
+    if total_pages > 1 {
+        let lang_badge = document::language_label(language);
+        egui::Frame::new()
+            .fill(if ui.visuals().dark_mode { p.plinth } else { p.header })
+            .inner_margin(egui::Margin::symmetric(8, 2))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().interact_size.y = 20.0_f32;
+                egui::Sides::new().height(22.0_f32).shrink_left().show(
+                    ui,
+                    |ui| {
+                        let end_line = start_line
+                            .saturating_add(SOURCE_LINES_PER_PAGE)
+                            .saturating_sub(1)
+                            .min(meta.total_lines.max(1));
+                        ui.label(
+                            RichText::new(format!(
+                                "{lang_badge} · Lines {}–{} of {} · {}",
+                                number(start_line as u64),
+                                number(end_line as u64),
+                                number(meta.total_lines.max(1) as u64),
+                                size(meta.bytes as u64),
+                            ))
+                            .monospace()
+                            .small()
+                            .color(p.muted),
+                        );
+                    },
+                    |ui| {
+                        if ui
+                            .add_enabled(*page + 1 < total_pages, egui::Button::new("Next").small())
+                            .clicked()
+                        {
+                            *page = page.saturating_add(1);
+                        }
+                        if ui
+                            .add_enabled(*page > 0, egui::Button::new("Previous").small())
+                            .clicked()
+                        {
+                            *page = page.saturating_sub(1);
+                        }
+                    },
+                );
+            });
     }
-}
-
-fn zoom_toolbar_button(
-    ui: &mut Ui,
-    label: &str,
-    enabled: bool,
-    selected: bool,
-    min_width: f32,
-    hover: &str,
-    disabled_hover: &str,
-) -> bool {
-    let p = theme::palette(ui);
-    let (fill, stroke, text_color) = if !enabled {
-        (p.header, Stroke::new(0.75_f32, p.hairline), p.muted)
-    } else if selected {
-        let ink = p.ink_on(p.accent, p.selection);
-        (
-            p.selection,
-            Stroke::new(1.0_f32, p.border.lerp_to_gamma(p.accent, 0.55_f32)),
-            ink,
-        )
-    } else {
-        (p.panel, Stroke::new(0.85_f32, p.border), p.text)
-    };
-    let mut rich = RichText::new(label).size(12.0_f32).color(text_color);
-    if selected && enabled {
-        rich = rich.strong();
-    }
-    let mut button = egui::Button::new(rich)
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(egui::CornerRadius::same(5))
-        .small();
-    if min_width > 0.0_f32 {
-        button = button.min_size(egui::vec2(min_width, 20.0_f32));
-    }
-    let mut resp = ui.add_enabled(enabled, button);
-    if !hover.is_empty() {
-        resp = resp.on_hover_text(hover);
-    }
-    if !disabled_hover.is_empty() {
-        resp = resp.on_disabled_hover_text(disabled_hover);
-    }
-    if enabled {
-        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    }
-    resp.clicked()
 }
 
 fn cam_layer_badge(ui: &mut Ui, label: &str, tint: Color32, hover: &str) {
@@ -2494,7 +3127,7 @@ fn cam_layer_badge(ui: &mut Ui, label: &str, tint: Color32, hover: &str) {
     }
 }
 
-fn cam_preview_header(ui: &mut Ui, cam: &CamMeta) {
+fn cam_preview_header(ui: &mut Ui, cam: &CamMeta) -> f32 {
     let p = theme::palette(ui);
     let (format_tag, format_color) = if cam.excellon {
         ("EXCELLON", theme::BLUE)
@@ -2517,14 +3150,13 @@ fn cam_preview_header(ui: &mut Ui, cam: &CamMeta) {
         )
     };
 
-    egui::Frame::new()
-        .fill(p.header)
-        .stroke(Stroke::new(1.0_f32, p.border))
-        .corner_radius(5)
-        .inner_margin(egui::Margin::symmetric(9, 5))
+    let resp = egui::Frame::new()
+        .fill(if ui.visuals().dark_mode { p.plinth } else { p.header })
+        .inner_margin(egui::Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0_f32;
                 theme::badge(ui, format_tag, format_color);
                 cam_layer_badge(ui, badge_label, cam.tint, &badge_hover);
                 if show_x2_detail {
@@ -2579,80 +3211,10 @@ fn cam_preview_header(ui: &mut Ui, cam: &CamMeta) {
                     .on_hover_text("Total round drill hits and distinct tool diameters");
                 }
             });
-        });
-}
-
-fn text_preview_header(
-    ui: &mut Ui,
-    path: &str,
-    meta: TextMeta,
-    status: &str,
-    extra: Option<&str>,
-    copy_body: Option<&str>,
-    wrap: Option<&mut bool>,
-) {
-    let p = theme::palette(ui);
-    let (tag, col) = widgets::format_pill(path);
-    egui::Frame::new()
-        .fill(p.header)
-        .stroke(Stroke::new(1.0_f32, p.border))
-        .corner_radius(5)
-        .inner_margin(egui::Margin::symmetric(9, 4))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
-                theme::badge(ui, tag, col);
-                ui.label(RichText::new(status).small().strong().color(p.text));
-                ui.label(RichText::new("·").small().color(p.muted));
-                ui.label(
-                    RichText::new(counted(meta.total_lines as u64, "line", "lines"))
-                        .monospace()
-                        .small()
-                        .color(p.muted),
-                );
-                ui.label(RichText::new("·").small().color(p.muted));
-                ui.label(
-                    RichText::new(size(meta.bytes as u64))
-                        .monospace()
-                        .small()
-                        .color(p.muted),
-                )
-                .on_hover_text(counted(meta.bytes as u64, "byte", "bytes"));
-                if let Some(detail) = extra {
-                    ui.label(RichText::new("·").small().color(p.muted));
-                    ui.label(RichText::new(detail).monospace().small().color(p.muted));
-                }
-                if let Some(wrap_flag) = wrap {
-                    let wrap_label = RichText::new("Wrap")
-                        .size(12.0_f32)
-                        .color(if *wrap_flag { p.accent } else { p.muted });
-                    if ui
-                        .add(egui::Button::new(wrap_label).small().selected(*wrap_flag))
-                        .on_hover_text("Toggle soft line wrapping")
-                        .clicked()
-                    {
-                        *wrap_flag = !*wrap_flag;
-                    }
-                }
-                if ui
-                    .small_button("Copy path")
-                    .on_hover_text(format!("Copy path:\n{path}"))
-                    .clicked()
-                {
-                    ui.ctx().copy_text(path.to_owned());
-                }
-                if let Some(body) = copy_body.filter(|s| !s.is_empty()) {
-                    if ui
-                        .small_button("Copy text")
-                        .on_hover_text("Copy full file text")
-                        .clicked()
-                    {
-                        ui.ctx().copy_text(body.to_owned());
-                    }
-                }
-            });
-        });
+        })
+        .response;
+    paint_bottom_hairline(ui, resp.rect, p.hairline);
+    resp.rect.height()
 }
 
 fn load(job: &Job, cancelled: impl Fn() -> bool) -> ai_personas::neural::Result<(Identity, Content)> {
@@ -3186,9 +3748,10 @@ fn render_via_registry(
         bytes: Some(Arc::clone(&bytes_arc)),
         allow_adjacent_resources: false,
     };
-    if let Ok(outcome) =
+    if let Ok(mut outcome) =
         registry.render_with_fallback(&input, job.preferred_renderer.as_deref(), profile)
     {
+        outcome.view.set_hosted_chrome(true);
         let has_text_source = decode_text_bytes(&bytes_arc).is_some();
         return Ok(Content::Registry {
             outcome,

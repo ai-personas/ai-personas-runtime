@@ -1,10 +1,13 @@
+use crate::desktop::renderers::kicad::diff::{compute_kicad_diff, KicadDiff};
 use crate::desktop::renderers::probe_path;
 use ai_personas::neural::{self, store};
 use rusqlite::Connection;
 use std::path::Path;
+use std::sync::Arc;
 
 // Display budgets only. The inline Preview tab or full viewer can inspect either whole revision.
 const INLINE_BYTES: u64 = 1024 * 1024;
+const KICAD_DIFF_MAX_BYTES: u64 = 24 * 1024 * 1024;
 const ALIGNMENT_CELLS: usize = 2_000_000;
 const LINE_DISPLAY: usize = 360;
 
@@ -37,6 +40,10 @@ pub(super) enum Content {
         after: Vec<Line>,
         before_count: usize,
         after_count: usize,
+    },
+    KicadDiff {
+        diff: Arc<KicadDiff>,
+        text_diff: Box<Option<Content>>,
     },
 }
 
@@ -116,6 +123,36 @@ pub(super) fn read(
         "changed" if before.digest != after.digest => {
             if before.binary || after.binary {
                 Content::Summary("The retained bytes changed. Switch to Inline preview to inspect either revision directly, or open in the full viewer.")
+            } else if let Some(ext) = kicad_pair_ext(&before.path, &after.path) {
+                if before.bytes.max(after.bytes) > KICAD_DIFF_MAX_BYTES {
+                    Content::Summary("The retained KiCad file changed. Inline visual diff supports KiCad files up to 24 MiB each — switch to Inline preview to inspect either revision.")
+                } else {
+                    let old = store::bytes(db, &before.digest)?;
+                    let new = store::bytes(db, &after.digest)?;
+                    if old.contains(&0) || new.contains(&0) {
+                        Content::Summary("The retained bytes changed. A KiCad visual comparison requires two text files — switch to Inline preview to inspect either revision.")
+                    } else {
+                        let prev_str = String::from_utf8_lossy(&old);
+                        let curr_str = String::from_utf8_lossy(&new);
+                        let text_diff = if before.bytes.max(after.bytes) <= INLINE_BYTES {
+                            match (plain_text(&old), plain_text(&new)) {
+                                (Some(a), Some(b)) => Some(compare_text(a, b)),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        match compute_kicad_diff(ext, &prev_str, &curr_str) {
+                            Ok(diff) => Content::KicadDiff {
+                                diff: Arc::new(diff),
+                                text_diff: Box::new(text_diff),
+                            },
+                            Err(_) => text_diff.unwrap_or(Content::Summary(
+                                "The retained KiCad bytes changed, but the files could not be parsed for visual diff — switch to Inline preview to inspect either revision.",
+                            )),
+                        }
+                    }
+                }
             } else if before.bytes.max(after.bytes) > INLINE_BYTES {
                 Content::Summary("The retained bytes changed. Inline line diff supports text files up to 1 MiB each — switch to Inline preview to inspect either revision.")
             } else {
@@ -138,6 +175,28 @@ pub(super) fn read(
         after,
         content,
     })
+}
+
+fn kicad_ext(path: &str) -> Option<&'static str> {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())?
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "kicad_sch" => Some("kicad_sch"),
+        "kicad_pcb" => Some("kicad_pcb"),
+        "kicad_mod" => Some("kicad_mod"),
+        "kicad_sym" => Some("kicad_sym"),
+        _ => None,
+    }
+}
+
+fn kicad_pair_ext(before_path: &str, after_path: &str) -> Option<&'static str> {
+    match (kicad_ext(before_path), kicad_ext(after_path)) {
+        (Some(a), Some(b)) if a == b => Some(a),
+        (None, Some(ext)) | (Some(ext), None) => Some(ext),
+        _ => None,
+    }
 }
 
 fn plain_text(bytes: &[u8]) -> Option<&str> {

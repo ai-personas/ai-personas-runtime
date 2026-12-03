@@ -271,7 +271,21 @@ fn probe_with_head(
     if chosen.is_none() && is_text && !decoded_sample.is_empty() {
         if let Some(sniffed) = sniff_text_content(&decoded_sample, &ext, ext_match.map(|(f, _)| f))
         {
-            chosen = Some((sniffed, ProbeConfidence::ContentSniff, None));
+            let custom_pres = if sniffed == "xml" && matches!(ext.as_str(), "sch" | "brd") {
+                Some(FormatPresentation {
+                    tag: "XML",
+                    discipline: "EDA/PCB",
+                    display_name: if ext == "sch" {
+                        "Eagle Schematic (XML)"
+                    } else {
+                        "Eagle Board (XML)"
+                    },
+                    color: COLOR_EDA,
+                })
+            } else {
+                None
+            };
+            chosen = Some((sniffed, ProbeConfidence::ContentSniff, custom_pres));
         }
     }
 
@@ -512,14 +526,18 @@ fn detect_magic_bytes(
         }
     }
 
-    // ISO BMFF containers (`ftyp` box: AVIF, HEIC, M4A, MOV, MP4)
+    // ISO BMFF containers (`ftyp` box: AVIF, HEIC, M4A, M4V, MOV, MP4)
     if bytes.get(4..8) == Some(b"ftyp") {
         let brand = bytes.get(8..12);
         let fmt = match brand {
             Some(b"avif" | b"avis") => "avif",
             Some(b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1") => "heic",
             Some(b"M4A " | b"M4B ") => "m4a",
+            Some(b"M4V ") => "m4v",
             Some(b"qt  ") => "mov",
+            _ if ext == "m4a" => "m4a",
+            _ if ext == "m4v" => "m4v",
+            _ if ext == "mov" => "mov",
             _ => "mp4",
         };
         return Some((fmt, ProbeConfidence::MagicBytes));
@@ -533,9 +551,19 @@ fn detect_magic_bytes(
     // EBML / Matroska / WebM
     if bytes.starts_with(b"\x1a\x45\xdf\xa3") {
         let probe_len = bytes.len().min(64);
-        let is_webm = bytes[..probe_len].windows(4).any(|w| w == b"webm");
+        let is_webm = bytes[..probe_len].windows(4).any(|w| w == b"webm") || ext == "webm";
         return Some((
             if is_webm { "webm" } else { "mkv" },
+            ProbeConfidence::MagicBytes,
+        ));
+    }
+
+    // Ogg containers (`OggS` — distinguish Opus from generic Ogg audio)
+    if bytes.starts_with(b"OggS") {
+        let probe_len = bytes.len().min(96);
+        let is_opus = bytes[..probe_len].windows(8).any(|w| w == b"OpusHead") || ext == "opus";
+        return Some((
+            if is_opus { "opus" } else { "ogg" },
             ProbeConfidence::MagicBytes,
         ));
     }
@@ -565,7 +593,6 @@ fn detect_magic_bytes(
         (b"\0asm", "wasm"),
         (b"glTF", "glb"),
         (b"MThd", "mid"),
-        (b"OggS", "ogg"),
         (b"fLaC", "flac"),
         (b"ID3", "mp3"),
         (b"\x89HDF\r\n\x1a\n", "hdf5"),
@@ -602,6 +629,24 @@ fn detect_magic_bytes(
             || (bytes.len() >= 6 && bytes.len() < 14 && bytes[2..6].contains(&0)))
     {
         return Some(("bmp", ProbeConfidence::MagicBytes));
+    }
+
+    // Raw MPEG Layer-3 (MP3) frame sync without ID3v2 tag
+    if bytes.len() >= 2
+        && bytes[0] == 0xff
+        && matches!(bytes[1], 0xfb | 0xf3 | 0xf2)
+        && (ext == "mp3" || is_generic_ext(ext))
+    {
+        return Some(("mp3", ProbeConfidence::MagicBytes));
+    }
+
+    // ADTS AAC frame sync
+    if bytes.len() >= 2
+        && bytes[0] == 0xff
+        && matches!(bytes[1], 0xf1 | 0xf9)
+        && ext == "aac"
+    {
+        return Some(("aac", ProbeConfidence::MagicBytes));
     }
 
     None
@@ -704,11 +749,7 @@ fn sniff_text_content(
         return None;
     }
     let generic = is_generic_ext(ext);
-    let lower_head: String = trimmed
-        .chars()
-        .take(2048)
-        .flat_map(char::to_lowercase)
-        .collect();
+    let lower_head = trimmed.to_ascii_lowercase();
 
     // 1. Shebang on line 1 (`#!/usr/bin/env python3`, `#!/bin/bash`, …)
     if let Some(rest) = trimmed.strip_prefix("#!") {
@@ -735,7 +776,12 @@ fn sniff_text_content(
         return Some("html");
     }
 
-    // 4. XML (`<?xml`)
+    // 4. XML (`<?xml`) and Eagle XML schematics/boards (`.sch` / `.brd` containing `<?xml` or `<eagle`)
+    if matches!(ext, "sch" | "brd")
+        && (lower_head.contains("<?xml") || lower_head.contains("<eagle"))
+    {
+        return Some("xml");
+    }
     if lower_head.starts_with("<?xml") && (generic || ext == "xml") {
         return Some("xml");
     }
@@ -754,21 +800,29 @@ fn sniff_text_content(
         return Some("diff");
     }
 
-    // 7. KiCad S-expression formats
+    // 7. KiCad S-expression formats (including legacy `(module` footprints)
     if generic || ext.starts_with("kicad_") || matches!(ext, "sexp" | "mod" | "sym") {
-        if trimmed.starts_with("(kicad_pcb") {
+        if starts_with_sexpr_tag(trimmed, "(kicad_pcb") {
             return Some("kicad_pcb");
         }
-        if trimmed.starts_with("(kicad_sch") {
+        if starts_with_sexpr_tag(trimmed, "(kicad_sch") {
             return Some("kicad_sch");
         }
-        if trimmed.starts_with("(footprint") {
+        if starts_with_sexpr_tag(trimmed, "(footprint")
+            || (starts_with_sexpr_tag(trimmed, "(module")
+                && (ext == "kicad_mod"
+                    || ext == "mod"
+                    || ext.starts_with("kicad_")
+                    || looks_like_kicad_legacy_module(trimmed)))
+        {
             return Some("kicad_mod");
         }
-        if trimmed.starts_with("(kicad_symbol_lib") {
+        if starts_with_sexpr_tag(trimmed, "(kicad_symbol_lib") {
             return Some("kicad_sym");
         }
-        if trimmed.starts_with("(fp_lib_table") || trimmed.starts_with("(sym_lib_table") {
+        if starts_with_sexpr_tag(trimmed, "(fp_lib_table")
+            || starts_with_sexpr_tag(trimmed, "(sym_lib_table")
+        {
             return Some("kicad_lib_table");
         }
     }
@@ -931,32 +985,124 @@ fn looks_like_excellon(text: &str) -> bool {
     false
 }
 
+fn starts_with_sexpr_tag(s: &str, tag: &str) -> bool {
+    let Some(rest) = s.strip_prefix(tag) else {
+        return false;
+    };
+    rest.is_empty()
+        || rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '(' || c == '"' || c == ')')
+}
+
+fn looks_like_kicad_legacy_module(sample: &str) -> bool {
+    sample.contains("(layer ")
+        || sample.contains("(pad ")
+        || sample.contains("(fp_text ")
+        || sample.contains("(fp_line ")
+        || sample.contains("(tedit ")
+        || sample.contains("(descr ")
+        || sample.contains("(at ")
+}
+
+fn looks_like_spice_component_line(line: &str) -> bool {
+    let clean = line.split(';').next().unwrap_or(line).trim();
+    let mut parts = clean.split_whitespace();
+    let Some(refdes) = parts.next() else {
+        return false;
+    };
+    let bytes = refdes.as_bytes();
+    if bytes.len() < 2 || bytes.len() > 24 {
+        return false;
+    }
+    let kind = bytes[0].to_ascii_uppercase();
+    if !matches!(
+        kind,
+        b'R' | b'C'
+            | b'L'
+            | b'D'
+            | b'Q'
+            | b'M'
+            | b'J'
+            | b'V'
+            | b'I'
+            | b'E'
+            | b'F'
+            | b'G'
+            | b'H'
+            | b'K'
+            | b'X'
+            | b'S'
+            | b'W'
+    ) {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-' || *b == b'$')
+    {
+        return false;
+    }
+    let has_digit = bytes[1..].iter().any(|b| b.is_ascii_digit());
+    let all_upper = bytes.iter().all(|b| !b.is_ascii_lowercase());
+    if !has_digit && !all_upper {
+        return false;
+    }
+    let rest: Vec<&str> = parts.collect();
+    if rest.len() < 3 {
+        return false;
+    }
+    match kind {
+        b'R' | b'C' | b'L' => {
+            let val = rest[2];
+            val.starts_with(|c: char| c.is_ascii_digit() || c == '{' || c == '.')
+                || val.contains('=')
+        }
+        b'K' => {
+            rest[0].starts_with(|c: char| c == 'L' || c == 'l')
+                && rest[1].starts_with(|c: char| c == 'L' || c == 'l')
+        }
+        _ => true,
+    }
+}
+
 fn looks_like_spice(text: &str) -> bool {
     let mut strong = 0usize;
     let mut weak = 0usize;
-    for line in text.lines().take(80) {
+    let mut components = 0usize;
+    for (idx, line) in text.lines().take(80).enumerate() {
         let t = line.trim_start();
-        if t.is_empty() || t.starts_with('*') {
+        if t.is_empty() || t.starts_with('*') || t.starts_with('+') {
             continue;
         }
         let lower = t.to_ascii_lowercase();
         if lower.starts_with(".subckt ")
             || lower.starts_with(".tran ")
             || lower.starts_with(".ac ")
+            || lower.starts_with(".dc ")
             || lower.starts_with(".model ")
+            || lower.starts_with(".meas ")
+            || lower.starts_with(".measure ")
         {
             strong += 1;
-        } else if lower.starts_with(".dc ")
-            || lower.starts_with(".op")
-            || lower.starts_with(".ends")
+        } else if lower == ".op"
+            || lower.starts_with(".op ")
+            || lower == ".ends"
+            || lower.starts_with(".ends ")
             || lower == ".end"
+            || lower.starts_with(".end ")
             || lower.starts_with(".param ")
             || lower.starts_with(".include ")
+            || lower.starts_with(".lib ")
+            || lower.starts_with(".options ")
+            || lower.starts_with(".ic ")
+            || lower.starts_with(".nodeset ")
+            || lower.starts_with(".global ")
         {
             weak += 1;
+        } else if idx > 0 && looks_like_spice_component_line(t) {
+            components += 1;
         }
     }
-    strong >= 1 || weak >= 2
+    strong >= 1 || weak >= 2 || (weak >= 1 && components >= 1) || components >= 3
 }
 
 fn first_meaningful_line<'a>(text: &'a str, comment_prefix: &str) -> Option<&'a str> {
@@ -1313,7 +1459,7 @@ fn match_extension(ext: &str) -> Option<(&'static str, Option<FormatPresentation
         "kicad_mod" => ("kicad_mod", None),
         "kicad_sym" => ("kicad_sym", None),
         "kicad_wks" => ("kicad_wks", None),
-        "cir" | "sp" | "spice" => ("spice", None),
+        "cir" | "sp" | "spice" | "ckt" => ("spice", None),
         "net" => ("net", None),
         "rpt" => ("rpt", None),
         "v" | "sv" | "svh" => ("verilog", None),
@@ -1440,11 +1586,14 @@ fn match_extension(ext: &str) -> Option<(&'static str, Option<FormatPresentation
         "tga" | "pnm" | "pgm" | "ppm" | "pbm" | "pam" | "jxl" | "jp2" => ("image", None),
         "wav" => ("wav", None),
         "mp3" => ("mp3", None),
-        "ogg" | "oga" | "opus" => ("ogg", None),
+        "ogg" | "oga" => ("ogg", None),
+        "opus" => ("opus", None),
         "flac" => ("flac", None),
-        "m4a" | "aac" | "aif" | "aiff" => ("m4a", None),
+        "m4a" | "aif" | "aiff" => ("m4a", None),
+        "aac" => ("aac", None),
         "mid" | "midi" => ("mid", None),
-        "mp4" | "m4v" => ("mp4", None),
+        "mp4" => ("mp4", None),
+        "m4v" => ("m4v", None),
         "mkv" => ("mkv", None),
         "webm" => ("webm", None),
         "mov" => ("mov", None),
@@ -1525,14 +1674,26 @@ fn is_known_binary_ext(ext: &str) -> bool {
             | "wav"
             | "mp3"
             | "ogg"
+            | "oga"
+            | "opus"
             | "flac"
+            | "m4a"
+            | "aac"
+            | "aif"
+            | "aiff"
             | "mid"
             | "midi"
             | "mp4"
+            | "m4v"
             | "mkv"
             | "webm"
             | "mov"
             | "avi"
+            | "mpeg"
+            | "mpg"
+            | "ogv"
+            | "flv"
+            | "wmv"
             | "h5"
             | "hdf5"
             | "parquet"
@@ -1613,12 +1774,17 @@ fn format_from_mime(media: &str) -> Option<&'static str> {
         "audio/wav" | "audio/x-wav" => Some("wav"),
         "audio/mpeg" => Some("mp3"),
         "audio/ogg" => Some("ogg"),
+        "audio/opus" => Some("opus"),
         "audio/flac" => Some("flac"),
+        "audio/mp4" | "audio/x-m4a" => Some("m4a"),
+        "audio/aac" | "audio/x-aac" => Some("aac"),
         "audio/midi" | "audio/x-midi" => Some("mid"),
         "video/mp4" => Some("mp4"),
+        "video/x-m4v" => Some("m4v"),
         "video/webm" => Some("webm"),
         "video/x-matroska" => Some("mkv"),
         "video/quicktime" => Some("mov"),
+        "video/x-msvideo" | "video/avi" => Some("avi"),
         "model/gltf-binary" => Some("glb"),
         "model/gltf+json" => Some("gltf"),
         "model/stl" => Some("stl"),
@@ -2294,6 +2460,12 @@ pub fn presentation_for_format(format_id: &str) -> FormatPresentation {
             display_name: "Ogg Audio",
             color: COLOR_MEDIA,
         },
+        "opus" => FormatPresentation {
+            tag: "OPUS",
+            discipline: "Media",
+            display_name: "Opus Audio",
+            color: COLOR_MEDIA,
+        },
         "flac" => FormatPresentation {
             tag: "FLAC",
             discipline: "Media",
@@ -2306,6 +2478,12 @@ pub fn presentation_for_format(format_id: &str) -> FormatPresentation {
             display_name: "MPEG-4 Audio",
             color: COLOR_MEDIA,
         },
+        "aac" => FormatPresentation {
+            tag: "AAC",
+            discipline: "Media",
+            display_name: "AAC Audio",
+            color: COLOR_MEDIA,
+        },
         "mid" => FormatPresentation {
             tag: "MIDI",
             discipline: "Media",
@@ -2316,6 +2494,12 @@ pub fn presentation_for_format(format_id: &str) -> FormatPresentation {
             tag: "MP4",
             discipline: "Media",
             display_name: "MP4 Video",
+            color: COLOR_MEDIA,
+        },
+        "m4v" => FormatPresentation {
+            tag: "M4V",
+            discipline: "Media",
+            display_name: "M4V Video",
             color: COLOR_MEDIA,
         },
         "mkv" => FormatPresentation {

@@ -1576,6 +1576,7 @@ fn render_blocks(
     blocks: &[Block],
     needle_lower: &str,
     compact: bool,
+    wrap_code: bool,
     salt: usize,
 ) {
     let dark = ui.visuals().dark_mode;
@@ -1796,12 +1797,16 @@ fn render_blocks(
                             ],
                             Stroke::new(1.0_f32, p.hairline),
                         );
-                        egui::ScrollArea::horizontal()
-                            .id_salt(("html-pre", salt, idx, text.len()))
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                document::code_view(ui, text, lang, false, 1);
-                            });
+                        if wrap_code {
+                            document::code_view(ui, text, lang, true, 1);
+                        } else {
+                            egui::ScrollArea::horizontal()
+                                .id_salt(("html-pre", salt, idx, text.len()))
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    document::code_view(ui, text, lang, false, 1);
+                                });
+                        }
                     });
                 design::specimen_card_chrome(
                     ui.painter(),
@@ -2080,7 +2085,7 @@ impl Preview {
                             .max_height(height)
                             .show(ui, |ui| {
                                 render_reading_plate(ui, true, |ui| {
-                                    render_blocks(ui, &doc.blocks, "", true, 1);
+                                    render_blocks(ui, &doc.blocks, "", true, false, 1);
                                 });
                             });
                     });
@@ -2129,7 +2134,7 @@ impl Document {
             .unwrap_or_default();
         let mut wrap = ui.data(|d| d.get_temp::<bool>(wrap_id)).unwrap_or(false);
 
-        self.show_with_state(ui, source, page, &mut wrap, &mut search, false);
+        self.show_with_state(ui, source, page, &mut wrap, &mut search, false, false);
 
         ui.data_mut(|d| {
             d.insert_temp(search_id, search);
@@ -2137,6 +2142,7 @@ impl Document {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn show_with_state(
         &self,
         ui: &mut Ui,
@@ -2145,6 +2151,7 @@ impl Document {
         wrap: &mut bool,
         search: &mut String,
         source_truncated: bool,
+        hosted_chrome: bool,
     ) {
         let p = theme::palette(ui);
         let needle_lower = search.trim().to_lowercase();
@@ -2154,93 +2161,125 @@ impl Document {
             self.reading.total_matches(&needle_lower)
         };
 
-        html_toolbar(ui, |ui| {
-            let reading_clicked = ui.selectable_value(source, false, "Document").changed();
-            let html_clicked = ui.selectable_value(source, true, "HTML source").changed();
-            if reading_clicked || html_clicked {
-                *page = 0;
-            }
-            ui.separator();
-            status_pill(ui, "HTML", p.accent, p);
-            neutral_pill(ui, "Passive", p.muted, p);
-            if !*source && self.reading.table_count > 0 {
-                neutral_pill(
-                    ui,
-                    &format!(
-                        "{} {}",
-                        self.reading.table_count,
-                        if self.reading.table_count == 1 {
-                            "table"
-                        } else {
-                            "tables"
-                        }
-                    ),
-                    p.muted,
-                    p,
-                );
-            }
-            ui.separator();
-            ui.add(
-                egui::TextEdit::singleline(search)
-                    .desired_width(170.0_f32)
-                    .hint_text("Find in document…"),
-            );
-            if !needle_lower.is_empty() {
-                let color = if match_count > 0 { p.amber } else { p.muted };
-                neutral_pill(
-                    ui,
-                    &format!(
-                        "{match_count} {}",
-                        if match_count == 1 { "match" } else { "matches" }
-                    ),
-                    p.ink(color),
-                    p,
-                );
-                if ui.small_button("×").on_hover_text("Clear search").clicked() {
-                    search.clear();
+        if !hosted_chrome {
+            html_toolbar(ui, |ui| {
+                let reading_clicked = ui.selectable_value(source, false, "Document").changed();
+                let html_clicked = ui.selectable_value(source, true, "HTML source").changed();
+                if reading_clicked || html_clicked {
+                    *page = 0;
                 }
-            }
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                let copy_src_id = ui.id().with("html-doc-copy-src");
-                let copy_txt_id = ui.id().with("html-doc-copy-txt");
-                if *source {
-                    copy_button_with_feedback(
+                ui.separator();
+                status_pill(ui, "HTML", p.accent, p);
+                neutral_pill(ui, "Passive", p.muted, p);
+                if !*source && self.reading.table_count > 0 {
+                    neutral_pill(
                         ui,
-                        copy_src_id,
-                        "Copy source",
-                        "Copy full HTML source",
-                        || self.source.clone(),
+                        &format!(
+                            "{} {}",
+                            self.reading.table_count,
+                            if self.reading.table_count == 1 {
+                                "table"
+                            } else {
+                                "tables"
+                            }
+                        ),
+                        p.muted,
+                        p,
                     );
-                    let wrap_label = RichText::new("Wrap")
-                        .size(theme::SMALL_TEXT)
-                        .color(if *wrap { p.accent } else { p.text });
-                    if ui
-                        .add(egui::Button::new(wrap_label).small().selected(*wrap))
-                        .on_hover_text("Toggle soft line wrapping")
-                        .clicked()
-                    {
-                        *wrap = !*wrap;
+                }
+                ui.separator();
+                ui.add(
+                    egui::TextEdit::singleline(search)
+                        .desired_width(170.0_f32)
+                        .hint_text("Find in document…"),
+                );
+                if !needle_lower.is_empty() {
+                    let color = if match_count > 0 { p.amber } else { p.muted };
+                    neutral_pill(
+                        ui,
+                        &format!(
+                            "{match_count} {}",
+                            if match_count == 1 { "match" } else { "matches" }
+                        ),
+                        p.ink(color),
+                        p,
+                    );
+                    if ui.small_button("×").on_hover_text("Clear search").clicked() {
+                        search.clear();
                     }
-                } else {
-                    copy_button_with_feedback(
-                        ui,
-                        copy_src_id,
-                        "Copy source",
-                        "Copy raw HTML source",
-                        || self.source.clone(),
-                    );
-                    copy_button_with_feedback(
-                        ui,
-                        copy_txt_id,
-                        "Copy text",
-                        "Copy extracted plain text",
-                        || self.reading.plain_text(),
-                    );
                 }
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    let copy_src_id = ui.id().with("html-doc-copy-src");
+                    let copy_txt_id = ui.id().with("html-doc-copy-txt");
+                    if *source {
+                        copy_button_with_feedback(
+                            ui,
+                            copy_src_id,
+                            "Copy source",
+                            "Copy full HTML source",
+                            || self.source.clone(),
+                        );
+                        let wrap_label = RichText::new("Wrap")
+                            .size(theme::SMALL_TEXT)
+                            .color(if *wrap { p.accent } else { p.text });
+                        if ui
+                            .add(egui::Button::new(wrap_label).small().selected(*wrap))
+                            .on_hover_text("Toggle soft line wrapping")
+                            .clicked()
+                        {
+                            *wrap = !*wrap;
+                        }
+                    } else {
+                        copy_button_with_feedback(
+                            ui,
+                            copy_src_id,
+                            "Copy source",
+                            "Copy raw HTML source",
+                            || self.source.clone(),
+                        );
+                        copy_button_with_feedback(
+                            ui,
+                            copy_txt_id,
+                            "Copy text",
+                            "Copy extracted plain text",
+                            || self.reading.plain_text(),
+                        );
+                    }
+                });
             });
-        });
 
-        ui.add_space(5.0_f32);
+            ui.add_space(5.0_f32);
+        } else if !needle_lower.is_empty() && (*source || match_count > 0) {
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0_f32;
+                ui.add_space(2.0_f32);
+                ui.scope(|ui| {
+                    ui.spacing_mut().interact_size.y = 22.0_f32;
+                    egui::Sides::new()
+                        .shrink_left()
+                        .height(24.0_f32)
+                        .spacing(8.0_f32)
+                        .show(
+                            ui,
+                            |ui| {
+                                let color = if match_count > 0 { p.amber } else { p.muted };
+                                neutral_pill(
+                                    ui,
+                                    &format!(
+                                        "{match_count} {}",
+                                        if match_count == 1 { "match" } else { "matches" }
+                                    ),
+                                    p.ink(color),
+                                    p,
+                                );
+                            },
+                            |_ui| {},
+                        );
+                });
+                ui.add_space(1.0_f32);
+                design::divider_h(ui);
+            });
+        }
 
         if source_truncated {
             ui.label(
@@ -2316,7 +2355,7 @@ impl Document {
                 .show(ui, |ui| {
                     let owned: Vec<Block> = filtered.into_iter().cloned().collect();
                     render_reading_plate(ui, false, |ui| {
-                        render_blocks(ui, &owned, &needle_lower, false, 77);
+                        render_blocks(ui, &owned, &needle_lower, false, *wrap, 77);
                     });
                     ui.add_space(10.0_f32);
                 });
@@ -2324,29 +2363,58 @@ impl Document {
         }
 
         let count = blocks.len().div_ceil(FULL_PAGE_BLOCKS).max(1);
-        *page = (*page).min(count - 1);
+        *page = (*page).min(count.saturating_sub(1));
         if count > 1 {
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(*page > 0, egui::Button::new("← Previous").small())
-                    .clicked()
-                {
-                    *page -= 1;
-                }
-                neutral_pill(
-                    ui,
-                    &format!("Section {} / {count}", *page + 1),
-                    p.muted,
-                    p,
-                );
-                if ui
-                    .add_enabled(*page + 1 < count, egui::Button::new("Next →").small())
-                    .clicked()
-                {
-                    *page += 1;
-                }
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0_f32;
+                ui.add_space(2.0_f32);
+                ui.scope(|ui| {
+                    ui.spacing_mut().interact_size.y = 22.0_f32;
+                    ui.spacing_mut().item_spacing.x = 4.0_f32;
+                    egui::Sides::new()
+                        .shrink_left()
+                        .height(24.0_f32)
+                        .spacing(8.0_f32)
+                        .show(
+                            ui,
+                            |ui| {
+                                if ui
+                                    .add_enabled(
+                                        *page > 0,
+                                        egui::Button::new(RichText::new("‹").size(13.0_f32))
+                                            .small()
+                                            .frame_when_inactive(false),
+                                    )
+                                    .on_hover_text("Previous section")
+                                    .clicked()
+                                {
+                                    *page = page.saturating_sub(1);
+                                }
+                                ui.label(
+                                    RichText::new(format!("Section {} / {count}", *page + 1))
+                                        .monospace()
+                                        .size(11.5_f32)
+                                        .color(p.muted),
+                                );
+                                if ui
+                                    .add_enabled(
+                                        *page + 1 < count,
+                                        egui::Button::new(RichText::new("›").size(13.0_f32))
+                                            .small()
+                                            .frame_when_inactive(false),
+                                    )
+                                    .on_hover_text("Next section")
+                                    .clicked()
+                                {
+                                    *page += 1;
+                                }
+                            },
+                            |_ui| {},
+                        );
+                });
+                ui.add_space(1.0_f32);
+                design::divider_h(ui);
             });
-            ui.add_space(4.0_f32);
         }
 
         let start = *page * FULL_PAGE_BLOCKS;
@@ -2356,7 +2424,7 @@ impl Document {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 render_reading_plate(ui, false, |ui| {
-                    render_blocks(ui, &blocks[start..end], "", false, *page + 10);
+                    render_blocks(ui, &blocks[start..end], "", false, *wrap, *page + 10);
                 });
                 ui.add_space(12.0_f32);
             });
@@ -2392,7 +2460,7 @@ impl PassiveFragment {
         if self.reader.blocks.is_empty() {
             return;
         }
-        render_blocks(ui, &self.reader.blocks, needle_lower, true, salt);
+        render_blocks(ui, &self.reader.blocks, needle_lower, true, false, salt);
     }
 }
 
@@ -2451,6 +2519,7 @@ impl FileRenderer for HtmlDocRenderer {
             page: 0,
             wrap: false,
             search: String::new(),
+            hosted_chrome: true,
         }))
     }
 }
@@ -2462,6 +2531,7 @@ struct HtmlRenderedView {
     page: usize,
     wrap: bool,
     search: String,
+    hosted_chrome: bool,
 }
 
 impl RenderedView for HtmlRenderedView {
@@ -2480,6 +2550,23 @@ impl RenderedView for HtmlRenderedView {
             zoomable: false,
             wrappable: true,
         }
+    }
+
+    fn set_hosted_chrome(&mut self, hosted: bool) {
+        self.hosted_chrome = hosted;
+    }
+
+    fn find_status(&self) -> Option<(usize, usize)> {
+        let needle = self.search.trim().to_lowercase();
+        if needle.is_empty() {
+            return None;
+        }
+        let count = if self.show_source {
+            count_ci(&self.doc.source, &needle)
+        } else {
+            self.doc.reading.total_matches(&needle)
+        };
+        Some((usize::from(count > 0), count))
     }
 
     fn on_command(&mut self, cmd: ViewCommand, ctx: &egui::Context) {
@@ -2545,6 +2632,7 @@ impl RenderedView for HtmlRenderedView {
             &mut self.wrap,
             &mut self.search,
             self.truncated,
+            self.hosted_chrome,
         );
     }
 }

@@ -1,6 +1,6 @@
 //! A local inspection window. The workspace keeps receiving updates while it is open.
-use super::{artifacts::Viewer, design, theme};
-use eframe::egui::{self, RichText, Ui};
+use super::{artifacts::Viewer, design, renderers, theme};
+use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Ui};
 use std::{
     path::{Path, PathBuf},
     sync::{mpsc, Arc},
@@ -118,6 +118,8 @@ struct Desk {
     viewer: Viewer,
     files: Vec<OpenFile>,
     selected: Option<PathBuf>,
+    shelf_open: bool,
+    shelf_toggled_by_user: bool,
     picker: Option<mpsc::Receiver<Vec<PathBuf>>>,
     path_field: Option<String>,
     focus_path_field: bool,
@@ -131,6 +133,8 @@ impl Desk {
             viewer: Viewer::new(ctx, gl),
             files: vec![],
             selected: None,
+            shelf_open: false,
+            shelf_toggled_by_user: false,
             picker: None,
             path_field: None,
             focus_path_field: false,
@@ -174,6 +178,7 @@ impl Desk {
             return;
         }
         self.message = None;
+        let was_multi = self.files.len() > 1;
         let mut first = None;
         let mut errors: Vec<String> = Vec::new();
         for path in paths {
@@ -196,6 +201,9 @@ impl Desk {
                 Err(e) => errors.push(format!("Could not open {}. {e}", path.display())),
             }
         }
+        if !was_multi && self.files.len() > 1 && !self.shelf_toggled_by_user {
+            self.shelf_open = true;
+        }
         if !errors.is_empty() {
             self.message = Some(if errors.len() == 1 {
                 errors.remove(0)
@@ -203,7 +211,10 @@ impl Desk {
                 const MAX_SHOWN: usize = 5;
                 let mut lines: Vec<String> = errors.iter().take(MAX_SHOWN).cloned().collect();
                 if errors.len() > MAX_SHOWN {
-                    lines.push(format!("… and {} more.", errors.len() - MAX_SHOWN));
+                    lines.push(format!(
+                        "… and {} more.",
+                        errors.len().saturating_sub(MAX_SHOWN)
+                    ));
                 }
                 format!(
                     "{} paths could not be opened:\n{}",
@@ -231,6 +242,9 @@ impl Desk {
             return;
         };
         self.files.remove(index);
+        if self.files.len() <= 1 && !self.shelf_toggled_by_user {
+            self.shelf_open = false;
+        }
         if self.selected.as_deref() == Some(target) {
             if let Some(next) = self
                 .files
@@ -256,7 +270,15 @@ impl Desk {
         }
     }
 
+    fn toggle_shelf(&mut self) {
+        self.shelf_open = !self.shelf_open;
+        self.shelf_toggled_by_user = true;
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::B)) {
+            self.toggle_shelf();
+        }
         if self.selected.is_some()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::W))
         {
@@ -321,98 +343,310 @@ impl Desk {
             self.window_title = title.clone();
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         }
-        let p = theme::Palette::new(ctx.style().visuals.dark_mode);
+        let dark = ctx.style().visuals.dark_mode;
+        let p = theme::Palette::new(dark);
         let hovered_files = ctx.input(|i| i.raw.hovered_files.clone());
         let trail = self.viewer.breadcrumb_trail();
         let active_full_path = self
             .selected
             .as_ref()
             .map(|path| path.display().to_string());
+        let active_leaf_name = trail.last().cloned().or_else(|| {
+            self.selected
+                .as_ref()
+                .and_then(|path| path.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+        });
+        let active_format = active_leaf_name
+            .as_deref()
+            .map(|name| renderers::probe_path(name, None));
+        let active_kind_tip = self.viewer.preview_kind_label().to_owned();
+        let shelf_open_now = self.shelf_open;
+        let open_file_count = self.files.len();
+        let has_selected = self.selected.is_some();
+        let can_ext = self.viewer.can_open_external();
+        let path_active = self.path_field.is_some();
+        let picker_free = self.picker.is_none();
         let mut navigate_depth: Option<usize> = None;
+        let mut do_toggle_shelf = false;
+        let mut do_toggle_path = false;
+        let mut do_choose = false;
+        let mut toggle_theme = false;
+        let mut do_reload = false;
+        let mut do_inspect_bytes = false;
+        let mut do_external: Option<bool> = None;
+        let mut do_close_active = false;
+        let mut do_copy_path = false;
 
-        egui::TopBottomPanel::top("file-window-header")
+        let header_resp = egui::TopBottomPanel::top("file-window-header")
+            .show_separator_line(false)
             .frame(
                 egui::Frame::new()
                     .fill(p.panel)
-                    .inner_margin(egui::Margin::symmetric(16, 7)),
+                    .inner_margin(Margin::symmetric(10, 4)),
             )
             .show(ctx, |ui| {
+                ui.spacing_mut().interact_size.y = 24.0_f32;
+                ui.spacing_mut().button_padding = egui::vec2(7.0_f32, 2.0_f32);
                 egui::Sides::new()
                     .shrink_left()
-                    .spacing(10.0_f32)
-                    .height(28.0_f32)
+                    .spacing(8.0_f32)
+                    .height(26.0_f32)
                     .show(
                         ui,
                         |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0_f32;
-                                theme::glyph(ui, Icon::Workspaces, p.muted);
-                                ui.label(RichText::new("Studio").size(13.0_f32).color(p.muted));
-                                ui.label(RichText::new("/").size(13.0_f32).color(p.muted));
-                                if trail.is_empty() {
-                                    ui.label(
-                                        RichText::new("File viewer")
-                                            .size(13.0_f32)
-                                            .strong()
-                                            .color(p.text),
-                                    );
+                            ui.spacing_mut().item_spacing.x = 6.0_f32;
+                            if shelf_toggle_button(ui, &p, shelf_open_now, open_file_count) {
+                                do_toggle_shelf = true;
+                            }
+
+                            if let Some(pres) = active_format {
+                                let hover = if active_kind_tip.is_empty() {
+                                    format!("{} · {}", pres.display_name, pres.discipline)
                                 } else {
-                                    ui.label(
-                                        RichText::new("File viewer")
-                                            .size(13.0_f32)
-                                            .color(p.muted),
-                                    );
-                                    for (i, segment) in trail.iter().enumerate() {
-                                        ui.label(RichText::new("/").size(13.0_f32).color(p.muted));
-                                        let is_last = i + 1 == trail.len();
-                                        if is_last {
-                                            let tip = active_full_path
-                                                .as_deref()
-                                                .unwrap_or(segment.as_str());
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(segment)
-                                                        .size(13.0_f32)
-                                                        .strong()
-                                                        .color(p.text),
-                                                )
-                                                .truncate(),
-                                            )
-                                            .on_hover_text(tip);
-                                        } else {
-                                            let link = RichText::new(segment)
+                                    format!(
+                                        "{} · {} ({active_kind_tip})",
+                                        pres.display_name, pres.discipline
+                                    )
+                                };
+                                format_micro_pill(ui, &p, pres, &hover);
+                            }
+
+                            if trail.is_empty() {
+                                if let Some(name) = &active_leaf_name {
+                                    let tip = active_full_path.as_deref().unwrap_or(name.as_str());
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(name)
                                                 .size(13.0_f32)
-                                                .color(p.ink_on(p.accent, p.panel));
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(link)
-                                                        .frame(false)
-                                                        .truncate(),
-                                                )
-                                                .on_hover_text(format!("Return to {segment}"))
-                                                .clicked()
-                                            {
-                                                navigate_depth = Some(i);
-                                            }
+                                                .strong()
+                                                .color(p.text),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(tip);
+                                } else {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new("File viewer")
+                                                .size(13.0_f32)
+                                                .strong()
+                                                .color(p.muted),
+                                        )
+                                        .truncate(),
+                                    );
+                                }
+                            } else {
+                                for (i, segment) in trail.iter().enumerate() {
+                                    if i > 0 {
+                                        ui.label(
+                                            RichText::new("/")
+                                                .size(12.0_f32)
+                                                .color(p.muted),
+                                        );
+                                    }
+                                    let is_last = i + 1 == trail.len();
+                                    if is_last {
+                                        let tip = active_full_path
+                                            .as_deref()
+                                            .unwrap_or(segment.as_str());
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(segment)
+                                                    .size(13.0_f32)
+                                                    .strong()
+                                                    .color(p.text),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(tip);
+                                    } else {
+                                        let link = RichText::new(segment)
+                                            .size(12.5_f32)
+                                            .color(p.ink_on(p.accent, p.panel));
+                                        if ui
+                                            .add(
+                                                egui::Button::new(link)
+                                                    .frame(false)
+                                                    .truncate(),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text(format!("Return to {segment}"))
+                                            .clicked()
+                                        {
+                                            navigate_depth = Some(i);
                                         }
                                     }
                                 }
-                            });
+                            }
                         },
-                        |ui| self.open_controls(ui, ctx, false),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0_f32;
+                            // Right-to-left order in Sides right closure -> visual left-to-right:
+                            // [Open…]  [Path…]  [⋯]  [Theme]
+                            if theme_toggle_button(ui, &p, dark) {
+                                toggle_theme = true;
+                            }
+
+                            if has_selected {
+                                let actions_btn = ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("⋯")
+                                                .size(13.0_f32)
+                                                .strong()
+                                                .color(p.ink_on(p.muted, p.header)),
+                                        )
+                                        .small()
+                                        .fill(p.header)
+                                        .stroke(Stroke::new(0.85_f32, p.border))
+                                        .corner_radius(CornerRadius::same(5))
+                                        .min_size(egui::vec2(24.0_f32, 22.0_f32)),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("File actions");
+                                egui::Popup::from_toggle_button_response(&actions_btn)
+                                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                    .width(210.0_f32)
+                                    .show(|ui| {
+                                        if ui.button("Reload preview (Ctrl+R)").clicked() {
+                                            do_reload = true;
+                                            ui.close();
+                                        }
+                                        if ui.button("Inspect bytes").clicked() {
+                                            do_inspect_bytes = true;
+                                            ui.close();
+                                        }
+                                        if ui.button("Copy full path").clicked() {
+                                            do_copy_path = true;
+                                            ui.close();
+                                        }
+                                        ui.separator();
+                                        if ui
+                                            .add_enabled(
+                                                can_ext,
+                                                egui::Button::new("Open in external app"),
+                                            )
+                                            .clicked()
+                                        {
+                                            do_external = Some(false);
+                                            ui.close();
+                                        }
+                                        if ui
+                                            .add_enabled(can_ext, egui::Button::new("Open with…"))
+                                            .clicked()
+                                        {
+                                            do_external = Some(true);
+                                            ui.close();
+                                        }
+                                        ui.separator();
+                                        if ui.button("Close file (Ctrl+W)").clicked() {
+                                            do_close_active = true;
+                                            ui.close();
+                                        }
+                                    });
+                            }
+
+                            let path_fill = if path_active {
+                                p.accent.gamma_multiply(if dark { 0.22_f32 } else { 0.16_f32 })
+                            } else {
+                                p.header
+                            };
+                            let path_ink = if path_active {
+                                p.ink_on(p.accent, path_fill)
+                            } else {
+                                p.ink_on(p.text, path_fill)
+                            };
+                            let path_stroke = if path_active {
+                                Stroke::new(1.0_f32, p.accent.gamma_multiply(0.55_f32))
+                            } else {
+                                Stroke::new(0.85_f32, p.border)
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Path…").size(12.0_f32).color(path_ink),
+                                    )
+                                    .small()
+                                    .fill(path_fill)
+                                    .stroke(path_stroke)
+                                    .corner_radius(CornerRadius::same(5))
+                                    .min_size(egui::vec2(0.0_f32, 22.0_f32))
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Open a file by path")
+                                .clicked()
+                            {
+                                do_toggle_path = true;
+                            }
+
+                            let open_tip = if cfg!(target_os = "macos") {
+                                "Open files… (⌘O)"
+                            } else {
+                                "Open files… (Ctrl+O)"
+                            };
+                            let (open_fill, open_ink) = if dark {
+                                (
+                                    Color32::from_rgb(235, 155, 111),
+                                    Color32::from_rgb(35, 29, 26),
+                                )
+                            } else {
+                                (
+                                    Color32::from_rgb(185, 83, 53),
+                                    Color32::from_rgb(255, 253, 248),
+                                )
+                            };
+                            if ui
+                                .add_enabled(
+                                    picker_free,
+                                    egui::Button::new(
+                                        RichText::new("Open…")
+                                            .size(12.0_f32)
+                                            .strong()
+                                            .color(open_ink),
+                                    )
+                                    .small()
+                                    .fill(open_fill)
+                                    .corner_radius(CornerRadius::same(5))
+                                    .min_size(egui::vec2(0.0_f32, 22.0_f32))
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(open_tip)
+                                .clicked()
+                            {
+                                do_choose = true;
+                            }
+                        },
                     );
+
+                if do_toggle_shelf {
+                    self.toggle_shelf();
+                }
+                if do_toggle_path {
+                    self.toggle_path_field();
+                }
+                if do_choose {
+                    self.choose(ctx);
+                }
 
                 let mut open_path = None;
                 let mut cancel_path = false;
                 if let Some(value) = &mut self.path_field {
-                    ui.add_space(6.0_f32);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("File path").size(theme::SMALL_TEXT).color(p.muted));
+                    ui.add_space(4.0_f32);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                        ui.label(
+                            RichText::new("Path")
+                                .size(12.0_f32)
+                                .color(p.muted),
+                        );
                         let avail = ui.available_width().max(60.0_f32);
-                        let field_w = (avail - 150.0_f32).min(540.0_f32).max(120.0_f32).min(avail);
+                        let field_w = (avail - 108.0_f32).clamp(110.0_f32, 540.0_f32).min(avail);
                         let response = ui.add(
                             egui::TextEdit::singleline(value)
-                                .hint_text("Enter or paste a file path")
+                                .hint_text("Enter or paste a file path…")
                                 .desired_width(field_w),
                         );
                         if self.focus_path_field {
@@ -426,12 +660,21 @@ impl Desk {
                         let can_open = !value.trim().is_empty();
                         if (enter && can_open)
                             || ui
-                                .add_enabled(can_open, egui::Button::new("Open"))
+                                .add_enabled(
+                                    can_open,
+                                    egui::Button::new(RichText::new("Open").size(12.0_f32))
+                                        .small(),
+                                )
                                 .clicked()
                         {
                             open_path = Some(super::journal::expand(Path::new(value.trim())));
                         }
-                        if escape || ui.button("Cancel").clicked() {
+                        if escape
+                            || ui
+                                .small_button("×")
+                                .on_hover_text("Cancel (Esc)")
+                                .clicked()
+                        {
                             cancel_path = true;
                         }
                     });
@@ -446,12 +689,12 @@ impl Desk {
                     }
                 }
                 if let Some(note) = self.message.clone() {
-                    ui.add_space(6.0_f32);
+                    ui.add_space(4.0_f32);
                     egui::Frame::new()
                         .fill(p.field)
-                        .stroke(egui::Stroke::new(0.75_f32, p.border))
+                        .stroke(Stroke::new(0.75_f32, p.border))
                         .corner_radius(6)
-                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .inner_margin(Margin::symmetric(10, 5))
                         .show(ui, |ui| {
                             egui::Sides::new()
                                 .height(20.0_f32)
@@ -482,30 +725,104 @@ impl Desk {
                         });
                 }
             });
+        // Paint crisp 1px bottom hairline divider under header bar.
+        let hr = header_resp.response.rect;
+        ctx.layer_painter(header_resp.response.layer_id).line_segment(
+            [
+                egui::pos2(hr.left(), hr.bottom() - 0.5_f32),
+                egui::pos2(hr.right(), hr.bottom() - 0.5_f32),
+            ],
+            Stroke::new(1.0_f32, p.hairline),
+        );
 
+        if toggle_theme {
+            theme::apply(ctx, !dark, ctx.zoom_factor());
+            ctx.request_repaint();
+        }
+        if do_reload {
+            if let Some(active) = self.selected.clone() {
+                if let Ok(meta) = std::fs::metadata(&active) {
+                    if let Some(entry) = self.files.iter_mut().find(|e| e.path == active) {
+                        entry.size = meta.len();
+                    }
+                }
+            }
+            self.viewer.reload_current();
+        }
+        if do_inspect_bytes {
+            self.viewer.inspect_current_bytes();
+        }
+        if do_copy_path {
+            if let Some(full) = active_full_path.or(active_leaf_name) {
+                ctx.copy_text(full);
+            }
+        }
+        if let Some(choose_app) = do_external {
+            self.viewer.open_current_external(ctx, choose_app);
+        }
+        if do_close_active {
+            if let Some(active) = self.selected.clone() {
+                self.remove_file(&active);
+            }
+        }
         if let Some(depth) = navigate_depth {
             self.viewer.navigate_trail(depth);
         }
 
         let viewport_w = ctx.content_rect().width();
-        if viewport_w >= 760.0_f32 {
-            let max_shelf_w = (viewport_w * 0.36_f32).clamp(180.0_f32, 340.0_f32);
+        if self.shelf_open {
+            let max_shelf_w = (viewport_w * 0.36_f32).clamp(168.0_f32, 320.0_f32);
+            let min_shelf_w = 160.0_f32.min(max_shelf_w);
             egui::SidePanel::left("file-shelf")
                 .resizable(true)
-                .default_width(220.0_f32)
-                .width_range(168.0_f32..=max_shelf_w)
+                .default_width(216.0_f32.clamp(min_shelf_w, max_shelf_w))
+                .width_range(min_shelf_w..=max_shelf_w)
                 .frame(
                     egui::Frame::new()
                         .fill(p.panel)
-                        .inner_margin(egui::Margin::symmetric(12, 12)),
+                        .inner_margin(Margin::symmetric(10, 8)),
                 )
                 .show(ctx, |ui| {
-                    ui.add_space(2.0_f32);
-                    ui.label(design::caption(
-                        &format!("Open files  /  {}", self.files.len()),
-                        p.muted,
-                    ));
-                    ui.add_space(8.0_f32);
+                    let shelf_count = self.files.len();
+                    let mut hide_shelf = false;
+                    egui::Sides::new()
+                        .height(20.0_f32)
+                        .shrink_left()
+                        .spacing(6.0_f32)
+                        .show(
+                            ui,
+                            |ui| {
+                                ui.label(design::caption(
+                                    &format!("Open files · {shelf_count}"),
+                                    p.muted,
+                                ));
+                            },
+                            |ui| {
+                                let hide_tip = if cfg!(target_os = "macos") {
+                                    "Hide file shelf (⌘B)"
+                                } else {
+                                    "Hide file shelf (Ctrl+B)"
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("×").size(12.0_f32).color(p.muted),
+                                        )
+                                        .small()
+                                        .frame(false),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(hide_tip)
+                                    .clicked()
+                                {
+                                    hide_shelf = true;
+                                }
+                            },
+                        );
+                    if hide_shelf {
+                        self.toggle_shelf();
+                    }
+                    ui.add_space(6.0_f32);
                     if self.files.is_empty() {
                         ui.add(
                             egui::Label::new(
@@ -523,112 +840,98 @@ impl Desk {
                 });
         }
         egui::CentralPanel::default()
-            .frame(design::page_frame(ctx, 16))
+            .frame(egui::Frame::new().fill(p.canvas).inner_margin(Margin::ZERO))
             .show(ctx, |ui| {
-                if viewport_w < 760.0_f32 && !self.files.is_empty() {
-                    ui.menu_button(
-                        RichText::new(format!("Open files  ·  {}  ▼", self.files.len()))
-                            .size(theme::SMALL_TEXT),
-                        |ui| {
-                            let menu_w = (viewport_w - 48.0_f32)
-                                .min(320.0_f32)
-                                .max(140.0_f32)
-                                .min((viewport_w - 16.0_f32).max(100.0_f32));
-                            ui.set_min_width(menu_w);
-                            ui.set_max_width(menu_w);
-                            egui::ScrollArea::vertical()
-                                .id_salt("file-menu-list")
-                                .max_height(320.0_f32)
-                                .show(ui, |ui| self.file_list(ui));
-                        },
-                    );
-                    ui.add_space(8.0_f32);
-                }
                 if self.selected.is_some() {
-                    self.viewer.preview_ui(ui);
+                    self.viewer.embedded_ui(ui);
                 } else {
-                    egui::ScrollArea::vertical()
-                        .id_salt("file-desk-empty")
-                        .auto_shrink([false, false])
+                    egui::Frame::new()
+                        .inner_margin(Margin::same(16))
                         .show(ui, |ui| {
-                            let avail_w = ui.available_width().max(1.0_f32);
-                            let card_w = avail_w.min(540.0_f32);
-                            let pad = ((ui.available_height() - 250.0_f32) * 0.30_f32)
-                                .clamp(8.0_f32, 110.0_f32);
-                            ui.add_space(pad);
-                            ui.vertical_centered(|ui| {
-                                egui::Frame::new()
-                                    .fill(p.panel)
-                                    .corner_radius(12)
-                                    .stroke(egui::Stroke::new(1.0_f32, p.border))
-                                    .inner_margin(egui::Margin::symmetric(24, 24))
-                                    .show(ui, |ui| {
-                                        let inner_w = (card_w - 48.0_f32).max(60.0_f32);
-                                        ui.set_max_width(inner_w);
-                                        ui.set_min_width(inner_w);
-                                        ui.vertical_centered(|ui| {
-                                            let (r, _) = ui.allocate_exact_size(
-                                                egui::Vec2::splat(44.0_f32),
-                                                egui::Sense::hover(),
-                                            );
-                                            ui.painter().rect_filled(r, 10, p.selection);
-                                            theme::paint_icon(
-                                                ui.painter(),
-                                                r.shrink(11.0_f32),
-                                                Icon::Files,
-                                                p.ink_on(p.accent, p.selection),
-                                            );
-                                            ui.add_space(12.0_f32);
-                                            let heading_size = if avail_w < 420.0_f32 {
-                                                28.0_f32
-                                            } else {
-                                                36.0_f32
-                                            };
-                                            ui.add(
-                                                egui::Label::new(
-                                                    design::display(
-                                                        "Open a file to inspect",
-                                                        heading_size,
-                                                    )
-                                                    .color(p.text),
-                                                )
-                                                .wrap(),
-                                            );
-                                            ui.add_space(4.0_f32);
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(
-                                                        "Drop files here or choose them from your computer.",
-                                                    )
-                                                    .color(p.muted),
-                                                )
-                                                .wrap(),
-                                            );
-                                            ui.add_space(14.0_f32);
-                                            if ui
-                                                .add_enabled(
-                                                    self.picker.is_none(),
-                                                    theme::primary("Choose files…"),
-                                                )
-                                                .clicked()
-                                            {
-                                                self.choose(ctx);
-                                            }
-                                            ui.add_space(10.0_f32);
-                                            let shortcut = if cfg!(target_os = "macos") {
-                                                "⌘O Open · ⌘W Close · ⌘R Reload · ⌘F Find"
-                                            } else {
-                                                "Ctrl+O Open · Ctrl+W Close · Ctrl+R Reload · Ctrl+F Find"
-                                            };
-                                            ui.label(
-                                                RichText::new(shortcut)
-                                                    .monospace()
-                                                    .size(theme::SMALL_TEXT)
-                                                    .color(p.muted),
-                                            );
-                                        });
+                            egui::ScrollArea::vertical()
+                                .id_salt("file-desk-empty")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    let avail_w = ui.available_width().max(1.0_f32);
+                                    let card_w = avail_w.min(540.0_f32);
+                                    let pad = ((ui.available_height() - 250.0_f32) * 0.30_f32)
+                                        .clamp(8.0_f32, 110.0_f32);
+                                    ui.add_space(pad);
+                                    ui.vertical_centered(|ui| {
+                                        egui::Frame::new()
+                                            .fill(p.panel)
+                                            .corner_radius(12)
+                                            .stroke(Stroke::new(1.0_f32, p.border))
+                                            .inner_margin(Margin::symmetric(24, 24))
+                                            .show(ui, |ui| {
+                                                let inner_w =
+                                                    (card_w - 48.0_f32).max(60.0_f32);
+                                                ui.set_max_width(inner_w);
+                                                ui.set_min_width(inner_w);
+                                                ui.vertical_centered(|ui| {
+                                                    let (r, _) = ui.allocate_exact_size(
+                                                        egui::Vec2::splat(44.0_f32),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                    ui.painter().rect_filled(r, 10, p.selection);
+                                                    theme::paint_icon(
+                                                        ui.painter(),
+                                                        r.shrink(11.0_f32),
+                                                        Icon::Files,
+                                                        p.ink_on(p.accent, p.selection),
+                                                    );
+                                                    ui.add_space(12.0_f32);
+                                                    let heading_size = if avail_w < 420.0_f32 {
+                                                        28.0_f32
+                                                    } else {
+                                                        36.0_f32
+                                                    };
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            design::display(
+                                                                "Open a file to inspect",
+                                                                heading_size,
+                                                            )
+                                                            .color(p.text),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                    ui.add_space(4.0_f32);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(
+                                                                "Drop files here or choose them from your computer.",
+                                                            )
+                                                            .color(p.muted),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                    ui.add_space(14.0_f32);
+                                                    if ui
+                                                        .add_enabled(
+                                                            self.picker.is_none(),
+                                                            theme::primary("Choose files…"),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        self.choose(ctx);
+                                                    }
+                                                    ui.add_space(10.0_f32);
+                                                    let shortcut = if cfg!(target_os = "macos") {
+                                                        "⌘O Open · ⌘B Shelf · ⌘W Close · ⌘R Reload · ⌘F Find"
+                                                    } else {
+                                                        "Ctrl+O Open · Ctrl+B Shelf · Ctrl+W Close · Ctrl+R Reload · Ctrl+F Find"
+                                                    };
+                                                    ui.label(
+                                                        RichText::new(shortcut)
+                                                            .monospace()
+                                                            .size(theme::SMALL_TEXT)
+                                                            .color(p.muted),
+                                                    );
+                                                });
+                                            });
                                     });
-                            });
+                                });
                         });
                 }
             });
@@ -710,25 +1013,6 @@ impl Desk {
                         p.muted,
                     );
                 });
-        }
-    }
-
-    fn open_controls(&mut self, ui: &mut Ui, ctx: &egui::Context, wrap: bool) {
-        let buttons = |ui: &mut Ui| {
-            if ui.button("Open by path…").clicked() {
-                self.toggle_path_field();
-            }
-            if ui
-                .add_enabled(self.picker.is_none(), theme::primary("Open files…"))
-                .clicked()
-            {
-                self.choose(ctx);
-            }
-        };
-        if wrap {
-            ui.horizontal_wrapped(buttons);
-        } else {
-            ui.horizontal(buttons);
         }
     }
 
@@ -912,6 +1196,179 @@ impl Desk {
             self.select(path);
         }
     }
+}
+
+fn shelf_toggle_button(ui: &mut Ui, p: &theme::Palette, open: bool, count: usize) -> bool {
+    let show_badge = count > 1;
+    let badge_text = if show_badge {
+        Some(count.to_string())
+    } else {
+        None
+    };
+    let badge_galley = badge_text.as_deref().map(|txt| {
+        egui::WidgetText::from(RichText::new(txt).monospace().size(10.5_f32).strong()).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::FontSelection::Default,
+        )
+    });
+    let width = if let Some(g) = &badge_galley {
+        (24.0_f32 + g.size().x + 8.0_f32).ceil()
+    } else {
+        26.0_f32
+    };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 22.0_f32), egui::Sense::click());
+    let shortcut = if cfg!(target_os = "macos") {
+        "⌘B"
+    } else {
+        "Ctrl+B"
+    };
+    let tip = match (open, count) {
+        (true, 0) => format!("Hide file shelf ({shortcut})"),
+        (true, 1) => format!("Hide file shelf ({shortcut}) · 1 open file"),
+        (true, n) => format!("Hide file shelf ({shortcut}) · {n} open files"),
+        (false, 0) => format!("Show file shelf ({shortcut})"),
+        (false, 1) => format!("Show file shelf ({shortcut}) · 1 open file"),
+        (false, n) => format!("Show file shelf ({shortcut}) · {n} open files"),
+    };
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, true, open, "Toggle file shelf")
+    });
+    let fill = if open {
+        p.accent.gamma_multiply(if p.dark { 0.22_f32 } else { 0.16_f32 })
+    } else if resp.hovered() || resp.has_focus() {
+        p.hover
+    } else {
+        p.header
+    };
+    let border = if resp.has_focus() {
+        Stroke::new(1.2_f32, p.accent)
+    } else if open {
+        Stroke::new(1.0_f32, p.accent.gamma_multiply(0.55_f32))
+    } else {
+        Stroke::new(0.85_f32, p.border)
+    };
+    let ink = if open {
+        p.ink_on(p.accent, fill)
+    } else if resp.hovered() {
+        p.ink_on(p.text, fill)
+    } else {
+        p.ink_on(p.muted, fill)
+    };
+    let painter = ui.painter();
+    painter.rect(rect, CornerRadius::same(5), fill, border, egui::StrokeKind::Inside);
+
+    // Draw crisp 3-bar hamburger glyph on the left side of the button.
+    let icon_left = rect.left() + 6.5_f32;
+    let icon_right = icon_left + 11.0_f32;
+    let cy = rect.center().y;
+    let bar_stroke = Stroke::new(1.35_f32, ink);
+    for dy in [-3.5_f32, 0.0_f32, 3.5_f32] {
+        painter.line_segment(
+            [egui::pos2(icon_left, cy + dy), egui::pos2(icon_right, cy + dy)],
+            bar_stroke,
+        );
+    }
+
+    if let Some(galley) = badge_galley {
+        let badge_pos = egui::pos2(
+            icon_right + 5.0_f32,
+            cy - galley.size().y * 0.5_f32,
+        );
+        painter.galley(badge_pos, galley, ink);
+    }
+
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tip)
+        .clicked()
+}
+
+fn format_micro_pill(
+    ui: &mut Ui,
+    p: &theme::Palette,
+    pres: renderers::FormatPresentation,
+    hover: &str,
+) {
+    let fill = pres
+        .color
+        .gamma_multiply(if p.dark { 0.16_f32 } else { 0.12_f32 });
+    let ink = p.ink_on(pres.color, fill);
+    let border = pres.color.gamma_multiply(0.40_f32);
+    let resp = egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(0.85_f32, border))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(5, 1))
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(pres.tag)
+                        .monospace()
+                        .size(10.5_f32)
+                        .strong()
+                        .color(ink),
+                )
+                .wrap_mode(egui::TextWrapMode::Extend)
+                .selectable(false),
+            )
+        })
+        .response;
+    resp.on_hover_text(hover);
+}
+
+fn theme_toggle_button(ui: &mut Ui, p: &theme::Palette, dark: bool) -> bool {
+    let (label, tip, swatch_fill, swatch_ring) = if dark {
+        (
+            "Graphite",
+            "Theme: Graphite Dark — click to switch to Paper Light",
+            Color32::from_rgb(38, 40, 44),
+            Color32::from_rgb(235, 155, 111),
+        )
+    } else {
+        (
+            "Paper",
+            "Theme: Paper Light — click to switch to Graphite Dark",
+            Color32::from_rgb(252, 249, 242),
+            Color32::from_rgb(144, 63, 41),
+        )
+    };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0_f32, 22.0_f32), egui::Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            true,
+            format!("Switch theme (current: {label})"),
+        )
+    });
+    let fill = if resp.hovered() || resp.has_focus() {
+        p.hover
+    } else {
+        p.header
+    };
+    let border = if resp.has_focus() {
+        Stroke::new(1.2_f32, p.accent)
+    } else if resp.hovered() {
+        Stroke::new(1.0_f32, p.muted)
+    } else {
+        Stroke::new(0.85_f32, p.border)
+    };
+    let painter = ui.painter();
+    painter.rect(rect, CornerRadius::same(5), fill, border, egui::StrokeKind::Inside);
+    let c = rect.center();
+    painter.circle_filled(c, 5.2_f32, swatch_fill);
+    painter.circle_stroke(c, 5.2_f32, Stroke::new(1.3_f32, swatch_ring));
+    // Half-disk specular accent to evoke dark/light polarity cleanly at small size.
+    let dot_col = if dark {
+        swatch_ring
+    } else {
+        Color32::from_rgb(144, 63, 41)
+    };
+    painter.circle_filled(egui::pos2(c.x + 1.6_f32, c.y - 1.2_f32), 1.6_f32, dot_col);
+
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tip)
+        .clicked()
 }
 
 fn size_label(size: u64) -> String {

@@ -1,17 +1,23 @@
-//! Declarative sandboxed external renderer plugins and the universal paged
-//! `HexFallbackRenderer`.
+//! Declarative sandboxed external renderer plugins, built-in host tool adapters,
+//! and the universal paged `HexFallbackRenderer`.
 //!
-//! External plugin manifests are discovered from `$PERSONAS_RENDERERS_DIR/*.json`
-//! and `~/.config/personas-studio/renderers/*.json`. Each plugin executes inside
-//! an isolated temporary directory with a cleared environment, Linux seccomp-BPF
-//! network denial, its own process group, and a hard timeout kill.
+//! External plugin manifests are discovered from `$PERSONAS_WORKSPACE_RENDERERS_DIR`,
+//! workspace-local `.personas/renderers`, `$PERSONAS_RENDERERS_DIR`,
+//! `$XDG_CONFIG_HOME/personas-studio/renderers`, and
+//! `~/.config/personas-studio/renderers`. Each plugin executes inside an isolated
+//! temporary directory with a cleared environment (plus allowlisted non-secret
+//! library paths), Linux seccomp-BPF network denial (`AF_INET`/`AF_INET6` blocked,
+//! `AF_UNIX` permitted for local rendering IPC), its own process group, and a hard
+//! timeout kill.
 
 use super::{
-    decode_text_bytes, FileProbe, FileRenderer, MetadataChip, RenderInput, RenderProfile,
-    RenderedView, RendererDescriptor, RendererGroup, RendererRegistry, ShellAction,
-    ViewCapabilities, ViewCommand,
+    decode_text_bytes,
+    visual::{self, ImageBackdrop, ImageCanvasState},
+    FileProbe, FileRenderer, MetadataChip, RenderInput, RenderProfile, RenderedView,
+    RendererDescriptor, RendererGroup, RendererRegistry, ShellAction, ViewCapabilities,
+    ViewCommand,
 };
-use crate::desktop::{data_view, design, document, theme};
+use crate::desktop::{data_view, design, document, html_view, page_view, theme};
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Stroke};
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
@@ -25,15 +31,74 @@ use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 use std::time::{Duration, Instant};
 
 const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 const DEFAULT_PLUGIN_MAX_INPUT_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_VIDEO_INPUT_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_VIDEO_STAGED_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_PLUGIN_OUTPUT_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_PLUGIN_DIAGNOSTIC_BYTES: usize = 16 * 1024;
 const MAX_RASTER_PIXELS: u64 = 64 * 1024 * 1024;
 const HEX_PAGE_BYTES: u64 = 1024;
+
+static NEXT_VIDEO_TEX_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Non-secret library/runtime/data path environment variables allowed to pass
+/// through into sandboxed plugins when requested via `env_passthrough`.
+const ALLOWED_ENV_PASSTHROUGH: &[&str] = &[
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FALLBACK_LIBRARY_PATH",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "NODE_PATH",
+    "RUBYLIB",
+    "PERL5LIB",
+    "LUA_PATH",
+    "LUA_CPATH",
+    "CLASSPATH",
+    "PKG_CONFIG_PATH",
+    "XDG_DATA_DIRS",
+    "XDG_CONFIG_DIRS",
+    "FONTCONFIG_PATH",
+    "FONTCONFIG_FILE",
+    "GI_TYPELIB_PATH",
+    "GSETTINGS_SCHEMA_DIR",
+    "GTK_PATH",
+    "GTK_THEME",
+    "QT_PLUGIN_PATH",
+    "QT_QPA_PLATFORM",
+    "QT_QPA_PLATFORM_PLUGIN_PATH",
+    "QML2_IMPORT_PATH",
+    "GS_LIB",
+    "MAGICK_HOME",
+    "MAGICK_CONFIGURE_PATH",
+    "TEXMFHOME",
+    "TEXINPUTS",
+    "BIBINPUTS",
+    "BSTINPUTS",
+    "KICAD_SYMBOL_DIR",
+    "KICAD_FOOTPRINT_DIR",
+    "KICAD6_SYMBOL_DIR",
+    "KICAD7_SYMBOL_DIR",
+    "KICAD8_SYMBOL_DIR",
+    "KICAD9_SYMBOL_DIR",
+    "OPENSCADPATH",
+    "FREECAD_USER_HOME",
+    "BLENDER_SYSTEM_SCRIPTS",
+    "BLENDER_USER_SCRIPTS",
+    "NO_COLOR",
+    "TZ",
+];
+
+fn is_allowed_env_passthrough(name: &str) -> bool {
+    ALLOWED_ENV_PASSTHROUGH.contains(&name)
+}
 
 thread_local! {
     static PLUGIN_DELEGATE_DEPTH: Cell<u32> = const { Cell::new(0) };
@@ -69,6 +134,8 @@ pub enum PluginOutputKind {
     Text,
     #[serde(alias = "Markdown", alias = "MARKDOWN", alias = "md")]
     Markdown,
+    #[serde(alias = "Html", alias = "HTML", alias = "htm")]
+    Html,
     #[serde(alias = "Json", alias = "JSON")]
     Json,
     #[serde(alias = "Svg", alias = "SVG")]
@@ -82,6 +149,7 @@ impl PluginOutputKind {
         match self {
             Self::Text => "output.txt",
             Self::Markdown => "output.md",
+            Self::Html => "output.html",
             Self::Json => "output.json",
             Self::Svg => "output.svg",
             Self::Png => "output.png",
@@ -92,6 +160,7 @@ impl PluginOutputKind {
         match self {
             Self::Text => "text/plain",
             Self::Markdown => "text/markdown",
+            Self::Html => "text/html",
             Self::Json => "application/json",
             Self::Svg => "image/svg+xml",
             Self::Png => "image/png",
@@ -101,7 +170,7 @@ impl PluginOutputKind {
     fn renderer_group(self) -> RendererGroup {
         match self {
             Self::Text => RendererGroup::Source,
-            Self::Markdown => RendererGroup::Primary,
+            Self::Markdown | Self::Html => RendererGroup::Primary,
             Self::Json => RendererGroup::Structured,
             Self::Svg | Self::Png => RendererGroup::Visual,
         }
@@ -111,6 +180,7 @@ impl PluginOutputKind {
         match self {
             Self::Text => "Text",
             Self::Markdown => "Markdown",
+            Self::Html => "HTML",
             Self::Json => "JSON",
             Self::Svg => "SVG",
             Self::Png => "PNG",
@@ -134,6 +204,12 @@ pub struct ExternalPluginManifest {
     pub priority: i16,
     pub command: Vec<String>,
     pub output_kind: PluginOutputKind,
+    #[serde(default)]
+    pub output_mime: Option<String>,
+    #[serde(default)]
+    pub requires_tool: Option<String>,
+    #[serde(default)]
+    pub env_passthrough: Vec<String>,
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
     #[serde(default)]
@@ -160,6 +236,23 @@ impl ExternalPluginManifest {
         if self.command.iter().any(|arg| arg.contains('\0')) {
             return Err("manifest `command` contains NUL byte".into());
         }
+        if self
+            .requires_tool
+            .as_deref()
+            .is_some_and(|tool| tool.contains('\0'))
+        {
+            return Err("manifest `requires_tool` contains NUL byte".into());
+        }
+        if self.env_passthrough.iter().any(|var| var.contains('\0')) {
+            return Err("manifest `env_passthrough` contains NUL byte".into());
+        }
+        if self
+            .output_mime
+            .as_deref()
+            .is_some_and(|mime| mime.contains('\0'))
+        {
+            return Err("manifest `output_mime` contains NUL byte".into());
+        }
         if self.extensions.is_empty()
             && self.format_ids.is_empty()
             && self.mime_prefixes.is_empty()
@@ -173,26 +266,68 @@ impl ExternalPluginManifest {
     }
 }
 
-/// Register the universal `HexFallbackRenderer` and all discovered external plugins.
+/// Register the universal `HexFallbackRenderer`, optional host-tool adapters
+/// (such as `ffmpeg` video contact sheets when `ffmpeg` is on `PATH`), and all
+/// discovered external plugins whose required tools are available.
 pub fn register_discovered(reg: &mut RendererRegistry) {
     reg.register(Arc::new(HexFallbackRenderer::new()));
+    if let Ok(ffmpeg_path) = resolve_executable("ffmpeg") {
+        reg.register(Arc::new(FfmpegVideoContactSheetRenderer::new(ffmpeg_path)));
+    }
     for manifest in discover_manifests() {
+        if let Some(tool) = manifest
+            .requires_tool
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if resolve_executable(tool).is_err() {
+                continue;
+            }
+        }
         reg.register(Arc::new(ExternalPluginRenderer::new(manifest)));
     }
 }
 
-/// Discover valid plugin manifests from `$PERSONAS_RENDERERS_DIR` and
-/// `~/.config/personas-studio/renderers`.
-pub fn discover_manifests() -> Vec<ExternalPluginManifest> {
-    let mut dirs: Vec<PathBuf> = Vec::new();
+/// Collect plugin manifest directories in precedence order:
+/// 1. `$PERSONAS_WORKSPACE_RENDERERS_DIR`
+/// 2. `<workspace_root>/.personas/renderers` (if `workspace_root` is provided)
+/// 3. `./.personas/renderers` (workspace-local relative to current working directory)
+/// 4. `$PERSONAS_RENDERERS_DIR`
+/// 5. `$XDG_CONFIG_HOME/personas-studio/renderers`
+/// 6. `$HOME/.config/personas-studio/renderers`
+pub fn discover_plugin_dirs(workspace_root: Option<&Path>) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(ws_env) = std::env::var_os("PERSONAS_WORKSPACE_RENDERERS_DIR") {
+        if !ws_env.is_empty() {
+            candidates.push(PathBuf::from(ws_env));
+        }
+    }
+    if let Some(root) = workspace_root {
+        candidates.push(root.join(".personas").join("renderers"));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join(".personas").join("renderers"));
+    } else {
+        candidates.push(PathBuf::from(".personas").join("renderers"));
+    }
     if let Some(env_dir) = std::env::var_os("PERSONAS_RENDERERS_DIR") {
         if !env_dir.is_empty() {
-            dirs.push(PathBuf::from(env_dir));
+            candidates.push(PathBuf::from(env_dir));
+        }
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            candidates.push(
+                PathBuf::from(xdg)
+                    .join("personas-studio")
+                    .join("renderers"),
+            );
         }
     }
     if let Some(home) = std::env::var_os("HOME") {
         if !home.is_empty() {
-            dirs.push(
+            candidates.push(
                 PathBuf::from(home)
                     .join(".config")
                     .join("personas-studio")
@@ -200,26 +335,33 @@ pub fn discover_manifests() -> Vec<ExternalPluginManifest> {
             );
         }
     }
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
-        if !xdg.is_empty() {
-            let xdg_dir = PathBuf::from(xdg)
-                .join("personas-studio")
-                .join("renderers");
-            if !dirs.iter().any(|d| d == &xdg_dir) {
-                dirs.push(xdg_dir);
-            }
+
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for dir in candidates {
+        let key = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if seen.insert(key) {
+            dirs.push(dir);
         }
     }
+    dirs
+}
 
-    let mut seen_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+/// Discover valid plugin manifests across all default user and workspace directories.
+pub fn discover_manifests() -> Vec<ExternalPluginManifest> {
+    discover_manifests_for_workspace(None)
+}
+
+/// Discover valid plugin manifests including an explicit `workspace_root`'s
+/// `.personas/renderers` directory.
+pub fn discover_manifests_for_workspace(
+    workspace_root: Option<&Path>,
+) -> Vec<ExternalPluginManifest> {
+    let dirs = discover_plugin_dirs(workspace_root);
     let mut seen_ids: BTreeSet<String> = BTreeSet::new();
     let mut manifests: Vec<ExternalPluginManifest> = Vec::new();
 
     for dir in dirs {
-        let key = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
-        if !seen_dirs.insert(key) {
-            continue;
-        }
         for manifest in discover_manifests_in(&dir) {
             if seen_ids.insert(manifest.id.clone()) {
                 manifests.push(manifest);
@@ -294,6 +436,7 @@ pub fn discover_manifests_in(dir: &Path) -> Vec<ExternalPluginManifest> {
 pub struct ExternalPluginRenderer {
     manifest: ExternalPluginManifest,
     descriptor: RendererDescriptor,
+    tool_available: bool,
 }
 
 impl ExternalPluginRenderer {
@@ -307,6 +450,15 @@ impl ExternalPluginRenderer {
         } else {
             manifest.description.clone()
         };
+        let tool_available = match manifest
+            .requires_tool
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(tool) => resolve_executable(tool).is_ok(),
+            None => true,
+        };
         let descriptor = RendererDescriptor {
             id: manifest.id.clone(),
             label: manifest.label.clone(),
@@ -319,6 +471,7 @@ impl ExternalPluginRenderer {
         Self {
             manifest,
             descriptor,
+            tool_available,
         }
     }
 
@@ -363,6 +516,9 @@ impl FileRenderer for ExternalPluginRenderer {
     }
 
     fn score(&self, probe: &FileProbe, profile: RenderProfile) -> Option<i16> {
+        if !self.tool_available {
+            return None;
+        }
         if matches!(profile, RenderProfile::InlineBounded { .. }) && !self.manifest.supports_inline
         {
             return None;
@@ -433,6 +589,7 @@ impl FileRenderer for ExternalPluginRenderer {
             Duration::from_secs(timeout_secs),
             &self.manifest.label,
             !used_output_placeholder,
+            &self.manifest.env_passthrough,
         )?;
 
         let output_bytes = if output_path.is_file() {
@@ -453,13 +610,20 @@ impl FileRenderer for ExternalPluginRenderer {
             self.manifest.id.replace(['/', '\\'], "_"),
             self.manifest.output_kind.output_filename()
         );
+        let effective_mime = self
+            .manifest
+            .output_mime
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.manifest.output_kind.mime());
         let derived = RenderInput::from_bytes(
             derived_name,
             output_bytes.clone(),
-            Some(self.manifest.output_kind.mime()),
+            Some(effective_mime),
         );
 
-        // Delegate to the highest-priority built-in view (`code` / `structured` / `visual`)
+        // Delegate to the highest-priority built-in view (`code` / `structured` / `visual` / `html`)
         // registered in `RendererRegistry::standard()`, guarded against plugin re-entry.
         {
             let _guard = DelegateDepthGuard::enter();
@@ -470,6 +634,17 @@ impl FileRenderer for ExternalPluginRenderer {
                     continue;
                 }
                 if let Ok(inner) = reg.render_by_id(&offer.id, &derived) {
+                    return Ok(Box::new(PluginDelegatingView {
+                        renderer_id: self.descriptor.id.clone(),
+                        label: self.descriptor.label.clone(),
+                        output_kind: self.manifest.output_kind,
+                        output_bytes_len: output_len,
+                        inner,
+                    }));
+                }
+            }
+            if self.manifest.output_kind == PluginOutputKind::Html {
+                if let Ok(inner) = html_view::renderer().render(&derived) {
                     return Ok(Box::new(PluginDelegatingView {
                         renderer_id: self.descriptor.id.clone(),
                         label: self.descriptor.label.clone(),
@@ -560,15 +735,34 @@ fn resolve_executable(program: &str) -> Result<PathBuf, String> {
 
 #[cfg(target_os = "linux")]
 fn deny_network(command: &mut Command) {
+    const SECCOMP_DATA_NR_OFFSET: u32 = 0;
+    #[cfg(target_endian = "little")]
+    const SECCOMP_DATA_ARG0_LO_OFFSET: u32 = 16;
+    #[cfg(target_endian = "big")]
+    const SECCOMP_DATA_ARG0_LO_OFFSET: u32 = 20;
+
     let ins = |code: u16, jt, jf, k| libc::sock_filter { code, jt, jf, k };
     let ld = (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16;
     let eq = (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16;
     let ret = (libc::BPF_RET | libc::BPF_K) as u16;
+    // Allow AF_UNIX local IPC (required by rendering libraries such as GTK, Cairo,
+    // Qt, and Wayland/X11) while strictly blocking AF_INET, AF_INET6, and all
+    // other non-local socket families. Because no network socket descriptor can be
+    // created, `connect()` can only operate on local AF_UNIX sockets.
     let filter = [
-        ins(ld, 0, 0, 0),
+        // [0] Load syscall number from seccomp_data.nr
+        ins(ld, 0, 0, SECCOMP_DATA_NR_OFFSET),
+        // [1] If SYS_socket -> [3], else -> [2]
         ins(eq, 1, 0, libc::SYS_socket as u32),
-        ins(eq, 0, 1, libc::SYS_connect as u32),
+        // [2] If SYS_socketpair -> [3], else -> [6] (ALLOW)
+        ins(eq, 0, 3, libc::SYS_socketpair as u32),
+        // [3] Load args[0] (socket domain)
+        ins(ld, 0, 0, SECCOMP_DATA_ARG0_LO_OFFSET),
+        // [4] If AF_UNIX -> [6] (ALLOW), else -> [5] (EPERM)
+        ins(eq, 1, 0, libc::AF_UNIX as u32),
+        // [5] Reject AF_INET, AF_INET6, and all other non-AF_UNIX domains
         ins(ret, 0, 0, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32),
+        // [6] Allow syscall
         ins(ret, 0, 0, libc::SECCOMP_RET_ALLOW),
     ];
     // SAFETY: Only prctl and errno inspection run inside the forked child prior
@@ -666,6 +860,7 @@ fn run_sandboxed_plugin(
     timeout: Duration,
     label: &str,
     capture_full_stdout: bool,
+    env_passthrough: &[String],
 ) -> Result<Vec<u8>, String> {
     let mut command = Command::new(executable);
     command
@@ -681,6 +876,18 @@ fn run_sandboxed_plugin(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+
+    for raw_name in env_passthrough {
+        let name = raw_name.trim();
+        if !is_allowed_env_passthrough(name) {
+            continue;
+        }
+        if let Some(val) = std::env::var_os(name) {
+            if !val.is_empty() && !val.to_string_lossy().contains('\0') {
+                command.env(name, val);
+            }
+        }
+    }
 
     #[cfg(unix)]
     command.process_group(0);
@@ -840,7 +1047,7 @@ impl PluginFallbackView {
         bytes: Vec<u8>,
     ) -> Result<Self, String> {
         let payload = match output_kind {
-            PluginOutputKind::Text => {
+            PluginOutputKind::Text | PluginOutputKind::Html => {
                 let text = decode_text_bytes(&bytes)
                     .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned());
                 FallbackPayload::Text {
@@ -1082,6 +1289,383 @@ impl RenderedView for PluginFallbackView {
                         );
                     });
             }
+        }
+    }
+}
+
+/// Automatic built-in host adapter that renders a 2×2 video contact-sheet PNG
+/// via `ffmpeg` into the studio `ImageCanvas` when `ffmpeg` is available on `PATH`.
+pub struct FfmpegVideoContactSheetRenderer {
+    ffmpeg_path: PathBuf,
+    descriptor: RendererDescriptor,
+}
+
+impl FfmpegVideoContactSheetRenderer {
+    pub fn new(ffmpeg_path: PathBuf) -> Self {
+        Self {
+            ffmpeg_path,
+            descriptor: RendererDescriptor::builtin(
+                "builtin.ffmpeg_contact_sheet",
+                "Contact Sheet",
+                RendererGroup::Visual,
+                84,
+                Some(MAX_VIDEO_INPUT_BYTES),
+                false,
+                "2×2 video contact-sheet preview generated locally via ffmpeg",
+            ),
+        }
+    }
+}
+
+impl FileRenderer for FfmpegVideoContactSheetRenderer {
+    fn descriptor(&self) -> &RendererDescriptor {
+        &self.descriptor
+    }
+
+    fn score(&self, probe: &FileProbe, profile: RenderProfile) -> Option<i16> {
+        if matches!(profile, RenderProfile::InlineBounded { .. }) {
+            return None;
+        }
+        if probe.size > MAX_VIDEO_INPUT_BYTES {
+            return None;
+        }
+        if matches!(
+            probe.format_id.as_str(),
+            "mp4" | "webm" | "mkv" | "mov" | "avi" | "m4v"
+        ) || matches!(
+            probe.ext.as_str(),
+            "mp4" | "webm" | "mkv" | "mov" | "avi" | "m4v"
+        ) {
+            return Some(84);
+        }
+        None
+    }
+
+    fn render(&self, input: &RenderInput) -> Result<Box<dyn RenderedView>, String> {
+        let stage = tempfile::Builder::new()
+            .prefix("personas-ffmpeg-")
+            .tempdir()
+            .map_err(|e| format!("Could not create ffmpeg sandbox directory: {e}"))?;
+
+        let source_path = if let Some(path) = &input.path {
+            std::fs::canonicalize(path).unwrap_or_else(|_| path.clone())
+        } else {
+            let (bytes, truncated) = input.read_bytes_capped(MAX_VIDEO_STAGED_BYTES)?;
+            if truncated {
+                return Err(format!(
+                    "In-memory video exceeds ffmpeg staging limit ({} bytes).",
+                    MAX_VIDEO_STAGED_BYTES
+                ));
+            }
+            let staged = stage.path().join(sanitized_input_filename(&input.probe.ext));
+            std::fs::write(&staged, &bytes)
+                .map_err(|e| format!("Could not stage video input for ffmpeg: {e}"))?;
+            staged
+        };
+
+        let meta = probe_video_metadata(&source_path, stage.path());
+        let output_path = stage.path().join("contact_sheet.png");
+        let input_str = source_path.to_string_lossy().into_owned();
+        let output_str = output_path.to_string_lossy().into_owned();
+        let empty_env: [String; 0] = [];
+
+        let mut produced = false;
+        if let Some(duration) = meta.duration_secs.filter(|d| d.is_finite() && *d >= 1.5) {
+            let t0 = duration * 0.12;
+            let t1 = duration * 0.37;
+            let t2 = duration * 0.62;
+            let t3 = duration * 0.87;
+            let filter_graph = concat!(
+                "[0:v]scale=480:270:force_original_aspect_ratio=decrease,",
+                "pad=486:276:(ow-iw)/2:(oh-ih)/2:color=#1b1d1f[v0];",
+                "[1:v]scale=480:270:force_original_aspect_ratio=decrease,",
+                "pad=486:276:(ow-iw)/2:(oh-ih)/2:color=#1b1d1f[v1];",
+                "[2:v]scale=480:270:force_original_aspect_ratio=decrease,",
+                "pad=486:276:(ow-iw)/2:(oh-ih)/2:color=#1b1d1f[v2];",
+                "[3:v]scale=480:270:force_original_aspect_ratio=decrease,",
+                "pad=486:276:(ow-iw)/2:(oh-ih)/2:color=#1b1d1f[v3];",
+                "[v0][v1]hstack=inputs=2[top];",
+                "[v2][v3]hstack=inputs=2[bot];",
+                "[top][bot]vstack=inputs=2[out]"
+            );
+            let args: Vec<String> = vec![
+                "-hide_banner".into(),
+                "-loglevel".into(),
+                "error".into(),
+                "-nostdin".into(),
+                "-y".into(),
+                "-protocol_whitelist".into(),
+                "file".into(),
+                "-ss".into(),
+                format!("{t0:.3}"),
+                "-i".into(),
+                input_str.clone(),
+                "-ss".into(),
+                format!("{t1:.3}"),
+                "-i".into(),
+                input_str.clone(),
+                "-ss".into(),
+                format!("{t2:.3}"),
+                "-i".into(),
+                input_str.clone(),
+                "-ss".into(),
+                format!("{t3:.3}"),
+                "-i".into(),
+                input_str.clone(),
+                "-filter_complex".into(),
+                filter_graph.into(),
+                "-map".into(),
+                "[out]".into(),
+                "-frames:v".into(),
+                "1".into(),
+                "-f".into(),
+                "image2".into(),
+                output_str.clone(),
+            ];
+            if run_sandboxed_plugin(
+                &self.ffmpeg_path,
+                &args,
+                stage.path(),
+                Duration::from_secs(25),
+                "ffmpeg contact sheet",
+                false,
+                &empty_env,
+            )
+            .is_ok()
+                && output_path.is_file()
+            {
+                produced = true;
+            }
+        }
+
+        if !produced {
+            let fallback_args: Vec<String> = vec![
+                "-hide_banner".into(),
+                "-loglevel".into(),
+                "error".into(),
+                "-nostdin".into(),
+                "-y".into(),
+                "-protocol_whitelist".into(),
+                "file".into(),
+                "-i".into(),
+                input_str,
+                "-vf".into(),
+                "scale=480:270:force_original_aspect_ratio=decrease,pad=480:270:(ow-iw)/2:(oh-ih)/2:color=#1b1d1f,tile=2x2:padding=6:margin=6:color=#1b1d1f".into(),
+                "-frames:v".into(),
+                "1".into(),
+                "-f".into(),
+                "image2".into(),
+                output_str,
+            ];
+            run_sandboxed_plugin(
+                &self.ffmpeg_path,
+                &fallback_args,
+                stage.path(),
+                Duration::from_secs(25),
+                "ffmpeg contact sheet",
+                false,
+                &empty_env,
+            )?;
+        }
+
+        if !output_path.is_file() {
+            return Err("ffmpeg completed without producing a contact-sheet PNG.".into());
+        }
+        let png_bytes = read_file_capped(&output_path, MAX_PLUGIN_OUTPUT_BYTES)?;
+        let decoded = image::load_from_memory_with_format(&png_bytes, image::ImageFormat::Png)
+            .map_err(|e| format!("ffmpeg produced invalid PNG contact sheet: {e}"))?;
+        let w = decoded.width().max(1);
+        let h = decoded.height().max(1);
+        if u64::from(w).saturating_mul(u64::from(h)) > MAX_RASTER_PIXELS {
+            return Err(format!(
+                "Contact-sheet dimensions {w} × {h} px exceed preview budget."
+            ));
+        }
+        let rgba = decoded.into_rgba8();
+        let color_image = egui::ColorImage::from_rgba_unmultiplied(
+            [rgba.width() as usize, rgba.height() as usize],
+            rgba.as_raw(),
+        );
+
+        let mut chips = vec![
+            MetadataChip::tinted("2×2 Sheet", theme::BLUE),
+            MetadataChip::plain(input.probe.presentation.tag),
+        ];
+        if let Some((vw, vh)) = meta.dimensions {
+            chips.push(MetadataChip::plain(format!("{vw} × {vh}")));
+        }
+        if let Some(dur) = meta.duration_secs {
+            chips.push(MetadataChip::plain(format_video_duration(dur)));
+        }
+        if let Some(codec) = &meta.codec {
+            chips.push(MetadataChip::plain(codec.to_ascii_uppercase()));
+        }
+        chips.push(MetadataChip::plain(format!("Sheet {w} × {h} px")));
+
+        let mut summary = format!("{} · Video 2×2 contact sheet", input.display_name);
+        if let Some((vw, vh)) = meta.dimensions {
+            let _ = write!(summary, " · {vw}×{vh}");
+        }
+        if let Some(dur) = meta.duration_secs {
+            let _ = write!(summary, " · {}", format_video_duration(dur));
+        }
+        if let Some(codec) = &meta.codec {
+            let _ = write!(summary, " · {}", codec.to_ascii_uppercase());
+        }
+
+        let tex_id = NEXT_VIDEO_TEX_ID.fetch_add(1, Ordering::Relaxed);
+        Ok(Box::new(FfmpegContactSheetView {
+            tex_name: format!("ffmpeg-contact-sheet-{tex_id}"),
+            pending: Some(color_image),
+            texture: None,
+            canvas: ImageCanvasState::with_backdrop(ImageBackdrop::Dark),
+            source_dims: (w, h),
+            chips,
+            copy_payload: summary,
+        }))
+    }
+}
+
+#[derive(Default)]
+struct VideoProbeMeta {
+    duration_secs: Option<f64>,
+    dimensions: Option<(u32, u32)>,
+    codec: Option<String>,
+}
+
+fn probe_video_metadata(source: &Path, sandbox_dir: &Path) -> VideoProbeMeta {
+    let Ok(ffprobe) = resolve_executable("ffprobe") else {
+        return VideoProbeMeta::default();
+    };
+    let args: Vec<String> = vec![
+        "-v".into(),
+        "error".into(),
+        "-select_streams".into(),
+        "v:0".into(),
+        "-show_entries".into(),
+        "stream=codec_name,width,height:format=duration".into(),
+        "-of".into(),
+        "default=noprint_wrappers=1".into(),
+        source.to_string_lossy().into_owned(),
+    ];
+    let empty_env: [String; 0] = [];
+    let Ok(stdout) = run_sandboxed_plugin(
+        &ffprobe,
+        &args,
+        sandbox_dir,
+        Duration::from_secs(5),
+        "ffprobe",
+        true,
+        &empty_env,
+    ) else {
+        return VideoProbeMeta::default();
+    };
+    let text = String::from_utf8_lossy(&stdout);
+    let mut meta = VideoProbeMeta::default();
+    let mut width: Option<u32> = None;
+    let mut height: Option<u32> = None;
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let val = v.trim();
+        match k.trim() {
+            "duration" => {
+                if let Ok(d) = val.parse::<f64>() {
+                    if d.is_finite() && d > 0.0 {
+                        meta.duration_secs = Some(d);
+                    }
+                }
+            }
+            "width" => {
+                width = val.parse::<u32>().ok().filter(|&n| n > 0);
+            }
+            "height" => {
+                height = val.parse::<u32>().ok().filter(|&n| n > 0);
+            }
+            "codec_name" if !val.is_empty() => {
+                meta.codec = Some(val.to_owned());
+            }
+            _ => {}
+        }
+    }
+    if let (Some(w), Some(h)) = (width, height) {
+        meta.dimensions = Some((w, h));
+    }
+    meta
+}
+
+fn format_video_duration(secs: f64) -> String {
+    let total = secs.max(0.0).round() as u64;
+    let hours = total / 3600;
+    let mins = (total % 3600) / 60;
+    let rem = total % 60;
+    if hours > 0 {
+        format!("{hours}:{mins:02}:{rem:02}")
+    } else {
+        format!("{mins}:{rem:02}")
+    }
+}
+
+struct FfmpegContactSheetView {
+    tex_name: String,
+    pending: Option<egui::ColorImage>,
+    texture: Option<egui::TextureHandle>,
+    canvas: ImageCanvasState,
+    source_dims: (u32, u32),
+    chips: Vec<MetadataChip>,
+    copy_payload: String,
+}
+
+impl RenderedView for FfmpegContactSheetView {
+    fn renderer_id(&self) -> &str {
+        "builtin.ffmpeg_contact_sheet"
+    }
+
+    fn label(&self) -> &str {
+        "Contact Sheet"
+    }
+
+    fn capabilities(&self) -> ViewCapabilities {
+        ViewCapabilities {
+            searchable: false,
+            copyable: true,
+            zoomable: true,
+            wrappable: false,
+        }
+    }
+
+    fn on_command(&mut self, cmd: ViewCommand, ctx: &egui::Context) {
+        match cmd {
+            ViewCommand::ResetZoom => {
+                self.canvas.reset();
+                self.canvas.reset_orientation();
+            }
+            ViewCommand::Copy => {
+                ctx.copy_text(self.copy_payload.clone());
+            }
+            ViewCommand::Find(_) | ViewCommand::ToggleWrap => {}
+        }
+    }
+
+    fn metadata_chips(&self) -> Vec<MetadataChip> {
+        self.chips.clone()
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _actions: &mut Vec<ShellAction>) {
+        if self.texture.is_none() {
+            if let Some(img) = self.pending.take() {
+                self.texture = Some(ui.ctx().load_texture(
+                    self.tex_name.clone(),
+                    img,
+                    page_view::SAMPLING,
+                ));
+            }
+        }
+        if let Some(tex) = &self.texture {
+            visual::show(ui, tex, &mut self.canvas, Some(self.source_dims));
+        } else {
+            ui.weak("No contact-sheet image available.");
         }
     }
 }

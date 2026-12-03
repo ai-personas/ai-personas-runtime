@@ -724,9 +724,22 @@ impl App {
     }
     pub(super) fn artifacts(&mut self, ui: &mut Ui) {
         if !self.stage.artifacts_sidebar_init {
-            self.stage.artifacts_sidebar_open = self.selected_reference.is_empty();
+            let has_file = match self.artifact_mode {
+                ArtifactView::Retained => !self.selected_reference.is_empty(),
+                ArtifactView::Workspace => self.files.has_selection(),
+                ArtifactView::Editions => false,
+            };
+            self.stage.artifacts_sidebar_open = !has_file;
             self.stage.artifacts_sidebar_init = true;
         }
+        if self.artifact_mode != ArtifactView::Editions
+            && !ui.ctx().wants_keyboard_input()
+            && !egui::Popup::is_any_open(ui.ctx())
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::B))
+        {
+            self.stage.artifacts_sidebar_open = !self.stage.artifacts_sidebar_open;
+        }
+
         let p = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
         if self.artifact_mode == ArtifactView::Retained {
@@ -738,30 +751,37 @@ impl App {
             any_ret |= stage::paint_return_pill(ui, p, dark, |ui| self.finding_return_link(ui));
             ui.spacing_mut().item_spacing.y = prev_gap;
             if any_ret {
-                ui.add_space(6.0_f32);
+                ui.add_space(4.0_f32);
             }
         }
 
         let compact = ui.available_width() < 620.0_f32 || ui.available_height() < 500.0_f32;
-        let has_active_file = self.artifact_mode == ArtifactView::Retained
+        let has_active_retained = self.artifact_mode == ArtifactView::Retained
             && !self.selected_reference.is_empty()
             && !self.preview_pending;
+        let has_active_workspace =
+            self.artifact_mode == ArtifactView::Workspace && self.files.has_selection();
 
-        // Pre-resolve active retained file metadata for the single unified header bar.
-        let member = if has_active_file {
+        // Pre-resolve active file metadata for the single 32px hairline bar.
+        let member = if has_active_retained {
             self.viewer.viewed_member()
         } else {
             None
         };
         let enclosing = member.is_some();
         let projected =
-            has_active_file && self.preview_metadata["view"] == "provider_receipt_metadata";
-        let meta_path = if has_active_file {
+            has_active_retained && self.preview_metadata["view"] == "provider_receipt_metadata";
+        let meta_path = if has_active_retained {
             s(&self.preview_metadata, "path").to_owned()
         } else {
             String::new()
         };
-        let display_name = if has_active_file {
+        let meta_media = if has_active_retained {
+            s(&self.preview_metadata, "media").to_owned()
+        } else {
+            String::new()
+        };
+        let display_name = if has_active_retained {
             member
                 .as_ref()
                 .map(|m| m.name().to_owned())
@@ -774,58 +794,36 @@ impl App {
                         .unwrap_or(&self.selected_reference)
                         .to_owned()
                 })
+        } else if has_active_workspace {
+            self.files.current_source_name().unwrap_or_default()
         } else {
             String::new()
         };
-        let meta_media = if has_active_file {
-            s(&self.preview_metadata, "media").to_owned()
+        let name_hover = if has_active_retained {
+            let kind = self.viewer.preview_kind_label();
+            if meta_path.is_empty() {
+                format!("{display_name}\n{kind}\n{}", self.selected_reference)
+            } else {
+                format!("{meta_path}\n{kind}\n{}", self.selected_reference)
+            }
+        } else if has_active_workspace {
+            let kind = self.files.preview_kind_label();
+            let loc = self
+                .files
+                .current_source_label()
+                .unwrap_or_else(|| display_name.clone());
+            format!("{loc}\n{kind}")
         } else {
             String::new()
         };
-        let active_fmt = has_active_file
-            .then(|| probe_badge(&display_name, (!meta_media.is_empty()).then_some(meta_media.as_str())));
-        let asset_record_info = if has_active_file {
-            self.snapshot
-                .assets
-                .iter()
-                .find(|a| a["reference"] == self.selected_reference)
-                .map(|a| {
-                    let rev = a["revision"].as_u64();
-                    let sha = a["body"]["sha256"].as_str().map(str::to_owned);
-                    (rev, sha)
-                })
+        let can_external = if has_active_retained {
+            self.viewer.can_open_external()
+        } else if has_active_workspace {
+            self.files.can_open_external()
         } else {
-            None
+            false
         };
-        let version_pill: Option<String> = if has_active_file {
-            asset_record_info
-                .as_ref()
-                .and_then(|(rev, _)| *rev)
-                .map(|rev| format!("v{rev}"))
-                .or_else(|| {
-                    self.selected_reference
-                        .rsplit_once('@')
-                        .map(|(_, rev)| format!("v{rev}"))
-                })
-        } else {
-            None
-        };
-        let short_sha: Option<String> = if has_active_file {
-            self.preview_metadata["sha256"]
-                .as_str()
-                .or_else(|| asset_record_info.as_ref().and_then(|(_, sha)| sha.as_deref()))
-                .filter(|h| h.len() >= 8)
-                .map(|h| h[..8].to_owned())
-        } else {
-            None
-        };
-        let preview_kind = if has_active_file {
-            self.viewer.preview_kind_label().to_owned()
-        } else {
-            String::new()
-        };
-        let can_external = has_active_file && self.viewer.can_open_external();
-        let edition_note = if has_active_file {
+        let edition_note = if has_active_retained {
             self.preview_metadata["package_edition"]
                 .as_str()
                 .map(str::to_owned)
@@ -833,12 +831,13 @@ impl App {
             None
         };
 
-        // Deferred actions from the unified segmented header bar.
+        // Deferred actions from the unified 32px hairline bar.
         let mut do_save_member = false;
         let mut do_save_root = false;
         let mut do_external: Option<bool> = None;
         let mut do_reload = false;
         let mut do_bytes = false;
+        let mut do_open_local = false;
         let mut do_print: Option<egui::Id> = None;
         let mut do_copy_ref = false;
         let mut do_history = false;
@@ -851,458 +850,346 @@ impl App {
         let mut do_registrations = false;
         let mut do_pkg_reviews = false;
         let mut do_pop_out = false;
+        let mut do_toggle_sidebar = false;
+        let mut do_switch_mode: Option<ArtifactView> = None;
 
-        // ONE calm segmented header bar (replaces triple-stacked headers).
-        let can_pop_out = has_active_file || self.artifact_mode == ArtifactView::Workspace;
+        let cur_mode = self.artifact_mode;
+        let cur_sidebar_open = self.stage.artifacts_sidebar_open;
+        let can_pop_out = has_active_retained || self.artifact_mode == ArtifactView::Workspace;
+        let prev_y_gap = ui.spacing().item_spacing.y;
+        ui.spacing_mut().item_spacing.y = 0.0_f32;
         let bar_resp = egui::Frame::new()
             .fill(p.panel)
-            .stroke(Stroke::new(0.9_f32, p.border))
-            .corner_radius(7)
             .inner_margin(egui::Margin::symmetric(8, 4))
             .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                if compact {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
-                        if self.artifact_mode == ArtifactView::Retained
-                            && !self.selected_reference.is_empty()
-                        {
-                            let back_btn = egui::Button::new(
-                                RichText::new("← Library").size(11.5_f32).color(p.text),
-                            )
-                            .fill(p.field)
-                            .stroke(Stroke::new(0.8_f32, p.border))
-                            .corner_radius(6)
-                            .min_size(egui::vec2(0.0_f32, 22.0_f32));
-                            if ui
-                                .add(back_btn)
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                self.clear_file_preview();
-                            }
-                        }
-                        self.artifact_segmented_tabs(ui, p, dark);
-                        if has_active_file {
-                            let save_label = if enclosing {
-                                "Save member…"
-                            } else if projected {
-                                "Save metadata…"
-                            } else {
-                                "Save…"
-                            };
-                            let save_fill = p
-                                .panel
-                                .lerp_to_gamma(TEAL, if dark { 0.16_f32 } else { 0.10_f32 });
-                            let save_ink = p.ink_on(TEAL, save_fill);
-                            let save_btn = egui::Button::new(
-                                RichText::new(save_label)
-                                    .size(11.5_f32)
-                                    .strong()
-                                    .color(save_ink),
-                            )
-                            .fill(save_fill)
-                            .stroke(Stroke::new(0.85_f32, save_ink.gamma_multiply(0.45_f32)))
-                            .corner_radius(6)
-                            .min_size(egui::vec2(0.0_f32, 22.0_f32));
-                            if ui
-                                .add_enabled(
-                                    enclosing || !self.preview_metadata.is_null(),
-                                    save_btn,
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                if enclosing {
-                                    do_save_member = true;
+                ui.set_width(ui.available_width().max(1.0_f32));
+                ui.spacing_mut().interact_size.y = 22.0_f32;
+                egui::Sides::new()
+                    .height(24.0_f32)
+                    .shrink_left()
+                    .spacing(8.0_f32)
+                    .show(
+                        ui,
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                let open =
+                                    cur_mode != ArtifactView::Editions && cur_sidebar_open;
+                                let (files_fill, files_ink, files_stroke) = if open {
+                                    let bg = p.panel.lerp_to_gamma(
+                                        TEAL,
+                                        if dark { 0.18_f32 } else { 0.11_f32 },
+                                    );
+                                    let fg = p.ink_on(TEAL, bg);
+                                    (bg, fg, Stroke::new(0.85_f32, fg.gamma_multiply(0.5_f32)))
                                 } else {
-                                    do_save_root = true;
-                                }
-                            }
-                        }
-                        if can_pop_out {
-                            let pop_btn = egui::Button::new(
-                                RichText::new("Pop out ↗").size(11.5_f32).color(p.muted),
-                            )
-                            .fill(p.field)
-                            .stroke(Stroke::new(0.8_f32, p.border))
-                            .corner_radius(6)
-                            .min_size(egui::vec2(0.0_f32, 22.0_f32));
-                            if ui
-                                .add(pop_btn)
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text("Open standalone File viewer window")
-                                .clicked()
-                            {
-                                do_pop_out = true;
-                            }
-                        }
-                        ui.menu_button("Tools ▾", |ui| {
-                            ui.set_min_width(200.0_f32);
-                            if has_active_file {
-                                if ui.button("Copy reference").clicked() {
-                                    do_copy_ref = true;
-                                    ui.close();
-                                }
-                                if self.selected_reference.starts_with("asset:") {
-                                    if ui.button("File history…").clicked() {
-                                        do_history = true;
-                                        ui.close();
-                                    }
-                                    if ui.button("Send feedback…").clicked() {
-                                        do_feedback = true;
-                                        ui.close();
-                                    }
-                                }
-                                if ui.button("Reload preview").clicked() {
-                                    do_reload = true;
-                                    ui.close();
-                                }
-                                if ui.button("Inspect raw bytes").clicked() {
-                                    do_bytes = true;
-                                    ui.close();
-                                }
-                                if ui
-                                    .add_enabled(can_external, egui::Button::new("Open external"))
-                                    .clicked()
-                                {
-                                    do_external = Some(false);
-                                    ui.close();
-                                }
-                                ui.separator();
-                            }
-                            for index in [1, 0, 2, 3, 4] {
-                                self.artifact_utility_button(ui, index);
-                            }
-                        });
-                    });
-                } else {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 7.0_f32;
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0_f32;
-                            ui.menu_button("Tools ▾", |ui| {
-                                ui.set_min_width(205.0_f32);
-                                if has_active_file {
-                                    if ui.button("Copy reference").clicked() {
-                                        do_copy_ref = true;
-                                        ui.close();
-                                    }
-                                    if self.selected_reference.starts_with("asset:") {
-                                        if ui.button("File history…").clicked() {
-                                            do_history = true;
-                                            ui.close();
-                                        }
-                                        if ui.button("Send feedback…").clicked() {
-                                            do_feedback = true;
-                                            ui.close();
-                                        }
-                                    }
-                                    if !projected
-                                        && (self.selected_reference.starts_with("asset:")
-                                            || self.selected_reference.starts_with("object:"))
-                                        && print_preview::is_html(&meta_path, &meta_media)
-                                    {
-                                        let print = ui.button("Print preview…");
-                                        if print.clicked() {
-                                            do_print = Some(print.id);
-                                            ui.close();
-                                        }
-                                    }
-                                    if meta_path.to_ascii_lowercase().ends_with(".stl")
-                                        || self.preview_metadata["format"] == "stl"
-                                    {
-                                        if ui.button("Measure mesh…").clicked() {
-                                            do_measure_mesh = true;
-                                            ui.close();
-                                        }
-                                    }
-                                    if self.selected_reference.starts_with("asset:")
-                                        && meta_path.to_ascii_lowercase().ends_with(".scad")
-                                        && ui.button("Render model…").clicked()
-                                    {
-                                        do_render_scad = true;
-                                        ui.close();
-                                    }
-                                    if enclosing
-                                        && ui
-                                            .add_enabled(
-                                                !self.preview_metadata.is_null(),
-                                                egui::Button::new("Save whole archive…"),
-                                            )
-                                            .clicked()
-                                    {
-                                        do_save_root = true;
-                                        ui.close();
-                                    }
-                                    if !projected
-                                        && (self.selected_reference.starts_with("asset:")
-                                            || self.selected_reference.starts_with("object:"))
-                                    {
-                                        ui.separator();
-                                        if ui.button("Use in command bench…").clicked() {
-                                            do_mount_cmd = true;
-                                            ui.close();
-                                        }
-                                        if ui.button("Find in this version…").clicked() {
-                                            do_find_doc = true;
-                                            ui.close();
-                                        }
-                                        if ui
-                                            .add_enabled(
-                                                !self.busy,
-                                                egui::Button::new("Command receipts…"),
-                                            )
-                                            .clicked()
-                                        {
-                                            do_cmd_receipts = true;
-                                            ui.close();
-                                        }
-                                        if ui.button("Matching registrations…").clicked() {
-                                            do_registrations = true;
-                                            ui.close();
-                                        }
-                                        if ui.button("Package reviews…").clicked() {
-                                            do_pkg_reviews = true;
-                                            ui.close();
-                                        }
-                                    }
-                                    ui.separator();
-                                    if ui.button("Reload preview").clicked() {
-                                        do_reload = true;
-                                        ui.close();
-                                    }
-                                    if ui.button("Inspect raw bytes").clicked() {
-                                        do_bytes = true;
-                                        ui.close();
-                                    }
-                                    if ui
-                                        .add_enabled(can_external, egui::Button::new("Open external"))
-                                        .clicked()
-                                    {
-                                        do_external = Some(false);
-                                        ui.close();
-                                    }
-                                    if ui
-                                        .add_enabled(can_external, egui::Button::new("Open with…"))
-                                        .clicked()
-                                    {
-                                        do_external = Some(true);
-                                        ui.close();
-                                    }
-                                    ui.separator();
-                                }
-                                self.artifact_utility_button(ui, 1);
-                                self.artifact_utility_button(ui, 0);
-                                self.artifact_utility_button(ui, 2);
-                                self.artifact_utility_button(ui, 3);
-                                self.artifact_utility_button(ui, 4);
-                            });
-
-                            if can_pop_out {
-                                let pop_btn = egui::Button::new(
-                                    RichText::new("Pop out ↗").size(11.5_f32).color(p.muted),
-                                )
-                                .fill(p.field)
-                                .stroke(Stroke::new(0.8_f32, p.border))
-                                .corner_radius(6)
-                                .min_size(egui::vec2(0.0_f32, 23.0_f32))
-                                .wrap_mode(egui::TextWrapMode::Extend);
-                                if ui
-                                    .add(pop_btn)
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text("Open standalone File viewer window")
-                                    .clicked()
-                                {
-                                    do_pop_out = true;
-                                }
-                            }
-
-                            if has_active_file {
-                                let save_label = if enclosing {
-                                    "Save member…"
-                                } else if projected {
-                                    "Save metadata…"
-                                } else {
-                                    "Save…"
+                                    (p.field, p.muted, Stroke::new(0.75_f32, p.hairline))
                                 };
-                                let save_fill = p
-                                    .panel
-                                    .lerp_to_gamma(TEAL, if dark { 0.16_f32 } else { 0.10_f32 });
-                                let save_ink = p.ink_on(TEAL, save_fill);
-                                let save_btn = egui::Button::new(
-                                    RichText::new(save_label)
-                                        .size(11.5_f32)
-                                        .strong()
-                                        .color(save_ink),
-                                )
-                                .fill(save_fill)
-                                .stroke(Stroke::new(0.85_f32, save_ink.gamma_multiply(0.45_f32)))
-                                .corner_radius(6)
-                                .min_size(egui::vec2(0.0_f32, 23.0_f32))
-                                .wrap_mode(egui::TextWrapMode::Extend);
+                                let files_lbl = if compact && !open { "☰" } else { "☰ Files" };
+                                let mut rt = RichText::new(files_lbl).size(11.5_f32).color(files_ink);
+                                if open {
+                                    rt = rt.strong();
+                                }
                                 if ui
-                                    .add_enabled(
-                                        enclosing || !self.preview_metadata.is_null(),
-                                        save_btn,
+                                    .add(
+                                        egui::Button::new(rt)
+                                            .fill(files_fill)
+                                            .stroke(files_stroke)
+                                            .corner_radius(5)
+                                            .min_size(egui::vec2(0.0_f32, 22.0_f32))
+                                            .wrap_mode(egui::TextWrapMode::Extend),
                                     )
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("Toggle files drawer (Ctrl+B)")
                                     .clicked()
                                 {
-                                    if enclosing {
-                                        do_save_member = true;
+                                    do_toggle_sidebar = true;
+                                }
+
+                                ribbon_divider(ui, p);
+                                if let Some(next_mode) =
+                                    Self::artifact_segmented_tabs(ui, cur_mode, p, dark)
+                                {
+                                    do_switch_mode = Some(next_mode);
+                                }
+
+                                if !compact
+                                    && !display_name.is_empty()
+                                    && ui.available_width() > 64.0_f32
+                                {
+                                    ui.label(
+                                        RichText::new("·").size(12.0_f32).color(p.muted),
+                                    );
+                                    let title_budget = (ui.available_width() - 4.0_f32).max(40.0_f32);
+                                    let natural_w = egui::WidgetText::from(
+                                        RichText::new(&display_name).strong().size(12.0_f32),
+                                    )
+                                    .into_galley(
+                                        ui,
+                                        Some(egui::TextWrapMode::Extend),
+                                        f32::INFINITY,
+                                        egui::TextStyle::Body,
+                                    )
+                                    .size()
+                                    .x
+                                    .ceil()
+                                        + 4.0_f32;
+                                    ui.add_sized(
+                                        [natural_w.min(title_budget), 20.0_f32],
+                                        egui::Label::new(
+                                            RichText::new(&display_name)
+                                                .strong()
+                                                .size(12.0_f32)
+                                                .color(p.text),
+                                        )
+                                        .truncate()
+                                        .halign(egui::Align::Min),
+                                    )
+                                    .on_hover_text(&name_hover);
+                                }
+                            });
+                        },
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                if has_active_retained {
+                                    let save_label = if enclosing {
+                                        "Save member…"
+                                    } else if projected {
+                                        "Save metadata…"
                                     } else {
-                                        do_save_root = true;
+                                        "Save…"
+                                    };
+                                    let save_fill = p.panel.lerp_to_gamma(
+                                        TEAL,
+                                        if dark { 0.16_f32 } else { 0.10_f32 },
+                                    );
+                                    let save_ink = p.ink_on(TEAL, save_fill);
+                                    let save_btn = egui::Button::new(
+                                        RichText::new(save_label)
+                                            .size(11.5_f32)
+                                            .strong()
+                                            .color(save_ink),
+                                    )
+                                    .fill(save_fill)
+                                    .stroke(Stroke::new(0.8_f32, save_ink.gamma_multiply(0.45_f32)))
+                                    .corner_radius(5)
+                                    .min_size(egui::vec2(0.0_f32, 22.0_f32))
+                                    .wrap_mode(egui::TextWrapMode::Extend);
+                                    if ui
+                                        .add_enabled(
+                                            enclosing || !self.preview_metadata.is_null(),
+                                            save_btn,
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        if enclosing {
+                                            do_save_member = true;
+                                        } else {
+                                            do_save_root = true;
+                                        }
                                     }
                                 }
-                            }
-
-                            // Left side: Library sidebar toggle + segmented mode switcher + active file title.
-                            ui.with_layout(
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.spacing_mut().item_spacing.x = 7.0_f32;
-                                    if self.artifact_mode == ArtifactView::Retained {
-                                        let open = self.stage.artifacts_sidebar_open;
-                                        let (lib_fill, lib_ink, lib_stroke) = if open {
-                                            let bg = p.panel.lerp_to_gamma(
-                                                TEAL,
-                                                if dark { 0.18_f32 } else { 0.11_f32 },
-                                            );
-                                            let fg = p.ink_on(TEAL, bg);
-                                            (bg, fg, Stroke::new(0.9_f32, fg.gamma_multiply(0.55_f32)))
-                                        } else {
-                                            (p.field, p.muted, Stroke::new(0.8_f32, p.border))
-                                        };
-                                        let lib_label = if open { "▾ Library" } else { "▸ Library" };
-                                        let mut rt = RichText::new(lib_label).size(11.5_f32).color(lib_ink);
-                                        if open {
-                                            rt = rt.strong();
-                                        }
-                                        let lib_btn = egui::Button::new(rt)
-                                            .fill(lib_fill)
-                                            .stroke(lib_stroke)
-                                            .corner_radius(6)
-                                            .min_size(egui::vec2(0.0_f32, 23.0_f32))
-                                            .wrap_mode(egui::TextWrapMode::Extend);
-                                        if ui
-                                            .add(lib_btn)
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .on_hover_text(if open {
-                                                "Hide file library sidebar"
-                                            } else {
-                                                "Show file library sidebar"
-                                            })
-                                            .clicked()
-                                        {
-                                            self.stage.artifacts_sidebar_open = !open;
-                                        }
+                                if can_pop_out {
+                                    let pop_btn = egui::Button::new(
+                                        RichText::new("Pop out ↗").size(11.5_f32).color(p.muted),
+                                    )
+                                    .fill(p.field)
+                                    .stroke(Stroke::new(0.75_f32, p.hairline))
+                                    .corner_radius(5)
+                                    .min_size(egui::vec2(0.0_f32, 22.0_f32))
+                                    .wrap_mode(egui::TextWrapMode::Extend);
+                                    if ui
+                                        .add(pop_btn)
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text("Open standalone File viewer window")
+                                        .clicked()
+                                    {
+                                        do_pop_out = true;
                                     }
-
-                                    self.artifact_segmented_tabs(ui, p, dark);
-
-                                    if let Some(fmt) = active_fmt {
-                                        if ui.available_width() > 90.0_f32 {
-                                            ribbon_divider(ui, p);
-                                            compact_artifact_badge(
-                                                ui,
-                                                fmt.tag,
-                                                fmt.color,
-                                                &preview_kind,
-                                            );
-                                            let name_hover = if meta_path.is_empty() {
-                                                format!(
-                                                    "{display_name}\n{preview_kind}\n{}",
-                                                    self.selected_reference
-                                                )
-                                            } else {
-                                                format!(
-                                                    "{meta_path}\n{preview_kind}\n{}",
-                                                    self.selected_reference
-                                                )
-                                            };
-                                            let meta_str = version_pill.as_deref().map(|v| {
-                                                match short_sha.as_deref() {
-                                                    Some(sha) => format!("{v} · {sha}"),
-                                                    None => v.to_owned(),
+                                }
+                                ui.menu_button(
+                                    RichText::new("⋯ Tools").size(11.5_f32).color(p.muted),
+                                    |ui| {
+                                        ui.set_min_width(205.0_f32);
+                                        if has_active_retained {
+                                            if ui.button("Copy reference").clicked() {
+                                                do_copy_ref = true;
+                                                ui.close();
+                                            }
+                                            if self.selected_reference.starts_with("asset:") {
+                                                if ui.button("File history…").clicked() {
+                                                    do_history = true;
+                                                    ui.close();
                                                 }
-                                            });
-                                            let meta_reserve = meta_str.as_deref().map_or(0.0_f32, |m| {
-                                                egui::WidgetText::from(
-                                                    RichText::new(m).monospace().size(10.0_f32),
-                                                )
-                                                .into_galley(
-                                                    ui,
-                                                    Some(egui::TextWrapMode::Extend),
-                                                    f32::INFINITY,
-                                                    egui::TextStyle::Small,
-                                                )
-                                                .size()
-                                                .x
-                                                    + 10.0_f32
-                                            });
-                                            let show_meta = meta_str.is_some()
-                                                && ui.available_width() - meta_reserve >= 84.0_f32;
-                                            let title_budget = (ui.available_width()
-                                                - if show_meta { meta_reserve } else { 0.0_f32 }
-                                                - 4.0_f32)
-                                                .max(48.0_f32);
-                                            let natural_w = egui::WidgetText::from(
-                                                RichText::new(&display_name).strong().size(12.5_f32),
-                                            )
-                                            .into_galley(
-                                                ui,
-                                                Some(egui::TextWrapMode::Extend),
-                                                f32::INFINITY,
-                                                egui::TextStyle::Body,
-                                            )
-                                            .size()
-                                            .x
-                                            .ceil()
-                                                + 2.0_f32;
-                                            ui.add_sized(
-                                                [natural_w.min(title_budget), 18.0_f32],
-                                                egui::Label::new(
-                                                    RichText::new(&display_name)
-                                                        .strong()
-                                                        .size(12.5_f32)
-                                                        .color(p.text),
-                                                )
-                                                .truncate()
-                                                .halign(egui::Align::Min),
-                                            )
-                                            .on_hover_text(&name_hover);
-                                            if show_meta {
-                                                if let Some(m) = meta_str {
-                                                    ui.label(
-                                                        RichText::new(m)
-                                                            .monospace()
-                                                            .size(10.0_f32)
-                                                            .color(p.muted),
-                                                    )
-                                                    .on_hover_text(&self.selected_reference);
+                                                if ui.button("Send feedback…").clicked() {
+                                                    do_feedback = true;
+                                                    ui.close();
                                                 }
                                             }
+                                            if !projected
+                                                && (self.selected_reference.starts_with("asset:")
+                                                    || self
+                                                        .selected_reference
+                                                        .starts_with("object:"))
+                                                && print_preview::is_html(&meta_path, &meta_media)
+                                            {
+                                                let print = ui.button("Print preview…");
+                                                if print.clicked() {
+                                                    do_print = Some(print.id);
+                                                    ui.close();
+                                                }
+                                            }
+                                            if meta_path.to_ascii_lowercase().ends_with(".stl")
+                                                || self.preview_metadata["format"] == "stl"
+                                            {
+                                                if ui.button("Measure mesh…").clicked() {
+                                                    do_measure_mesh = true;
+                                                    ui.close();
+                                                }
+                                            }
+                                            if self.selected_reference.starts_with("asset:")
+                                                && meta_path
+                                                    .to_ascii_lowercase()
+                                                    .ends_with(".scad")
+                                                && ui.button("Render model…").clicked()
+                                            {
+                                                do_render_scad = true;
+                                                ui.close();
+                                            }
+                                            if enclosing
+                                                && ui
+                                                    .add_enabled(
+                                                        !self.preview_metadata.is_null(),
+                                                        egui::Button::new("Save whole archive…"),
+                                                    )
+                                                    .clicked()
+                                            {
+                                                do_save_root = true;
+                                                ui.close();
+                                            }
+                                            if !projected
+                                                && (self.selected_reference.starts_with("asset:")
+                                                    || self
+                                                        .selected_reference
+                                                        .starts_with("object:"))
+                                            {
+                                                ui.separator();
+                                                if ui.button("Use in command bench…").clicked() {
+                                                    do_mount_cmd = true;
+                                                    ui.close();
+                                                }
+                                                if ui.button("Find in this version…").clicked() {
+                                                    do_find_doc = true;
+                                                    ui.close();
+                                                }
+                                                if ui
+                                                    .add_enabled(
+                                                        !self.busy,
+                                                        egui::Button::new("Command receipts…"),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    do_cmd_receipts = true;
+                                                    ui.close();
+                                                }
+                                                if ui.button("Matching registrations…").clicked() {
+                                                    do_registrations = true;
+                                                    ui.close();
+                                                }
+                                                if ui.button("Package reviews…").clicked() {
+                                                    do_pkg_reviews = true;
+                                                    ui.close();
+                                                }
+                                            }
+                                            ui.separator();
                                         }
-                                    }
-                                },
-                            );
-                        });
-                    });
-                }
+                                        if has_active_retained || has_active_workspace {
+                                            if ui.button("Reload preview").clicked() {
+                                                do_reload = true;
+                                                ui.close();
+                                            }
+                                            if ui.button("Inspect raw bytes").clicked() {
+                                                do_bytes = true;
+                                                ui.close();
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    can_external,
+                                                    egui::Button::new("Open external"),
+                                                )
+                                                .clicked()
+                                            {
+                                                do_external = Some(false);
+                                                ui.close();
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    can_external,
+                                                    egui::Button::new("Open with…"),
+                                                )
+                                                .clicked()
+                                            {
+                                                do_external = Some(true);
+                                                ui.close();
+                                            }
+                                            ui.separator();
+                                        }
+                                        if ui.button("Open local file…").clicked() {
+                                            do_open_local = true;
+                                            ui.close();
+                                        }
+                                        ui.separator();
+                                        self.artifact_utility_button(ui, 1);
+                                        self.artifact_utility_button(ui, 0);
+                                        self.artifact_utility_button(ui, 2);
+                                        self.artifact_utility_button(ui, 3);
+                                        self.artifact_utility_button(ui, 4);
+                                    },
+                                );
+                            });
+                        },
+                    );
             });
-        design::specimen_card_chrome(
-            ui.painter(),
-            bar_resp.response.rect,
-            7.0_f32,
-            active_fmt.map(|f| f.color),
-            p,
-            dark,
+        ui.spacing_mut().item_spacing.y = prev_y_gap;
+        let bar_r = bar_resp.response.rect;
+        ui.painter().line_segment(
+            [bar_r.left_bottom(), bar_r.right_bottom()],
+            Stroke::new(1.0_f32, p.hairline),
         );
 
         // Dispatch any header actions cleanly before rendering the viewport body.
+        if do_toggle_sidebar {
+            if self.artifact_mode == ArtifactView::Editions {
+                self.artifact_mode = ArtifactView::Retained;
+                self.stage.artifacts_sidebar_open = true;
+            } else {
+                self.stage.artifacts_sidebar_open = !self.stage.artifacts_sidebar_open;
+            }
+        }
+        if let Some(mode) = do_switch_mode {
+            match mode {
+                ArtifactView::Retained => {
+                    self.artifact_mode = ArtifactView::Retained;
+                }
+                ArtifactView::Editions => {
+                    self.browse_editions();
+                }
+                ArtifactView::Workspace => {
+                    self.artifact_mode = ArtifactView::Workspace;
+                    self.files.workspace_mode();
+                    if !self.files.has_selection() {
+                        self.stage.artifacts_sidebar_open = true;
+                    }
+                }
+            }
+        }
         if do_pop_out {
             file_desk::request(ui.ctx(), false);
+        }
+        if do_open_local {
+            file_desk::request(ui.ctx(), true);
         }
         if do_save_member {
             if let Some(entry) = member {
@@ -1312,13 +1199,25 @@ impl App {
             self.save_artifact(None);
         }
         if let Some(choose) = do_external {
-            self.viewer.open_current_external(ui.ctx(), choose);
+            if has_active_workspace {
+                self.files.open_current_external(ui.ctx(), choose);
+            } else {
+                self.viewer.open_current_external(ui.ctx(), choose);
+            }
         }
         if do_reload {
-            self.viewer.reload_current();
+            if has_active_workspace {
+                self.files.reload_current();
+            } else {
+                self.viewer.reload_current();
+            }
         }
         if do_bytes {
-            self.viewer.inspect_current_bytes();
+            if has_active_workspace {
+                self.files.inspect_current_bytes();
+            } else {
+                self.viewer.inspect_current_bytes();
+            }
         }
         if let Some(btn_id) = do_print {
             let path = self.preview_metadata["path"]
@@ -1391,23 +1290,29 @@ impl App {
         self.artifact_body(ui, compact, edition_note.as_deref());
     }
 
-    fn artifact_segmented_tabs(&mut self, ui: &mut Ui, p: theme::Palette, dark: bool) {
+    fn artifact_segmented_tabs(
+        ui: &mut Ui,
+        cur_mode: ArtifactView,
+        p: theme::Palette,
+        dark: bool,
+    ) -> Option<ArtifactView> {
+        let mut clicked = None;
         egui::Frame::new()
             .fill(p.field)
             .stroke(Stroke::new(0.75_f32, p.hairline))
-            .corner_radius(6)
-            .inner_margin(egui::Margin::same(2))
+            .corner_radius(5)
+            .inner_margin(egui::Margin::same(1))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0_f32;
-                    ui.spacing_mut().button_padding = egui::vec2(8.0_f32, 2.0_f32);
+                    ui.spacing_mut().button_padding = egui::vec2(7.0_f32, 1.0_f32);
                     let tabs = [
-                        (ArtifactView::Retained, "Project files"),
-                        (ArtifactView::Editions, "Issued editions"),
-                        (ArtifactView::Workspace, "Workspace files"),
+                        (ArtifactView::Retained, "Project", "Project files"),
+                        (ArtifactView::Editions, "Editions", "Issued editions"),
+                        (ArtifactView::Workspace, "Workspace", "Workspace files"),
                     ];
-                    for (mode, label) in tabs {
-                        let active = self.artifact_mode == mode;
+                    for (mode, label, tip) in tabs {
+                        let active = cur_mode == mode;
                         let fill = if active {
                             p.panel.lerp_to_gamma(
                                 p.accent,
@@ -1435,25 +1340,16 @@ impl App {
                         if ui
                             .add(btn)
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(tip)
                             .clicked()
                             && !active
                         {
-                            match mode {
-                                ArtifactView::Retained => {
-                                    self.artifact_mode = ArtifactView::Retained;
-                                }
-                                ArtifactView::Editions => {
-                                    self.browse_editions();
-                                }
-                                ArtifactView::Workspace => {
-                                    self.artifact_mode = ArtifactView::Workspace;
-                                    self.files.workspace_mode();
-                                }
-                            }
+                            clicked = Some(mode);
                         }
                     }
                 });
             });
+        clicked
     }
 
     fn artifact_utility_button(&mut self, ui: &mut Ui, index: usize) {
@@ -1534,81 +1430,187 @@ impl App {
         }
     }
     fn artifact_body(&mut self, ui: &mut Ui, compact: bool, edition_note: Option<&str>) {
-        ui.add_space(if compact { 4.0_f32 } else { 6.0_f32 });
+        let vp_p = theme::palette(ui);
         if self.artifact_mode == ArtifactView::Editions {
-            self.edition_library(ui);
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(vp_p.canvas)
+                        .inner_margin(egui::Margin::symmetric(14, 10)),
+                )
+                .show_inside(ui, |ui| self.edition_library(ui));
             return;
         }
-        if self.artifact_mode == ArtifactView::Workspace {
-            let directory = self.snapshot.directory.clone();
-            if directory.as_os_str().is_empty() {
-                ui.weak("The workspace location is unavailable.");
-            } else {
-                self.files
-                    .ui(ui, &directory, "editable-workspace-files", None);
-            }
-            return;
+
+        let workspace_dir = self.snapshot.directory.clone();
+        if self.artifact_mode == ArtifactView::Workspace && !workspace_dir.as_os_str().is_empty() {
+            self.files.sync_workspace_catalog(
+                ui.ctx(),
+                &workspace_dir,
+                "editable-workspace-files",
+            );
         }
+
         if compact {
-            if self.selected_reference.is_empty() {
-                self.retained_library(ui);
+            let show_drawer = match self.artifact_mode {
+                ArtifactView::Retained => {
+                    self.selected_reference.is_empty() || self.stage.artifacts_sidebar_open
+                }
+                ArtifactView::Workspace => {
+                    !self.files.has_selection() || self.stage.artifacts_sidebar_open
+                }
+                ArtifactView::Editions => false,
+            };
+            if show_drawer {
+                egui::Frame::new()
+                    .fill(vp_p.panel)
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| match self.artifact_mode {
+                        ArtifactView::Retained => {
+                            let before = self.selected_reference.clone();
+                            self.retained_library(ui);
+                            if self.selected_reference != before && !self.selected_reference.is_empty()
+                            {
+                                self.stage.artifacts_sidebar_open = false;
+                            }
+                        }
+                        ArtifactView::Workspace => {
+                            if workspace_dir.as_os_str().is_empty() {
+                                ui.weak("The workspace location is unavailable.");
+                            } else if self.files.workspace_sidebar_ui(
+                                ui,
+                                &workspace_dir,
+                                "editable-workspace-files",
+                            ) {
+                                self.stage.artifacts_sidebar_open = false;
+                            }
+                        }
+                        ArtifactView::Editions => {}
+                    });
                 return;
             }
         } else if self.stage.artifacts_sidebar_open {
             egui::SidePanel::left("retained-artifact-list")
                 .resizable(true)
-                .show_separator_line(false)
-                .default_width(255.0_f32)
-                .width_range(190.0_f32..=420.0_f32)
-                .frame(egui::Frame::new().inner_margin(egui::Margin {
-                    left: 0,
-                    right: 8,
-                    top: 2,
-                    bottom: 4,
-                }))
-                .show_inside(ui, |ui| self.retained_library(ui));
+                .show_separator_line(true)
+                .default_width(240.0_f32)
+                .width_range(180.0_f32..=400.0_f32)
+                .frame(
+                    egui::Frame::new()
+                        .fill(vp_p.panel)
+                        .inner_margin(egui::Margin::symmetric(8, 6)),
+                )
+                .show_inside(ui, |ui| match self.artifact_mode {
+                    ArtifactView::Retained => self.retained_library(ui),
+                    ArtifactView::Workspace => {
+                        if workspace_dir.as_os_str().is_empty() {
+                            ui.weak("The workspace location is unavailable.");
+                        } else {
+                            self.files.workspace_sidebar_ui(
+                                ui,
+                                &workspace_dir,
+                                "editable-workspace-files",
+                            );
+                        }
+                    }
+                    ArtifactView::Editions => {}
+                });
         }
-        let vp_p = theme::palette(ui);
+
+        // Edge-to-edge CentralPanel viewport with ZERO nested card Frame margins (`Margin::ZERO`).
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(vp_p.field)
-                    .stroke(Stroke::new(1.0_f32, vp_p.border))
-                    .corner_radius(egui::CornerRadius::same(8))
-                    .inner_margin(egui::Margin {
-                        left: 12,
-                        right: 12,
-                        top: 10,
-                        bottom: 10,
-                    }),
+                    .fill(vp_p.canvas)
+                    .inner_margin(egui::Margin::ZERO),
             )
-            .show_inside(ui, |ui| {
-                if self.preview_pending {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spinner();
-                        ui.label("Loading exact retained bytes…");
-                        if self.selected_reference.starts_with("asset:")
-                            && ui.small_button("File history…").clicked()
-                        {
-                            self.open_file_history(ui.ctx(), &self.selected_reference.clone());
-                        }
-                    });
-                } else if self.selected_reference.is_empty() {
-                    self.artifact_empty_breakdown(ui);
-                } else {
-                    if let Some(edition) = edition_note {
-                        let revision = self
-                            .selected_reference
-                            .rsplit_once('@')
-                            .map_or("?", |(_, n)| n);
-                        ui.small(format!(
-                            "Verified attachment · File revision {revision} · {edition}"
-                        ))
-                        .on_hover_text(&self.selected_reference);
-                        ui.add_space(4.0_f32);
+            .show_inside(ui, |ui| match self.artifact_mode {
+                ArtifactView::Workspace => {
+                    if workspace_dir.as_os_str().is_empty() {
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin::symmetric(16, 14))
+                            .show(ui, |ui| {
+                                ui.weak("The workspace location is unavailable.");
+                            });
+                    } else if self.files.has_selection() {
+                        self.files.embedded_ui(ui);
+                    } else {
+                        let count = self.files.workspace_file_count();
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin::symmetric(18, 16))
+                            .show(ui, |ui| {
+                                ui.label(design::caption("WORKSPACE FILES", vp_p.muted));
+                                ui.add_space(2.0_f32);
+                                ui.label(
+                                    design::display("Select a workspace file", 24.0_f32)
+                                        .color(vp_p.text),
+                                );
+                                ui.add_space(4.0_f32);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} in {}",
+                                        counted(count as u64, "file", "files"),
+                                        workspace_dir.display()
+                                    ))
+                                    .size(12.0_f32)
+                                    .color(vp_p.muted),
+                                );
+                                if !self.stage.artifacts_sidebar_open {
+                                    ui.add_space(8.0_f32);
+                                    if ui.button("☰ Show files drawer").clicked() {
+                                        self.stage.artifacts_sidebar_open = true;
+                                    }
+                                }
+                            });
                     }
-                    self.viewer.embedded_ui(ui);
                 }
+                ArtifactView::Retained => {
+                    if self.preview_pending {
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin::symmetric(16, 14))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    artifacts::paint_calm_arc(ui, 16.0_f32, vp_p.accent);
+                                    ui.label("Loading exact retained bytes…");
+                                    if self.selected_reference.starts_with("asset:")
+                                        && ui.small_button("File history…").clicked()
+                                    {
+                                        self.open_file_history(
+                                            ui.ctx(),
+                                            &self.selected_reference.clone(),
+                                        );
+                                    }
+                                });
+                            });
+                    } else if self.selected_reference.is_empty() {
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin::symmetric(14, 8))
+                            .show(ui, |ui| self.artifact_empty_breakdown(ui));
+                    } else {
+                        if let Some(edition) = edition_note {
+                            let revision = self
+                                .selected_reference
+                                .rsplit_once('@')
+                                .map_or("?", |(_, n)| n);
+                            egui::Frame::new()
+                                .fill(vp_p.panel)
+                                .inner_margin(egui::Margin::symmetric(10, 3))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width().max(1.0_f32));
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Verified attachment · File revision {revision} · {edition}"
+                                        ))
+                                        .size(11.0_f32)
+                                        .color(vp_p.muted),
+                                    )
+                                    .on_hover_text(&self.selected_reference);
+                                });
+                        }
+                        self.viewer.embedded_ui(ui);
+                    }
+                }
+                ArtifactView::Editions => {}
             });
     }
     fn artifact_empty_breakdown(&mut self, ui: &mut Ui) {

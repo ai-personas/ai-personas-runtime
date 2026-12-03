@@ -670,12 +670,12 @@ pub fn persona_sigil(ui: &Ui, rect: Rect, _label: &str, color: Color32, spec: &P
         }
     }
 
-    // Calm active breathing halo (2.2 rad/s, 50ms cadence — strictly 0Hz when inactive).
+    // Calm active breathing halo (2.2 rad/s, 83ms / 12 Hz cadence — strictly 0Hz when inactive).
     if spec.active {
         let t = ui.input(|i| i.time);
         let phase = ((t * 2.2_f64).sin() as f32) * 0.5_f32 + 0.5_f32;
         ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(50));
+            .request_repaint_after(std::time::Duration::from_millis(83));
         let aura_alpha = (0.12_f32 + 0.16_f32 * phase) * if dark { 1.0_f32 } else { 0.80_f32 };
         let aura_r = well_r * (0.94_f32 + 0.05_f32 * phase);
         painter.circle_stroke(
@@ -1664,6 +1664,52 @@ pub fn search_field(
     changed
 }
 
+/// Calm 12 Hz rotating 270° minimalist arc spinner painted inside `rect`.
+///
+/// Replaces `egui::Spinner` to avoid 60+ Hz VSync wakeups during in-flight reads.
+#[allow(dead_code)]
+pub fn calm_spinner(ui: &mut Ui, rect: Rect, color: Color32) {
+    let size = rect.width().min(rect.height());
+    if !size.is_finite() || size < 2.0_f32 || !ui.is_rect_visible(rect) {
+        return;
+    }
+    let t = ui.input(|i| i.time);
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(83));
+
+    let center = rect.center();
+    let stroke_w = (size * 0.12_f32).clamp(1.25_f32, 2.5_f32);
+    let radius = (size * 0.5_f32 - stroke_w * 0.5_f32).max(1.0_f32);
+    let phase = if t.is_finite() {
+        (t * 0.85_f64).rem_euclid(1.0_f64) as f32
+    } else {
+        0.0_f32
+    };
+    let start_angle = phase * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+    let end_angle = start_angle + std::f32::consts::TAU * 0.75_f32;
+
+    let painter = ui.painter();
+    painter.circle_stroke(
+        center,
+        radius,
+        Stroke::new(stroke_w, color.gamma_multiply(0.16_f32)),
+    );
+    paint_arc(
+        painter,
+        center,
+        radius,
+        start_angle,
+        end_angle,
+        24,
+        Stroke::new(stroke_w, color),
+    );
+    let cap_r = stroke_w * 0.5_f32;
+    let p_start = center + egui::vec2(start_angle.cos() * radius, start_angle.sin() * radius);
+    let p_end = center + egui::vec2(end_angle.cos() * radius, end_angle.sin() * radius);
+    painter.circle_filled(p_start, cap_r, color);
+    painter.circle_filled(p_end, cap_r, color);
+}
+
 /// Visual state classification for [`state_card`].
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1749,9 +1795,7 @@ pub fn state_card(
                     }
                     StateKind::Loading => {
                         let ink = p.ink_on(theme::TEAL, well_fill);
-                        egui::Spinner::new()
-                            .color(ink)
-                            .paint_at(ui, well.shrink(5.0_f32));
+                        calm_spinner(ui, well.shrink(5.0_f32), ink);
                     }
                     StateKind::Error => {
                         let ink = p.ink_on(theme::CORAL, well_fill);
@@ -1824,11 +1868,18 @@ pub fn code_block(ui: &mut Ui, header: Option<&str>, text: &str, copyable: bool)
                                 let now = ui.input(|i| i.time);
                                 let copied_at =
                                     ui.ctx().data(|d| d.get_temp::<f64>(copy_id));
-                                let just_copied =
-                                    copied_at.is_some_and(|t| now >= t && (now - t) < 1.5_f64);
-                                if just_copied {
+                                let remaining_secs = copied_at.and_then(|t| {
+                                    let elapsed = now - t;
+                                    (0.0_f64..1.5_f64)
+                                        .contains(&elapsed)
+                                        .then_some(1.5_f64 - elapsed)
+                                });
+                                let just_copied = remaining_secs.is_some();
+                                if let Some(rem) = remaining_secs {
+                                    let remaining_ms =
+                                        ((rem * 1000.0_f64).ceil() as u64).clamp(50, 1500);
                                     ui.ctx().request_repaint_after(
-                                        std::time::Duration::from_millis(250),
+                                        std::time::Duration::from_millis(remaining_ms),
                                     );
                                 }
                                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {

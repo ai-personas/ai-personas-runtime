@@ -467,6 +467,7 @@ fn build_meta(
             "gv" => "dot",
             "patch" => "diff",
             "xlam" => "xlsx",
+            "cir" | "sp" => "spice",
             other => other,
         };
         probe.format_id = canonical.to_owned();
@@ -737,6 +738,72 @@ fn raw_input(file: File, note: String, meta: Option<FileMeta>) -> Result<Decoded
     })
 }
 
+fn is_kicad_canvas_format(ext: &str, format_id: &str) -> bool {
+    matches!(ext, "kicad_sch" | "kicad_pcb" | "kicad_mod" | "kicad_sym")
+        || matches!(
+            format_id,
+            "kicad_sch" | "kicad_pcb" | "kicad_mod" | "kicad_sym"
+        )
+}
+
+fn select_rich_offers(meta: &FileMeta) -> Vec<(String, String)> {
+    meta.offers
+        .iter()
+        .filter(|o| {
+            matches!(
+                o.group,
+                RendererGroup::Primary | RendererGroup::Visual | RendererGroup::Structured
+            )
+        })
+        .map(|o| (o.id.clone(), o.label.clone()))
+        .collect()
+}
+
+fn combine_notes(reason: String, fallback_note: Option<String>) -> String {
+    match (reason.is_empty(), fallback_note) {
+        (true, None) => String::new(),
+        (true, Some(fb)) => fb,
+        (false, None) => reason,
+        (false, Some(fb)) => format!("{reason}\n{fb}"),
+    }
+}
+
+fn append_reason(reason: String, err: String) -> String {
+    if reason.is_empty() {
+        err
+    } else {
+        format!("{reason}\n{err}")
+    }
+}
+
+fn try_render_rich_offers(
+    registry: &RendererRegistry,
+    input: &RenderInput,
+    rich_offers: &[(String, String)],
+    cancel: &native_preview::Cancellation,
+) -> Result<Option<(Box<dyn renderers::RenderedView>, Option<String>)>, String> {
+    let mut errors: Vec<String> = Vec::new();
+    for (id, label) in rich_offers {
+        if cancel.is_cancelled() {
+            return Err("Preview cancelled.".into());
+        }
+        match registry.render_by_id(id, input) {
+            Ok(view) => {
+                let fallback_note = (!errors.is_empty()).then(|| errors.join(" · "));
+                return Ok(Some((view, fallback_note)));
+            }
+            Err(err) => {
+                errors.push(format!("{label}: {err}"));
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(None)
+    } else {
+        Err(errors.join(" · "))
+    }
+}
+
 pub(super) fn decode(
     source: &Source,
     cancel: &native_preview::Cancellation,
@@ -918,29 +985,35 @@ fn decode_with_depth(
             });
         }
     }
-    if let Some(route) = native_preview::route(ext) {
-        match native_preview::prepare(source, &mut file, ext, route, cancel) {
-            Ok(document) => {
-                let note = document.summary.clone();
-                return Ok(Decoded {
-                    body: Body::Native(document),
-                    note,
-                    meta: Some(meta),
-                });
-            }
-            Err(error) => {
-                if cancel.is_cancelled() {
-                    return Err("Preview cancelled.".into());
+    let rich_offers = select_rich_offers(&meta);
+    let prefer_registry_over_native =
+        !rich_offers.is_empty() && is_kicad_canvas_format(ext, meta.probe.format_id.as_str());
+
+    if !prefer_registry_over_native {
+        if let Some(route) = native_preview::route(ext) {
+            match native_preview::prepare(source, &mut file, ext, route, cancel) {
+                Ok(document) => {
+                    let note = document.summary.clone();
+                    return Ok(Decoded {
+                        body: Body::Native(document),
+                        note,
+                        meta: Some(meta),
+                    });
                 }
-                reason = error;
-                if matches!(ext, "step" | "stp") {
-                    if let Some(companion) = source.companion(cancel) {
-                        if let Ok(mut view) = decode_with_depth(&companion, cancel, depth + 1) {
-                            view.note = format!(
-                                "Companion mesh {}. STEP preview unavailable. {reason}",
-                                companion.name()
-                            );
-                            return Ok(view);
+                Err(error) => {
+                    if cancel.is_cancelled() {
+                        return Err("Preview cancelled.".into());
+                    }
+                    reason = error;
+                    if matches!(ext, "step" | "stp") {
+                        if let Some(companion) = source.companion(cancel) {
+                            if let Ok(mut view) = decode_with_depth(&companion, cancel, depth + 1) {
+                                view.note = format!(
+                                    "Companion mesh {}. STEP preview unavailable. {reason}",
+                                    companion.name()
+                                );
+                                return Ok(view);
+                            }
                         }
                     }
                 }
@@ -973,20 +1046,35 @@ fn decode_with_depth(
     }
     let textual = meta.is_text;
     let known = formats::structured(ext);
-    let rich_offer = meta
-        .offers
-        .iter()
-        .find(|o| {
-            matches!(
-                o.group,
-                RendererGroup::Primary | RendererGroup::Visual | RendererGroup::Structured
-            )
-        })
-        .map(|o| o.id.clone());
+    let allow_rich_registry = !matches!(ext, "md" | "markdown" | "mdown") && !rich_offers.is_empty();
     // Enforce the explicit 128 MiB cap BEFORE reading ANY file into memory,
     // including structured binary formats (PNG, JSON, STL, CSV, DOCX, 3MF).
-    if len > MAX_DECODE_BYTES || (!known && !textual && rich_offer.is_none()) {
-        if len > MAX_DECODE_BYTES && reason.is_empty() {
+    if len > MAX_DECODE_BYTES {
+        if allow_rich_registry && !matches!(source, Source::Member { .. }) {
+            let render_input = build_render_input(source, &name, meta.probe.clone(), None);
+            let registry = RendererRegistry::standard();
+            match try_render_rich_offers(&registry, &render_input, &rich_offers, cancel) {
+                Ok(Some((view, fallback_note))) => {
+                    if cancel.is_cancelled() {
+                        return Err("Preview cancelled.".into());
+                    }
+                    let note = combine_notes(reason, fallback_note);
+                    return Ok(Decoded {
+                        body: Body::Registry(view),
+                        note,
+                        meta: Some(meta),
+                    });
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    if cancel.is_cancelled() {
+                        return Err("Preview cancelled.".into());
+                    }
+                    reason = append_reason(reason, err);
+                }
+            }
+        }
+        if reason.is_empty() {
             reason = format!(
                 "Large file ({}) · paged inspection (exceeds {} preview cap)",
                 size_label(len),
@@ -998,6 +1086,38 @@ fn decode_with_depth(
             page.prefer_text = textual;
         }
         return Ok(decoded);
+    }
+    if !known && !textual && rich_offers.is_empty() {
+        let mut decoded = raw_input(file, reason, Some(meta))?;
+        if let Body::Bytes(page) = &mut decoded.body {
+            page.prefer_text = textual;
+        }
+        return Ok(decoded);
+    }
+    if !known && !textual && allow_rich_registry && !matches!(source, Source::Member { .. }) {
+        let render_input = build_render_input(source, &name, meta.probe.clone(), None);
+        let registry = RendererRegistry::standard();
+        match try_render_rich_offers(&registry, &render_input, &rich_offers, cancel) {
+            Ok(Some((view, fallback_note))) => {
+                if cancel.is_cancelled() {
+                    return Err("Preview cancelled.".into());
+                }
+                let note = combine_notes(reason, fallback_note);
+                return Ok(Decoded {
+                    body: Body::Registry(view),
+                    note,
+                    meta: Some(meta),
+                });
+            }
+            Ok(None) => {}
+            Err(err) => {
+                if cancel.is_cancelled() {
+                    return Err("Preview cancelled.".into());
+                }
+                reason = append_reason(reason, err);
+            }
+        }
+        return raw_input(file, reason, Some(meta));
     }
     file.rewind().map_err(|e| e.to_string())?;
     let bytes = match read_capped(&mut file, MAX_DECODE_BYTES) {
@@ -1025,38 +1145,28 @@ fn decode_with_depth(
         return Err("Preview cancelled.".into());
     }
     let shared_bytes: Arc<[u8]> = Arc::from(bytes);
-    if !matches!(ext, "md" | "markdown" | "mdown") {
-        if let Some(preferred_id) = rich_offer {
-            let render_input =
-                build_render_input(source, &name, meta.probe.clone(), Some(shared_bytes.clone()));
-            match RendererRegistry::standard().render_with_fallback(
-                &render_input,
-                Some(&preferred_id),
-                RenderProfile::FullDesk,
-            ) {
-                Ok(outcome) => {
-                    if cancel.is_cancelled() {
-                        return Err("Preview cancelled.".into());
-                    }
-                    let note = match (reason.is_empty(), outcome.fallback_note) {
-                        (true, None) => String::new(),
-                        (true, Some(fb)) => fb,
-                        (false, None) => reason,
-                        (false, Some(fb)) => format!("{reason}\n{fb}"),
-                    };
-                    return Ok(Decoded {
-                        body: Body::Registry(outcome.view),
-                        note,
-                        meta: Some(meta),
-                    });
+    if allow_rich_registry {
+        let render_input =
+            build_render_input(source, &name, meta.probe.clone(), Some(shared_bytes.clone()));
+        let registry = RendererRegistry::standard();
+        match try_render_rich_offers(&registry, &render_input, &rich_offers, cancel) {
+            Ok(Some((view, fallback_note))) => {
+                if cancel.is_cancelled() {
+                    return Err("Preview cancelled.".into());
                 }
-                Err(err) => {
-                    if reason.is_empty() {
-                        reason = err;
-                    } else {
-                        reason = format!("{reason}\n{err}");
-                    }
+                let note = combine_notes(reason, fallback_note);
+                return Ok(Decoded {
+                    body: Body::Registry(view),
+                    note,
+                    meta: Some(meta),
+                });
+            }
+            Ok(None) => {}
+            Err(err) => {
+                if cancel.is_cancelled() {
+                    return Err("Preview cancelled.".into());
                 }
+                reason = append_reason(reason, err);
             }
         }
     }

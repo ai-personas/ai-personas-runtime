@@ -167,6 +167,8 @@ pub(crate) enum Action {
     Palette,
     ToggleMindStream,
     OpenMindStream,
+    OpenDockMode(stream::DockMode),
+    ToggleDeltaStage,
 }
 
 #[derive(Default)]
@@ -217,28 +219,83 @@ pub(crate) struct Stage {
     pub(super) artifacts_sidebar_init: bool,
     last_sheet_tool: Option<Tool>,
     pub canvas: canvas::State,
+    pub(crate) delta_view: canvas::StageDeltaView,
+    dock_size_before_delta_expand: Option<stream::DockSize>,
+    last_delta_expanded: bool,
     pub drawer: drawer::State,
     pub palette: palette::State,
     pub timeline: timeline::State,
     pub stream: stream::StreamMonitorState,
 }
 
+impl Stage {
+    /// Auto-compact the bottom dock to `Ticker` (34px) when the in-place Visual Delta
+    /// Stage expands (`false -> true`), and restore the prior dock size when collapsing
+    /// (`true -> false`) unless the operator manually expanded the dock in the meantime.
+    fn sync_dock_for_delta_expand(
+        &mut self,
+        ctx: &egui::Context,
+        dock_size_override_on_expand: Option<stream::DockSize>,
+    ) {
+        let expanded = self.delta_view.expanded;
+        if expanded && !self.last_delta_expanded {
+            let prev = dock_size_override_on_expand.unwrap_or(self.stream.size);
+            if prev != stream::DockSize::Ticker {
+                self.dock_size_before_delta_expand = Some(prev);
+            }
+            if self.stream.size != stream::DockSize::Ticker {
+                self.stream.set_size(stream::DockSize::Ticker);
+                ctx.request_repaint();
+            }
+        } else if !expanded && self.last_delta_expanded {
+            if let Some(prev) = self.dock_size_before_delta_expand.take() {
+                if self.stream.size == stream::DockSize::Ticker {
+                    self.stream.set_size(prev);
+                    ctx.request_repaint();
+                }
+            }
+        } else if expanded && self.stream.size != stream::DockSize::Ticker {
+            // Operator manually expanded the dock while the Visual Delta Stage was open;
+            // keep their manual dock posture when collapsing later.
+            self.dock_size_before_delta_expand = None;
+        }
+        self.last_delta_expanded = expanded;
+    }
+}
+
 impl App {
     /// The whole window, every frame.
     pub(super) fn stage_shell(&mut self, ctx: &egui::Context) {
+        self.stage.sync_dock_for_delta_expand(ctx, None);
         let mut actions = Actions::default();
         if !self.snapshot.status.is_null()
             && ctx.input_mut(|i| i.consume_shortcut(&palette::SHORTCUT))
         {
             actions.push(Action::Palette);
         }
-        if self.tool.is_some()
-            && self.can_dismiss_tool_sheet(ctx)
-            && !ctx.wants_keyboard_input()
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            self.close_tool_sheet(ctx);
+        if self.can_dismiss_tool_sheet(ctx) && !ctx.wants_keyboard_input() {
+            if self.tool.is_some()
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                self.close_tool_sheet(ctx);
+            } else if self.stage.stream.size == stream::DockSize::Expanded
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                self.stage.stream.set_size(stream::DockSize::Docked);
+                ctx.request_repaint();
+            } else if self.stage.delta_view.expanded
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                self.stage.delta_view.collapse();
+                ctx.request_repaint();
+            } else if self.focus != Focus::None
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                self.set_focus(Focus::None);
+                ctx.request_repaint();
+            }
         }
+        self.stage.sync_dock_for_delta_expand(ctx, None);
         if self.tool.is_none() {
             self.responsibilities.clear_return();
             if self.rejection.is_some() {
@@ -265,9 +322,6 @@ impl App {
             }
             let ui_now = ctx.input(|i| i.time);
             self.stage.stream.record_sample(&self.stage.model, ui_now);
-            if self.stage.stream.is_animating(&self.stage.model, ui_now) {
-                ctx.request_repaint_after(Duration::from_millis(33));
-            }
         }
         self.stage_top_bar(ctx, &mut actions);
         if self.snapshot.status.is_null() {
@@ -275,14 +329,14 @@ impl App {
             self.apply_stage_actions(ctx, actions);
             return;
         }
-        if self.stage.sigil_generation != self.stage.model.generation {
+        if self.stage.sigil_generation != self.stage.model.records_generation {
             let ids: Vec<String> = self.stage.model.personas.iter().map(|p| p.id.clone()).collect();
             let sigils = ids.into_iter().map(|id| {
                 let spec = self.persona_sigil_spec(&id, None);
                 (id, spec)
             });
             self.stage.sigils = sigils.collect();
-            self.stage.sigil_generation = self.stage.model.generation;
+            self.stage.sigil_generation = self.stage.model.records_generation;
         }
         let model = self.stage.model.clone();
         let sigils = std::mem::take(&mut self.stage.sigils);
@@ -297,6 +351,7 @@ impl App {
         let before = self.focus.clone();
         let mut focus = self.focus.clone();
         let p = theme::Palette::new(self.layout.dark);
+        let delta_rev_before_drawer = self.stage.delta_view.selected_rev_id;
         let drawer_panel = egui::SidePanel::right("stage-drawer")
             .resizable(true)
             .show_separator_line(false)
@@ -309,6 +364,9 @@ impl App {
                     &view,
                     &mut self.stage.drawer,
                     &self.stage.stream,
+                    &self.delta_ledger,
+                    &mut self.delta_service,
+                    &mut self.stage.delta_view,
                     &mut focus,
                     &mut actions,
                 )
@@ -318,21 +376,85 @@ impl App {
             [egui::pos2(dr.left() + 0.5_f32, dr.top()), egui::pos2(dr.left() + 0.5_f32, dr.bottom())],
             Stroke::new(1.0_f32, p.border),
         );
-        timeline::show(ctx, &view, &mut self.stage.timeline, &mut focus, &mut actions);
-        needs::show(ctx, &view, &mut focus, &mut actions);
-        stream::show(ctx, &view, &mut self.stage.stream, &mut focus, &mut actions);
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(p.canvas).inner_margin(egui::Margin::symmetric(12, 10)))
-            .show(ctx, |ui| {
-                canvas::show(
-                    ui,
-                    &view,
-                    &mut self.stage.canvas,
-                    &self.stage.stream,
-                    &mut focus,
-                    &mut actions,
-                )
-            });
+        self.stage.sync_dock_for_delta_expand(ctx, None);
+        if self.stage.delta_view.expanded
+            && self.stage.delta_view.selected_rev_id != delta_rev_before_drawer
+            && self.stage.stream.size == stream::DockSize::Expanded
+        {
+            self.stage.stream.set_size(stream::DockSize::Docked);
+        }
+
+        let dock_size_before = self.stage.stream.size;
+        if self.stage.stream.size == stream::DockSize::Expanded {
+            needs::show(ctx, &view, &mut focus, &mut actions);
+            let dock_out = stream::show_live_dock(
+                ctx,
+                true,
+                &view,
+                &mut self.stage.stream,
+                &mut self.stage.timeline,
+                &self.delta_ledger,
+                &mut self.delta_service,
+                self.stage.delta_view.selected_rev_id,
+                &mut focus,
+                &mut actions,
+            );
+            apply_dock_output(
+                ctx,
+                &dock_out,
+                &self.delta_ledger,
+                &mut self.stage.stream,
+                &mut self.stage.delta_view,
+            );
+            self.stage.sync_dock_for_delta_expand(
+                ctx,
+                dock_out.open_delta_on_stage.is_some().then_some(dock_size_before),
+            );
+        } else {
+            let out = stream::show_live_dock(
+                ctx,
+                false,
+                &view,
+                &mut self.stage.stream,
+                &mut self.stage.timeline,
+                &self.delta_ledger,
+                &mut self.delta_service,
+                self.stage.delta_view.selected_rev_id,
+                &mut focus,
+                &mut actions,
+            );
+            apply_dock_output(
+                ctx,
+                &out,
+                &self.delta_ledger,
+                &mut self.stage.stream,
+                &mut self.stage.delta_view,
+            );
+            self.stage.sync_dock_for_delta_expand(
+                ctx,
+                out.open_delta_on_stage.is_some().then_some(dock_size_before),
+            );
+            needs::show(ctx, &view, &mut focus, &mut actions);
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(p.canvas).inner_margin(egui::Margin::symmetric(12, 10)))
+                .show(ctx, |ui| {
+                    canvas::show(
+                        ui,
+                        &view,
+                        &mut self.stage.canvas,
+                        &self.stage.stream,
+                        &self.delta_ledger,
+                        &mut self.delta_service,
+                        &mut self.stage.delta_view,
+                        &mut focus,
+                        &mut actions,
+                    )
+                });
+            self.stage.sync_dock_for_delta_expand(ctx, None);
+        }
+        if self.stage.stream.size != dock_size_before {
+            ctx.request_repaint();
+        }
         let palette_focused =
             palette::show(ctx, &view, &mut self.stage.palette, &mut focus, &mut actions);
         self.stage.sigils = sigils;
@@ -343,6 +465,13 @@ impl App {
             self.close_tool_sheet(ctx);
         }
         self.apply_stage_actions(ctx, actions);
+        // Single Stage repaint coordinator (30 Hz only when live/settling or delta playback active; strict 0.0 Hz idle).
+        let ui_now = ctx.input(|i| i.time);
+        if self.stage.stream.is_animating(&self.stage.model, ui_now)
+            || self.stage.delta_view.playing
+        {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
         self.tool_sheet(ctx);
     }
 
@@ -462,7 +591,11 @@ impl App {
                                 } else {
                                     ui.vertical_centered(|ui| {
                                         ui.spacing_mut().item_spacing.y = 8.0_f32;
-                                        ui.add(egui::Spinner::new().size(22.0_f32).color(p.accent));
+                                        let (spin_rect, _) = ui.allocate_exact_size(
+                                            egui::Vec2::splat(22.0_f32),
+                                            egui::Sense::hover(),
+                                        );
+                                        design::calm_spinner(ui, spin_rect, p.accent);
                                         ui.add_space(2.0_f32);
                                         ui.label(
                                             RichText::new("Opening workspace…")
@@ -633,7 +766,6 @@ impl App {
                             p.ink(pulse_tone).gamma_multiply(0.40_f32)
                         };
                         let dot_color = if live_pulse {
-                            ctx.request_repaint_after(Duration::from_millis(120));
                             let phase = 0.55_f32 + 0.45_f32 * (ui.input(|i| i.time) * 3.2).sin() as f32;
                             pulse_ink.gamma_multiply(phase)
                         } else {
@@ -722,7 +854,14 @@ impl App {
                             }
                         }
 
-                        if paint_minds_pill(ui, model, &self.stage.stream, p, dark) {
+                        if paint_minds_pill(
+                            ui,
+                            model,
+                            &self.stage.stream,
+                            self.delta_ledger.revisions.len(),
+                            p,
+                            dark,
+                        ) {
                             actions.push(Action::ToggleMindStream);
                         }
                     }
@@ -1254,15 +1393,54 @@ impl App {
                     ctx.request_repaint();
                 }
                 Action::ToggleMindStream => {
-                    self.stage.stream.open = !self.stage.stream.open;
+                    if self.stage.stream.size == stream::DockSize::Ticker {
+                        self.stage.stream.set_size(stream::DockSize::Docked);
+                        self.stage.stream.mode = stream::DockMode::LiveAndChanges;
+                    } else if self.stage.stream.mode != stream::DockMode::LiveAndChanges {
+                        self.stage.stream.mode = stream::DockMode::LiveAndChanges;
+                        if self.stage.stream.size == stream::DockSize::Expanded {
+                            self.stage.stream.set_size(stream::DockSize::Docked);
+                        }
+                    } else {
+                        self.stage.stream.set_size(stream::DockSize::Ticker);
+                    }
                     ctx.request_repaint();
                 }
                 Action::OpenMindStream => {
-                    self.stage.stream.open = true;
+                    if self.stage.stream.size == stream::DockSize::Ticker {
+                        self.stage.stream.set_size(stream::DockSize::Docked);
+                    }
+                    self.stage.stream.mode = stream::DockMode::LiveAndChanges;
+                    ctx.request_repaint();
+                }
+                Action::OpenDockMode(mode) => {
+                    if self.tool.is_some() {
+                        self.close_tool_sheet(ctx);
+                    }
+                    self.stage.stream.mode = mode;
+                    self.stage.stream.set_size(stream::DockSize::Docked);
+                    ctx.request_repaint();
+                }
+                Action::ToggleDeltaStage => {
+                    if self.tool.is_some() {
+                        self.close_tool_sheet(ctx);
+                    }
+                    if self.stage.delta_view.expanded {
+                        self.stage.delta_view.collapse();
+                    } else {
+                        if self.stage.delta_view.selected_rev_id.is_none() {
+                            if let Some(latest) = self.delta_ledger.revisions.last() {
+                                self.stage.delta_view.selected_rev_id = Some(latest.id);
+                            }
+                        }
+                        self.stage.delta_view.expanded = true;
+                    }
+                    self.stage.sync_dock_for_delta_expand(ctx, None);
                     ctx.request_repaint();
                 }
             }
         }
+        self.stage.sync_dock_for_delta_expand(ctx, None);
     }
 
     pub(super) fn open_library(&mut self) {
@@ -1327,17 +1505,37 @@ impl App {
             .inner_margin(egui::Margin::ZERO);
         let frame_chrome = sheet_frame.total_margin().sum() + egui::vec2(2.0_f32, 2.0_f32);
         let max_size = (bounds.size() - frame_chrome).max(egui::vec2(1.0_f32, 1.0_f32));
-        // Account for the custom 40px Studio header + body padding so bottom resize handles stay on-screen.
-        let header_h = 40.0_f32;
-        let header_and_body_chrome_h = header_h + 20.0_f32;
+        let is_canvas_tool = matches!(tool, Tool::Artifacts | Tool::Delivery);
+        // Slim 34px header & edge-to-edge canvas for Artifacts/Delivery; 40px + editorial margins otherwise.
+        let header_h = if is_canvas_tool { 34.0_f32 } else { 40.0_f32 };
+        let header_margin = if is_canvas_tool {
+            egui::Margin::symmetric(12, 4)
+        } else {
+            egui::Margin::symmetric(12, 6)
+        };
+        let header_btn_sz = if is_canvas_tool { 22.0_f32 } else { 26.0_f32 };
+        let body_margin = if is_canvas_tool {
+            egui::Margin::ZERO
+        } else {
+            egui::Margin::symmetric(14, 10)
+        };
+        let header_and_body_chrome_h =
+            header_h + f32::from(body_margin.top) + f32::from(body_margin.bottom);
         let min_size = egui::vec2(
             640.0_f32.min(max_size.x),
             (400.0_f32 + header_and_body_chrome_h).min(max_size.y),
         );
-        let default_size = egui::vec2(
-            (bounds.width() * 0.74_f32).min(1200.0_f32).clamp(min_size.x, max_size.x),
-            (bounds.height() * 0.82_f32).clamp(min_size.y, max_size.y),
-        );
+        let default_size = if is_canvas_tool {
+            egui::vec2(
+                (bounds.width() * 0.92_f32).clamp(min_size.x, max_size.x),
+                (bounds.height() * 0.92_f32).clamp(min_size.y, max_size.y),
+            )
+        } else {
+            egui::vec2(
+                (bounds.width() * 0.74_f32).min(1200.0_f32).clamp(min_size.x, max_size.x),
+                (bounds.height() * 0.82_f32).clamp(min_size.y, max_size.y),
+            )
+        };
         let default_pos = bounds.center() - default_size * 0.5_f32;
 
         let (sheet_title, sheet_subtitle, sheet_accent) = self.tool_sheet_identity(tool, p);
@@ -1390,7 +1588,7 @@ impl App {
             ui.set_min_size(target_min);
             let mut active = tool;
 
-            // Custom 40px Studio sheet header bar pinned strictly to the top of the sheet.
+            // Custom Studio sheet header bar pinned strictly to the top of the sheet.
             let mut switch_to: Option<Tool> = None;
             let header_resp = egui::TopBottomPanel::top(egui::Id::new("stage-tool-sheet-header"))
                 .exact_height(header_h)
@@ -1404,7 +1602,7 @@ impl App {
                             sw: 0,
                             se: 0,
                         })
-                        .inner_margin(egui::Margin::symmetric(12, 6)),
+                        .inner_margin(header_margin),
                 )
                 .show_inside(ui, |ui| {
                     let sheet_w = ui.available_width();
@@ -1412,12 +1610,15 @@ impl App {
                         ui.spacing_mut().item_spacing.x = 6.0_f32;
                         ui.spacing_mut().button_padding = egui::vec2(7.0_f32, 3.0_f32);
                         let close_btn = egui::Button::new(
-                            RichText::new("×").size(15.0_f32).strong().color(p.text),
+                            RichText::new("×")
+                                .size(if is_canvas_tool { 14.0_f32 } else { 15.0_f32 })
+                                .strong()
+                                .color(p.text),
                         )
                         .fill(p.field)
                         .stroke(Stroke::new(0.85_f32, p.border))
                         .corner_radius(6)
-                        .min_size(egui::vec2(26.0_f32, 26.0_f32));
+                        .min_size(egui::vec2(header_btn_sz, header_btn_sz));
                         if ui
                             .add(close_btn)
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1426,7 +1627,7 @@ impl App {
                         {
                             open = false;
                         }
-                        if sheet_maximize_button(ui, maximized, p) {
+                        if sheet_maximize_button(ui, maximized, header_btn_sz, p) {
                             toggle_maximize = true;
                         }
                         let esc_label = if sheet_w >= 680.0_f32 {
@@ -1443,7 +1644,10 @@ impl App {
                         .fill(p.field)
                         .stroke(Stroke::new(0.75_f32, p.hairline))
                         .corner_radius(10)
-                        .min_size(egui::vec2(0.0_f32, 22.0_f32))
+                        .min_size(egui::vec2(
+                            0.0_f32,
+                            if is_canvas_tool { 20.0_f32 } else { 22.0_f32 },
+                        ))
                         .wrap_mode(egui::TextWrapMode::Extend);
                         if ui
                             .add(esc_pill)
@@ -1586,13 +1790,13 @@ impl App {
                 active = next;
             }
 
-            // Sheet body fills the full remaining height directly below the 40px header bar.
+            // Sheet body fills the full remaining height directly below the header bar.
             let body_rect = ui.available_rect_before_wrap();
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::new()
                         .fill(Color32::TRANSPARENT)
-                        .inner_margin(egui::Margin::symmetric(14, 10)),
+                        .inner_margin(body_margin),
                 )
                 .show_inside(ui, |ui| match active {
                     Tool::Activity => self.studio(ui),
@@ -1834,6 +2038,33 @@ pub(crate) fn state_color(state: model::NowState, p: theme::Palette) -> Color32 
     }
 }
 
+fn apply_dock_output(
+    ctx: &egui::Context,
+    dock_out: &stream::DockOutput,
+    ledger: &crate::desktop::delta::FileRevisionLedger,
+    stream: &mut stream::StreamMonitorState,
+    delta_view: &mut canvas::StageDeltaView,
+) {
+    if let Some(rev_id) = dock_out.open_delta_on_stage {
+        if stream.size == stream::DockSize::Expanded {
+            stream.set_size(stream::DockSize::Docked);
+        }
+        let persona_for_rev = ledger
+            .revisions
+            .iter()
+            .find(|r| r.id == rev_id)
+            .map(|r| r.persona_id.as_str())
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        delta_view.open_revision(rev_id, persona_for_rev, true);
+        ctx.request_repaint();
+    } else if let Some(rev_id) = dock_out.select_revision {
+        delta_view.selected_rev_id = Some(rev_id);
+        delta_view.follow_live = false;
+        ctx.request_repaint();
+    }
+}
+
 /// Stylized 16px Persona Studio amber compass-star/diamond monogram.
 fn paint_studio_monogram(ui: &mut Ui, p: theme::Palette) {
     let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(16.0_f32), egui::Sense::hover());
@@ -1925,6 +2156,7 @@ fn paint_minds_pill(
     ui: &mut Ui,
     model: &StageModel,
     stream: &stream::StreamMonitorState,
+    delta_count: usize,
     p: theme::Palette,
     dark: bool,
 ) -> bool {
@@ -1935,16 +2167,30 @@ fn paint_minds_pill(
         .iter()
         .any(|pr| pr.state.is_live() && (pr.live_draft.is_some() || pr.stream_bytes > 0));
     let label = if live_n > 0 && bps >= 1.0_f32 {
-        format!("{live_n} live · {}", stream::format_rate(bps))
+        if delta_count > 0 {
+            format!("{live_n} live · {} · {delta_count} Δ", stream::format_rate(bps))
+        } else {
+            format!("{live_n} live · {}", stream::format_rate(bps))
+        }
     } else if live_n > 0 && any_streaming {
-        format!("{live_n} streaming")
+        if delta_count > 0 {
+            format!("{live_n} streaming · {delta_count} Δ")
+        } else {
+            format!("{live_n} streaming")
+        }
     } else if live_n > 0 {
-        format!("{live_n} live")
+        if delta_count > 0 {
+            format!("{live_n} live · {delta_count} Δ")
+        } else {
+            format!("{live_n} live")
+        }
+    } else if delta_count > 0 {
+        format!("Live · {delta_count} Δ")
     } else {
-        "Minds".to_owned()
+        "Live".to_owned()
     };
 
-    let open = stream.open;
+    let open = stream.size != stream::DockSize::Ticker;
     let galley = egui::WidgetText::from(
         RichText::new(&label)
             .size(11.5_f32)
@@ -2025,12 +2271,19 @@ fn paint_minds_pill(
         ink,
     );
 
-    let tip = if open {
-        "Hide Living Mind Stream Theater"
-    } else if live_n > 0 {
-        "Open Living Mind Stream Theater — watch real-time streaming thoughts & cadence"
+    let tip = if !open {
+        if delta_count > 0 {
+            format!(
+                "Open Live & Changes dock ({delta_count} file {})",
+                if delta_count == 1 { "change" } else { "changes" }
+            )
+        } else {
+            "Open Live & Changes dock — watch real-time streaming minds & file changes".to_owned()
+        }
+    } else if stream.mode != stream::DockMode::LiveAndChanges {
+        "Switch Always-Live Dock to Live & Changes".to_owned()
     } else {
-        "Open Living Mind Stream Theater — inspect each persona's living stance & thought stream"
+        "Collapse Always-Live Dock to 34px ticker".to_owned()
     };
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(tip)
@@ -2152,8 +2405,8 @@ fn paint_command_pill(
     }
 }
 
-fn sheet_maximize_button(ui: &mut Ui, maximized: bool, p: theme::Palette) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(26.0_f32, 26.0_f32), egui::Sense::click());
+fn sheet_maximize_button(ui: &mut Ui, maximized: bool, size: f32, p: theme::Palette) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
     let hovered = resp.hovered() || resp.has_focus();
     let fill = if hovered { p.hover } else { p.field };
     let border = if resp.has_focus() {

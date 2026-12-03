@@ -23,7 +23,7 @@ mod character_paths;
 mod revision_uses;
 mod comparisons;
 mod explorer;
-mod data;
+pub(crate) mod data;
 mod home_index;
 mod widgets;
 mod overview;
@@ -165,6 +165,9 @@ pub struct App {
     operator_desk: operator_desk::Launcher,
     root: PathBuf,
     snapshot: data::Snapshot,
+    pub(super) delta_ledger_worker: super::delta::ledger::LedgerWorker,
+    pub(super) delta_ledger: Arc<super::delta::FileRevisionLedger>,
+    pub(super) delta_service: super::delta::service::DeltaService,
     events: Vec<Value>,
     home_index: home_index::Index,
     workspace_find: workspace_find::Finder,
@@ -284,12 +287,20 @@ impl App {
         theme::apply(ctx, layout.dark, layout.scale);
         let (tx, rx) = mpsc::channel();
         let initial_poll = Instant::now();
+        let delta_ledger_worker =
+            super::delta::ledger::LedgerWorker::spawn(root.clone(), ctx.clone());
+        let delta_ledger = Arc::new(super::delta::FileRevisionLedger::default());
+        let delta_service =
+            super::delta::service::DeltaService::new(root.clone(), ctx.clone());
         Self {
             show_library: false,
             operator,
             operator_desk: Default::default(),
             root,
             snapshot: Default::default(),
+            delta_ledger_worker,
+            delta_ledger,
+            delta_service,
             events: vec![],
             home_index: Default::default(),
             workspace_find: Default::default(),
@@ -401,7 +412,9 @@ impl App {
                 let mut after: i64 = 0;
                 let mut known_decisions: BTreeSet<String> = BTreeSet::new();
                 let mut active: Vec<Value> = Vec::new();
+                let mut active_effects: Vec<Value> = Vec::new();
                 let mut delivered_once = false;
+                let mut fast_burst_until: Option<Instant> = None;
                 let mut last_runner: Option<RunnerSig> = None;
                 let mut last_streams: StreamSig = Vec::new();
                 let mut last_toolchain: Option<ai_personas::neural::context::WorkspaceToolchain> =
@@ -417,6 +430,7 @@ impl App {
                             if let Some(snap) = fresh.snapshot.as_ref() {
                                 after = snap.cursor;
                                 active = snap.active.clone();
+                                active_effects = snap.active_effects.clone();
                                 for decision in &snap.character_decisions {
                                     let inv = s(decision, "invocation");
                                     if !inv.is_empty() {
@@ -437,16 +451,33 @@ impl App {
                                 }
                                 None => false,
                             };
-                            let receiving = active.iter().any(|call| {
-                                call["state"] == "dispatched"
-                                    && call["stage"] == "ordinary"
-                                    && fresh.runner.has_worker(s(call, "work"), s(call, "actor"))
+                            let has_active_worker = matches!(
+                                &fresh.runner,
+                                ai_personas::neural::live::RunnerObservation::Observed {
+                                    workers,
+                                    ..
+                                } if !workers.is_empty()
+                            );
+                            let has_dispatched_call = active.iter().any(|call| {
+                                matches!(
+                                    call["state"].as_str(),
+                                    Some("dispatched" | "probe_dispatched")
+                                )
                             });
-                            let any_active = !active.is_empty()
-                                || matches!(
-                                    fresh.runner,
-                                    ai_personas::neural::live::RunnerObservation::Observed { .. }
-                                );
+                            let has_live_effect = active_effects.iter().any(|effect| {
+                                matches!(
+                                    effect["state"].as_str(),
+                                    Some("pending" | "dispatched")
+                                )
+                            });
+                            let is_live =
+                                has_active_worker || has_dispatched_call || has_live_effect;
+                            if is_live {
+                                fast_burst_until = None;
+                            }
+                            let any_pending = !active.is_empty() || !active_effects.is_empty();
+                            let in_burst =
+                                fast_burst_until.is_some_and(|until| Instant::now() < until);
                             let err_cleared = last_error.take().is_some();
                             let changed = !delivered_once
                                 || err_cleared
@@ -464,10 +495,10 @@ impl App {
                                 }
                                 ctx.request_repaint();
                             }
-                            Duration::from_millis(if receiving {
-                                120
-                            } else if any_active {
-                                300
+                            Duration::from_millis(if is_live || in_burst {
+                                80
+                            } else if any_pending {
+                                250
                             } else {
                                 1000
                             })
@@ -491,6 +522,7 @@ impl App {
                     match signal_rx.recv_timeout(sleep_dur) {
                         Ok(PollSignal::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         Ok(PollSignal::WakeNow) => {
+                            fast_burst_until = Some(Instant::now() + Duration::from_millis(400));
                             while let Ok(sig) = signal_rx.try_recv() {
                                 if matches!(sig, PollSignal::Stop) {
                                     return;
@@ -504,6 +536,13 @@ impl App {
             return;
         }
         self.nudge_monitor_if_requested();
+    }
+    fn nudge_monitor(&mut self) {
+        self.last_poll = Instant::now();
+        self.last_poll_sent = self.last_poll;
+        if let Some(tx) = &self.poll_tx {
+            let _ = tx.send(PollSignal::WakeNow);
+        }
     }
     fn nudge_monitor_if_requested(&mut self) {
         if self.last_poll != self.last_poll_sent {
@@ -530,6 +569,7 @@ impl App {
         self.notice.clear();
         self.error=None;
         self.following=Some((work.clone(),finish.clone()));
+        self.nudge_monitor();
         std::thread::spawn(move ||{
             let result=tokio::runtime::Runtime::new().map_err(|e|e.to_string()).and_then(|runtime|
                 runtime.block_on(async {
@@ -738,6 +778,7 @@ impl App {
                             }
                             if let Some(snapshot) = fresh.snapshot {
                                 self.apply_snapshot(snapshot);
+                                self.delta_ledger_worker.nudge();
                             } else if stage_updated && self.focus != Focus::None {
                                 self.align_focus_selection();
                             }
@@ -1007,8 +1048,8 @@ impl App {
             let work = s(effect, "work");
             effect["actor"] == id
                 && effect["state"] == "dispatched"
-                && self.runner_observation.has_worker(work, id)
                 && work_filter.is_none_or(|w| work == w)
+                && (self.runner_observation.has_worker(work, id) || effect["job"].is_string())
         });
         let mut spec = design::PersonaSigilSpec::seeded(id);
         spec.inclinations = inclinations;
@@ -1073,6 +1114,20 @@ impl eframe::App for App {
         let _timing = super::timings::frame(ctx, frame);
         self.drain(ctx);
         self.poll(ctx);
+        self.delta_service.begin_frame();
+        self.delta_service.poll_results();
+        if let Some(ledger) = self.delta_ledger_worker.poll() {
+            let advanced = ledger.generation != self.delta_ledger.generation;
+            self.delta_ledger = ledger;
+            if advanced {
+                for rev in self.delta_ledger.latest_revisions(4).into_iter().rev() {
+                    self.delta_service.request(
+                        rev.delta_key(),
+                        super::delta::service::Priority::Prefetch,
+                    );
+                }
+            }
+        }
         self.find_shortcut(ctx);
         if ctx.input(|i| i.viewport().close_requested()) && (self.running || self.command_bench.executing()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -1177,6 +1232,8 @@ impl eframe::App for App {
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.stop_monitor();
+        self.delta_ledger_worker.shutdown();
+        self.delta_service.shutdown();
         self.finish_following();
         self.layout.focus = self.focus.clone();
         self.print_preview = None;

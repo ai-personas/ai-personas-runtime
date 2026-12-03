@@ -1,6 +1,8 @@
-//! Unified multi-view viewer shell widget (header bar, WCAG AA multi-view
-//! switcher pills, capability-driven actions, collapsible Ctrl+F find bar,
-//! fallback diagnostics banner, and calm bottom metadata strip).
+//! Canvas-first multi-view viewer shell widget: slim 32px single-row header bar
+//! with capped 3-pill view switcher (+ overflow menu), compact amber diagnostics
+//! popover, floating top-right Ctrl+F find overlay (0px vertical reserve), and a
+//! 22px bottom-right translucent info micro-pill opening a File Info & Provenance
+//! popover so rendered content fills 100% of the canvas below the header.
 //!
 //! Any desktop surface (Artifacts sheet, File Desk, Delivery Desk, Focus Drawer
 //! quick-peek, File History) can embed `ViewerShell` directly.
@@ -15,7 +17,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const COPIED_FEEDBACK_SECS: f64 = 1.8;
-const FOOTER_RESERVE_PX: f32 = 34.0;
+const FOOTER_RESERVE_PX: f32 = 0.0;
+const MAX_VISIBLE_SWITCHER_PILLS: usize = 3;
+const FIND_OVERLAY_W: f32 = 290.0;
+const FIND_OVERLAY_H: f32 = 32.0;
+const INFO_PILL_H: f32 = 22.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProvenanceBadge {
@@ -201,8 +207,9 @@ impl ViewerShell {
         }
     }
 
-    /// Render the complete viewer shell (header, optional find bar, optional
-    /// diagnostics banner, active view body, and calm bottom metadata strip).
+    /// Render the canvas-first viewer shell: slim 32px header bar, 100%-height
+    /// active view body, optional floating top-right Ctrl+F find overlay, and a
+    /// bottom-right floating translucent info micro-pill with popover.
     pub fn ui(&mut self, ui: &mut egui::Ui) -> Vec<ShellAction> {
         let p = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
@@ -229,6 +236,7 @@ impl ViewerShell {
 
         // Snapshot small metadata values so we avoid borrow conflicts across closures.
         let display_name = input_ref.display_name.clone();
+        let has_path = input_ref.path.is_some();
         let path_hover = input_ref
             .path
             .as_ref()
@@ -260,7 +268,7 @@ impl ViewerShell {
             }
         }
 
-        // Keyboard shortcuts: Ctrl/Cmd+F to open Find, Esc to close Find.
+        // Keyboard shortcuts: Ctrl/Cmd+F to open Find, Esc to close Find when no popup is open.
         let allow_find_shortcut = caps.searchable
             && (matches!(self.profile, RenderProfile::FullDesk)
                 || self.find_open
@@ -274,6 +282,7 @@ impl ViewerShell {
             self.find_just_opened = true;
         }
         if self.find_open
+            && !egui::Popup::is_any_open(ui.ctx())
             && ui
                 .ctx()
                 .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -311,267 +320,480 @@ impl ViewerShell {
             .as_ref()
             .map(|o| o.active_id.clone())
             .unwrap_or_default();
+        let fallback_note = self
+            .outcome
+            .as_ref()
+            .and_then(|o| o.fallback_note.clone());
 
-        // 1. Single calm header bar
+        // Eliminate vertical inter-widget gap between the 32px header and the full-bleed view body.
+        let saved_spacing = ui.spacing().item_spacing;
+        ui.spacing_mut().item_spacing.y = 0.0_f32;
+
+        // 1. Slim 32px single-row header bar
         let mut switch_to: Option<String> = None;
         let mut clicked_crumb: Option<String> = None;
         let mut toggled_find = false;
         let mut toggled_wrap = false;
         let mut clicked_reset_zoom = false;
         let mut clicked_copy = false;
+        let mut copy_diag_note: Option<String> = None;
 
-        egui::Frame::new()
+        let diag_popup_id = self.id_salt.with("diag-popover");
+        let overflow_popup_id = self.id_salt.with("view-overflow-popover");
+
+        let header_resp = egui::Frame::new()
             .fill(p.header)
-            .stroke(Stroke::new(1.0_f32, p.border))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(Margin::symmetric(10, 6))
+            .inner_margin(Margin::symmetric(8, 3))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                ui.spacing_mut().interact_size.y = 22.0_f32;
+                ui.spacing_mut().button_padding = egui::vec2(6.0_f32, 2.0_f32);
 
-                    // FormatPresentation pill
-                    format_pill(ui, &p, presentation);
-
-                    // Clickable archive breadcrumbs (if any)
-                    if !self.breadcrumbs.is_empty() {
-                        let last_is_filename = self
-                            .breadcrumbs
-                            .last()
-                            .is_some_and(|last| last == &display_name);
-                        let crumb_count = if last_is_filename {
-                            self.breadcrumbs.len().saturating_sub(1)
-                        } else {
-                            self.breadcrumbs.len()
-                        };
-                        for (idx, crumb) in self.breadcrumbs.iter().take(crumb_count).enumerate() {
-                            let btn = egui::Button::new(
-                                RichText::new(crumb)
-                                    .size(theme::SMALL_TEXT)
-                                    .color(p.ink_on(p.muted, p.header)),
-                            )
-                            .frame(false)
-                            .wrap_mode(egui::TextWrapMode::Extend);
-                            if ui
-                                .add(btn)
-                                .on_hover_text(format!("Open {crumb}"))
-                                .clicked()
-                            {
-                                let target = if idx == 0 {
-                                    crumb.clone()
-                                } else {
-                                    self.breadcrumbs[..=idx].join("/")
-                                };
-                                clicked_crumb = Some(target);
-                            }
-                            ui.label(RichText::new("/").size(theme::SMALL_TEXT).color(p.muted));
-                        }
-                    }
-
-                    // Truncating filename (tightly sized to content up to max width)
-                    let name_rich = RichText::new(&display_name)
-                        .size(theme::BODY_TEXT)
-                        .strong()
-                        .color(p.text);
-                    let name_max_w = (ui.available_width() * 0.42).clamp(110.0, 320.0);
-                    let measured_w = egui::WidgetText::from(name_rich.clone())
-                        .into_galley(
-                            ui,
-                            Some(egui::TextWrapMode::Extend),
-                            f32::INFINITY,
-                            egui::FontSelection::Default,
-                        )
-                        .size()
-                        .x;
-                    let name_w = (measured_w + 4.0).min(name_max_w).max(24.0);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(name_w, 22.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
+                egui::Sides::new()
+                    .shrink_left()
+                    .spacing(8.0_f32)
+                    .height(26.0_f32)
+                    .show(
+                        ui,
                         |ui| {
-                            ui.add(egui::Label::new(name_rich).truncate())
-                                .on_hover_text(&path_hover);
+                            ui.spacing_mut().item_spacing.x = 5.0_f32;
+                            format_pill(ui, &p, presentation);
+
+                            // Clickable archive breadcrumbs (if any)
+                            if !self.breadcrumbs.is_empty() {
+                                let last_is_filename = self
+                                    .breadcrumbs
+                                    .last()
+                                    .is_some_and(|last| last == &display_name);
+                                let crumb_count = if last_is_filename {
+                                    self.breadcrumbs.len().saturating_sub(1)
+                                } else {
+                                    self.breadcrumbs.len()
+                                };
+                                for (idx, crumb) in
+                                    self.breadcrumbs.iter().take(crumb_count).enumerate()
+                                {
+                                    let btn = egui::Button::new(
+                                        RichText::new(crumb)
+                                            .size(12.0_f32)
+                                            .color(p.ink_on(p.muted, p.header)),
+                                    )
+                                    .frame(false)
+                                    .wrap_mode(egui::TextWrapMode::Extend);
+                                    if ui
+                                        .add(btn)
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(format!("Open {crumb}"))
+                                        .clicked()
+                                    {
+                                        let target = if idx == 0 {
+                                            crumb.clone()
+                                        } else {
+                                            self.breadcrumbs[..=idx].join("/")
+                                        };
+                                        clicked_crumb = Some(target);
+                                    }
+                                    ui.label(RichText::new("/").size(12.0_f32).color(p.muted));
+                                }
+                            }
+
+                            // Truncating filename (hover shows full path)
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&display_name)
+                                        .size(13.0_f32)
+                                        .strong()
+                                        .color(p.text),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&path_hover);
+                        },
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0_f32;
+                            // Added right-to-left inside Sides right closure -> visual left-to-right:
+                            // [Pill 1] [Pill 2] [Pill 3] [▾] | [!] [🔍 Find] [Wrap] [Fit] [Copy]
+
+                            let has_right_actions = caps.copyable
+                                || caps.zoomable
+                                || caps.wrappable
+                                || caps.searchable
+                                || fallback_note.is_some();
+
+                            if caps.copyable {
+                                let (label, fill, ink, stroke) = if is_copied {
+                                    let fill = theme::GREEN
+                                        .gamma_multiply(if dark { 0.20_f32 } else { 0.16_f32 });
+                                    (
+                                        "Copied ✓",
+                                        fill,
+                                        p.ink_on(theme::GREEN, fill),
+                                        Stroke::new(0.9_f32, theme::GREEN.gamma_multiply(0.50)),
+                                    )
+                                } else {
+                                    (
+                                        "Copy",
+                                        p.panel,
+                                        p.ink_on(p.text, p.panel),
+                                        Stroke::new(0.85_f32, p.border),
+                                    )
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(label).size(11.5_f32).color(ink),
+                                        )
+                                        .small()
+                                        .fill(fill)
+                                        .stroke(stroke)
+                                        .corner_radius(CornerRadius::same(5))
+                                        .min_size(egui::vec2(0.0_f32, 22.0_f32))
+                                        .wrap_mode(egui::TextWrapMode::Extend),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("Copy view contents to clipboard")
+                                    .clicked()
+                                {
+                                    clicked_copy = true;
+                                }
+                            }
+
+                            if caps.zoomable {
+                                let fill = p.panel;
+                                let ink = p.ink_on(p.text, fill);
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Fit").size(11.5_f32).color(ink),
+                                        )
+                                        .small()
+                                        .fill(fill)
+                                        .stroke(Stroke::new(0.85_f32, p.border))
+                                        .corner_radius(CornerRadius::same(5))
+                                        .min_size(egui::vec2(0.0_f32, 22.0_f32))
+                                        .wrap_mode(egui::TextWrapMode::Extend),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("Reset zoom to fit")
+                                    .clicked()
+                                {
+                                    clicked_reset_zoom = true;
+                                }
+                            }
+
+                            if caps.wrappable {
+                                let fill = if self.wrap_enabled {
+                                    p.accent
+                                        .gamma_multiply(if dark { 0.22_f32 } else { 0.16_f32 })
+                                } else {
+                                    p.panel
+                                };
+                                let ink = if self.wrap_enabled {
+                                    p.ink_on(p.accent, fill)
+                                } else {
+                                    p.ink_on(p.text, fill)
+                                };
+                                let stroke = if self.wrap_enabled {
+                                    Stroke::new(0.95_f32, p.accent.gamma_multiply(0.55))
+                                } else {
+                                    Stroke::new(0.85_f32, p.border)
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Wrap").size(11.5_f32).color(ink),
+                                        )
+                                        .small()
+                                        .fill(fill)
+                                        .stroke(stroke)
+                                        .corner_radius(CornerRadius::same(5))
+                                        .min_size(egui::vec2(0.0_f32, 22.0_f32))
+                                        .wrap_mode(egui::TextWrapMode::Extend),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("Toggle soft line wrapping")
+                                    .clicked()
+                                {
+                                    toggled_wrap = true;
+                                }
+                            }
+
+                            if caps.searchable {
+                                if find_header_button(ui, &p, dark, self.find_open) {
+                                    toggled_find = true;
+                                }
+                            }
+
+                            // Compact amber `!` clickable diagnostics popover button
+                            if let Some(note) = &fallback_note {
+                                let fill = p
+                                    .amber
+                                    .gamma_multiply(if dark { 0.22_f32 } else { 0.14_f32 });
+                                let ink = p.ink_on(p.amber, fill);
+                                let diag_btn = ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("!")
+                                                .size(12.0_f32)
+                                                .strong()
+                                                .color(ink),
+                                        )
+                                        .small()
+                                        .fill(fill)
+                                        .stroke(Stroke::new(
+                                            1.0_f32,
+                                            p.amber.gamma_multiply(0.55_f32),
+                                        ))
+                                        .corner_radius(CornerRadius::same(5))
+                                        .min_size(egui::vec2(22.0_f32, 22.0_f32)),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("Fallback view active — click for diagnostics");
+                                let pop_w = 340.0_f32.min(
+                                    (ui.ctx().content_rect().width() - 24.0_f32).max(180.0_f32),
+                                );
+                                egui::Popup::from_toggle_button_response(&diag_btn)
+                                    .id(diag_popup_id)
+                                    .gap(4.0_f32)
+                                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                    .width(pop_w)
+                                    .show(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 5.0_f32;
+                                        ui.label(
+                                            RichText::new("Fallback view active")
+                                                .size(theme::SMALL_TEXT)
+                                                .strong()
+                                                .color(p.ink(p.amber)),
+                                        );
+                                        egui::Frame::new()
+                                            .fill(p.field)
+                                            .stroke(Stroke::new(0.75_f32, p.border))
+                                            .corner_radius(CornerRadius::same(5))
+                                            .inner_margin(Margin::same(8))
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(note)
+                                                            .monospace()
+                                                            .size(11.5_f32)
+                                                            .color(p.text),
+                                                    )
+                                                    .wrap()
+                                                    .selectable(true),
+                                                );
+                                            });
+                                        if ui
+                                            .small_button("Copy details")
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            copy_diag_note = Some(note.clone());
+                                            ui.close();
+                                        }
+                                    });
+                                self.show_diagnostics =
+                                    egui::Popup::is_id_open(ui.ctx(), diag_popup_id);
+                            } else {
+                                self.show_diagnostics = false;
+                            }
+
+                            // Multi-view switcher pills (capped at 3 visible pills + compact ▾ overflow menu)
+                            if !offers_snapshot.is_empty() {
+                                if has_right_actions {
+                                    let (sep_r, _) = ui.allocate_exact_size(
+                                        egui::vec2(5.0_f32, 16.0_f32),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().line_segment(
+                                        [
+                                            egui::pos2(sep_r.center().x, sep_r.top() + 1.0_f32),
+                                            egui::pos2(sep_r.center().x, sep_r.bottom() - 1.0_f32),
+                                        ],
+                                        Stroke::new(1.0_f32, p.hairline),
+                                    );
+                                }
+
+                                let visible_len =
+                                    offers_snapshot.len().min(MAX_VISIBLE_SWITCHER_PILLS);
+                                let visible_offers = &offers_snapshot[..visible_len];
+                                let overflow_offers = &offers_snapshot[visible_len..];
+
+                                if !overflow_offers.is_empty() {
+                                    let active_in_overflow =
+                                        overflow_offers.iter().find(|(id, _, _)| id == &active_id);
+                                    let is_overflow_active = active_in_overflow.is_some();
+                                    let btn_label = match active_in_overflow {
+                                        Some((_, lbl, _)) => format!("{lbl} ▾"),
+                                        None => format!("+{} ▾", overflow_offers.len()),
+                                    };
+                                    let fill = if is_overflow_active {
+                                        p.accent.gamma_multiply(if dark {
+                                            0.22_f32
+                                        } else {
+                                            0.16_f32
+                                        })
+                                    } else {
+                                        p.panel
+                                    };
+                                    let ink = if is_overflow_active {
+                                        p.ink_on(p.accent, fill)
+                                    } else {
+                                        p.ink_on(p.muted, fill)
+                                    };
+                                    let stroke = if is_overflow_active {
+                                        Stroke::new(0.95_f32, p.accent.gamma_multiply(0.55))
+                                    } else {
+                                        Stroke::new(0.85_f32, p.border)
+                                    };
+                                    let text = if is_overflow_active {
+                                        RichText::new(btn_label)
+                                            .size(11.5_f32)
+                                            .strong()
+                                            .color(ink)
+                                    } else {
+                                        RichText::new(btn_label).size(11.5_f32).color(ink)
+                                    };
+                                    let overflow_btn = ui
+                                        .add(
+                                            egui::Button::new(text)
+                                                .small()
+                                                .fill(fill)
+                                                .stroke(stroke)
+                                                .corner_radius(CornerRadius::same(5))
+                                                .min_size(egui::vec2(0.0_f32, 22.0_f32))
+                                                .wrap_mode(egui::TextWrapMode::Extend),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text("More views");
+                                    egui::Popup::from_toggle_button_response(&overflow_btn)
+                                        .id(overflow_popup_id)
+                                        .gap(4.0_f32)
+                                        .close_behavior(
+                                            egui::PopupCloseBehavior::CloseOnClickOutside,
+                                        )
+                                        .width(200.0_f32)
+                                        .show(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 2.0_f32;
+                                            for (offer_id, offer_label, offer_desc) in
+                                                overflow_offers
+                                            {
+                                                let selected = offer_id == &active_id;
+                                                let row_label = if selected {
+                                                    format!("✓  {offer_label}")
+                                                } else {
+                                                    format!("    {offer_label}")
+                                                };
+                                                let rich = if selected {
+                                                    RichText::new(row_label)
+                                                        .size(12.0_f32)
+                                                        .strong()
+                                                        .color(p.ink(p.accent))
+                                                } else {
+                                                    RichText::new(row_label)
+                                                        .size(12.0_f32)
+                                                        .color(p.text)
+                                                };
+                                                let resp = ui.add(
+                                                    egui::Button::new(rich)
+                                                        .frame(false)
+                                                        .min_size(egui::vec2(
+                                                            ui.available_width(),
+                                                            24.0_f32,
+                                                        )),
+                                                );
+                                                let resp = resp
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                                let resp = if offer_desc.is_empty() {
+                                                    resp
+                                                } else {
+                                                    resp.on_hover_text(offer_desc)
+                                                };
+                                                if resp.clicked() {
+                                                    if !selected {
+                                                        switch_to = Some(offer_id.clone());
+                                                    }
+                                                    ui.close();
+                                                }
+                                            }
+                                        });
+                                }
+
+                                // Visible pills rendered in reverse order so visual left-to-right matches priority.
+                                for (offer_id, offer_label, offer_desc) in
+                                    visible_offers.iter().rev()
+                                {
+                                    let selected = offer_id == &active_id;
+                                    let fill = if selected {
+                                        p.accent.gamma_multiply(if dark {
+                                            0.22_f32
+                                        } else {
+                                            0.16_f32
+                                        })
+                                    } else {
+                                        p.panel
+                                    };
+                                    let ink = if selected {
+                                        p.ink_on(p.accent, fill)
+                                    } else {
+                                        p.ink_on(p.muted, fill)
+                                    };
+                                    let stroke = if selected {
+                                        Stroke::new(0.95_f32, p.accent.gamma_multiply(0.55))
+                                    } else {
+                                        Stroke::new(0.85_f32, p.border)
+                                    };
+                                    let text = if selected {
+                                        RichText::new(offer_label)
+                                            .size(11.5_f32)
+                                            .strong()
+                                            .color(ink)
+                                    } else {
+                                        RichText::new(offer_label).size(11.5_f32).color(ink)
+                                    };
+                                    let resp = ui
+                                        .add(
+                                            egui::Button::new(text)
+                                                .small()
+                                                .fill(fill)
+                                                .stroke(stroke)
+                                                .corner_radius(CornerRadius::same(5))
+                                                .min_size(egui::vec2(0.0_f32, 22.0_f32))
+                                                .wrap_mode(egui::TextWrapMode::Extend),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    let resp = if offer_desc.is_empty() {
+                                        resp
+                                    } else {
+                                        resp.on_hover_text(offer_desc)
+                                    };
+                                    if resp.clicked() && !selected {
+                                        switch_to = Some(offer_id.clone());
+                                    }
+                                }
+                            }
                         },
                     );
+            })
+            .response;
 
-                    // Multi-view switcher pills (WCAG AA via p.ink_on)
-                    if !offers_snapshot.is_empty() {
-                        ui.separator();
-                        for (offer_id, offer_label, offer_desc) in &offers_snapshot {
-                            let selected = offer_id == &active_id;
-                            let fill = if selected {
-                                p.accent.gamma_multiply(if dark { 0.22 } else { 0.16 })
-                            } else {
-                                p.panel
-                            };
-                            let ink = if selected {
-                                p.ink_on(p.accent, fill)
-                            } else {
-                                p.ink_on(p.muted, fill)
-                            };
-                            let stroke = if selected {
-                                Stroke::new(1.0_f32, p.accent.gamma_multiply(0.55))
-                            } else {
-                                Stroke::new(1.0_f32, p.border)
-                            };
-                            let text = if selected {
-                                RichText::new(offer_label)
-                                    .size(theme::SMALL_TEXT)
-                                    .strong()
-                                    .color(ink)
-                            } else {
-                                RichText::new(offer_label)
-                                    .size(theme::SMALL_TEXT)
-                                    .color(ink)
-                            };
-                            let resp = ui.add(
-                                egui::Button::new(text)
-                                    .small()
-                                    .fill(fill)
-                                    .stroke(stroke)
-                                    .corner_radius(CornerRadius::same(6))
-                                    .wrap_mode(egui::TextWrapMode::Extend),
-                            );
-                            let resp = if offer_desc.is_empty() {
-                                resp
-                            } else {
-                                resp.on_hover_text(offer_desc)
-                            };
-                            if resp.clicked() && !selected {
-                                switch_to = Some(offer_id.clone());
-                            }
-                        }
-                    }
-
-                    // Capability-driven right-aligned action buttons
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        if caps.copyable {
-                            let (label, fill, ink, stroke) = if is_copied {
-                                let fill = theme::GREEN.gamma_multiply(if dark { 0.20 } else { 0.16 });
-                                (
-                                    "Copied ✓",
-                                    fill,
-                                    p.ink_on(theme::GREEN, fill),
-                                    Stroke::new(1.0_f32, theme::GREEN.gamma_multiply(0.50)),
-                                )
-                            } else {
-                                (
-                                    "Copy",
-                                    p.panel,
-                                    p.ink_on(p.text, p.panel),
-                                    Stroke::new(1.0_f32, p.border),
-                                )
-                            };
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(label).size(theme::SMALL_TEXT).color(ink),
-                                    )
-                                    .small()
-                                    .fill(fill)
-                                    .stroke(stroke)
-                                    .corner_radius(CornerRadius::same(5))
-                                    .wrap_mode(egui::TextWrapMode::Extend),
-                                )
-                                .on_hover_text("Copy view contents to clipboard")
-                                .clicked()
-                            {
-                                clicked_copy = true;
-                            }
-                        }
-                        if caps.zoomable {
-                            let fill = p.panel;
-                            let ink = p.ink_on(p.text, fill);
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Fit").size(theme::SMALL_TEXT).color(ink),
-                                    )
-                                    .small()
-                                    .fill(fill)
-                                    .stroke(Stroke::new(1.0_f32, p.border))
-                                    .corner_radius(CornerRadius::same(5))
-                                    .wrap_mode(egui::TextWrapMode::Extend),
-                                )
-                                .on_hover_text("Reset zoom to fit")
-                                .clicked()
-                            {
-                                clicked_reset_zoom = true;
-                            }
-                        }
-                        if caps.wrappable {
-                            let fill = if self.wrap_enabled {
-                                p.accent.gamma_multiply(if dark { 0.22 } else { 0.16 })
-                            } else {
-                                p.panel
-                            };
-                            let ink = if self.wrap_enabled {
-                                p.ink_on(p.accent, fill)
-                            } else {
-                                p.ink_on(p.text, fill)
-                            };
-                            let stroke = if self.wrap_enabled {
-                                Stroke::new(1.0_f32, p.accent.gamma_multiply(0.50))
-                            } else {
-                                Stroke::new(1.0_f32, p.border)
-                            };
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Wrap").size(theme::SMALL_TEXT).color(ink),
-                                    )
-                                    .small()
-                                    .fill(fill)
-                                    .stroke(stroke)
-                                    .corner_radius(CornerRadius::same(5))
-                                    .wrap_mode(egui::TextWrapMode::Extend),
-                                )
-                                .on_hover_text("Toggle soft line wrapping")
-                                .clicked()
-                            {
-                                toggled_wrap = true;
-                            }
-                        }
-                        if caps.searchable {
-                            let fill = if self.find_open {
-                                p.accent.gamma_multiply(if dark { 0.22 } else { 0.16 })
-                            } else {
-                                p.panel
-                            };
-                            let ink = if self.find_open {
-                                p.ink_on(p.accent, fill)
-                            } else {
-                                p.ink_on(p.text, fill)
-                            };
-                            let stroke = if self.find_open {
-                                Stroke::new(1.0_f32, p.accent.gamma_multiply(0.50))
-                            } else {
-                                Stroke::new(1.0_f32, p.border)
-                            };
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Find").size(theme::SMALL_TEXT).color(ink),
-                                    )
-                                    .small()
-                                    .fill(fill)
-                                    .stroke(stroke)
-                                    .corner_radius(CornerRadius::same(5))
-                                    .wrap_mode(egui::TextWrapMode::Extend),
-                                )
-                                .on_hover_text("Find in file (Ctrl+F)")
-                                .clicked()
-                            {
-                                toggled_find = true;
-                            }
-                        }
-                    });
-                });
-            });
+        // Crisp 1px bottom hairline under the 32px header bar.
+        let hr = header_resp.rect;
+        ui.painter().line_segment(
+            [
+                egui::pos2(hr.left(), hr.bottom() - 0.5_f32),
+                egui::pos2(hr.right(), hr.bottom() - 0.5_f32),
+            ],
+            Stroke::new(1.0_f32, p.hairline),
+        );
 
         // Apply header interactions immediately so the view reflects them on this frame.
         if let Some(member) = clicked_crumb {
             actions.push(ShellAction::OpenMember { name: member });
+        }
+        if let Some(note) = copy_diag_note {
+            ui.ctx().copy_text(note);
+            self.copied_until = Some(now + COPIED_FEEDBACK_SECS);
         }
         if let Some(target_id) = switch_to {
             self.switch_renderer(&target_id, self.profile);
@@ -613,145 +835,14 @@ impl ViewerShell {
             self.copied_until = Some(now + COPIED_FEEDBACK_SECS);
         }
 
-        // 2. Optional collapsible Ctrl+F find bar
-        if self.find_open && caps.searchable {
-            ui.add_space(4.0);
-            let mut query_changed = false;
-            let mut close_find = false;
-            let find_id = self.id_salt.with("find-input");
-            egui::Frame::new()
-                .fill(p.panel)
-                .stroke(Stroke::new(1.0_f32, p.border))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(10, 5))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Find").size(theme::SMALL_TEXT).color(p.muted));
-                        let width = (ui.available_width() - 120.0).clamp(140.0, 320.0);
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.find_query)
-                                .id(find_id)
-                                .hint_text("Filter or search…")
-                                .desired_width(width),
-                        );
-                        if self.find_just_opened {
-                            resp.request_focus();
-                            self.find_just_opened = false;
-                        }
-                        if resp.changed() {
-                            query_changed = true;
-                        }
-                        if !self.find_query.is_empty() && ui.small_button("Clear").clicked() {
-                            self.find_query.clear();
-                            query_changed = true;
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .small_button("×")
-                                .on_hover_text("Close find bar (Esc)")
-                                .clicked()
-                            {
-                                close_find = true;
-                            }
-                        });
-                    });
-                });
-            if close_find {
-                self.find_open = false;
-                if !self.find_query.is_empty() {
-                    self.find_query.clear();
-                    query_changed = true;
-                }
-            }
-            if query_changed {
-                if let Some(outcome) = self.outcome.as_mut() {
-                    outcome
-                        .view
-                        .on_command(ViewCommand::Find(self.find_query.clone()), ui.ctx());
-                }
-            }
-        }
-
-        // 3. Collapsible fallback diagnostics banner
-        let fallback_note = self
-            .outcome
-            .as_ref()
-            .and_then(|o| o.fallback_note.clone());
-        if let Some(note) = fallback_note {
-            ui.add_space(4.0);
-            let fill = p.amber.gamma_multiply(if dark { 0.14 } else { 0.12 });
-            let ink = p.ink_on(p.amber, fill);
-            egui::Frame::new()
-                .fill(fill)
-                .stroke(Stroke::new(1.0_f32, p.amber.gamma_multiply(0.38)))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(10, 5))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Fallback view active")
-                                .size(theme::SMALL_TEXT)
-                                .strong()
-                                .color(ink),
-                        );
-                        let toggle_label = if self.show_diagnostics {
-                            "Hide diagnostics ▾"
-                        } else {
-                            "Show diagnostics ▸"
-                        };
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(toggle_label)
-                                        .size(theme::SMALL_TEXT)
-                                        .color(ink),
-                                )
-                                .small()
-                                .frame(false),
-                            )
-                            .clicked()
-                        {
-                            self.show_diagnostics = !self.show_diagnostics;
-                        }
-                        if self.show_diagnostics {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.small_button("Copy details").clicked() {
-                                        ui.ctx().copy_text(note.clone());
-                                        self.copied_until = Some(now + COPIED_FEEDBACK_SECS);
-                                    }
-                                },
-                            );
-                        }
-                    });
-                    if self.show_diagnostics {
-                        ui.add_space(4.0);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&note)
-                                    .monospace()
-                                    .size(theme::SMALL_TEXT)
-                                    .color(p.text),
-                            )
-                            .wrap(),
-                        );
-                    }
-                });
-        }
-
-        ui.add_space(6.0);
-
-        // 4. Active view body filling available space above the calm footer strip
+        // 2. Active view body filling 100% of vertical space below the 32px header
         let avail_h = ui.available_height();
         let body_height = match self.profile {
             RenderProfile::FullDesk if avail_h.is_finite() => {
                 (avail_h - FOOTER_RESERVE_PX).max(120.0_f32)
             }
             RenderProfile::InlineBounded { .. } => {
-                if avail_h.is_finite() && avail_h >= 160.0 && avail_h <= 720.0 {
+                if avail_h.is_finite() && avail_h >= 160.0_f32 && avail_h <= 720.0_f32 {
                     (avail_h - FOOTER_RESERVE_PX).max(120.0_f32)
                 } else {
                     320.0_f32
@@ -769,10 +860,11 @@ impl ViewerShell {
                 .unwrap_or("none"),
         );
 
-        ui.allocate_ui_with_layout(
+        let body_resp = ui.allocate_ui_with_layout(
             egui::vec2(ui.available_width(), body_height),
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
+                ui.spacing_mut().item_spacing = saved_spacing;
                 ui.set_min_size(egui::vec2(ui.available_width(), body_height));
                 ui.set_max_height(body_height);
                 if let Some(outcome) = self.outcome.as_mut() {
@@ -793,12 +885,14 @@ impl ViewerShell {
                                     .strong()
                                     .color(p.ink(theme::ACCENT)),
                             );
-                            ui.add_space(4.0);
+                            ui.add_space(4.0_f32);
                             ui.add(egui::Label::new(RichText::new(err).color(p.muted)).wrap());
                         });
                 }
             },
         );
+        let body_rect = body_resp.response.rect;
+        ui.spacing_mut().item_spacing = saved_spacing;
 
         // Handle actions emitted by the active view while still forwarding them to callers.
         let mut deferred_switch: Option<String> = None;
@@ -819,113 +913,526 @@ impl ViewerShell {
             self.switch_renderer(&target_id, self.profile);
         }
 
-        ui.add_space(4.0);
+        // 3. Floating Top-Right Ctrl+F Find Overlay (0px reserved vertical height)
+        if self.find_open
+            && caps.searchable
+            && body_rect.width() >= 140.0_f32
+            && body_rect.height() >= 44.0_f32
+        {
+            let find_w = FIND_OVERLAY_W.min((body_rect.width() - 18.0_f32).max(120.0_f32));
+            let find_h = FIND_OVERLAY_H.min((body_rect.height() - 12.0_f32).max(26.0_f32));
+            let find_rect = egui::Rect::from_min_size(
+                egui::pos2(
+                    (body_rect.right() - 10.0_f32 - find_w).max(body_rect.left() + 4.0_f32),
+                    body_rect.top() + 8.0_f32,
+                ),
+                egui::vec2(find_w, find_h),
+            );
+            let find_status = self.outcome.as_ref().and_then(|o| o.view.find_status());
+            let find_id = self.id_salt.with("find-input");
+            let mut query_changed = false;
+            let mut do_prev = false;
+            let mut do_next = false;
+            let mut close_find = false;
 
-        // 5. Calm bottom metadata strip
-        let mut copy_provenance_sha: Option<String> = None;
-        egui::Frame::new()
-            .fill(p.header)
-            .stroke(Stroke::new(1.0_f32, p.hairline))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(Margin::symmetric(10, 4))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 3.0);
+            let find_bg = Color32::from_rgba_unmultiplied(
+                p.panel.r(),
+                p.panel.g(),
+                p.panel.b(),
+                if dark { 236 } else { 242 },
+            );
 
-                    // Human-formatted byte size
-                    ui.label(
-                        RichText::new(format_byte_size(probe_size))
-                            .monospace()
-                            .size(theme::SMALL_TEXT)
-                            .color(p.text),
-                    );
-                    ui.label(RichText::new("·").size(theme::SMALL_TEXT).color(p.muted));
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .id_salt(self.id_salt.with("find-overlay"))
+                    .max_rect(find_rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                |ui| {
+                    egui::Frame::new()
+                        .fill(find_bg)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .corner_radius(CornerRadius::same(7))
+                        .shadow(p.elevated_shadow())
+                        .inner_margin(Margin::symmetric(6, 3))
+                        .show(ui, |ui| {
+                            ui.set_min_size(egui::vec2(
+                                (find_w - 14.0_f32).max(80.0_f32),
+                                (find_h - 8.0_f32).max(20.0_f32),
+                            ));
+                            ui.spacing_mut().interact_size.y = 22.0_f32;
+                            ui.spacing_mut().item_spacing.x = 3.0_f32;
+                            ui.spacing_mut().button_padding = egui::vec2(4.0_f32, 1.0_f32);
 
-                    // format_id + confidence badge
-                    ui.label(
-                        RichText::new(&probe_format_id)
-                            .monospace()
-                            .size(theme::SMALL_TEXT)
-                            .color(p.text),
-                    );
-                    let conf_fill = p.panel;
-                    let conf_ink = p.ink_on(p.muted, conf_fill);
-                    meta_chip_ui(
-                        ui,
-                        probe_confidence.short_label(),
-                        conf_fill,
-                        conf_ink,
-                        p.border,
-                        Some(probe_confidence.description()),
-                    );
-
-                    ui.label(RichText::new("·").size(theme::SMALL_TEXT).color(p.muted));
-
-                    // Encoding / line endings
-                    let enc_text = if probe_is_text && probe_line_ending != "—" {
-                        format!("{probe_encoding} · {probe_line_ending}")
-                    } else {
-                        probe_encoding.to_owned()
-                    };
-                    ui.label(
-                        RichText::new(enc_text)
-                            .size(theme::SMALL_TEXT)
-                            .color(p.muted),
-                    );
-
-                    // View-specific metadata chips
-                    for chip in &view_chips {
-                        let (fill, ink, border) = match chip.tone {
-                            Some(tone) => {
-                                let fill = tone.gamma_multiply(if dark { 0.14 } else { 0.11 });
-                                (fill, p.ink_on(tone, fill), tone.gamma_multiply(0.32))
-                            }
-                            None => (p.panel, p.ink_on(p.muted, p.panel), p.border),
-                        };
-                        meta_chip_ui(ui, &chip.label, fill, ink, border, None);
-                    }
-
-                    // Optional verified provenance chip (`sha256[:8] · Verified`)
-                    if let Some(prov) = &self.provenance {
-                        let tone = if prov.verified { theme::GREEN } else { p.amber };
-                        let fill = tone.gamma_multiply(if dark { 0.16 } else { 0.12 });
-                        let ink = p.ink_on(tone, fill);
-                        let status = if prov.verified {
-                            "Verified"
-                        } else {
-                            "Unverified"
-                        };
-                        let text = match &prov.label {
-                            Some(lbl) if !lbl.is_empty() => {
-                                format!("{lbl} · {} · {status}", prov.short_hash())
-                            }
-                            _ => format!("{} · {status}", prov.short_hash()),
-                        };
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let resp = ui.add(
-                                egui::Button::new(
-                                    RichText::new(text)
-                                        .monospace()
-                                        .size(11.5_f32)
-                                        .color(ink),
+                            let status_text = find_status.map(|(cur, total)| format!("{cur}/{total}"));
+                            let status_w = if let Some(txt) = &status_text {
+                                egui::WidgetText::from(
+                                    RichText::new(txt).monospace().size(10.5_f32),
                                 )
-                                .small()
-                                .fill(fill)
-                                .stroke(Stroke::new(0.8_f32, tone.gamma_multiply(0.42)))
-                                .corner_radius(CornerRadius::same(5))
-                                .wrap_mode(egui::TextWrapMode::Extend),
+                                .into_galley(
+                                    ui,
+                                    Some(egui::TextWrapMode::Extend),
+                                    f32::INFINITY,
+                                    egui::FontSelection::Default,
+                                )
+                                .size()
+                                .x
+                                    + 6.0_f32
+                            } else {
+                                0.0_f32
+                            };
+                            // 3 compact 20px buttons (▲ ▼ ×) + gaps
+                            let controls_w = 69.0_f32 + status_w;
+                            let input_w = (find_w - 16.0_f32 - controls_w).clamp(64.0_f32, 200.0_f32);
+
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.find_query)
+                                    .id(find_id)
+                                    .hint_text("Search…")
+                                    .font(egui::FontId::proportional(12.0_f32))
+                                    .desired_width(input_w),
                             );
-                            if resp
-                                .on_hover_text(format!("SHA-256: {} (click to copy)", prov.sha256))
+                            if self.find_just_opened {
+                                resp.request_focus();
+                                self.find_just_opened = false;
+                            }
+                            if resp.changed() {
+                                query_changed = true;
+                            }
+                            if resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            {
+                                if ui.input(|i| i.modifiers.shift) {
+                                    do_prev = true;
+                                } else {
+                                    do_next = true;
+                                }
+                                resp.request_focus();
+                            }
+
+                            if let (Some((_cur, total)), Some(txt)) = (find_status, &status_text) {
+                                let status_col = if total == 0 && !self.find_query.is_empty() {
+                                    p.ink_on(theme::CORAL, p.panel)
+                                } else {
+                                    p.muted
+                                };
+                                ui.label(
+                                    RichText::new(txt)
+                                        .monospace()
+                                        .size(10.5_f32)
+                                        .color(status_col),
+                                );
+                            }
+
+                            let can_step = !self.find_query.is_empty()
+                                && find_status.map_or(true, |(_, total)| total > 0);
+                            if ui
+                                .add_enabled(
+                                    can_step,
+                                    egui::Button::new(
+                                        RichText::new("▲").size(10.0_f32).color(p.text),
+                                    )
+                                    .small()
+                                    .frame(false)
+                                    .min_size(egui::vec2(20.0_f32, 20.0_f32)),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Previous match (Shift+Enter)")
                                 .clicked()
                             {
-                                copy_provenance_sha = Some(prov.sha256.clone());
+                                do_prev = true;
+                            }
+                            if ui
+                                .add_enabled(
+                                    can_step,
+                                    egui::Button::new(
+                                        RichText::new("▼").size(10.0_f32).color(p.text),
+                                    )
+                                    .small()
+                                    .frame(false)
+                                    .min_size(egui::vec2(20.0_f32, 20.0_f32)),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Next match (Enter)")
+                                .clicked()
+                            {
+                                do_next = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("×").size(12.5_f32).color(p.muted),
+                                    )
+                                    .small()
+                                    .frame(false)
+                                    .min_size(egui::vec2(20.0_f32, 20.0_f32)),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Close find (Esc)")
+                                .clicked()
+                            {
+                                close_find = true;
                             }
                         });
+                },
+            );
+
+            if close_find {
+                self.find_open = false;
+                if !self.find_query.is_empty() {
+                    self.find_query.clear();
+                    query_changed = true;
+                }
+            }
+            if query_changed {
+                if let Some(outcome) = self.outcome.as_mut() {
+                    outcome
+                        .view
+                        .on_command(ViewCommand::Find(self.find_query.clone()), ui.ctx());
+                }
+                ui.ctx().request_repaint();
+            }
+            if do_prev {
+                if let Some(outcome) = self.outcome.as_mut() {
+                    outcome.view.find_prev();
+                }
+                ui.ctx().request_repaint();
+            }
+            if do_next {
+                if let Some(outcome) = self.outcome.as_mut() {
+                    outcome.view.find_next();
+                }
+                ui.ctx().request_repaint();
+            }
+        }
+
+        // 4. Floating Bottom-Right 22px Translucent Info Micro-Pill & Popover (0px vertical reserve)
+        let mut copy_provenance_sha: Option<String> = None;
+        let show_info_pill = body_rect.width() >= 90.0_f32
+            && body_rect.height() >= 36.0_f32
+            && (!self.find_open || body_rect.height() >= 84.0_f32);
+
+        if show_info_pill {
+            let info_popup_id = self.id_salt.with("file-info-popover");
+            let popup_open = egui::Popup::is_id_open(ui.ctx(), info_popup_id);
+            let pill_summary = format!("{} · {}", format_byte_size(probe_size), probe_encoding);
+            let has_prov = self.provenance.is_some();
+            let prov_verified = self.provenance.as_ref().is_some_and(|pr| pr.verified);
+            let left_dot_w = if has_prov { 9.0_f32 } else { 0.0_f32 };
+            let measured_summary_w = egui::WidgetText::from(
+                RichText::new(&pill_summary).monospace().size(10.5_f32),
+            )
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::FontSelection::Default,
+            )
+            .size()
+            .x;
+            let ideal_pill_w = (9.0_f32 + left_dot_w + measured_summary_w + 22.5_f32).ceil();
+            let pill_w = ideal_pill_w.min((body_rect.width() - 20.0_f32).max(60.0_f32));
+            let pill_rect = egui::Rect::from_min_size(
+                egui::pos2(
+                    (body_rect.right() - 10.0_f32 - pill_w).max(body_rect.left() + 4.0_f32),
+                    (body_rect.bottom() - 8.0_f32 - INFO_PILL_H).max(body_rect.top() + 4.0_f32),
+                ),
+                egui::vec2(pill_w, INFO_PILL_H),
+            );
+
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .id_salt(self.id_salt.with("info-micro-pill"))
+                    .max_rect(pill_rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                |ui| {
+                    let (rect, resp) = ui.allocate_exact_size(
+                        egui::vec2(pill_w, INFO_PILL_H),
+                        egui::Sense::click(),
+                    );
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            true,
+                            format!("File info: {pill_summary}"),
+                        )
+                    });
+
+                    let base_bg = if dark { p.panel } else { p.header };
+                    let alpha = if resp.hovered() || popup_open {
+                        if dark {
+                            238
+                        } else {
+                            244
+                        }
+                    } else if dark {
+                        215
+                    } else {
+                        228
+                    };
+                    let pill_fill = Color32::from_rgba_unmultiplied(
+                        base_bg.r(),
+                        base_bg.g(),
+                        base_bg.b(),
+                        alpha,
+                    );
+                    let border_col = if popup_open || resp.has_focus() {
+                        p.accent
+                    } else if resp.hovered() {
+                        p.muted
+                    } else {
+                        p.border.gamma_multiply(0.85_f32)
+                    };
+                    let text_col = p.ink_on(p.text, base_bg);
+                    let icon_col = if popup_open || resp.hovered() {
+                        p.ink_on(p.accent, base_bg)
+                    } else {
+                        p.ink_on(p.muted, base_bg)
+                    };
+
+                    let painter = ui.painter();
+                    painter.rect(
+                        rect,
+                        CornerRadius::same(11),
+                        pill_fill,
+                        Stroke::new(0.9_f32, border_col),
+                        egui::StrokeKind::Inside,
+                    );
+
+                    let mut cursor_x = rect.left() + 9.0_f32;
+                    let cy = rect.center().y;
+                    if has_prov {
+                        let dot_col = if prov_verified {
+                            p.ink_on(theme::GREEN, base_bg)
+                        } else {
+                            p.ink_on(p.amber, base_bg)
+                        };
+                        painter.circle_filled(egui::pos2(cursor_x + 2.5_f32, cy), 2.5_f32, dot_col);
+                        cursor_x += left_dot_w;
                     }
-                });
-            });
+
+                    let icon_rect = egui::Rect::from_center_size(
+                        egui::pos2(rect.right() - 11.0_f32, cy),
+                        egui::vec2(11.0_f32, 11.0_f32),
+                    );
+                    let text_max_w = (icon_rect.left() - 6.0_f32 - cursor_x).max(12.0_f32);
+                    let summary_galley = egui::WidgetText::from(
+                        RichText::new(&pill_summary).monospace().size(10.5_f32),
+                    )
+                    .into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Truncate),
+                        text_max_w,
+                        egui::FontSelection::Default,
+                    );
+                    painter.galley(
+                        egui::pos2(cursor_x, cy - summary_galley.size().y * 0.5_f32),
+                        summary_galley,
+                        text_col,
+                    );
+
+                    // Crisp 11x11 custom vector info icon concentric with the pill's right endcap.
+                    paint_info_glyph(painter, icon_rect, icon_col);
+
+                    let resp = resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("File info, metadata & provenance");
+
+                    let pop_w = 340.0_f32.min(
+                        (ui.ctx().content_rect().width() - 24.0_f32).max(200.0_f32),
+                    );
+                    egui::Popup::from_toggle_button_response(&resp)
+                        .id(info_popup_id)
+                        .gap(6.0_f32)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .width(pop_w)
+                        .show(|ui| {
+                            ui.spacing_mut().item_spacing.y = 6.0_f32;
+
+                            // Top row: format badge + format_id + confidence pill
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                                format_pill(ui, &p, presentation);
+                                ui.label(
+                                    RichText::new(&probe_format_id)
+                                        .monospace()
+                                        .size(12.0_f32)
+                                        .strong()
+                                        .color(p.text),
+                                );
+                                let conf_fill = p.panel;
+                                let conf_ink = p.ink_on(p.muted, conf_fill);
+                                meta_chip_ui(
+                                    ui,
+                                    probe_confidence.short_label(),
+                                    conf_fill,
+                                    conf_ink,
+                                    p.border,
+                                    Some(probe_confidence.description()),
+                                );
+                            });
+
+                            ui.label(
+                                RichText::new(probe_confidence.description())
+                                    .size(11.5_f32)
+                                    .color(p.muted),
+                            );
+
+                            // Core file properties
+                            egui::Frame::new()
+                                .fill(p.field)
+                                .stroke(Stroke::new(0.75_f32, p.hairline))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(8, 6))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.spacing_mut().item_spacing.y = 3.0_f32;
+
+                                    let size_detail = if probe_size >= 1024 {
+                                        format!(
+                                            "{} ({probe_size} B)",
+                                            format_byte_size(probe_size)
+                                        )
+                                    } else {
+                                        format_byte_size(probe_size)
+                                    };
+                                    info_kv_row(ui, &p, "Size", &size_detail);
+
+                                    let enc_detail =
+                                        if probe_is_text && probe_line_ending != "—" {
+                                            format!("{probe_encoding} · {probe_line_ending}")
+                                        } else {
+                                            probe_encoding.to_owned()
+                                        };
+                                    info_kv_row(ui, &p, "Encoding", &enc_detail);
+
+                                    if has_path {
+                                        info_kv_row(ui, &p, "Location", &path_hover);
+                                    }
+                                });
+
+                            // All view.metadata_chips()
+                            if !view_chips.is_empty() {
+                                ui.label(
+                                    RichText::new("View metadata")
+                                        .size(11.0_f32)
+                                        .strong()
+                                        .color(p.muted),
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
+                                    for chip in &view_chips {
+                                        let (fill, ink, border) = match chip.tone {
+                                            Some(tone) => {
+                                                let fill = tone.gamma_multiply(if dark {
+                                                    0.14_f32
+                                                } else {
+                                                    0.11_f32
+                                                });
+                                                (
+                                                    fill,
+                                                    p.ink_on(tone, fill),
+                                                    tone.gamma_multiply(0.32_f32),
+                                                )
+                                            }
+                                            None => (
+                                                p.panel,
+                                                p.ink_on(p.muted, p.panel),
+                                                p.border,
+                                            ),
+                                        };
+                                        meta_chip_ui(ui, &chip.label, fill, ink, border, None);
+                                    }
+                                });
+                            }
+
+                            // Converter / fallback notes (if any)
+                            if let Some(note) = &fallback_note {
+                                ui.label(
+                                    RichText::new("Converter notes")
+                                        .size(11.0_f32)
+                                        .strong()
+                                        .color(p.ink(p.amber)),
+                                );
+                                egui::Frame::new()
+                                    .fill(p.field)
+                                    .stroke(Stroke::new(0.75_f32, p.amber.gamma_multiply(0.40)))
+                                    .corner_radius(CornerRadius::same(5))
+                                    .inner_margin(Margin::same(6))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(note)
+                                                    .monospace()
+                                                    .size(11.0_f32)
+                                                    .color(p.text),
+                                            )
+                                            .wrap()
+                                            .selectable(true),
+                                        );
+                                    });
+                            }
+
+                            // Clickable SHA-256 provenance pill
+                            if let Some(prov) = &self.provenance {
+                                ui.separator();
+                                let tone = if prov.verified {
+                                    theme::GREEN
+                                } else {
+                                    p.amber
+                                };
+                                let fill = tone
+                                    .gamma_multiply(if dark { 0.16_f32 } else { 0.12_f32 });
+                                let ink = p.ink_on(tone, fill);
+                                let status = if prov.verified {
+                                    "Verified ✓"
+                                } else {
+                                    "Unverified"
+                                };
+                                let text = match &prov.label {
+                                    Some(lbl) if !lbl.is_empty() => {
+                                        format!("{lbl} · {} · {status}", prov.short_hash())
+                                    }
+                                    _ => format!("SHA-256 {} · {status}", prov.short_hash()),
+                                };
+                                let prov_resp = ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(text)
+                                                .monospace()
+                                                .size(11.5_f32)
+                                                .strong()
+                                                .color(ink),
+                                        )
+                                        .small()
+                                        .fill(fill)
+                                        .stroke(Stroke::new(0.85_f32, tone.gamma_multiply(0.45)))
+                                        .corner_radius(CornerRadius::same(5))
+                                        .wrap_mode(egui::TextWrapMode::Extend),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(format!(
+                                        "SHA-256: {} (click to copy)",
+                                        prov.sha256
+                                    ));
+                                if prov_resp.clicked() {
+                                    copy_provenance_sha = Some(prov.sha256.clone());
+                                }
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&prov.sha256)
+                                            .monospace()
+                                            .size(10.5_f32)
+                                            .color(p.muted),
+                                    )
+                                    .wrap()
+                                    .selectable(true),
+                                );
+                            }
+                        });
+                },
+            );
+        }
 
         if let Some(sha) = copy_provenance_sha {
             ui.ctx().copy_text(sha.clone());
@@ -937,23 +1444,120 @@ impl ViewerShell {
     }
 }
 
+fn find_header_button(ui: &mut egui::Ui, p: &theme::Palette, dark: bool, active: bool) -> bool {
+    let fill = if active {
+        p.accent.gamma_multiply(if dark { 0.22_f32 } else { 0.16_f32 })
+    } else {
+        p.panel
+    };
+    let ink = if active {
+        p.ink_on(p.accent, fill)
+    } else {
+        p.ink_on(p.text, fill)
+    };
+    let stroke = if active {
+        Stroke::new(0.95_f32, p.accent.gamma_multiply(0.55_f32))
+    } else {
+        Stroke::new(0.85_f32, p.border)
+    };
+    let galley = egui::WidgetText::from(RichText::new("Find").size(11.5_f32).color(ink))
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::FontSelection::Default,
+        );
+    let width = (22.0_f32 + galley.size().x + 6.0_f32).ceil();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 22.0_f32), egui::Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, true, active, "Find in file")
+    });
+    let bg = if resp.hovered() && !active {
+        p.hover
+    } else {
+        fill
+    };
+    let final_stroke = if resp.has_focus() {
+        Stroke::new(1.2_f32, p.accent)
+    } else {
+        stroke
+    };
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CornerRadius::same(5),
+        bg,
+        final_stroke,
+        egui::StrokeKind::Inside,
+    );
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 11.0_f32, rect.center().y),
+        egui::vec2(11.0_f32, 11.0_f32),
+    );
+    theme::paint_icon(painter, icon_rect, theme::Icon::Search, ink);
+    painter.galley(
+        egui::pos2(
+            rect.left() + 20.0_f32,
+            rect.center().y - galley.size().y * 0.5_f32,
+        ),
+        galley,
+        ink,
+    );
+    let tip = if cfg!(target_os = "macos") {
+        "Find in file (⌘F)"
+    } else {
+        "Find in file (Ctrl+F)"
+    };
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tip)
+        .clicked()
+}
+
+fn paint_info_glyph(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
+    let c = rect.center();
+    painter.circle_stroke(c, 4.8_f32, Stroke::new(1.0_f32, color));
+    painter.circle_filled(egui::pos2(c.x, c.y - 2.1_f32), 0.85_f32, color);
+    painter.line_segment(
+        [
+            egui::pos2(c.x, c.y - 0.5_f32),
+            egui::pos2(c.x, c.y + 2.6_f32),
+        ],
+        Stroke::new(1.1_f32, color),
+    );
+}
+
+fn info_kv_row(ui: &mut egui::Ui, p: &theme::Palette, key: &str, value: &str) {
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0_f32;
+        ui.add_sized(
+            [62.0_f32, 16.0_f32],
+            egui::Label::new(RichText::new(key).size(11.0_f32).color(p.muted)),
+        );
+        ui.add(
+            egui::Label::new(RichText::new(value).monospace().size(11.0_f32).color(p.text))
+                .wrap()
+                .selectable(true),
+        );
+    });
+}
+
 fn format_pill(ui: &mut egui::Ui, p: &theme::Palette, pres: FormatPresentation) {
     let fill = pres
         .color
-        .gamma_multiply(if ui.visuals().dark_mode { 0.16 } else { 0.12 });
+        .gamma_multiply(if ui.visuals().dark_mode { 0.16_f32 } else { 0.12_f32 });
     let ink = p.ink_on(pres.color, fill);
-    let border = pres.color.gamma_multiply(0.38);
+    let border = pres.color.gamma_multiply(0.38_f32);
     let resp = egui::Frame::new()
         .fill(fill)
         .stroke(Stroke::new(0.85_f32, border))
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(Margin::symmetric(6, 2))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(5, 1))
         .show(ui, |ui| {
             ui.add(
                 egui::Label::new(
                     RichText::new(pres.tag)
                         .monospace()
-                        .size(11.5_f32)
+                        .size(10.5_f32)
                         .strong()
                         .color(ink),
                 )
@@ -980,7 +1584,7 @@ fn meta_chip_ui(
         .inner_margin(Margin::symmetric(5, 1))
         .show(ui, |ui| {
             ui.add(
-                egui::Label::new(RichText::new(text).size(11.5_f32).color(ink))
+                egui::Label::new(RichText::new(text).size(11.0_f32).color(ink))
                     .wrap_mode(egui::TextWrapMode::Extend)
                     .selectable(false),
             )

@@ -6,7 +6,7 @@ use std::{
     ffi::OsString,
     io::{Read, Seek, SeekFrom},
     os::unix::{fs::PermissionsExt, process::CommandExt},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -16,8 +16,16 @@ use std::{
 };
 
 const JOB_TIMEOUT: Duration = Duration::from_secs(45);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const KICAD9_PPA_BIN: &str = "/home/dev/.local/opt/iris-kicad9-ppa/usr/bin/kicad-cli";
 const KICAD9_DEPS_LIB: &str = "/home/dev/.local/share/iris-kicad9-deps/usr/lib/x86_64-linux-gnu";
+const MAX_SCH_SIBLING_FILES: usize = 32;
+const MAX_SCH_SIBLING_BYTES: u64 = 32 * 1024 * 1024;
+
+#[cfg(target_arch = "aarch64")]
+const MULTIARCH_LIB: &str = "aarch64-linux-gnu";
+#[cfg(not(target_arch = "aarch64"))]
+const MULTIARCH_LIB: &str = "x86_64-linux-gnu";
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -28,6 +36,8 @@ enum Kind {
     Office,
     Board,
     Schematic,
+    Footprint,
+    Symbol,
     Video,
     Audio,
     Dxf,
@@ -37,6 +47,31 @@ enum Kind {
     Blender,
     Gerber,
     Dwg,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum KiCadKiface {
+    Pcbnew,
+    Eeschema,
+}
+
+impl KiCadKiface {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pcbnew => "PCB/footprint (_pcbnew.kiface)",
+            Self::Eeschema => "schematic/symbol (_eeschema.kiface)",
+        }
+    }
+}
+
+impl Kind {
+    fn kicad_kiface(self) -> Option<KiCadKiface> {
+        match self {
+            Self::Board | Self::Footprint => Some(KiCadKiface::Pcbnew),
+            Self::Schematic | Self::Symbol => Some(KiCadKiface::Eeschema),
+            _ => None,
+        }
+    }
 }
 
 pub(super) struct Route {
@@ -96,6 +131,20 @@ pub(super) const ROUTES: &[Route] = &[
         label: "Schematic sheets · KiCad CLI 9+",
         extensions: &["kicad_sch"],
         kind: Kind::Schematic,
+        tools: &["kicad-cli"],
+        python_modules: &[],
+    },
+    Route {
+        label: "PCB footprint · KiCad CLI 9+",
+        extensions: &["kicad_mod"],
+        kind: Kind::Footprint,
+        tools: &["kicad-cli"],
+        python_modules: &[],
+    },
+    Route {
+        label: "Schematic symbols · KiCad CLI 9+",
+        extensions: &["kicad_sym"],
+        kind: Kind::Symbol,
         tools: &["kicad-cli"],
         python_modules: &[],
     },
@@ -193,6 +242,14 @@ fn is_executable_file(path: &Path) -> bool {
 }
 
 pub(super) fn executable(name: &str) -> Option<PathBuf> {
+    if name == "kicad-cli" {
+        if let Some(env_path) = std::env::var_os("KICAD_CLI") {
+            let path = PathBuf::from(env_path);
+            if !path.as_os_str().is_empty() && is_executable_file(&path) {
+                return std::fs::canonicalize(path).ok();
+            }
+        }
+    }
     let office_names = ["soffice", "libreoffice"];
     let single_name = [name];
     let candidates: &[&str] = if name == "soffice" {
@@ -218,15 +275,19 @@ pub(super) fn executable(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute());
     if name == "kicad-cli" {
-        let mut fallbacks = vec![PathBuf::from(KICAD9_PPA_BIN)];
+        let mut fallbacks = Vec::new();
         if let Some(h) = &home {
-            let ppa = h.join(".local/opt/iris-kicad9-ppa/usr/bin/kicad-cli");
-            if !fallbacks.contains(&ppa) {
-                fallbacks.push(ppa);
-            }
             fallbacks.push(h.join(".local/bin/kicad-cli"));
         }
         fallbacks.push(PathBuf::from("/usr/bin/kicad-cli"));
+        fallbacks.push(PathBuf::from("/usr/local/bin/kicad-cli"));
+        if let Some(h) = &home {
+            fallbacks.push(h.join(".local/opt/iris-kicad9-ppa/usr/bin/kicad-cli"));
+        }
+        let ppa = PathBuf::from(KICAD9_PPA_BIN);
+        if !fallbacks.contains(&ppa) {
+            fallbacks.push(ppa);
+        }
         for path in fallbacks {
             if is_executable_file(&path) {
                 return std::fs::canonicalize(path).ok();
@@ -247,43 +308,187 @@ pub(super) fn executable(name: &str) -> Option<PathBuf> {
     None
 }
 
-fn kicad9_ppa_ld_library_path(exe: &Path) -> Option<OsString> {
-    if !exe.to_string_lossy().contains("iris-kicad9-ppa") {
-        return None;
+fn kicad_exe_root(exe: &Path) -> Option<PathBuf> {
+    let bin = exe.parent()?;
+    let parent = bin.parent()?;
+    if parent.file_name().and_then(|s| s.to_str()) == Some("usr") {
+        parent.parent().map(Path::to_path_buf)
+    } else {
+        Some(parent.to_path_buf())
     }
+}
+
+fn push_unique_dir(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
+    if dir.is_dir() && !dirs.contains(&dir) {
+        dirs.push(dir);
+    }
+}
+
+fn kicad_ld_library_path(exe: &Path) -> Option<OsString> {
     let mut dirs: Vec<PathBuf> = Vec::new();
-    let deps = PathBuf::from(KICAD9_DEPS_LIB);
-    if deps.is_dir() {
-        dirs.push(deps);
-    }
-    if let Some(home) = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-    {
-        let home_deps = home.join(".local/share/iris-kicad9-deps/usr/lib/x86_64-linux-gnu");
-        if home_deps.is_dir() && !dirs.contains(&home_deps) {
-            dirs.push(home_deps);
+    if let Some(custom) = std::env::var_os("KICAD_LIB_DIRS") {
+        for dir in std::env::split_paths(&custom) {
+            push_unique_dir(&mut dirs, dir);
         }
     }
-    if let Some(ppa_lib) = exe
-        .parent()
-        .and_then(Path::parent)
-        .map(|usr| usr.join("lib/x86_64-linux-gnu"))
-    {
-        if ppa_lib.is_dir() && !dirs.contains(&ppa_lib) {
-            dirs.push(ppa_lib);
+    let is_system_install = exe.starts_with("/usr/bin") || exe.starts_with("/usr/local/bin");
+    if !is_system_install {
+        if let Some(root) = kicad_exe_root(exe) {
+            if root != Path::new("/") {
+                push_unique_dir(&mut dirs, root.join("usr/lib").join(MULTIARCH_LIB));
+                push_unique_dir(
+                    &mut dirs,
+                    root.join("usr/lib").join(MULTIARCH_LIB).join("kicad"),
+                );
+                push_unique_dir(&mut dirs, root.join("lib").join(MULTIARCH_LIB));
+                push_unique_dir(
+                    &mut dirs,
+                    root.join("lib").join(MULTIARCH_LIB).join("kicad"),
+                );
+                push_unique_dir(&mut dirs, root.join("usr/lib"));
+                push_unique_dir(&mut dirs, root.join("lib"));
+            }
         }
+    }
+    if let Some(existing) = std::env::var_os("LD_LIBRARY_PATH") {
+        for dir in std::env::split_paths(&existing) {
+            push_unique_dir(&mut dirs, dir);
+        }
+    }
+    if !is_system_install {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute());
+        if let Some(h) = &home {
+            push_unique_dir(
+                &mut dirs,
+                h.join(".local/share/iris-kicad9-deps/usr/lib")
+                    .join(MULTIARCH_LIB),
+            );
+            push_unique_dir(
+                &mut dirs,
+                h.join(".local/opt/iris-kicad/usr/lib").join(MULTIARCH_LIB),
+            );
+            push_unique_dir(
+                &mut dirs,
+                h.join(".local/opt/iris-kicad/usr/lib")
+                    .join(MULTIARCH_LIB)
+                    .join("kicad"),
+            );
+            push_unique_dir(
+                &mut dirs,
+                h.join(".local/opt/iris-apt-jammy/usr/lib")
+                    .join(MULTIARCH_LIB),
+            );
+        }
+        push_unique_dir(&mut dirs, PathBuf::from(KICAD9_DEPS_LIB));
     }
     if dirs.is_empty() {
-        Some(OsString::from(KICAD9_DEPS_LIB))
+        None
     } else {
         std::env::join_paths(dirs).ok()
     }
 }
 
-#[cfg(target_os = "linux")]
+fn kicad_xdg_data_dirs(exe: &Path) -> Option<OsString> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(root) = kicad_exe_root(exe) {
+        if root != Path::new("/") {
+            push_unique_dir(&mut dirs, root.join("usr/share"));
+            push_unique_dir(&mut dirs, root.join("share"));
+        }
+    }
+    if dirs.is_empty() {
+        return None;
+    }
+    if let Some(existing) = std::env::var_os("XDG_DATA_DIRS") {
+        for dir in std::env::split_paths(&existing) {
+            push_unique_dir(&mut dirs, dir);
+        }
+    } else {
+        push_unique_dir(&mut dirs, PathBuf::from("/usr/local/share"));
+        push_unique_dir(&mut dirs, PathBuf::from("/usr/share"));
+    }
+    std::env::join_paths(dirs).ok()
+}
+
+fn configure_kicad_env(cmd: &mut Command, exe: &Path) {
+    if let Some(ld_path) = kicad_ld_library_path(exe) {
+        cmd.env("LD_LIBRARY_PATH", ld_path);
+    }
+    if let Some(data_dirs) = kicad_xdg_data_dirs(exe) {
+        cmd.env("XDG_DATA_DIRS", data_dirs);
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn deny_network(command: &mut Command) {
-    // Match src/pdf_preview.rs: deny outbound/new sockets in preview subprocesses.
+    // Allow AF_UNIX (1) local IPC required by GTK/wxWidgets/Cairo subprocesses,
+    // while denying AF_INET (2), AF_INET6 (10), and all other non-Unix domains
+    // (plus foreign syscall architectures) with EPERM so subprocesses cannot
+    // open network sockets.
+    const SECCOMP_DATA_NR_OFFSET: u32 = 0;
+    const SECCOMP_DATA_ARCH_OFFSET: u32 = 4;
+    const SECCOMP_DATA_ARG0_OFFSET: u32 = 16;
+    #[cfg(target_arch = "x86_64")]
+    const EXPECTED_AUDIT_ARCH: u32 = 0xC000_003E;
+    #[cfg(target_arch = "aarch64")]
+    const EXPECTED_AUDIT_ARCH: u32 = 0xC000_00B7;
+
+    let ins = |code: u16, jt, jf, k| libc::sock_filter { code, jt, jf, k };
+    let ld = (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16;
+    let eq = (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16;
+    let ret = (libc::BPF_RET | libc::BPF_K) as u16;
+    let eperm = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
+    let filter = [
+        ins(ld, 0, 0, SECCOMP_DATA_ARCH_OFFSET),
+        ins(eq, 1, 0, EXPECTED_AUDIT_ARCH),
+        ins(ret, 0, 0, eperm),
+        ins(ld, 0, 0, SECCOMP_DATA_NR_OFFSET),
+        ins(eq, 1, 0, libc::SYS_socket as u32),
+        ins(eq, 0, 3, libc::SYS_socketpair as u32),
+        ins(ld, 0, 0, SECCOMP_DATA_ARG0_OFFSET),
+        ins(eq, 1, 0, libc::AF_UNIX as u32),
+        ins(ret, 0, 0, eperm),
+        ins(ret, 0, 0, libc::SECCOMP_RET_ALLOW),
+    ];
+    // SAFETY: only prctl and errno inspection run in the forked child. The BPF
+    // program and its pointer remain valid until the kernel copies the filter.
+    unsafe {
+        command.pre_exec(move || {
+            let program = libc::sock_fprog {
+                len: filter.len() as u16,
+                filter: filter.as_ptr().cast_mut(),
+            };
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                || libc::prctl(
+                    libc::PR_SET_SECCOMP,
+                    libc::SECCOMP_MODE_FILTER,
+                    &program,
+                    0,
+                    0,
+                ) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    not(all(
+        target_endian = "little",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))
+))]
+fn deny_network(command: &mut Command) {
+    // Fallback for non-x86_64/aarch64 Linux targets: deny outbound/new sockets.
     let ins = |code: u16, jt, jf, k| libc::sock_filter { code, jt, jf, k };
     let ld = (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16;
     let eq = (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16;
@@ -317,6 +522,182 @@ fn deny_network(command: &mut Command) {
             Ok(())
         });
     }
+}
+
+fn summarize_kicad_error(output: &str) -> String {
+    let useful = output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.contains("api.v1.schema.json"))
+        .find(|line| {
+            line.contains("Failed to load")
+                || line.contains("cannot open shared object")
+                || line.contains("Error:")
+        })
+        .or_else(|| {
+            output
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty() && !line.contains("api.v1.schema.json"))
+        });
+    match useful {
+        Some(line) => line.chars().take(220).collect(),
+        None => "shared library or kiface failed to load".to_owned(),
+    }
+}
+
+fn kicad_kiface_available(kiface: KiCadKiface) -> Result<(), String> {
+    let Some(exe) = executable("kicad-cli") else {
+        return Err(
+            "Missing renderer: kicad-cli. Install it on this computer and reload the preview."
+                .into(),
+        );
+    };
+    let ld_path = kicad_ld_library_path(&exe);
+    let cache_key = (exe.clone(), ld_path, kiface);
+    static CACHE: OnceLock<
+        Mutex<HashMap<(PathBuf, Option<OsString>, KiCadKiface), Result<(), String>>>,
+    > = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(cached) = guard.get(&cache_key) {
+            return cached.clone();
+        }
+    }
+
+    let result = (|| -> Result<(), String> {
+        let dir = tempfile::Builder::new()
+            .prefix("personas-kicad-probe-")
+            .tempdir()
+            .map_err(|e| format!("Could not stage KiCad probe: {e}"))?;
+        let folder = dir.path();
+        let mut log = tempfile::tempfile().map_err(|e| e.to_string())?;
+
+        let (command_args, expected_file, expected_dir) = match kiface {
+            KiCadKiface::Pcbnew => {
+                let pcb = folder.join("probe.kicad_pcb");
+                let out = folder.join("probe.svg");
+                std::fs::write(&pcb, b"(kicad_pcb (version 20240108) (generator \"probe\"))\n")
+                    .map_err(|e| e.to_string())?;
+                let mut a = args(&[
+                    "pcb",
+                    "export",
+                    "svg",
+                    "--mode-single",
+                    "--page-size-mode",
+                    "2",
+                    "--exclude-drawing-sheet",
+                    "--layers",
+                    "F.Cu,Edge.Cuts",
+                    "--output",
+                ]);
+                a.push(out.as_os_str().into());
+                a.push(pcb.as_os_str().into());
+                (a, Some(out), None)
+            }
+            KiCadKiface::Eeschema => {
+                let sch = folder.join("probe.kicad_sch");
+                let out_dir = folder.join("sheets");
+                std::fs::create_dir(&out_dir).map_err(|e| e.to_string())?;
+                std::fs::write(&sch, b"(kicad_sch (version 20231120) (generator \"probe\"))\n")
+                    .map_err(|e| e.to_string())?;
+                let mut a = args(&["sch", "export", "svg", "--output"]);
+                a.push(out_dir.as_os_str().into());
+                a.push(sch.as_os_str().into());
+                (a, None, Some(out_dir))
+            }
+        };
+
+        let mut cmd = Command::new(&exe);
+        cmd.args(&command_args)
+            .current_dir(folder)
+            .env_clear()
+            .env("HOME", folder)
+            .env("TMPDIR", folder)
+            .env("XDG_CACHE_HOME", folder)
+            .env("XDG_CONFIG_HOME", folder)
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().map_err(|e| e.to_string())?)
+            .stderr(log.try_clone().map_err(|e| e.to_string())?)
+            .process_group(0);
+        if let Some(path) = std::env::var_os("PATH") {
+            cmd.env("PATH", path);
+        }
+        configure_kicad_env(&mut cmd, &exe);
+        #[cfg(target_os = "linux")]
+        deny_network(&mut cmd);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Could not start kicad-cli: {e}"))?;
+        let deadline = Instant::now() + PROBE_TIMEOUT;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                _ => {
+                    unsafe {
+                        libc::kill(-(child.id() as i32), libc::SIGKILL);
+                    }
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+        let mut bytes = Vec::new();
+        let _ = log.seek(SeekFrom::Start(0));
+        let _ = log.by_ref().take(64 * 1024).read_to_end(&mut bytes);
+        let output = String::from_utf8_lossy(&bytes);
+
+        let Some(status) = status else {
+            return Err(format!(
+                "KiCad CLI {} probe timed out after {}s.",
+                kiface.label(),
+                PROBE_TIMEOUT.as_secs()
+            ));
+        };
+        if !status.success() {
+            let reason = summarize_kicad_error(&output);
+            return Err(format!(
+                "KiCad CLI {} SVG export unavailable: {reason}",
+                kiface.label()
+            ));
+        }
+        let produced_svg = if let Some(out) = expected_file {
+            std::fs::metadata(&out).is_ok_and(|m| m.is_file() && m.len() > 0)
+        } else if let Some(out_dir) = expected_dir {
+            std::fs::read_dir(&out_dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .any(|p| {
+                    p.is_file()
+                        && p.extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+                        && std::fs::metadata(&p).is_ok_and(|m| m.len() > 0)
+                })
+        } else {
+            false
+        };
+        if !produced_svg {
+            let reason = summarize_kicad_error(&output);
+            return Err(format!(
+                "KiCad CLI {} produced no SVG output: {reason}",
+                kiface.label()
+            ));
+        }
+        Ok(())
+    })();
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(cache_key, result.clone());
+    }
+    result
 }
 
 fn python_module_available(module: &str) -> bool {
@@ -375,6 +756,9 @@ fn python_module_available(module: &str) -> bool {
 
 impl Route {
     pub fn availability(&self) -> Result<(), String> {
+        if let Some(kiface) = self.kind.kicad_kiface() {
+            return kicad_kiface_available(kiface);
+        }
         if matches!(self.kind, Kind::Gerber) {
             if executable("gerbv").is_some()
                 || (executable("python3").is_some() && python_module_available("gerbonara"))
@@ -535,9 +919,7 @@ fn run(
                 .env("XDG_RUNTIME_DIR", folder);
         }
         if name == "kicad-cli" {
-            if let Some(ld_path) = kicad9_ppa_ld_library_path(&exe) {
-                cmd.env("LD_LIBRARY_PATH", ld_path);
-            }
+            configure_kicad_env(&mut cmd, &exe);
         }
         if let Some(path) = std::env::var_os("PATH") {
             cmd.env("PATH", path);
@@ -672,6 +1054,203 @@ pub(super) fn archive(
     std::fs::File::open(output).map_err(|e| e.to_string())
 }
 
+fn is_single_normal_filename(name: &std::ffi::OsStr) -> bool {
+    let mut components = Path::new(name).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(_)), None)
+    )
+}
+
+fn copy_bounded_sibling(
+    src: &Path,
+    dest: &Path,
+    max_bytes: u64,
+    cancel: &Cancellation,
+) -> Result<Option<u64>, String> {
+    cancelled(cancel)?;
+    let Ok(mut reader) = std::fs::File::open(src) else {
+        return Ok(None);
+    };
+    let Ok(mut writer) = std::fs::File::create(dest) else {
+        return Ok(None);
+    };
+    let mut limited = reader.by_ref().take(max_bytes.saturating_add(1));
+    let copied = match std::io::copy(&mut limited, &mut writer) {
+        Ok(n) => n,
+        Err(_) => {
+            let _ = std::fs::remove_file(dest);
+            return Ok(None);
+        }
+    };
+    if copied > max_bytes {
+        let _ = std::fs::remove_file(dest);
+        return Ok(None);
+    }
+    Ok(Some(copied))
+}
+
+fn stage_schematic_siblings(
+    src_path: &Path,
+    input_dir: &Path,
+    primary_staged: &Path,
+    cancel: &Cancellation,
+) -> Result<usize, String> {
+    let Some(parent) = src_path.parent() else {
+        return Ok(0);
+    };
+    let Ok(read_dir) = std::fs::read_dir(parent) else {
+        return Ok(0);
+    };
+    let primary_staged_name = primary_staged.file_name();
+    let primary_stem = src_path.file_stem();
+
+    let mut matching_pro: Option<(OsString, PathBuf, u64)> = None;
+    let mut sibling_sch: Vec<(OsString, PathBuf, u64)> = Vec::new();
+
+    for entry in read_dir.flatten() {
+        cancelled(cancel)?;
+        let file_name = entry.file_name();
+        if !is_single_normal_filename(&file_name) {
+            continue;
+        }
+        if primary_staged_name == Some(file_name.as_os_str()) {
+            continue;
+        }
+        let entry_path = parent.join(&file_name);
+        if entry_path == src_path {
+            continue;
+        }
+        // Use symlink_metadata so symlinks cannot escape the source directory.
+        let Ok(meta) = std::fs::symlink_metadata(&entry_path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Some(ext) = entry_path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if ext.eq_ignore_ascii_case("kicad_pro") {
+            if primary_stem.is_some() && entry_path.file_stem() == primary_stem {
+                matching_pro = Some((file_name, entry_path, meta.len()));
+            }
+        } else if ext.eq_ignore_ascii_case("kicad_sch") {
+            sibling_sch.push((file_name, entry_path, meta.len()));
+        }
+    }
+
+    sibling_sch.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut staged_files = 0usize;
+    let mut staged_bytes = 0u64;
+
+    if let Some((file_name, entry_path, len)) = matching_pro {
+        if len <= MAX_SCH_SIBLING_BYTES {
+            let remaining = MAX_SCH_SIBLING_BYTES.saturating_sub(staged_bytes);
+            if let Some(copied) =
+                copy_bounded_sibling(&entry_path, &input_dir.join(&file_name), remaining, cancel)?
+            {
+                staged_bytes = staged_bytes.saturating_add(copied);
+                staged_files += 1;
+            }
+        }
+    }
+
+    let mut sch_count = 0usize;
+    for (file_name, entry_path, len) in sibling_sch {
+        cancelled(cancel)?;
+        if sch_count >= MAX_SCH_SIBLING_FILES {
+            break;
+        }
+        let remaining = MAX_SCH_SIBLING_BYTES.saturating_sub(staged_bytes);
+        if len > remaining {
+            continue;
+        }
+        if let Some(copied) =
+            copy_bounded_sibling(&entry_path, &input_dir.join(&file_name), remaining, cancel)?
+        {
+            staged_bytes = staged_bytes.saturating_add(copied);
+            sch_count += 1;
+            staged_files += 1;
+        }
+    }
+
+    Ok(staged_files)
+}
+
+fn export_board_page(
+    input: &Path,
+    index: usize,
+    folder: &Path,
+    pending: &Path,
+    dest: &Path,
+    cancel: &Cancellation,
+) -> Result<String, String> {
+    let layers = [
+        "F.Cu,F.SilkS,Edge.Cuts",
+        "B.Cu,B.SilkS,Edge.Cuts",
+        "Edge.Cuts",
+    ][index];
+    let pending_svg = pending.with_extension("svg");
+    let mut command = args(&[
+        "pcb",
+        "export",
+        "svg",
+        "--mode-single",
+        "--page-size-mode",
+        "2",
+        "--exclude-drawing-sheet",
+        "--layers",
+        layers,
+        "--output",
+    ]);
+    command.push(pending_svg.as_os_str().into());
+    if index == 1 {
+        command.push("--mirror".into());
+    }
+    command.push(input.as_os_str().into());
+    let output = run("kicad-cli", &command, folder, cancel)?;
+    if !std::fs::metadata(&pending_svg).is_ok_and(|m| m.is_file() && m.len() > 0) {
+        let _ = std::fs::remove_file(&pending_svg);
+        return Err("KiCad returned no PCB SVG output. No board preview was inferred.".into());
+    }
+    std::fs::rename(&pending_svg, dest).map_err(|e| e.to_string())?;
+    Ok(output)
+}
+
+fn collect_exported_svgs(
+    output_dir: &Path,
+    empty_msg: &str,
+) -> Result<(Vec<PathBuf>, Vec<String>), String> {
+    let mut files = std::fs::read_dir(output_dir)
+        .map_err(|e| e.to_string())?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+                && std::fs::metadata(path).is_ok_and(|m| m.len() > 0)
+        })
+        .collect::<Vec<_>>();
+    files.sort();
+    if files.is_empty() {
+        return Err(empty_msg.into());
+    }
+    let labels = files
+        .iter()
+        .map(|path| {
+            path.file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    Ok((files, labels))
+}
+
 fn pdf_pages(path: &Path, folder: &Path, cancel: &Cancellation) -> Result<(usize, String), String> {
     let output = run("pdfinfo", &[path.as_os_str().into()], folder, cancel)?;
     let pages = output
@@ -796,47 +1375,107 @@ pub(super) fn prepare(
             };
             (Pages::Pdf(pdf, count), Vec::new(), summary.to_owned())
         }
-        Kind::Board => (
-            Pages::Board(input),
-            vec![
-                "Front copper + silkscreen + outline".into(),
-                "Back copper + silkscreen + outline (mirrored)".into(),
-                "Board outline".into(),
-            ],
-            "KiCad PCB SVG rendering of the named layers. Inner copper, 3D component models, electrical checks, and fabrication validation are not included. Open a produced GLB/STL/OBJ separately for 3D geometry.".into(),
-        ),
+        Kind::Board => {
+            // Pre-export page 0 so missing KiCad shared libraries or invalid
+            // boards fail here and fall through cleanly to KicadCanvasRenderer.
+            let page0 = folder.join("page-0.svg");
+            let pending0 = folder.join("pending-0");
+            diagnostics.push_str(&export_board_page(
+                &input, 0, folder, &pending0, &page0, cancel,
+            )?);
+            (
+                Pages::Board(input),
+                vec![
+                    "Front copper + silkscreen + outline".into(),
+                    "Back copper + silkscreen + outline (mirrored)".into(),
+                    "Board outline".into(),
+                ],
+                "KiCad PCB SVG rendering of the named layers. Inner copper, 3D component models, electrical checks, and fabrication validation are not included. Open a produced GLB/STL/OBJ separately for 3D geometry.".into(),
+            )
+        }
         Kind::Schematic => {
+            let staged_siblings = if let Source::File(src_path) = source {
+                stage_schematic_siblings(src_path, &input_dir, &input, cancel)?
+            } else {
+                0
+            };
             let output = folder.join("sheets");
             std::fs::create_dir(&output).map_err(|e| e.to_string())?;
             let mut command = args(&["sch", "export", "svg", "--output"]);
             command.push(output.as_os_str().into());
             command.push(input.as_os_str().into());
             diagnostics.push_str(&run("kicad-cli", &command, folder, cancel)?);
-            let mut files = std::fs::read_dir(&output)
-                .map_err(|e| e.to_string())?
-                .filter_map(Result::ok)
-                .map(|entry| entry.path())
-                .filter(|path| path.is_file() && path.extension().is_some_and(|ext| ext == "svg"))
-                .collect::<Vec<_>>();
-            files.sort();
-            if files.is_empty() {
-                return Err(
-                    "KiCad returned no SVG sheets. No schematic preview was inferred.".into(),
-                );
-            }
-            let labels = files
-                .iter()
-                .map(|path| {
-                    path.file_stem()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned()
+            let (files, labels) = collect_exported_svgs(
+                &output,
+                "KiCad returned no SVG sheets. No schematic preview was inferred.",
+            )?;
+            let summary = if staged_siblings > 0 {
+                format!(
+                    "KiCad schematic SVG export ({staged_siblings} sibling sheet/project file(s) staged). External symbol libraries or linked assets outside this directory may be unavailable. Exported sheets do not establish electrical correctness or completeness."
+                )
+            } else {
+                "KiCad schematic SVG export. External symbol libraries or linked assets outside this directory may be unavailable. Exported sheets do not establish electrical correctness or completeness.".into()
+            };
+            (Pages::Svg(files), labels, summary)
+        }
+        Kind::Footprint => {
+            let raw_stem = input
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("footprint");
+            let safe_stem: String = raw_stem
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
+                        c
+                    } else {
+                        '_'
+                    }
                 })
                 .collect();
+            let safe_stem = safe_stem.trim_matches('.');
+            let safe_stem = if safe_stem.is_empty() {
+                "footprint"
+            } else {
+                safe_stem
+            };
+            let pretty_dir = folder.join(format!("{safe_stem}.pretty"));
+            std::fs::create_dir(&pretty_dir).map_err(|e| e.to_string())?;
+            let fp_name = input
+                .file_name()
+                .ok_or("The selected footprint has no filename.")?;
+            std::fs::rename(&input, pretty_dir.join(fp_name)).map_err(|e| e.to_string())?;
+            let output = folder.join("footprints");
+            std::fs::create_dir(&output).map_err(|e| e.to_string())?;
+            let mut command = args(&["fp", "export", "svg", "--output"]);
+            command.push(output.as_os_str().into());
+            command.push(pretty_dir.as_os_str().into());
+            diagnostics.push_str(&run("kicad-cli", &command, folder, cancel)?);
+            let (files, labels) = collect_exported_svgs(
+                &output,
+                "KiCad returned no footprint SVG. No footprint preview was inferred.",
+            )?;
             (
                 Pages::Svg(files),
                 labels,
-                "KiCad schematic SVG export. Only the selected file is staged; separate hierarchical sheets, libraries, or linked assets may be unavailable. Exported sheets do not establish electrical correctness or completeness.".into(),
+                "KiCad footprint SVG export via kicad-cli. Pad geometry and silkscreen are rendered from the staged .kicad_mod file; 3D models and board-level clearances are not included.".into(),
+            )
+        }
+        Kind::Symbol => {
+            let output = folder.join("symbols");
+            std::fs::create_dir(&output).map_err(|e| e.to_string())?;
+            let mut command = args(&["sym", "export", "svg", "--output"]);
+            command.push(output.as_os_str().into());
+            command.push(input.as_os_str().into());
+            diagnostics.push_str(&run("kicad-cli", &command, folder, cancel)?);
+            let (files, labels) = collect_exported_svgs(
+                &output,
+                "KiCad returned no symbol SVGs. No symbol preview was inferred.",
+            )?;
+            (
+                Pages::Svg(files),
+                labels,
+                "KiCad symbol library SVG export via kicad-cli. Each exported symbol unit appears as a separate page; electrical rules and simulation models are not evaluated.".into(),
             )
         }
         Kind::Video => {
@@ -1046,7 +1685,7 @@ pub(super) fn prepare(
         summary,
         diagnostics,
         layers,
-        white_background: !matches!(route.kind, Kind::Board),
+        white_background: !matches!(route.kind, Kind::Board | Kind::Footprint),
     }))
 }
 
@@ -1088,31 +1727,7 @@ pub(super) fn page(
         Pages::Board(input) => {
             let path = base.with_extension("svg");
             if !path.is_file() {
-                let layers = [
-                    "F.Cu,F.SilkS,Edge.Cuts",
-                    "B.Cu,B.SilkS,Edge.Cuts",
-                    "Edge.Cuts",
-                ][index];
-                let mut command = args(&[
-                    "pcb",
-                    "export",
-                    "svg",
-                    "--mode-single",
-                    "--page-size-mode",
-                    "2",
-                    "--exclude-drawing-sheet",
-                    "--layers",
-                    layers,
-                    "--output",
-                ]);
-                command.push(pending.with_extension("svg").into_os_string());
-                if index == 1 {
-                    command.push("--mirror".into());
-                }
-                command.push(input.as_os_str().into());
-                run("kicad-cli", &command, folder, cancel)?;
-                std::fs::rename(pending.with_extension("svg"), &path)
-                    .map_err(|e| e.to_string())?;
+                export_board_page(input, index, folder, &pending, &path, cancel)?;
             }
             path
         }

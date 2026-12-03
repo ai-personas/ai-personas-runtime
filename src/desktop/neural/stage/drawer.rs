@@ -4,6 +4,7 @@
 //! review & direct artifact launcher, full event reader, or inline human
 //! request responder — while deep tools stay one quiet click away.
 use super::{
+    canvas::StageDeltaView,
     chip, clock,
     model::{
         clip, DeliveryArtifact, DeliveryNode, Entry, EntryKind, NeedKind, Node, NowState,
@@ -18,12 +19,20 @@ use super::super::widgets::{
     dual_border, dual_wash, paint_dashed_circle, palette_is_dark, radar_zero_dashes,
     RADAR_ZERO_RATIO,
 };
-use crate::desktop::theme;
+use crate::desktop::{
+    delta::{
+        service::{DeltaService, Priority},
+        ui::{paint_delta_inspector, paint_delta_mini_thumb, DeltaInspectorState},
+        DeltaResult, FileRevision, FileRevisionLedger,
+    },
+    theme,
+};
 use eframe::egui::{self, pos2, vec2, Color32, FontId, Pos2, RichText, Sense, Stroke, Ui};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::mpsc,
+    time::Duration,
 };
 
 const CORAL: Color32 = Color32::from_rgb(237, 133, 130);
@@ -36,7 +45,8 @@ const QUICK_PEEK_MAX_LINES: usize = 18;
 const QUICK_PEEK_MAX_CHARS: usize = 1100;
 
 struct TimelineCache {
-    generation: u64,
+    timeline_generation: u64,
+    timeline_len: usize,
     focus: Focus,
     limit: usize,
     indices: Vec<usize>,
@@ -80,22 +90,29 @@ pub(crate) struct State {
     peek_ref: Option<String>,
     peek_cache: BTreeMap<String, QuickPeekEntry>,
     timeline_cache: Option<TimelineCache>,
+    pub(crate) delta_inspector: DeltaInspectorState,
+    last_delta_scroll_rev: Option<u64>,
 }
 
 impl State {
     fn cached_timeline(
         &mut self,
-        generation: u64,
+        timeline_generation: u64,
+        timeline_len: usize,
         key_focus: &Focus,
         limit: usize,
         compute: impl FnOnce() -> Vec<usize>,
     ) -> &[usize] {
         let hit = self.timeline_cache.as_ref().is_some_and(|c| {
-            c.generation == generation && c.focus == *key_focus && c.limit == limit
+            c.timeline_generation == timeline_generation
+                && c.timeline_len == timeline_len
+                && c.focus == *key_focus
+                && c.limit == limit
         });
         if !hit {
             self.timeline_cache = Some(TimelineCache {
-                generation,
+                timeline_generation,
+                timeline_len,
                 focus: key_focus.clone(),
                 limit,
                 indices: compute(),
@@ -108,11 +125,15 @@ impl State {
 }
 
 /// Paint the drawer contents (the caller owns the side panel).
-pub(super) fn show(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn show(
     ui: &mut Ui,
     view: &View,
     state: &mut State,
     stream: &StreamMonitorState,
+    ledger: &FileRevisionLedger,
+    delta_service: &mut DeltaService,
+    delta_view: &mut StageDeltaView,
     focus: &mut Focus,
     actions: &mut Actions,
 ) {
@@ -130,11 +151,42 @@ pub(super) fn show(
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width().max(0.0_f32));
                     match focus.clone() {
-                        Focus::None => overview(ui, view, state, stream, focus, actions),
-                        Focus::Persona(id) => persona(ui, view, state, stream, &id, focus, actions),
+                        Focus::None => overview(
+                            ui,
+                            view,
+                            state,
+                            stream,
+                            ledger,
+                            delta_service,
+                            delta_view,
+                            focus,
+                            actions,
+                        ),
+                        Focus::Persona(id) => persona(
+                            ui,
+                            view,
+                            state,
+                            stream,
+                            ledger,
+                            delta_service,
+                            delta_view,
+                            &id,
+                            focus,
+                            actions,
+                        ),
                         Focus::Work(id) => work(ui, view, state, &id, focus, actions),
                         Focus::Outcome(r) => outcome(ui, view, state, &r, focus),
-                        Focus::Delivery(r) => delivery(ui, view, state, &r, focus, actions),
+                        Focus::Delivery(r) => delivery(
+                            ui,
+                            view,
+                            state,
+                            ledger,
+                            delta_service,
+                            delta_view,
+                            &r,
+                            focus,
+                            actions,
+                        ),
                         Focus::Event(seq) => event(ui, view, seq, focus, actions),
                         Focus::Request(r) => request(ui, view, state, &r, focus, actions),
                     }
@@ -461,6 +513,149 @@ fn compact_action_button(
     }
 }
 
+/// Calm 12Hz loading arc replacing `egui::Spinner` (which forces 60Hz repaints).
+fn paint_calm_spinner(ui: &mut Ui, size: f32, accent: Color32, track: Color32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    ui.ctx().request_repaint_after(Duration::from_millis(83));
+    let painter = ui.painter();
+    let center = rect.center();
+    let radius = (size * 0.5_f32 - 1.5_f32).max(2.0_f32);
+    painter.circle_stroke(center, radius, Stroke::new(1.5_f32, track));
+
+    let t = ui.input(|i| i.time);
+    let start_angle = (t * 3.4_f64) as f32;
+    let sweep = std::f32::consts::TAU * 0.30_f32;
+    const STEPS: usize = 16;
+    let mut pts = Vec::with_capacity(STEPS + 1);
+    for i in 0..=STEPS {
+        let a = start_angle + sweep * (i as f32 / STEPS as f32);
+        pts.push(pos2(
+            center.x + radius * a.cos(),
+            center.y + radius * a.sin(),
+        ));
+    }
+    painter.add(egui::Shape::line(pts, Stroke::new(1.75_f32, accent)));
+}
+
+fn delta_pill_button(
+    ui: &mut Ui,
+    label: &str,
+    tone: Color32,
+    active: bool,
+    enabled: bool,
+) -> egui::Response {
+    let p = theme::palette(ui);
+    let dark = palette_is_dark(p);
+    let (fill, border, ink) = if !enabled {
+        (
+            Color32::TRANSPARENT,
+            if dark {
+                p.hairline
+            } else {
+                p.border.gamma_multiply(0.7_f32)
+            },
+            p.muted.gamma_multiply(0.55_f32),
+        )
+    } else if active {
+        let f = dual_wash(p, dark, tone);
+        (f, dual_border(p, dark, tone), p.ink_on(tone, f))
+    } else {
+        let f = p
+            .panel
+            .lerp_to_gamma(tone, if dark { 0.08_f32 } else { 0.05_f32 });
+        let b = if dark {
+            p.border
+        } else {
+            p.border.lerp_to_gamma(tone, 0.25_f32)
+        };
+        (f, b, p.ink_on(tone, f))
+    };
+    let btn = egui::Button::new(RichText::new(label).size(10.5_f32).strong().color(ink))
+        .fill(fill)
+        .stroke(Stroke::new(0.8_f32, border))
+        .corner_radius(5)
+        .min_size(vec2(0.0_f32, 20.0_f32))
+        .wrap_mode(egui::TextWrapMode::Extend);
+    let resp = ui
+        .scope(|ui| {
+            ui.spacing_mut().button_padding = vec2(5.5_f32, 2.0_f32);
+            ui.spacing_mut().interact_size = vec2(0.0_f32, 20.0_f32);
+            ui.add_enabled(enabled, btn)
+        })
+        .inner;
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+fn delta_rev_headline(rev: &FileRevision, delta: Option<&DeltaResult>) -> String {
+    if let Some(h) = delta
+        .map(|d| d.headline.trim())
+        .filter(|s| !s.is_empty())
+    {
+        return h.to_owned();
+    }
+    if let Some(desc) = non_empty(&rev.description) {
+        return clip(desc, 110);
+    }
+    let badge = rev.rev_badge();
+    match rev.byte_delta() {
+        Some(bd) if bd > 0 => format!("{badge} · +{}", format_bytes(bd as u64)),
+        Some(bd) if bd < 0 => format!("{badge} · -{}", format_bytes(bd.unsigned_abs())),
+        _ => badge,
+    }
+}
+
+fn find_revision_for_artifact<'a>(
+    ledger: &'a FileRevisionLedger,
+    artifact: &DeliveryArtifact,
+) -> Option<&'a FileRevision> {
+    let art_ref = artifact.reference.trim();
+    if !art_ref.is_empty() {
+        if let Some(rev) = ledger
+            .revisions
+            .iter()
+            .rev()
+            .find(|r| r.current.reference == art_ref)
+        {
+            return Some(rev);
+        }
+        if let Some(digest) = art_ref.strip_prefix("object:") {
+            if !digest.is_empty() {
+                let art_path = artifact.path.trim().trim_start_matches("./");
+                if let Some(rev) = ledger.revisions.iter().rev().find(|r| {
+                    r.current.blob_digest == digest
+                        && (art_path.is_empty()
+                            || r.current.path.trim().trim_start_matches("./") == art_path)
+                }) {
+                    return Some(rev);
+                }
+            }
+        }
+    }
+    let art_path = artifact.path.trim();
+    if !art_path.is_empty() {
+        if let Some(rev) = ledger.path_revisions(art_path).last().copied() {
+            return Some(rev);
+        }
+        let norm = art_path.trim_start_matches("./");
+        if let Some(rev) = ledger
+            .revisions
+            .iter()
+            .rev()
+            .find(|r| r.current.path.trim().trim_start_matches("./") == norm)
+        {
+            return Some(rev);
+        }
+    }
+    None
+}
+
 fn hairline_divider(ui: &mut Ui) {
     let p = theme::palette(ui);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 7.0_f32), Sense::hover());
@@ -478,6 +673,80 @@ fn work_chip(ui: &mut Ui, model: &StageModel, id: &str, focus: &mut Focus) {
         .clicked()
     {
         *focus = Focus::Work(id.to_owned());
+    }
+}
+
+fn compact_work_pill(ui: &mut Ui, model: &StageModel, id: &str, focus: &mut Focus) {
+    let p = theme::palette(ui);
+    let dark = palette_is_dark(p);
+    let title = model.work_title(id);
+    let tone = p.accent;
+    let fill = p
+        .panel
+        .lerp_to_gamma(tone, if dark { 0.10_f32 } else { 0.07_f32 });
+    let ink = p.ink_on(tone, fill);
+    let rich = RichText::new(title).size(11.5_f32).color(ink);
+    let pad_x = 8.0_f32;
+    let pad_y = 2.5_f32;
+    let avail_w = ui.available_width().max(24.0_f32);
+    let max_text_w = (avail_w - pad_x * 2.0_f32).max(16.0_f32);
+    let galley = egui::WidgetText::from(rich).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        max_text_w,
+        egui::FontSelection::Default,
+    );
+    let size = vec2(
+        (galley.size().x + pad_x * 2.0_f32).ceil().min(avail_w),
+        (galley.size().y + pad_y * 2.0_f32).ceil().max(21.0_f32),
+    );
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let resp = resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(title);
+    let hovered = resp.hovered() || resp.has_focus();
+    let paint_fill = if hovered {
+        p.panel
+            .lerp_to_gamma(tone, if dark { 0.17_f32 } else { 0.12_f32 })
+    } else {
+        fill
+    };
+    let border_col = if hovered {
+        dual_border(p, dark, tone)
+    } else {
+        ink.gamma_multiply(0.45_f32)
+    };
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect(
+        rect,
+        9,
+        paint_fill,
+        Stroke::new(0.8_f32, border_col),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(
+        pos2(
+            rect.left() + pad_x,
+            rect.center().y - galley.size().y * 0.5_f32,
+        ),
+        galley,
+        ink,
+    );
+    if resp.clicked() {
+        *focus = Focus::Work(id.to_owned());
+    }
+}
+
+fn live_dock_action_label(stream: &StreamMonitorState) -> (&'static str, &'static str) {
+    match stream.size {
+        stream::DockSize::Ticker => (
+            "Expand Live Dock ↗",
+            "Expand the Always-Live Bottom Dock",
+        ),
+        stream::DockSize::Docked | stream::DockSize::Expanded => (
+            "Focus Live Stream",
+            "Focus live thoughts and neural cadence in the Always-Live Dock",
+        ),
     }
 }
 
@@ -701,7 +970,12 @@ fn timeline_for_node(
         Node::Outcome(r) => Focus::Outcome(r.clone()),
         Node::User => Focus::None,
     };
-    let indices = state.cached_timeline(model.generation, &key_focus, limit, || {
+    let indices = state.cached_timeline(
+        model.timeline_generation,
+        model.timeline.len(),
+        &key_focus,
+        limit,
+        || {
         model
             .timeline_for(node)
             .filter(|e| !e.is_quiet())
@@ -873,11 +1147,15 @@ fn room_composer(
 // 1. Focus::None — Holistic Ensemble Overview
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn overview(
     ui: &mut Ui,
     view: &View,
     state: &mut State,
     stream: &StreamMonitorState,
+    ledger: &FileRevisionLedger,
+    delta_service: &mut DeltaService,
+    delta_view: &mut StageDeltaView,
     focus: &mut Focus,
     actions: &mut Actions,
 ) {
@@ -1146,8 +1424,9 @@ fn overview(
             ui.add_space(4.0_f32);
         }
         ui.add_space(2.0_f32);
-        if compact_action_button(ui, "Open Mind Theater", TEAL, true)
-            .on_hover_text("Open the docked Living Mind Stream Theater")
+        let (dock_label, dock_tip) = live_dock_action_label(stream);
+        if compact_action_button(ui, dock_label, TEAL, true)
+            .on_hover_text(dock_tip)
             .clicked()
         {
             actions.push(Action::OpenMindStream);
@@ -1221,6 +1500,7 @@ fn overview(
                 }
                 shown += 1;
             }
+            let (dock_label, dock_tip) = live_dock_action_label(stream);
             if scoped_waiting_or_stopped > 0 {
                 ui.add_space(6.0_f32);
                 ui.horizontal_wrapped(|ui| {
@@ -1228,18 +1508,21 @@ fn overview(
                     if compact_action_button(ui, "Wake waiting team", TEAL, !view.busy).clicked() {
                         actions.push(Action::ResumeAll);
                     }
-                    if secondary_link(ui, "Open Mind Theater").clicked() {
+                    if secondary_link(ui, dock_label).on_hover_text(dock_tip).clicked() {
                         actions.push(Action::OpenMindStream);
                     }
                 });
             } else {
                 ui.add_space(4.0_f32);
-                if secondary_link(ui, "Open Mind Theater").clicked() {
+                if secondary_link(ui, dock_label).on_hover_text(dock_tip).clicked() {
                     actions.push(Action::OpenMindStream);
                 }
             }
         });
     }
+
+    // Latest Visual Changes (newest 2–3 visual deltas across workspace)
+    paint_overview_latest_deltas(ui, view, ledger, delta_service, delta_view, p, dark);
 
     // Latest Team Dialogue (3 newest EntryKind::Dialogue in scope)
     let dialogue: Vec<&Entry> = model
@@ -1414,6 +1697,150 @@ fn overview(
     }
 }
 
+fn paint_overview_latest_deltas(
+    ui: &mut Ui,
+    view: &View,
+    ledger: &FileRevisionLedger,
+    delta_service: &mut DeltaService,
+    delta_view: &mut StageDeltaView,
+    p: theme::Palette,
+    dark: bool,
+) {
+    let latest_deltas: Vec<&FileRevision> = match view.scope_work {
+        Some(wid) => ledger
+            .revisions
+            .iter()
+            .rev()
+            .filter(|r| r.work_id == wid)
+            .take(3)
+            .collect(),
+        None => ledger.latest_revisions(3),
+    };
+    if latest_deltas.is_empty() {
+        return;
+    }
+
+    let total_deltas = match view.scope_work {
+        Some(wid) => ledger.revisions.iter().filter(|r| r.work_id == wid).count(),
+        None => ledger.revisions.len(),
+    };
+    section_with_meta(
+        ui,
+        "Latest visual changes",
+        Some(&format!("{total_deltas} total")),
+    );
+
+    for rev in latest_deltas {
+        let predicted = egui::Rect::from_min_size(
+            ui.cursor().min,
+            vec2(ui.available_width().max(120.0_f32), 62.0_f32),
+        );
+        let delta = if ui.is_rect_visible(predicted) {
+            delta_service.get_or_request(rev.delta_key(), Priority::Visible)
+        } else {
+            delta_service.get(&rev.delta_key())
+        };
+        let author_hue = view.color(&rev.persona_id);
+        let author_name = view.model.label(&rev.persona_id);
+        let rev_badge = rev.rev_badge();
+        let headline = delta_rev_headline(rev, delta.as_deref());
+        let is_selected = delta_view.expanded && delta_view.selected_rev_id == Some(rev.id);
+
+        let resp = clickable_card(ui, ("overview-delta", rev.id), None, is_selected, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0_f32;
+                let (thumb_rect, _) =
+                    ui.allocate_exact_size(vec2(66.0_f32, 44.0_f32), Sense::hover());
+                paint_delta_mini_thumb(
+                    ui,
+                    thumb_rect,
+                    rev,
+                    delta.as_deref(),
+                    delta_service,
+                    author_hue,
+                    p,
+                    dark,
+                );
+                ui.vertical(|ui| {
+                    ui.set_width(ui.available_width().max(80.0_f32));
+                    ui.spacing_mut().item_spacing.y = 2.0_f32;
+                    egui::Sides::new()
+                        .height(15.0_f32)
+                        .spacing(4.0_f32)
+                        .shrink_left()
+                        .show(
+                            ui,
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0_f32;
+                                let (dot_r, _) =
+                                    ui.allocate_exact_size(vec2(7.0_f32, 7.0_f32), Sense::hover());
+                                let dot_col = p.ink(author_hue);
+                                ui.painter().circle_filled(
+                                    dot_r.center(),
+                                    3.2_f32,
+                                    dot_col.gamma_multiply(0.24_f32),
+                                );
+                                ui.painter().circle_filled(dot_r.center(), 2.0_f32, dot_col);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(clip(author_name, 18))
+                                            .size(11.0_f32)
+                                            .strong()
+                                            .color(dot_col),
+                                    )
+                                    .truncate()
+                                    .selectable(false),
+                                );
+                                ui.label(
+                                    RichText::new(format!("· {rev_badge}"))
+                                        .monospace()
+                                        .size(9.5_f32)
+                                        .color(p.muted),
+                                );
+                            },
+                            |ui| {
+                                if rev.created > 0 {
+                                    ui.label(
+                                        RichText::new(clock(rev.created))
+                                            .monospace()
+                                            .size(9.5_f32)
+                                            .color(p.muted),
+                                    );
+                                }
+                            },
+                        );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(rev.short_name())
+                                .size(12.0_f32)
+                                .strong()
+                                .color(p.text),
+                        )
+                        .truncate()
+                        .selectable(false),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&headline).size(11.0_f32).color(p.muted),
+                        )
+                        .truncate()
+                        .selectable(false),
+                    );
+                });
+            });
+        });
+
+        let tip = format!(
+            "{} ({rev_badge})\nBy {author_name}\n{headline}\nClick to inspect on Stage Canvas",
+            rev.current.path
+        );
+        if resp.on_hover_text(tip).clicked() {
+            delta_view.open_revision(rev.id, Some(rev.persona_id.clone()), true);
+        }
+        ui.add_space(4.0_f32);
+    }
+}
+
 fn overview_work_card(ui: &mut Ui, w: &WorkNode, focus: &mut Focus, p: theme::Palette) {
     let resp = clickable_card(ui, ("overview-work", &w.id), None, false, |ui| {
         ui.add(
@@ -1523,11 +1950,15 @@ fn resolve_paused_scope(model: &StageModel, person: &PersonaNow) -> String {
     persona_scope
 }
 
+#[allow(clippy::too_many_arguments)]
 fn persona(
     ui: &mut Ui,
     view: &View,
     state: &mut State,
     stream: &StreamMonitorState,
+    ledger: &FileRevisionLedger,
+    delta_service: &mut DeltaService,
+    delta_view: &mut StageDeltaView,
     id: &str,
     focus: &mut Focus,
     actions: &mut Actions,
@@ -1634,6 +2065,8 @@ fn persona(
         };
 
         let active_tool = person.tool.as_deref().and_then(non_empty);
+        let phase_detail = person.active_phase_detail.as_deref().and_then(non_empty);
+        let tool_target = person.tool_target.as_deref().and_then(non_empty);
         let live_draft = person
             .state
             .is_live()
@@ -1644,7 +2077,74 @@ fn persona(
         if person.state.is_live() {
             // 4-Stage Mind Phase Stepper
             stream::paint_phase_stepper(ui, person, hue, time, p, dark);
-            ui.add_space(5.0_f32);
+            ui.add_space(4.0_f32);
+
+            // Live phase detail & active tool target readout
+            if phase_detail.is_some() || tool_target.is_some() {
+                let phase_tone = if person.tool_queued {
+                    p.amber
+                } else if person.state == NowState::Acting {
+                    TEAL
+                } else {
+                    hue
+                };
+                if let Some(detail) = phase_detail {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0_f32;
+                        let (dot_r, _) =
+                            ui.allocate_exact_size(vec2(7.0_f32, 7.0_f32), Sense::hover());
+                        let dot_col = p.ink(phase_tone);
+                        ui.painter().circle_filled(
+                            dot_r.center(),
+                            3.4_f32,
+                            dot_col.gamma_multiply(0.24_f32),
+                        );
+                        ui.painter().circle_filled(dot_r.center(), 2.0_f32, dot_col);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(detail)
+                                    .size(12.0_f32)
+                                    .strong()
+                                    .color(p.text),
+                            )
+                            .wrap(),
+                        );
+                    });
+                }
+                if let Some(target) = tool_target {
+                    ui.add_space(2.0_f32);
+                    egui::Frame::new()
+                        .fill(p.plinth)
+                        .stroke(Stroke::new(0.75_f32, p.hairline))
+                        .corner_radius(5)
+                        .inner_margin(egui::Margin::symmetric(7, 3))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                let tag = if person.tool_queued { "QUEUED" } else { "TARGET" };
+                                ui.label(
+                                    RichText::new(tag)
+                                        .monospace()
+                                        .size(9.0_f32)
+                                        .strong()
+                                        .color(p.ink(phase_tone)),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(target)
+                                            .monospace()
+                                            .size(10.5_f32)
+                                            .color(p.muted),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(target);
+                            });
+                        });
+                }
+                ui.add_space(4.0_f32);
+            }
 
             // Live elapsed timer + stream_bytes / throughput readout
             let elapsed = stream::format_elapsed(person.call_started_at);
@@ -1682,7 +2182,13 @@ fn persona(
                 dark,
             );
         } else {
-            ui.add(egui::Label::new(RichText::new(doing_text).size(13.0_f32).color(p.text)).wrap());
+            let redundant_doing = person.state.is_live()
+                && phase_detail.is_some_and(|d| d.eq_ignore_ascii_case(doing_text.trim()));
+            if !redundant_doing {
+                ui.add(
+                    egui::Label::new(RichText::new(doing_text).size(13.0_f32).color(p.text)).wrap(),
+                );
+            }
             if let Some(draft) = person
                 .draft
                 .as_deref()
@@ -1720,20 +2226,25 @@ fn persona(
                 .wrap(),
             );
         }
+        if let Some(work_id) = person.work.as_deref() {
+            ui.add_space(5.0_f32);
+            ui.scope(|ui| {
+                ui.spacing_mut().interact_size.y = 21.0_f32;
+                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Working on").size(11.0_f32).color(p.muted));
+                    compact_work_pill(ui, model, work_id, focus);
+                });
+            });
+        }
         ui.add_space(5.0_f32);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(6.0_f32, 4.0_f32);
-            if let Some(work_id) = person.work.as_deref() {
-                ui.label(RichText::new("on").size(11.5_f32).color(p.muted));
-                work_chip(ui, model, work_id, focus);
-            }
-            if compact_action_button(ui, "Open Mind Theater", hue, true)
-                .on_hover_text("Inspect live thoughts and neural cadence in the Mind Theater")
-                .clicked()
-            {
-                actions.push(Action::OpenMindStream);
-            }
-        });
+        let (dock_label, dock_tip) = live_dock_action_label(stream);
+        if compact_action_button(ui, dock_label, hue, true)
+            .on_hover_text(dock_tip)
+            .clicked()
+        {
+            actions.push(Action::OpenMindStream);
+        }
         if !person.remaining.is_empty() {
             ui.add_space(6.0_f32);
             let title = format!("Next steps ({})", person.remaining.len());
@@ -1832,6 +2343,20 @@ fn persona(
             }
         });
     }
+
+    // In-Place Visual Delta Sequence (chronological filmstrip + interactive before/after diff)
+    paint_persona_visual_deltas(
+        ui,
+        person,
+        hue,
+        state,
+        ledger,
+        delta_service,
+        delta_view,
+        actions,
+        p,
+        dark,
+    );
 
     // Living Mind (Inline Character Card)
     let is_contextual = person.eval_basis == "Contextual";
@@ -2027,6 +2552,432 @@ fn persona(
     // Recent Activity (last 25 non-quiet events)
     section(ui, "Recent activity");
     timeline_for_node(ui, view, state, &Node::Persona(id.to_owned()), focus, 25);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_persona_visual_deltas(
+    ui: &mut Ui,
+    person: &PersonaNow,
+    hue: Color32,
+    state: &mut State,
+    ledger: &FileRevisionLedger,
+    delta_service: &mut DeltaService,
+    delta_view: &mut StageDeltaView,
+    actions: &mut Actions,
+    p: theme::Palette,
+    dark: bool,
+) {
+    let revs = ledger.persona_revisions(&person.id);
+    if revs.is_empty() {
+        return;
+    }
+
+    let total_revs = revs.len();
+    let newest_idx = total_revs.saturating_sub(1);
+    let selected_idx = if delta_view.follow_live {
+        newest_idx
+    } else {
+        delta_view
+            .selected_rev_id
+            .and_then(|sel_id| revs.iter().position(|r| r.id == sel_id))
+            .unwrap_or(newest_idx)
+    };
+    let selected_rev = revs[selected_idx];
+    let step_num = selected_idx.saturating_add(1);
+
+    let expanded_for_persona = delta_view.expanded
+        && (delta_view.persona_filter.as_deref() == Some(person.id.as_str())
+            || delta_view
+                .selected_rev_id
+                .is_some_and(|sid| revs.iter().any(|r| r.id == sid)));
+
+    // Section header (height-bounded Sides)
+    ui.add_space(12.0_f32);
+    let narrow_hdr = ui.available_width() < 275.0_f32;
+    egui::Sides::new()
+        .height(22.0_f32)
+        .spacing(6.0_f32)
+        .shrink_left()
+        .show(
+            ui,
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 5.0_f32;
+                if person.state.is_live() {
+                    let (dot_r, _) =
+                        ui.allocate_exact_size(vec2(8.0_f32, 8.0_f32), Sense::hover());
+                    let dot_ink = p.ink(TEAL);
+                    ui.painter().circle_filled(
+                        dot_r.center(),
+                        3.8_f32,
+                        dot_ink.gamma_multiply(0.24_f32),
+                    );
+                    ui.painter().circle_filled(dot_r.center(), 2.2_f32, dot_ink);
+                }
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("VISUAL DELTAS · {total_revs}"))
+                            .monospace()
+                            .size(10.0_f32)
+                            .color(p.muted)
+                            .extra_letter_spacing(1.2_f32),
+                    )
+                    .truncate(),
+                );
+            },
+            |ui| {
+                let expand_lbl = if narrow_hdr {
+                    "Stage ↗"
+                } else {
+                    "Expand on Stage ↗"
+                };
+                if !expanded_for_persona
+                    && delta_pill_button(ui, expand_lbl, TEAL, false, true)
+                        .on_hover_text("Expand this visual diff sequence onto the Stage Canvas")
+                        .clicked()
+                {
+                    delta_view.open_revision(selected_rev.id, Some(person.id.clone()), true);
+                }
+            },
+        );
+    ui.add_space(4.0_f32);
+
+    if expanded_for_persona {
+        // Sleek 34px banner while Stage Canvas owns the expanded diff viewport
+        let banner_fill = dual_wash(p, dark, TEAL);
+        let banner_border = dual_border(p, dark, TEAL);
+        let banner_ink = p.ink_on(TEAL, banner_fill);
+        egui::Frame::new()
+            .fill(banner_fill)
+            .stroke(Stroke::new(0.9_f32, banner_border))
+            .corner_radius(7)
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                egui::Sides::new()
+                    .height(22.0_f32)
+                    .spacing(6.0_f32)
+                    .shrink_left()
+                    .show(
+                        ui,
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "Inspecting step {step_num}/{total_revs} on Stage Canvas"
+                                    ))
+                                    .size(11.5_f32)
+                                    .strong()
+                                    .color(banner_ink),
+                                )
+                                .truncate(),
+                            );
+                        },
+                        |ui| {
+                            if delta_pill_button(ui, "↙ Collapse", TEAL, true, true)
+                                .on_hover_text("Return visual diff inspector into Focus Drawer")
+                                .clicked()
+                            {
+                                delta_view.collapse();
+                            }
+                        },
+                    );
+            });
+        return;
+    }
+
+    // 1. Chronological Filmstrip (94px tall, oldest -> newest, 104x84px frames, 94x48px thumbs)
+    let should_scroll_to_active = state.last_delta_scroll_rev != Some(selected_rev.id);
+    if should_scroll_to_active {
+        state.last_delta_scroll_rev = Some(selected_rev.id);
+    }
+
+    // Prioritize the active revision and its visible filmstrip neighbors before scrolling
+    // so the newest frames (e.g. v28→v29 PCB/metric diffs) render crisply without waiting
+    // behind early off-target frames on the initial scroll-jump frame.
+    let target_lo = selected_idx.saturating_sub(3);
+    let target_hi = selected_idx.saturating_add(2).min(newest_idx);
+    delta_service.request(selected_rev.delta_key(), Priority::Interactive);
+    for idx in (target_lo..=target_hi).rev() {
+        if idx != selected_idx {
+            delta_service.request(revs[idx].delta_key(), Priority::Visible);
+        }
+    }
+
+    egui::ScrollArea::horizontal()
+        .id_salt(("drawer-delta-strip", person.id.as_str()))
+        .max_height(94.0_f32)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                for (idx, rev) in revs.iter().enumerate() {
+                    let is_selected = idx == selected_idx;
+                    let step = idx.saturating_add(1);
+                    let (card_rect, resp) =
+                        ui.allocate_exact_size(vec2(104.0_f32, 84.0_f32), Sense::click());
+                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if is_selected && should_scroll_to_active {
+                        let align = if selected_idx == newest_idx {
+                            egui::Align::Max
+                        } else {
+                            egui::Align::Center
+                        };
+                        resp.scroll_to_me(Some(align));
+                    }
+                    if ui.is_rect_visible(card_rect) {
+                        let in_target_window = idx >= target_lo && idx <= target_hi;
+                        let thumb_delta = if should_scroll_to_active && !in_target_window {
+                            delta_service.get(&rev.delta_key())
+                        } else {
+                            delta_service.get_or_request(
+                                rev.delta_key(),
+                                if is_selected {
+                                    Priority::Interactive
+                                } else {
+                                    Priority::Visible
+                                },
+                            )
+                        };
+                        let hovered = resp.hovered() || resp.has_focus();
+                        let card_fill = if is_selected {
+                            p.panel
+                                .lerp_to_gamma(hue, if dark { 0.16_f32 } else { 0.09_f32 })
+                        } else if hovered {
+                            p.panel
+                                .lerp_to_gamma(p.hover, if dark { 0.45_f32 } else { 0.55_f32 })
+                        } else {
+                            p.canvas
+                        };
+                        let card_border = if is_selected {
+                            Stroke::new(1.35_f32, p.ink_on(hue, card_fill))
+                        } else if hovered {
+                            Stroke::new(0.95_f32, dual_border(p, dark, hue))
+                        } else {
+                            Stroke::new(0.8_f32, p.border)
+                        };
+                        let painter = ui.painter().with_clip_rect(card_rect);
+                        painter.rect(
+                            card_rect,
+                            egui::CornerRadius::same(6),
+                            card_fill,
+                            card_border,
+                            egui::StrokeKind::Inside,
+                        );
+
+                        let inner_left = card_rect.left() + 5.0_f32;
+                        let inner_w = 94.0_f32;
+
+                        // Top step #k · rev_badge
+                        let top_text = format!("#{step} · {}", rev.rev_badge());
+                        let top_col = if is_selected {
+                            p.ink_on(hue, card_fill)
+                        } else {
+                            p.muted
+                        };
+                        let top_galley = egui::WidgetText::from(
+                            RichText::new(top_text)
+                                .monospace()
+                                .size(9.0_f32)
+                                .strong()
+                                .color(top_col),
+                        )
+                        .into_galley(
+                            ui,
+                            Some(egui::TextWrapMode::Truncate),
+                            inner_w,
+                            egui::FontSelection::Default,
+                        );
+                        painter.galley(
+                            pos2(inner_left, card_rect.top() + 3.5_f32),
+                            top_galley,
+                            top_col,
+                        );
+
+                        // Middle 94x48px visual delta mini-thumb (enables crisp PCB & hero metric headers)
+                        let thumb_rect = egui::Rect::from_min_size(
+                            pos2(inner_left, card_rect.top() + 17.5_f32),
+                            vec2(inner_w, 48.0_f32),
+                        );
+                        paint_delta_mini_thumb(
+                            ui,
+                            thumb_rect,
+                            rev,
+                            thumb_delta.as_deref(),
+                            delta_service,
+                            hue,
+                            p,
+                            dark,
+                        );
+
+                        // Bottom truncated filename
+                        let name_col = if is_selected { p.text } else { p.muted };
+                        let name_galley = egui::WidgetText::from(
+                            RichText::new(rev.short_name())
+                                .size(9.5_f32)
+                                .color(name_col),
+                        )
+                        .into_galley(
+                            ui,
+                            Some(egui::TextWrapMode::Truncate),
+                            inner_w,
+                            egui::FontSelection::Default,
+                        );
+                        painter.galley(
+                            pos2(
+                                inner_left,
+                                card_rect.bottom() - name_galley.size().y - 3.5_f32,
+                            ),
+                            name_galley,
+                            name_col,
+                        );
+
+                        let tip_headline = delta_rev_headline(rev, thumb_delta.as_deref());
+                        let tip = format!(
+                            "Step #{step}/{total_revs} · {}\n{}\n{tip_headline}",
+                            rev.rev_badge(),
+                            rev.current.path
+                        );
+                        if resp.on_hover_text(tip).clicked() {
+                            delta_view.selected_rev_id = Some(rev.id);
+                            delta_view.follow_live = false;
+                            delta_view.playing = false;
+                        }
+                    } else if resp.clicked() {
+                        delta_view.selected_rev_id = Some(rev.id);
+                        delta_view.follow_live = false;
+                        delta_view.playing = false;
+                    }
+                }
+            });
+        });
+
+    // 2. In-Place Before/After Visual Diff Card
+    ui.add_space(6.0_f32);
+    let selected_delta =
+        delta_service.get_or_request(selected_rev.delta_key(), Priority::Interactive);
+    if let Some(prev_idx) = selected_idx.checked_sub(1) {
+        if let Some(prev_rev) = revs.get(prev_idx) {
+            delta_service.request(prev_rev.delta_key(), Priority::Prefetch);
+        }
+    }
+    if let Some(next_rev) = revs.get(selected_idx.saturating_add(1)) {
+        delta_service.request(next_rev.delta_key(), Priority::Prefetch);
+    }
+
+    editorial_card(ui, None, |ui| {
+        paint_delta_inspector(
+            ui,
+            selected_rev,
+            selected_delta.as_deref(),
+            delta_service,
+            &mut state.delta_inspector,
+            224.0_f32,
+            true,
+            p,
+            dark,
+        );
+        ui.add_space(4.0_f32);
+        hairline_divider(ui);
+        ui.add_space(2.0_f32);
+
+        let avail_footer_w = ui.available_width();
+        let narrow_footer = avail_footer_w < 300.0_f32;
+        let tight_footer = avail_footer_w < 262.0_f32;
+        let footer_gap = if tight_footer { 3.0_f32 } else { 4.0_f32 };
+        let can_prev = selected_idx > 0;
+        let can_next = selected_idx.saturating_add(1) < total_revs;
+        let has_open_ref = !selected_rev.current.reference.trim().is_empty();
+        let open_label = if narrow_footer { "Open ↗" } else { "Open file ↗" };
+        let follow_live = delta_view.follow_live;
+        let mut step_to_rev: Option<u64> = None;
+        let mut toggle_live = false;
+        let mut expand_on_stage = false;
+
+        egui::Sides::new()
+            .height(22.0_f32)
+            .spacing(footer_gap)
+            .shrink_left()
+            .show(
+                ui,
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = footer_gap;
+                    if delta_pill_button(ui, "◀", p.muted, false, can_prev)
+                        .on_hover_text("Previous revision")
+                        .clicked()
+                    {
+                        if let Some(prev_idx) = selected_idx.checked_sub(1) {
+                            if let Some(prev_rev) = revs.get(prev_idx) {
+                                step_to_rev = Some(prev_rev.id);
+                            }
+                        }
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("{step_num}/{total_revs}"))
+                                .monospace()
+                                .size(10.5_f32)
+                                .color(p.text),
+                        )
+                        .extend(),
+                    );
+                    if delta_pill_button(ui, "▶", p.muted, false, can_next)
+                        .on_hover_text("Next revision")
+                        .clicked()
+                    {
+                        if let Some(next_rev) = revs.get(selected_idx.saturating_add(1)) {
+                            step_to_rev = Some(next_rev.id);
+                        }
+                    }
+                    let live_label = if follow_live { "Live ●" } else { "Live" };
+                    if delta_pill_button(ui, live_label, TEAL, follow_live, true)
+                        .on_hover_text(if follow_live {
+                            "Following newest revision automatically"
+                        } else {
+                            "Jump to newest revision and follow live updates"
+                        })
+                        .clicked()
+                    {
+                        toggle_live = true;
+                    }
+                },
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = footer_gap;
+                    // Right-to-left order: Open file rightmost, Stage to its left.
+                    if delta_pill_button(ui, open_label, p.muted, false, has_open_ref)
+                        .on_hover_text("Open file in full viewer")
+                        .clicked()
+                    {
+                        actions.push(Action::OpenResource(
+                            selected_rev.current.reference.clone(),
+                        ));
+                    }
+                    if delta_pill_button(ui, "Stage ↗", TEAL, false, true)
+                        .on_hover_text("Expand visual delta sequence on Stage Canvas")
+                        .clicked()
+                    {
+                        expand_on_stage = true;
+                    }
+                },
+            );
+
+        if let Some(target_id) = step_to_rev {
+            delta_view.selected_rev_id = Some(target_id);
+            delta_view.follow_live = false;
+            delta_view.playing = false;
+        }
+        if toggle_live {
+            delta_view.follow_live = !delta_view.follow_live;
+            if delta_view.follow_live {
+                delta_view.playing = false;
+                if let Some(last) = revs.last() {
+                    delta_view.selected_rev_id = Some(last.id);
+                }
+            }
+        }
+        if expand_on_stage {
+            delta_view.open_revision(selected_rev.id, Some(person.id.clone()), true);
+        }
+    });
 }
 
 fn paint_compact_radar(
@@ -2920,7 +3871,12 @@ fn outcome(ui: &mut Ui, view: &View, state: &mut State, reference: &str, focus: 
     // Filtered Timeline
     section(ui, "Timeline");
     let key_focus = Focus::Outcome(reference.to_owned());
-    let indices = state.cached_timeline(model.generation, &key_focus, 25, || {
+    let indices = state.cached_timeline(
+        model.timeline_generation,
+        model.timeline.len(),
+        &key_focus,
+        25,
+        || {
         let direct: Vec<usize> = model
             .timeline_for(&Node::Outcome(reference.to_owned()))
             .filter(|e| !e.is_quiet())
@@ -2949,10 +3905,14 @@ fn outcome(ui: &mut Ui, view: &View, state: &mut State, reference: &str, focus: 
 // 5. Focus::Delivery(ref) — Delivery Inspection & Direct Review
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn delivery(
     ui: &mut Ui,
     view: &View,
     state: &mut State,
+    ledger: &FileRevisionLedger,
+    delta_service: &mut DeltaService,
+    delta_view: &mut StageDeltaView,
     reference: &str,
     focus: &mut Focus,
     actions: &mut Actions,
@@ -3288,7 +4248,16 @@ fn delivery(
 
                 if state.peek_ref.as_deref() == Some(artifact.reference.as_str()) {
                     ui.add_space(4.0_f32);
-                    paint_quick_peek_card(ui, view, state, artifact, actions);
+                    paint_quick_peek_card(
+                        ui,
+                        view,
+                        state,
+                        ledger,
+                        delta_service,
+                        delta_view,
+                        artifact,
+                        actions,
+                    );
                     ui.add_space(2.0_f32);
                 }
             }
@@ -3625,6 +4594,10 @@ fn is_non_text_peek_ext(ext: &str, media: &str) -> bool {
             | "mov"
             | "bin"
             | "wasm"
+            | "kicad_sch"
+            | "kicad_pcb"
+            | "kicad_mod"
+            | "kicad_sym"
     ) || media.starts_with("image/")
         || media.starts_with("audio/")
         || media.starts_with("video/")
@@ -3801,16 +4774,21 @@ fn ensure_quick_peek<'a>(
     entry
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_quick_peek_card(
     ui: &mut Ui,
     view: &View,
     state: &mut State,
+    ledger: &FileRevisionLedger,
+    delta_service: &mut DeltaService,
+    delta_view: &mut StageDeltaView,
     artifact: &DeliveryArtifact,
     actions: &mut Actions,
 ) {
     let p = theme::palette(ui);
+    let dark = palette_is_dark(p);
     let mut collapse = false;
-    let entry = ensure_quick_peek(ui.ctx(), &mut state.peek_cache, view.root, artifact);
+    let matched_rev = find_revision_for_artifact(ledger, artifact);
     egui::Frame::new()
         .fill(p.plinth)
         .stroke(Stroke::new(0.85_f32, p.border))
@@ -3835,99 +4813,155 @@ fn paint_quick_peek_card(
             });
             ui.add_space(4.0_f32);
 
-            match &entry.loaded {
-                None => {
-                    ui.horizontal(|ui| {
-                        ui.add(egui::Spinner::new().size(13.0_f32).color(p.accent));
-                        ui.label(
-                            RichText::new("Loading quick preview…")
-                                .size(11.5_f32)
-                                .color(p.muted),
-                        );
-                    });
-                }
-                Some(loaded) => {
-                    match &loaded.body {
-                        QuickPeekBody::Markdown(text) => {
-                            egui::ScrollArea::vertical()
-                                .id_salt(("drawer-peek-md", &artifact.reference))
-                                .max_height(175.0_f32)
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| {
-                                    drawer_markdown(ui, text);
-                                });
-                        }
-                        QuickPeekBody::Json(text) | QuickPeekBody::Text(text) => {
-                            egui::ScrollArea::vertical()
-                                .id_salt(("drawer-peek-txt", &artifact.reference))
-                                .max_height(175.0_f32)
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(text)
-                                                .monospace()
-                                                .size(11.0_f32)
-                                                .color(p.text),
-                                        )
-                                        .wrap()
-                                        .selectable(true),
-                                    );
-                                });
-                        }
-                        QuickPeekBody::Binary { summary } => {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(summary)
-                                        .monospace()
-                                        .size(10.5_f32)
-                                        .color(p.text),
-                                )
-                                .wrap(),
-                            );
-                            ui.add_space(2.0_f32);
+            if let Some(rev) = matched_rev {
+                let delta =
+                    delta_service.get_or_request(rev.delta_key(), Priority::Interactive);
+                paint_delta_inspector(
+                    ui,
+                    rev,
+                    delta.as_deref(),
+                    delta_service,
+                    &mut state.delta_inspector,
+                    210.0_f32,
+                    true,
+                    p,
+                    dark,
+                );
+            } else {
+                let entry =
+                    ensure_quick_peek(ui.ctx(), &mut state.peek_cache, view.root, artifact);
+                match &entry.loaded {
+                    None => {
+                        ui.horizontal(|ui| {
+                            paint_calm_spinner(ui, 13.0_f32, p.accent, p.hairline);
                             ui.label(
-                                RichText::new("Visual / binary asset — open full viewer to inspect.")
+                                RichText::new("Loading quick preview…")
                                     .size(11.5_f32)
                                     .color(p.muted),
                             );
+                        });
+                    }
+                    Some(loaded) => {
+                        match &loaded.body {
+                            QuickPeekBody::Markdown(text) => {
+                                egui::ScrollArea::vertical()
+                                    .id_salt(("drawer-peek-md", &artifact.reference))
+                                    .max_height(175.0_f32)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        drawer_markdown(ui, text);
+                                    });
+                            }
+                            QuickPeekBody::Json(text) | QuickPeekBody::Text(text) => {
+                                egui::ScrollArea::vertical()
+                                    .id_salt(("drawer-peek-txt", &artifact.reference))
+                                    .max_height(175.0_f32)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(text)
+                                                    .monospace()
+                                                    .size(11.0_f32)
+                                                    .color(p.text),
+                                            )
+                                            .wrap()
+                                            .selectable(true),
+                                        );
+                                    });
+                            }
+                            QuickPeekBody::Binary { summary } => {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(summary)
+                                            .monospace()
+                                            .size(10.5_f32)
+                                            .color(p.text),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(2.0_f32);
+                                ui.label(
+                                    RichText::new(
+                                        "Visual / binary asset — open full viewer to inspect.",
+                                    )
+                                    .size(11.5_f32)
+                                    .color(p.muted),
+                                );
+                            }
+                            QuickPeekBody::Error(err) => {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(err).size(11.5_f32).color(p.muted),
+                                    )
+                                    .wrap(),
+                                );
+                            }
                         }
-                        QuickPeekBody::Error(err) => {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(err).size(11.5_f32).color(p.muted),
-                                )
-                                .wrap(),
+                        if loaded.truncated {
+                            ui.add_space(3.0_f32);
+                            let sz_note = loaded
+                                .total_bytes
+                                .map(|sz| format!(" · {} total", format_bytes(sz)))
+                                .unwrap_or_default();
+                            ui.label(
+                                RichText::new(format!("Snippet truncated{sz_note}"))
+                                    .monospace()
+                                    .size(9.5_f32)
+                                    .color(p.muted),
                             );
                         }
-                    }
-                    if loaded.truncated {
-                        ui.add_space(3.0_f32);
-                        let sz_note = loaded
-                            .total_bytes
-                            .map(|sz| format!(" · {} total", format_bytes(sz)))
-                            .unwrap_or_default();
-                        ui.label(
-                            RichText::new(format!("Snippet truncated{sz_note}"))
-                                .monospace()
-                                .size(9.5_f32)
-                                .color(p.muted),
-                        );
                     }
                 }
             }
 
             ui.add_space(6.0_f32);
-            ui.horizontal(|ui| {
-                if secondary_link(ui, "Hide preview").clicked() {
-                    collapse = true;
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if compact_action_button(ui, "Open full viewer ↗", TEAL, true).clicked() {
-                        actions.push(Action::OpenResource(artifact.reference.clone()));
-                    }
-                });
-            });
+            let narrow = ui.available_width() < 305.0_f32;
+            egui::Sides::new()
+                .height(22.0_f32)
+                .spacing(4.0_f32)
+                .shrink_left()
+                .show(
+                    ui,
+                    |ui| {
+                        if secondary_link(ui, "Hide preview").clicked() {
+                            collapse = true;
+                        }
+                    },
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0_f32;
+                        let open_lbl = if matched_rev.is_some() && narrow {
+                            "Open ↗"
+                        } else if matched_rev.is_some() {
+                            "Open viewer ↗"
+                        } else {
+                            "Open full viewer ↗"
+                        };
+                        if delta_pill_button(ui, open_lbl, p.muted, false, true)
+                            .on_hover_text("Open in full file viewer")
+                            .clicked()
+                        {
+                            actions.push(Action::OpenResource(artifact.reference.clone()));
+                        }
+                        if let Some(rev) = matched_rev {
+                            let expand_lbl = if narrow {
+                                "Stage ↗"
+                            } else {
+                                "Expand on Stage ↗"
+                            };
+                            if delta_pill_button(ui, expand_lbl, TEAL, false, true)
+                                .on_hover_text("Expand visual diff on Stage Canvas")
+                                .clicked()
+                            {
+                                delta_view.open_revision(
+                                    rev.id,
+                                    Some(rev.persona_id.clone()),
+                                    true,
+                                );
+                            }
+                        }
+                    },
+                );
         });
     if collapse {
         state.peek_ref = None;

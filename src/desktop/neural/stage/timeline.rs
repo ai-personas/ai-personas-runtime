@@ -1,15 +1,21 @@
-//! Bottom unified activity timeline: collapsible 32px live ticker with a mini
-//! density sparkline, expanding to a resizable activity strip with kind filter
-//! pills, an interactive chronological persona-colored scrubber, and virtualized
-//! event rows. Clicking a row or scrubbing focuses that event.
+//! Bottom activity log / raw timeline: keyed on `timeline_generation` so 80ms
+//! stream ticks never rescan historical events. Renders kind filter pills, an
+//! interactive persona-colored scrubber with a live pulsing teal beacon, pinned
+//! top "Live now" rows for actively working personas, and virtualized event rows
+//! with `HH:MM:SS` timestamps for recent activity.
 use super::{
     clock,
-    model::{clip, Entry, EntryKind, Node, StageModel},
-    Actions, Focus, View,
+    model::{clip, Entry, EntryKind, Node, PersonaNow, StageModel},
+    stream, Actions, Focus, View,
 };
 use crate::desktop::theme;
 use eframe::egui::{
-    self, Color32, CornerRadius, Pos2, Rect, RichText, Shape, Stroke, StrokeKind,
+    self, pos2, vec2, Align, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, RichText,
+    Sense, Shape, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, WidgetText,
+};
+use std::{
+    collections::BTreeSet,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 const TEAL: Color32 = Color32::from_rgb(103, 198, 185);
@@ -73,7 +79,8 @@ impl KindFilter {
 
 #[derive(PartialEq, Eq)]
 struct CacheKey {
-    generation: u64,
+    timeline_generation: u64,
+    timeline_len: usize,
     scope_work: Option<String>,
     filter: KindFilter,
     quiet: bool,
@@ -83,16 +90,19 @@ struct CacheKey {
 }
 
 impl CacheKey {
+    #[allow(clippy::too_many_arguments)]
     fn matches_rows(
         &self,
-        generation: u64,
+        timeline_generation: u64,
+        timeline_len: usize,
         scope_work: Option<&str>,
         filter: KindFilter,
         quiet: bool,
         follow_focus: bool,
         focus_node: Option<&Node>,
     ) -> bool {
-        self.generation == generation
+        self.timeline_generation == timeline_generation
+            && self.timeline_len == timeline_len
             && self.scope_work.as_deref() == scope_work
             && self.filter == filter
             && self.quiet == quiet
@@ -111,13 +121,21 @@ struct ExpandedCache {
 }
 
 struct CollapsedKey {
-    generation: u64,
+    timeline_generation: u64,
+    timeline_len: usize,
     scope_work: Option<String>,
 }
 
 impl CollapsedKey {
-    fn matches(&self, generation: u64, scope_work: Option<&str>) -> bool {
-        self.generation == generation && self.scope_work.as_deref() == scope_work
+    fn matches(
+        &self,
+        timeline_generation: u64,
+        timeline_len: usize,
+        scope_work: Option<&str>,
+    ) -> bool {
+        self.timeline_generation == timeline_generation
+            && self.timeline_len == timeline_len
+            && self.scope_work.as_deref() == scope_work
     }
 }
 
@@ -166,10 +184,12 @@ impl State {
         } else {
             None
         };
-        let generation = model.generation;
+        let timeline_generation = model.timeline_generation;
+        let timeline_len = model.timeline.len();
         if let Some(cache) = self.cache.as_mut() {
             if cache.key.matches_rows(
-                generation,
+                timeline_generation,
+                timeline_len,
                 scope_work,
                 self.filter,
                 self.quiet,
@@ -219,7 +239,8 @@ impl State {
         let key_focus_node = focus_node.cloned();
         self.cache = Some(ExpandedCache {
             key: CacheKey {
-                generation,
+                timeline_generation,
+                timeline_len,
                 scope_work: scope_work.map(str::to_owned),
                 filter: self.filter,
                 quiet: self.quiet,
@@ -236,11 +257,10 @@ impl State {
     }
 
     fn ensure_collapsed_cache(&mut self, model: &StageModel, scope_work: Option<&str>) {
-        if self
-            .collapsed_cache
-            .as_ref()
-            .is_some_and(|c| c.key.matches(model.generation, scope_work))
-        {
+        if self.collapsed_cache.as_ref().is_some_and(|c| {
+            c.key
+                .matches(model.timeline_generation, model.timeline.len(), scope_work)
+        }) {
             return;
         }
         self.collapsed_cache = Some(build_collapsed_cache(model, scope_work));
@@ -294,17 +314,88 @@ fn fmt_count(n: usize) -> String {
     out
 }
 
-/// Paint the timeline as the bottom-most panel.
-pub(super) fn show(
+fn clock_hms(ts: i64) -> String {
+    let day_secs = ts.rem_euclid(86400);
+    let h = day_secs / 3600;
+    let m = (day_secs % 3600) / 60;
+    let s = day_secs % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+fn current_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+fn format_event_time(created: i64, now_unix: i64, latest_ts: i64) -> String {
+    let recent_wall = now_unix > 0 && now_unix.saturating_sub(created) <= 86_400;
+    let recent_session = latest_ts > 0 && latest_ts.saturating_sub(created) <= 3_600;
+    if recent_wall || recent_session {
+        clock_hms(created)
+    } else {
+        clock(created)
+    }
+}
+
+fn live_scoped_personas<'a>(view: &View<'a>) -> Vec<&'a PersonaNow> {
+    let model = view.model;
+    let mut live: Vec<&PersonaNow> = match view.scope_work {
+        Some(wid) => {
+            let member_ids: BTreeSet<&str> = model
+                .work(wid)
+                .map(|w| w.members.iter().map(String::as_str).collect())
+                .unwrap_or_default();
+            model
+                .personas
+                .iter()
+                .filter(|pr| {
+                    pr.state.is_live()
+                        && (pr.work.as_deref() == Some(wid)
+                            || pr.works.iter().any(|w| w == wid)
+                            || member_ids.contains(pr.id.as_str()))
+                })
+                .collect()
+        }
+        None => model.personas.iter().filter(|pr| pr.state.is_live()).collect(),
+    };
+    live.sort_by(|a, b| {
+        a.live_draft
+            .is_none()
+            .cmp(&b.live_draft.is_none())
+            .then_with(|| a.state.cmp(&b.state))
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    live
+}
+
+/// Paint the timeline embedded inside the Always-Live Bottom Dock (`Raw Log` tab).
+#[allow(dead_code)]
+pub(crate) fn show_embedded(
+    ui: &mut Ui,
+    view: &View,
+    state: &mut State,
+    focus: &mut Focus,
+    actions: &mut Actions,
+) {
+    let dark = ui.visuals().dark_mode;
+    let p = theme::Palette::new(dark);
+    show_expanded_body(ui, view, state, focus, actions, p, dark, false);
+}
+
+/// Paint the timeline as the standalone bottom-most panel (legacy compatibility).
+#[allow(dead_code)]
+pub(crate) fn show(
     ctx: &egui::Context,
     view: &View,
     state: &mut State,
     focus: &mut Focus,
-    _actions: &mut Actions,
+    actions: &mut Actions,
 ) {
     let dark = ctx.style().visuals.dark_mode;
     let p = theme::Palette::new(dark);
-    let collapsed = state.collapsed || view.model.timeline.is_empty();
+    let any_live = view.model.personas.iter().any(|pr| pr.state.is_live());
+    let collapsed = state.collapsed || (view.model.timeline.is_empty() && !any_live);
     let panel_id = if collapsed {
         "stage-timeline-collapsed"
     } else {
@@ -326,133 +417,224 @@ pub(super) fn show(
             .height_range(100.0_f32..=360.0_f32)
     };
     let bar = panel.show(ctx, |ui| {
-        let model = view.model;
-        if !matches!(*focus, Focus::Event(_)) {
-            state.pinned_focus = focus.node(model);
-        }
         if collapsed {
+            if !matches!(*focus, Focus::Event(_)) {
+                state.pinned_focus = focus.node(view.model);
+            }
             collapsed_bar(ui, view, state, focus, p, dark);
             return;
         }
-        let has_focus = state.pinned_focus.is_some() || has_focus_node(focus, model);
-        let bucket_count = scrubber_bucket_count(ui.available_width());
-        state.ensure_expanded_cache(model, view.scope_work, focus, bucket_count);
-        let (rows_len, scoped_total) = match state.cache.as_ref() {
-            Some(c) => (c.rows.len(), c.scoped_total),
-            None => (0, 0),
-        };
+        show_expanded_body(ui, view, state, focus, actions, p, dark, true);
+    });
+    let r = bar.response.rect;
+    ctx.layer_painter(bar.response.layer_id).line_segment(
+        [
+            Pos2::new(r.left(), r.top() + 0.5_f32),
+            Pos2::new(r.right(), r.top() + 0.5_f32),
+        ],
+        Stroke::new(1.0_f32, p.border),
+    );
+}
 
-        // Header bar: toggle + filtered count + pill filters + right-aligned toggles (wraps gracefully < 820px).
-        let mut filter_changed = false;
-        let count_text = if rows_len == scoped_total {
-            format!(
-                "{} {}",
-                fmt_count(rows_len),
-                if rows_len == 1 { "event" } else { "events" }
-            )
-        } else if scoped_total > rows_len && rows_len == MAX_ROWS {
-            format!(
-                "latest {} of {}",
-                fmt_count(rows_len),
-                fmt_count(scoped_total)
-            )
-        } else {
-            format!("{} / {}", fmt_count(rows_len), fmt_count(scoped_total))
-        };
-        let hdr_w = ui.available_width();
-        if hdr_w < 820.0_f32 {
-            let ultra_compact = hdr_w < 640.0_f32;
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 4.0_f32);
-                ui.spacing_mut().button_padding = egui::vec2(6.0_f32, 2.0_f32);
-                if toggle_heading(ui, false, p).clicked() {
-                    state.collapsed = true;
+#[allow(clippy::too_many_arguments)]
+fn show_expanded_body(
+    ui: &mut Ui,
+    view: &View,
+    state: &mut State,
+    focus: &mut Focus,
+    _actions: &mut Actions,
+    p: theme::Palette,
+    dark: bool,
+    show_collapse_toggle: bool,
+) {
+    let model = view.model;
+    if !matches!(*focus, Focus::Event(_)) {
+        state.pinned_focus = focus.node(model);
+    }
+    let has_focus = state.pinned_focus.is_some() || has_focus_node(focus, model);
+    let bucket_count = scrubber_bucket_count(ui.available_width());
+    state.ensure_expanded_cache(model, view.scope_work, focus, bucket_count);
+    let (rows_len, scoped_total) = match state.cache.as_ref() {
+        Some(c) => (c.rows.len(), c.scoped_total),
+        None => (0, 0),
+    };
+
+    let live_personas = live_scoped_personas(view);
+    let any_live = !live_personas.is_empty();
+    let active_filter = state.filter;
+    let active_follow_focus = state.follow_focus;
+    let active_quiet = state.quiet;
+
+    // Header bar: filter pills + right-aligned toggles (height-bounded Sides when wide, wrapped when compact).
+    let mut filter_changed = false;
+    let count_text = if rows_len == scoped_total {
+        format!(
+            "{} {}",
+            fmt_count(rows_len),
+            if rows_len == 1 { "event" } else { "events" }
+        )
+    } else if scoped_total > rows_len && rows_len == MAX_ROWS {
+        format!(
+            "latest {} of {}",
+            fmt_count(rows_len),
+            fmt_count(scoped_total)
+        )
+    } else {
+        format!("{} / {}", fmt_count(rows_len), fmt_count(scoped_total))
+    };
+
+    let mut collapse_clicked = false;
+    let mut next_filter: Option<KindFilter> = None;
+    let mut toggle_focus = false;
+    let mut toggle_quiet = false;
+
+    let hdr_w = ui.available_width();
+    if hdr_w < 760.0_f32 {
+        let ultra_compact = hdr_w < 580.0_f32;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0_f32, 4.0_f32);
+            ui.spacing_mut().button_padding = vec2(6.0_f32, 2.0_f32);
+            if show_collapse_toggle && toggle_heading(ui, false, p).clicked() {
+                collapse_clicked = true;
+            }
+            ui.label(
+                RichText::new(&count_text)
+                    .monospace()
+                    .size(10.5_f32)
+                    .color(p.muted),
+            );
+            for kind in KindFilter::ALL {
+                let active = active_filter == kind;
+                if pill_button(ui, kind.label(), active, kind.tone(p), p, dark).clicked()
+                    && active_filter != kind
+                {
+                    next_filter = Some(kind);
                 }
-                ui.label(RichText::new(&count_text).monospace().size(10.5_f32).color(p.muted));
-                for kind in KindFilter::ALL {
-                    let active = state.filter == kind;
-                    if pill_button(ui, kind.label(), active, kind.tone(p), p, dark).clicked()
-                        && state.filter != kind
-                    {
-                        state.filter = kind;
-                        filter_changed = true;
-                    }
-                }
-                let focus_label = if ultra_compact { "Focus" } else { "Only focus" };
-                let quiet_label = if ultra_compact { "Quiet" } else { "Bookkeeping" };
-                ui.add_enabled_ui(has_focus, |ui| {
-                    let active = has_focus && state.follow_focus;
-                    if pill_button(ui, focus_label, active, p.accent, p, dark)
-                        .on_hover_text("Filter timeline to events touching the current focus")
-                        .clicked()
-                    {
-                        state.follow_focus = !state.follow_focus;
-                        filter_changed = true;
-                    }
-                });
-                if pill_button(ui, quiet_label, state.quiet, p.muted, p, dark)
-                    .on_hover_text("Show appraisal and bootstrap bookkeeping events")
+            }
+            let focus_label = if ultra_compact { "Focus" } else { "Only focus" };
+            let quiet_label = if ultra_compact { "Quiet" } else { "Bookkeeping" };
+            ui.add_enabled_ui(has_focus, |ui| {
+                let active = has_focus && active_follow_focus;
+                if pill_button(ui, focus_label, active, p.accent, p, dark)
+                    .on_hover_text("Filter timeline to events touching the current focus")
                     .clicked()
                 {
-                    state.quiet = !state.quiet;
-                    filter_changed = true;
+                    toggle_focus = true;
                 }
             });
-        } else {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0_f32;
-                ui.spacing_mut().button_padding = egui::vec2(7.0_f32, 2.0_f32);
-                if toggle_heading(ui, false, p).clicked() {
-                    state.collapsed = true;
-                }
-                ui.label(RichText::new(&count_text).monospace().size(10.5_f32).color(p.muted));
-                ui.add_space(4.0_f32);
-                for kind in KindFilter::ALL {
-                    let active = state.filter == kind;
-                    if pill_button(ui, kind.label(), active, kind.tone(p), p, dark).clicked()
-                        && state.filter != kind
-                    {
-                        state.filter = kind;
-                        filter_changed = true;
-                    }
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if pill_button(ui, quiet_label, active_quiet, p.muted, p, dark)
+                .on_hover_text("Show appraisal and bootstrap bookkeeping events")
+                .clicked()
+            {
+                toggle_quiet = true;
+            }
+        });
+    } else {
+        egui::Sides::new()
+            .height(22.0_f32)
+            .spacing(8.0_f32)
+            .shrink_left()
+            .show(
+                ui,
+                |ui| {
                     ui.spacing_mut().item_spacing.x = 5.0_f32;
-                    ui.spacing_mut().button_padding = egui::vec2(7.0_f32, 2.0_f32);
-                    if pill_button(ui, "Bookkeeping", state.quiet, p.muted, p, dark)
+                    ui.spacing_mut().button_padding = vec2(7.0_f32, 2.0_f32);
+                    if show_collapse_toggle && toggle_heading(ui, false, p).clicked() {
+                        collapse_clicked = true;
+                    }
+                    ui.label(
+                        RichText::new(&count_text)
+                            .monospace()
+                            .size(10.5_f32)
+                            .color(p.muted),
+                    );
+                    ui.add_space(4.0_f32);
+                    for kind in KindFilter::ALL {
+                        let active = active_filter == kind;
+                        if pill_button(ui, kind.label(), active, kind.tone(p), p, dark).clicked()
+                            && active_filter != kind
+                        {
+                            next_filter = Some(kind);
+                        }
+                    }
+                },
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0_f32;
+                    ui.spacing_mut().button_padding = vec2(7.0_f32, 2.0_f32);
+                    if pill_button(ui, "Bookkeeping", active_quiet, p.muted, p, dark)
                         .on_hover_text("Show appraisal and bootstrap bookkeeping events")
                         .clicked()
                     {
-                        state.quiet = !state.quiet;
-                        filter_changed = true;
+                        toggle_quiet = true;
                     }
                     ui.add_enabled_ui(has_focus, |ui| {
-                        let active = has_focus && state.follow_focus;
+                        let active = has_focus && active_follow_focus;
                         if pill_button(ui, "Only focus", active, p.accent, p, dark)
                             .on_hover_text("Filter timeline to events touching the current focus")
                             .clicked()
                         {
-                            state.follow_focus = !state.follow_focus;
-                            filter_changed = true;
+                            toggle_focus = true;
                         }
                     });
-                });
-            });
-        }
+                },
+            );
+    }
 
-        let post_bucket_count = scrubber_bucket_count(ui.available_width());
-        if filter_changed || post_bucket_count != bucket_count {
-            state.ensure_expanded_cache(model, view.scope_work, focus, post_bucket_count);
-        }
+    if collapse_clicked {
+        state.collapsed = true;
+    }
+    if let Some(kind) = next_filter {
+        state.filter = kind;
+        filter_changed = true;
+    }
+    if toggle_focus {
+        state.follow_focus = !state.follow_focus;
+        filter_changed = true;
+    }
+    if toggle_quiet {
+        state.quiet = !state.quiet;
+        filter_changed = true;
+    }
 
-        let mut reset_filters = false;
-        let mut next_scrub_seq = state.scrub_seq.take();
-        if let Some(cache) = state.cache.as_ref() {
+    let post_bucket_count = scrubber_bucket_count(ui.available_width());
+    if filter_changed || post_bucket_count != bucket_count {
+        state.ensure_expanded_cache(model, view.scope_work, focus, post_bucket_count);
+    }
+
+    let mut reset_filters = false;
+    let mut next_scrub_seq = state.scrub_seq.take();
+    if let Some(cache) = state.cache.as_ref() {
+        ui.add_space(3.0_f32);
+        scrubber(ui, view, cache, any_live, live_personas.len(), focus, &mut next_scrub_seq, p, dark);
+        ui.add_space(4.0_f32);
+
+        // Pinned top "Live now" rows for actively working personas.
+        if any_live {
+            let pinned_list: Vec<&PersonaNow> = if state.follow_focus {
+                let focus_node = state.pinned_focus.as_ref();
+                let narrowed: Vec<&PersonaNow> = live_personas
+                    .iter()
+                    .copied()
+                    .filter(|pr| match focus_node {
+                        Some(Node::Persona(id)) => pr.id == *id,
+                        Some(Node::Work(w)) => pr.work.as_deref() == Some(w.as_str()),
+                        _ => true,
+                    })
+                    .collect();
+                if narrowed.is_empty() {
+                    live_personas.clone()
+                } else {
+                    narrowed
+                }
+            } else {
+                live_personas.clone()
+            };
+            paint_pinned_live_rows(ui, view, &pinned_list, focus, p, dark);
             ui.add_space(3.0_f32);
-            scrubber(ui, view, cache, focus, &mut next_scrub_seq, p, dark);
-            ui.add_space(4.0_f32);
+        }
 
-            if cache.rows.is_empty() {
+        if cache.rows.is_empty() {
+            if !any_live {
                 ui.horizontal(|ui| {
                     let empty_copy = if model.timeline.is_empty() {
                         "No activity recorded yet."
@@ -477,55 +659,320 @@ pub(super) fn show(
                                 )
                                 .frame(false),
                             )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            .on_hover_cursor(CursorIcon::PointingHand);
                         if reset.clicked() {
                             reset_filters = true;
                         }
                     }
                 });
-            } else {
-                let scroll_target = next_scrub_seq
-                    .take()
-                    .and_then(|seq| find_row_pos(&model.timeline, &cache.rows, seq))
-                    .map(|idx| (idx.saturating_sub(1) as f32) * (ROW_HEIGHT + ROW_SPACING));
-                let show_work = model.works.len() > 1;
-                ui.scope(|ui| {
-                    ui.spacing_mut().item_spacing.y = ROW_SPACING;
-                    ui.style_mut().interaction.selectable_labels = false;
-                    let mut scroll = egui::ScrollArea::vertical()
-                        .id_salt("stage-timeline-rows")
-                        .auto_shrink([false, false]);
-                    if let Some(offset) = scroll_target {
-                        scroll = scroll.vertical_scroll_offset(offset);
-                    }
-                    scroll.show_rows(ui, ROW_HEIGHT, cache.rows.len(), |ui, range| {
-                        for idx in range {
-                            if let Some(entry) = cache
-                                .rows
-                                .get(idx)
-                                .and_then(|&timeline_idx| model.timeline.get(timeline_idx))
-                            {
-                                row(ui, view, entry, idx, show_work, focus, p, dark);
-                            }
+            }
+        } else {
+            let scroll_target = next_scrub_seq
+                .take()
+                .and_then(|seq| find_row_pos(&model.timeline, &cache.rows, seq))
+                .map(|idx| (idx.saturating_sub(1) as f32) * (ROW_HEIGHT + ROW_SPACING));
+            let show_work = model.works.len() > 1;
+            let now_unix = current_unix_secs();
+            let latest_ts = cache.t_max;
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = ROW_SPACING;
+                ui.style_mut().interaction.selectable_labels = false;
+                let mut scroll = egui::ScrollArea::vertical()
+                    .id_salt("stage-timeline-rows")
+                    .auto_shrink([false, false]);
+                if let Some(offset) = scroll_target {
+                    scroll = scroll.vertical_scroll_offset(offset);
+                }
+                scroll.show_rows(ui, ROW_HEIGHT, cache.rows.len(), |ui, range| {
+                    for idx in range {
+                        if let Some(entry) = cache
+                            .rows
+                            .get(idx)
+                            .and_then(|&timeline_idx| model.timeline.get(timeline_idx))
+                        {
+                            row(
+                                ui,
+                                view,
+                                entry,
+                                idx,
+                                show_work,
+                                now_unix,
+                                latest_ts,
+                                focus,
+                                p,
+                                dark,
+                            );
                         }
-                    });
+                    }
                 });
+            });
+        }
+    }
+    state.scrub_seq = next_scrub_seq;
+    if reset_filters {
+        state.filter = KindFilter::All;
+        state.follow_focus = false;
+    }
+}
+
+fn live_row_detail(person: &PersonaNow) -> String {
+    let target_leaf = person
+        .tool_target
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|t| {
+            let trimmed = t.trim_end_matches(['/', '\\']);
+            trimmed
+                .rsplit(['/', '\\'])
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(t)
+        });
+    if let Some(detail) = person
+        .active_phase_detail
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(tgt) = target_leaf {
+            if !detail.contains(tgt) {
+                return format!("{detail} · {}", clip(tgt, 36));
             }
         }
-        state.scrub_seq = next_scrub_seq;
-        if reset_filters {
-            state.filter = KindFilter::All;
-            state.follow_focus = false;
+        return clip(detail, 88);
+    }
+    if let Some(tool) = person
+        .tool
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let verb = if person.tool_queued { "Queued" } else { "Running" };
+        return match target_leaf {
+            Some(tgt) => format!("{verb} {} · {}", clip(tool, 24), clip(tgt, 36)),
+            None => format!("{verb} {}", clip(tool, 32)),
+        };
+    }
+    if let Some(draft) = person
+        .live_draft
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return format!("Streaming · {}", clip(draft, 72));
+    }
+    if !person.doing.trim().is_empty() {
+        clip(person.doing.trim(), 84)
+    } else {
+        person.state.label().to_owned()
+    }
+}
+
+fn paint_pinned_live_rows(
+    ui: &mut Ui,
+    view: &View,
+    live_personas: &[&PersonaNow],
+    focus: &mut Focus,
+    p: theme::Palette,
+    dark: bool,
+) {
+    let time = ui.input(|i| i.time);
+    let breath = 0.45_f32 + 0.55_f32 * (((time * 3.4_f64).sin() as f32) * 0.5_f32 + 0.5_f32);
+    let max_shown = live_personas.len().min(4);
+    let mut clicked_persona: Option<String> = None;
+
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0_f32;
+        ui.style_mut().interaction.selectable_labels = false;
+        for &person in live_personas.iter().take(max_shown) {
+            let selected = *focus == Focus::Persona(person.id.clone());
+            let base_bg = if selected {
+                p.selection
+            } else {
+                p.panel
+                    .lerp_to_gamma(TEAL, if dark { 0.085_f32 } else { 0.055_f32 })
+            };
+            let teal_ink = p.ink_on(TEAL, base_bg);
+            let person_col = p.ink_on(view.color(&person.id), base_bg);
+            let elapsed = stream::format_elapsed(person.call_started_at);
+            let detail = live_row_detail(person);
+            let bytes_txt = (person.stream_bytes > 0).then(|| stream::format_bytes(person.stream_bytes));
+            let row_w = ui.available_width().max(120.0_f32);
+
+            let bg_slot = ui.painter().add(Shape::Noop);
+            let row_resp = ui
+                .allocate_ui_with_layout(
+                    vec2(row_w, ROW_HEIGHT),
+                    egui::Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_width(row_w);
+                        ui.set_min_height(ROW_HEIGHT);
+                        ui.set_max_height(ROW_HEIGHT);
+                        egui::Sides::new()
+                            .height(ROW_HEIGHT)
+                            .spacing(6.0_f32)
+                            .shrink_left()
+                            .show(
+                                ui,
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                    ui.add_space(6.0_f32);
+                                    let (dot_r, _) = ui.allocate_exact_size(
+                                        vec2(8.0_f32, 8.0_f32),
+                                        Sense::hover(),
+                                    );
+                                    ui.painter().circle_filled(
+                                        dot_r.center(),
+                                        4.0_f32,
+                                        teal_ink.gamma_multiply(0.26_f32 * breath),
+                                    );
+                                    ui.painter().circle_filled(dot_r.center(), 2.3_f32, teal_ink);
+
+                                    mini_pill(ui, "LIVE", TEAL, p, dark);
+
+                                    if let Some(ref el) = elapsed {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(el)
+                                                    .monospace()
+                                                    .size(10.0_f32)
+                                                    .color(teal_ink),
+                                            )
+                                            .extend()
+                                            .selectable(false),
+                                        );
+                                    }
+
+                                    paint_dot(ui, person_col, 6.0_f32);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&person.label)
+                                                .size(12.0_f32)
+                                                .strong()
+                                                .color(person_col),
+                                        )
+                                        .extend()
+                                        .selectable(false),
+                                    );
+
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&detail)
+                                                .size(11.5_f32)
+                                                .color(p.text),
+                                        )
+                                        .truncate()
+                                        .selectable(false),
+                                    );
+                                },
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                    ui.add_space(5.0_f32);
+                                    if let Some(ref b_txt) = bytes_txt {
+                                        mini_pill(ui, b_txt, TEAL, p, dark);
+                                    }
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(person.state.label())
+                                                .monospace()
+                                                .size(9.5_f32)
+                                                .color(p.muted),
+                                        )
+                                        .extend()
+                                        .selectable(false),
+                                    );
+                                },
+                            );
+                    },
+                )
+                .response;
+
+            let click_id = ui.id().with(("timeline-live-row", &person.id));
+            let mut tip = format!("{} · {} (live now)", person.label, person.state.label());
+            if let Some(ref el) = elapsed {
+                tip.push_str(&format!(" · {el}"));
+            }
+            if !detail.is_empty() {
+                tip.push_str(&format!("\n{detail}"));
+            }
+            if let Some(tgt) = person
+                .tool_target
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                tip.push_str(&format!("\nTarget: {tgt}"));
+            }
+            if let Some(ref b_txt) = bytes_txt {
+                tip.push_str(&format!("\nStreamed: {b_txt}"));
+            }
+
+            let resp = ui
+                .interact(row_resp.rect, click_id, Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(tip);
+            let fill = if selected {
+                p.selection
+            } else if resp.hovered() {
+                p.hover
+            } else {
+                base_bg
+            };
+            let accent_bar = Rect::from_min_max(
+                pos2(row_resp.rect.left(), row_resp.rect.top() + 2.0_f32),
+                pos2(row_resp.rect.left() + 2.5_f32, row_resp.rect.bottom() - 2.0_f32),
+            );
+            ui.painter().set(
+                bg_slot,
+                Shape::Vec(vec![
+                    egui::epaint::RectShape::filled(row_resp.rect, CornerRadius::same(4), fill)
+                        .into(),
+                    egui::epaint::RectShape::stroke(
+                        row_resp.rect,
+                        CornerRadius::same(4),
+                        Stroke::new(0.75_f32, teal_ink.gamma_multiply(0.32_f32)),
+                        StrokeKind::Inside,
+                    )
+                    .into(),
+                    egui::epaint::RectShape::filled(
+                        accent_bar,
+                        CornerRadius::same(1),
+                        teal_ink.gamma_multiply(breath),
+                    )
+                    .into(),
+                ]),
+            );
+            if resp.clicked() {
+                clicked_persona = Some(person.id.clone());
+            }
         }
+
+        if live_personas.len() > max_shown {
+            let extra = live_personas.len().saturating_sub(max_shown);
+            ui.label(
+                RichText::new(format!("+{extra} more live"))
+                    .monospace()
+                    .size(9.5_f32)
+                    .color(p.ink_on(TEAL, p.panel)),
+            );
+        }
+
+        // Subtle separator between pinned live rows and historical event stream.
+        let (sep_r, _) =
+            ui.allocate_exact_size(vec2(ui.available_width().max(16.0_f32), 2.0_f32), Sense::hover());
+        ui.painter().line_segment(
+            [
+                pos2(sep_r.left(), sep_r.center().y),
+                pos2(sep_r.right(), sep_r.center().y),
+            ],
+            Stroke::new(0.75_f32, p.hairline),
+        );
     });
-    let r = bar.response.rect;
-    ctx.layer_painter(bar.response.layer_id).line_segment(
-        [
-            Pos2::new(r.left(), r.top() + 0.5_f32),
-            Pos2::new(r.right(), r.top() + 0.5_f32),
-        ],
-        Stroke::new(1.0_f32, p.border),
-    );
+
+    if let Some(pid) = clicked_persona {
+        *focus = Focus::Persona(pid);
+    }
 }
 
 fn collapsed_bar(
@@ -727,7 +1174,7 @@ fn entry_hover_tip(view: &View, e: &Entry) -> String {
     } else {
         e.full_text.as_str()
     };
-    format!("#{} · {} UTC · {who}{target}\n{body}", e.seq, clock(e.created))
+    format!("#{} · {} UTC · {who}{target}\n{body}", e.seq, clock_hms(e.created))
 }
 
 fn ticker_latest(
@@ -831,11 +1278,11 @@ fn bucket_index(
     let span = (t_max as i128 - t_min as i128) as f64;
     if span > 0.0 {
         let frac = (((created as i128 - t_min as i128) as f64) / span).clamp(0.0, 1.0);
-        ((frac * n as f64).floor() as usize).min(n - 1)
+        ((frac * n as f64).floor() as usize).min(n.saturating_sub(1))
     } else if total >= n && total > 0 {
-        (((chron_idx as u128 * n as u128) / total as u128) as usize).min(n - 1)
+        (((chron_idx as u128 * n as u128) / total as u128) as usize).min(n.saturating_sub(1))
     } else {
-        (n.saturating_sub(total) + chron_idx).min(n - 1)
+        (n.saturating_sub(total).saturating_add(chron_idx)).min(n.saturating_sub(1))
     }
 }
 
@@ -927,7 +1374,8 @@ fn build_collapsed_cache(model: &StageModel, scope_work: Option<&str>) -> Collap
     };
     CollapsedCache {
         key: CollapsedKey {
-            generation: model.generation,
+            timeline_generation: model.timeline_generation,
+            timeline_len: model.timeline.len(),
             scope_work: scope_work.map(str::to_owned),
         },
         scoped_total,
@@ -951,7 +1399,7 @@ fn focused_bucket_index(
     }
     let pos = find_row_pos(timeline, rows, seq)?;
     let entry = rows.get(pos).and_then(|&idx| timeline.get(idx))?;
-    let chron_idx = total - 1 - pos;
+    let chron_idx = total.saturating_sub(1).saturating_sub(pos);
     Some(bucket_index(entry.created, chron_idx, total, t_min, t_max, n_buckets))
 }
 
@@ -974,10 +1422,13 @@ fn nearest_non_empty(buckets: &[Bucket], idx: usize) -> Option<usize> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scrubber(
     ui: &mut egui::Ui,
     view: &View,
     cache: &ExpandedCache,
+    any_live: bool,
+    live_count: usize,
     focus: &mut Focus,
     scrub_seq: &mut Option<i64>,
     p: theme::Palette,
@@ -990,26 +1441,40 @@ fn scrubber(
     );
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(4), p.plinth);
+    let border_col = if any_live {
+        p.hairline.lerp_to_gamma(p.ink_on(TEAL, p.plinth), 0.32_f32)
+    } else {
+        p.hairline
+    };
     painter.rect_stroke(
         rect,
         CornerRadius::same(4),
-        Stroke::new(0.75_f32, p.hairline),
+        Stroke::new(0.75_f32, border_col),
         StrokeKind::Inside,
     );
 
     let show_edge_times =
-        !cache.rows.is_empty() && cache.t_min > 0 && cache.t_max > 0 && width >= 240.0_f32;
-    let edge_pad = if show_edge_times { 40.0_f32 } else { 4.0_f32 };
+        !cache.rows.is_empty() && cache.t_min > 0 && cache.t_max > 0 && width >= 260.0_f32;
+    let left_pad = if show_edge_times { 42.0_f32 } else { 4.0_f32 };
+    let right_pad = if any_live && width >= 200.0_f32 {
+        48.0_f32
+    } else if any_live {
+        16.0_f32
+    } else if show_edge_times {
+        42.0_f32
+    } else {
+        4.0_f32
+    };
     let inner = Rect::from_min_max(
-        Pos2::new(rect.left() + edge_pad, rect.top() + 3.0_f32),
+        Pos2::new(rect.left() + left_pad, rect.top() + 3.0_f32),
         Pos2::new(
-            (rect.right() - edge_pad).max(rect.left() + edge_pad + 1.0_f32),
+            (rect.right() - right_pad).max(rect.left() + left_pad + 1.0_f32),
             rect.bottom() - 3.0_f32,
         ),
     );
+    let time_col = p.muted.gamma_multiply(0.85_f32);
+    let time_font = FontId::monospace(9.5_f32);
     if show_edge_times {
-        let time_col = p.muted.gamma_multiply(0.85_f32);
-        let time_font = egui::FontId::monospace(9.5_f32);
         painter.text(
             Pos2::new(rect.left() + 5.0_f32, rect.center().y),
             egui::Align2::LEFT_CENTER,
@@ -1017,6 +1482,39 @@ fn scrubber(
             time_font.clone(),
             time_col,
         );
+    }
+
+    if any_live {
+        let t = ui.input(|i| i.time);
+        let breath = 0.45_f32 + 0.55_f32 * (((t * 3.6_f64).sin() as f32) * 0.5_f32 + 0.5_f32);
+        let teal_ink = p.ink_on(TEAL, p.plinth);
+        let cy = rect.center().y;
+        // Pulsing teal beacon at the right edge of the scrubber
+        if width >= 200.0_f32 {
+            let dot_c = pos2(rect.right() - 38.0_f32, cy);
+            painter.circle_filled(dot_c, 4.6_f32, teal_ink.gamma_multiply(0.24_f32 * breath));
+            painter.circle_filled(dot_c, 2.4_f32, teal_ink);
+            painter.text(
+                pos2(rect.right() - 6.0_f32, cy),
+                egui::Align2::RIGHT_CENTER,
+                "LIVE",
+                FontId::monospace(9.0_f32),
+                teal_ink.gamma_multiply(0.75_f32 + 0.25_f32 * breath),
+            );
+            // Glowing live edge hairline at the right boundary of the trough
+            painter.line_segment(
+                [
+                    pos2(inner.right() + 2.0_f32, rect.top() + 3.0_f32),
+                    pos2(inner.right() + 2.0_f32, rect.bottom() - 3.0_f32),
+                ],
+                Stroke::new(1.5_f32, teal_ink.gamma_multiply(0.45_f32 + 0.50_f32 * breath)),
+            );
+        } else {
+            let dot_c = pos2(rect.right() - 8.0_f32, cy);
+            painter.circle_filled(dot_c, 4.4_f32, teal_ink.gamma_multiply(0.24_f32 * breath));
+            painter.circle_filled(dot_c, 2.3_f32, teal_ink);
+        }
+    } else if show_edge_times {
         painter.text(
             Pos2::new(rect.right() - 5.0_f32, rect.center().y),
             egui::Align2::RIGHT_CENTER,
@@ -1025,6 +1523,7 @@ fn scrubber(
             time_col,
         );
     }
+
     if cache.rows.is_empty() || cache.buckets.is_empty() || inner.width() <= 4.0_f32 {
         painter.line_segment(
             [
@@ -1033,6 +1532,12 @@ fn scrubber(
             ],
             Stroke::new(0.75_f32, p.hairline),
         );
+        if any_live {
+            resp.on_hover_text(format!(
+                "{live_count} {} streaming live right now",
+                if live_count == 1 { "persona" } else { "personas" }
+            ));
+        }
         return;
     }
 
@@ -1060,7 +1565,7 @@ fn scrubber(
         .or_else(|| resp.interact_pointer_pos())
         .map(|pos| {
             let rel = ((pos.x - inner.left()) / inner.width().max(1.0_f32)).clamp(0.0_f32, 0.9999_f32);
-            ((rel * n_buckets as f32).floor() as usize).min(n_buckets - 1)
+            ((rel * n_buckets as f32).floor() as usize).min(n_buckets.saturating_sub(1))
         });
     let hovered_target = pointer_bucket.and_then(|idx| nearest_non_empty(buckets, idx));
 
@@ -1158,7 +1663,7 @@ fn scrubber(
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.0_f32;
                     ui.label(
-                        RichText::new(format!("{} UTC", clock(latest.created)))
+                        RichText::new(format!("{} UTC", clock_hms(latest.created)))
                             .monospace()
                             .size(11.0_f32)
                             .color(p.muted),
@@ -1192,6 +1697,8 @@ fn row(
     e: &Entry,
     row_idx: usize,
     show_work: bool,
+    now_unix: i64,
+    latest_ts: i64,
     focus: &mut Focus,
     p: theme::Palette,
     dark: bool,
@@ -1217,13 +1724,19 @@ fn row(
             ui.spacing_mut().item_spacing.x = 6.0_f32;
             ui.add_space(5.0_f32);
 
-            // HH:MM mono clock.
-            ui.label(
-                RichText::new(clock(e.created))
+            // HH:MM:SS mono clock for recent events (HH:MM for older historical rows) in a fixed slot.
+            let time_str = format_event_time(e.created, now_unix, latest_ts);
+            let time_g = WidgetText::from(
+                RichText::new(&time_str)
                     .monospace()
-                    .size(10.5_f32)
+                    .size(10.0_f32)
                     .color(p.muted),
-            );
+            )
+            .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+            let tsz = time_g.size();
+            let (tr, _) = ui.allocate_exact_size(vec2(54.0_f32, ROW_HEIGHT), Sense::hover());
+            ui.painter()
+                .galley(pos2(tr.left(), tr.center().y - tsz.y * 0.5_f32), time_g, p.muted);
 
             // Colored 6px actor dot + bold Actor (+ optional → Target).
             let raw_actor = actor_color(view, &e.actor, p);

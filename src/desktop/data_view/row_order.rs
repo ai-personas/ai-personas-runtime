@@ -1,7 +1,7 @@
 //! An index into the loaded rows, never a rewrite of the file. Keep equal
 //! keys in source order and unranked cells last in either direction.
 use super::super::theme;
-use eframe::egui::{ComboBox, RichText, Ui};
+use eframe::egui::{self, RichText, Stroke, Ui};
 use std::cmp::Reverse;
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -20,6 +20,15 @@ impl Mode {
             Self::TextAscending => "Text · A to Z",
             Self::TextDescending => "Text · Z to A",
         }
+    }
+
+    fn flip(&mut self) {
+        *self = match *self {
+            Self::Largest => Self::Smallest,
+            Self::Smallest => Self::Largest,
+            Self::TextAscending => Self::TextDescending,
+            Self::TextDescending => Self::TextAscending,
+        };
     }
 }
 
@@ -61,80 +70,125 @@ impl RowOrder {
         ui: &mut Ui,
         columns: usize,
         name: &impl Fn(usize) -> String,
+        unranked: usize,
     ) -> bool {
         let before = *self;
         let p = theme::palette(ui);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new("Sort")
-                    .size(theme::SMALL_TEXT)
-                    .color(p.muted),
-            );
-            let line_w = ui.max_rect().width().max(1.0_f32);
-            let avail_col = ui.available_width();
-            let col_w = (if avail_col >= 72.0_f32 {
-                avail_col
-            } else {
-                line_w
-            })
-            .min(155.0_f32)
-            .min(line_w)
-            .max(1.0_f32);
-            ComboBox::from_id_salt("order-column")
-                .width(col_w)
-                .truncate()
-                .selected_text(
-                    self.column
-                        .map(name)
-                        .unwrap_or_else(|| "File order".into()),
-                )
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.column, None, "File order");
-                    for c in 0..columns {
-                        let full = name(c);
-                        let short = crate::desktop::document::truncate_words(&full, 34);
-                        ui.selectable_value(
-                            &mut self.column,
-                            Some(c),
-                            format!("{} · {short}", c + 1),
-                        )
-                        .on_hover_text(full);
-                    }
-                });
-            if self.column.is_some() {
-                let avail_mode = ui.available_width();
-                let mode_w = (if avail_mode >= 72.0_f32 {
-                    avail_mode
-                } else {
-                    line_w
-                })
-                .min(116.0_f32)
-                .min(line_w)
-                .max(1.0_f32);
-                ComboBox::from_id_salt("order-mode")
-                    .width(mode_w)
-                    .truncate()
-                    .selected_text(self.mode.label())
-                    .show_ui(ui, |ui| {
-                        for m in [
-                            Mode::Largest,
-                            Mode::Smallest,
-                            Mode::TextAscending,
-                            Mode::TextDescending,
-                        ] {
-                            ui.selectable_value(&mut self.mode, m, m.label());
+        let menu_color = if self.column.is_some() {
+            p.ink(p.accent)
+        } else {
+            p.muted
+        };
+        ui.menu_button(
+            RichText::new("Sort ▾").size(12.0_f32).color(menu_color),
+            |ui| {
+                ui.set_min_width(184.0_f32);
+                if self.column.is_some() {
+                    for m in [
+                        Mode::Largest,
+                        Mode::Smallest,
+                        Mode::TextAscending,
+                        Mode::TextDescending,
+                    ] {
+                        if ui
+                            .selectable_value(&mut self.mode, m, m.label())
+                            .on_hover_text(
+                                "Largest/smallest compare decimal numbers; text compares original cell strings.",
+                            )
+                            .clicked()
+                        {
+                            ui.close();
                         }
-                    })
-                    .response
-                    .on_hover_text(
-                        "Largest and smallest compare decimal numbers. Text order compares the original cell strings.",
-                    );
-            }
-        })
+                    }
+                    ui.separator();
+                }
+                if ui
+                    .selectable_value(&mut self.column, None, "File order")
+                    .clicked()
+                {
+                    ui.close();
+                }
+                if columns > 0 {
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .id_salt("order-column-menu")
+                        .max_height(240.0_f32)
+                        .show(ui, |ui| {
+                            for c in 0..columns {
+                                let full = name(c);
+                                let short = crate::desktop::document::truncate_words(&full, 30);
+                                let resp = ui
+                                    .selectable_value(
+                                        &mut self.column,
+                                        Some(c),
+                                        format!("{} · {short}", c + 1),
+                                    )
+                                    .on_hover_text(full);
+                                if resp.clicked() {
+                                    ui.close();
+                                }
+                            }
+                        });
+                }
+            },
+        )
         .response
         .on_hover_text(
-            "Order the loaded table or matching rows. The original rows, plot and saved file do not change.",
+            "Order loaded rows by column. You can also click any column header to sort.",
         );
+
+        if let Some(col) = self.column {
+            let full = name(col);
+            let short = crate::desktop::document::truncate_words(&full, 14);
+            let arrow = self.indicator(col).unwrap_or("↓");
+            let mut tip = format!(
+                "Sorted by {full} ({})\nClick to flip direction",
+                self.mode.label()
+            );
+            if unranked > 0 {
+                tip.push_str(&format!("\n{unranked} unranked kept at end in file order"));
+            }
+            let fill = p.selection;
+            let fg = p.ink_on(p.accent, fill);
+            let stroke = Stroke::new(0.75_f32, fg.gamma_multiply(0.42_f32));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0_f32;
+                let pill_btn = egui::Button::new(
+                    RichText::new(format!("{short} {arrow}"))
+                        .size(11.5_f32)
+                        .color(fg),
+                )
+                .small()
+                .fill(fill)
+                .stroke(stroke)
+                .corner_radius(egui::CornerRadius {
+                    nw: 4,
+                    ne: 0,
+                    sw: 4,
+                    se: 0,
+                });
+                if ui.add(pill_btn).on_hover_text(tip).clicked() {
+                    self.mode.flip();
+                }
+                let clear_btn = egui::Button::new(RichText::new("×").size(11.5_f32).color(fg))
+                    .small()
+                    .fill(fill)
+                    .stroke(stroke)
+                    .corner_radius(egui::CornerRadius {
+                        nw: 0,
+                        ne: 4,
+                        sw: 0,
+                        se: 4,
+                    });
+                if ui
+                    .add(clear_btn)
+                    .on_hover_text("Clear sort (restore file order)")
+                    .clicked()
+                {
+                    self.column = None;
+                }
+            });
+        }
         before != *self
     }
 
@@ -206,8 +260,8 @@ fn decimal(cell: &str) -> Option<Decimal> {
     if significant.is_empty() {
         return Some(Decimal::Zero);
     }
-    let place =
-        i128::from(exponent) + whole.len() as i128 - (digits.len() - significant.len()) as i128;
+    let place = i128::from(exponent) + whole.len() as i128
+        - digits.len().saturating_sub(significant.len()) as i128;
     let magnitude = (place, significant.trim_end_matches('0').to_owned());
     Some(if negative {
         Decimal::Negative(Reverse(magnitude))

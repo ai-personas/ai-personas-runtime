@@ -93,6 +93,7 @@ impl DocBlock {
         }
     }
 
+    #[allow(dead_code)]
     fn word_count(&self) -> usize {
         match self {
             Self::Heading { text, .. } | Self::Paragraph { text, .. } => {
@@ -124,6 +125,7 @@ pub(super) struct Book {
 pub(super) struct Page {
     name: String,
     subtitle: Option<String>,
+    notes: Option<String>,
     body: PageBody,
 }
 
@@ -154,6 +156,9 @@ pub(super) struct View {
     active_table_page: Option<usize>,
     doc_search: String,
     show_outline: Option<bool>,
+    show_notes: bool,
+    hosted_chrome: bool,
+    jump_to_heading: Option<usize>,
 }
 
 impl Default for View {
@@ -168,6 +173,9 @@ impl Default for View {
             active_table_page: None,
             doc_search: String::new(),
             show_outline: None,
+            show_notes: false,
+            hosted_chrome: false,
+            jump_to_heading: None,
         }
     }
 }
@@ -176,7 +184,15 @@ impl View {
     #[allow(dead_code)]
     pub(super) fn set_search(&mut self, query: String) {
         self.doc_search = query.clone();
-        self.formula_query = query;
+        self.formula_query = query.clone();
+        for tbl in self.sheet_tables.values_mut() {
+            tbl.set_filter(query.clone());
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn set_hosted_chrome(&mut self, hosted: bool) {
+        self.hosted_chrome = hosted;
     }
 }
 
@@ -208,6 +224,7 @@ impl Book {
                 pages.push(Page {
                     name,
                     subtitle: None,
+                    notes: None,
                     body,
                 });
             }
@@ -231,6 +248,7 @@ impl Book {
                 pages.push(Page {
                     name,
                     subtitle: None,
+                    notes: None,
                     body: PageBody::Sheet {
                         values,
                         formulas: None,
@@ -299,6 +317,7 @@ impl Book {
                         .enumerate()
                     {
                         let blocks = odf_blocks(slide);
+                        let notes = odp_slide_notes(slide);
                         let subtitle = first_slide_title(&blocks).or_else(|| {
                             slide
                                 .attributes()
@@ -309,6 +328,7 @@ impl Book {
                         pages.push(Page {
                             name: format!("Slide {}", i + 1),
                             subtitle,
+                            notes,
                             body: PageBody::Document(blocks),
                         });
                     }
@@ -316,9 +336,11 @@ impl Book {
                 "pptx" => {
                     let blocks = pptx_blocks(doc.root());
                     let subtitle = first_slide_title(&blocks);
+                    let notes = pptx_slide_notes(&mut zip, &path);
                     pages.push(Page {
                         name,
                         subtitle,
+                        notes,
                         body: PageBody::Document(blocks),
                     });
                 }
@@ -327,6 +349,7 @@ impl Book {
                     pages.push(Page {
                         name,
                         subtitle: None,
+                        notes: None,
                         body: PageBody::Document(blocks),
                     });
                 }
@@ -335,6 +358,7 @@ impl Book {
                     pages.push(Page {
                         name,
                         subtitle: None,
+                        notes: None,
                         body: PageBody::Document(blocks),
                     });
                 }
@@ -383,6 +407,96 @@ impl Book {
         }
     }
 
+    #[allow(dead_code)]
+    pub(super) fn active_caption(&self, view: &View) -> Option<String> {
+        let page = self
+            .pages
+            .get(view.page.min(self.pages.len().saturating_sub(1)))?;
+        match &page.body {
+            PageBody::Sheet { values, .. } => values.as_ref().ok().map(|(_, cap)| cap.clone()),
+            _ => None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn document_stats(&self, view: &View) -> Option<(usize, usize)> {
+        if self.kind == "Spreadsheet" || self.is_deck {
+            return None;
+        }
+        let page = self
+            .pages
+            .get(view.page.min(self.pages.len().saturating_sub(1)))?;
+        let PageBody::Document(blocks) = &page.body else {
+            return None;
+        };
+        let words: usize = blocks.iter().map(DocBlock::word_count).sum();
+        let tables = blocks
+            .iter()
+            .filter(|b| matches!(b, DocBlock::Table { .. }))
+            .count();
+        Some((words, tables))
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn find_match_count(&self, view: &View) -> Option<usize> {
+        let needle = view.doc_search.trim().to_lowercase();
+        if needle.is_empty() {
+            return None;
+        }
+        if self.is_deck {
+            let matching = self
+                .pages
+                .iter()
+                .filter(|pg| page_matches_query(pg, &needle))
+                .count();
+            return Some(matching);
+        }
+        let page = self
+            .pages
+            .get(view.page.min(self.pages.len().saturating_sub(1)))?;
+        match &page.body {
+            PageBody::Document(blocks) => {
+                Some(blocks.iter().map(|b| b.count_matches(&needle)).sum())
+            }
+            PageBody::Sheet { values, formulas } => {
+                if view.expressions {
+                    let count = formulas
+                        .as_ref()
+                        .and_then(|r| r.as_ref().ok())
+                        .map(|cells| {
+                            cells
+                                .iter()
+                                .filter(|c| {
+                                    c.address.to_lowercase().contains(&needle)
+                                        || c.expression.to_lowercase().contains(&needle)
+                                        || c.cached
+                                            .as_deref()
+                                            .is_some_and(|v| v.to_lowercase().contains(&needle))
+                                        || c.metadata.to_lowercase().contains(&needle)
+                                })
+                                .count()
+                        })
+                        .unwrap_or(0);
+                    Some(count)
+                } else {
+                    let count = values
+                        .as_ref()
+                        .ok()
+                        .map(|(rows, _)| {
+                            rows.iter()
+                                .filter(|row| {
+                                    row.iter().any(|cell| cell.to_lowercase().contains(&needle))
+                                })
+                                .count()
+                        })
+                        .unwrap_or(0);
+                    Some(count)
+                }
+            }
+            PageBody::Unavailable(_) => Some(0),
+        }
+    }
+
     pub fn ui(&self, ui: &mut Ui, view: &mut View, table: &mut data_view::TableView) {
         if self.pages.is_empty() {
             render_status_plate(
@@ -394,7 +508,7 @@ impl Book {
             );
             return;
         }
-        view.page = view.page.min(self.pages.len() - 1);
+        view.page = view.page.min(self.pages.len().saturating_sub(1));
 
         let is_spreadsheet = self.kind == "Spreadsheet";
         if is_spreadsheet {
@@ -415,7 +529,13 @@ impl Book {
                 let saved = std::mem::take(table);
                 view.sheet_tables.insert(prev, saved);
             }
-            *table = view.sheet_tables.remove(&view.page).unwrap_or_default();
+            *table = view.sheet_tables.remove(&view.page).unwrap_or_else(|| {
+                let mut t = data_view::TableView::default();
+                if view.hosted_chrome && !view.doc_search.is_empty() {
+                    t.set_filter(view.doc_search.clone());
+                }
+                t
+            });
             view.active_table_page = Some(view.page);
         }
 
@@ -436,105 +556,92 @@ impl Book {
             view.expressions = false;
         }
 
-        // ONE compact top strip: format badge + sheet tabs (<=8) or bounded ComboBox + Values/Formulas toggle.
-        toolbar_strip(ui, |ui| {
-            tinted_pill(ui, self.format_badge, theme::GREEN, p);
-            ui.separator();
-
-            if self.pages.len() <= 8 {
-                for (index, page) in self.pages.iter().enumerate() {
-                    let active = view.page == index;
-                    let short = document::truncate_words(&page.name, 22);
-                    let label = if active {
-                        RichText::new(&short).size(theme::SMALL_TEXT).strong().color(p.ink(p.accent))
-                    } else {
-                        RichText::new(&short).size(theme::SMALL_TEXT).color(p.text)
-                    };
-                    let resp = ui.add(egui::Button::new(label).small().selected(active));
-                    if resp.clicked() {
-                        view.page = index;
-                    }
-                    if short != page.name {
-                        resp.on_hover_text(&page.name);
-                    }
-                }
-            } else {
-                egui::ComboBox::from_id_salt("office-page")
-                    .width(220.0_f32.min(ui.available_width().max(120.0_f32)))
-                    .truncate()
-                    .selected_text(&self.pages[view.page].name)
-                    .show_ui(ui, |ui| {
-                        for (index, page) in self.pages.iter().enumerate() {
-                            ui.selectable_value(&mut view.page, index, &page.name);
+        // ONE crisp 28px frameless hairline strip: sheet selector tabs + [Values | Formulas].
+        let avail_w = ui.available_width().max(1.0_f32);
+        let use_tabs =
+            self.pages.len() <= 8 && (self.pages.len() <= 4 || avail_w >= 520.0_f32);
+        slim_hairline_strip(
+            ui,
+            |ui| {
+                if use_tabs {
+                    for (index, page) in self.pages.iter().enumerate() {
+                        let active = view.page == index;
+                        let short = document::truncate_words(&page.name, 22);
+                        let resp = compact_seg_button(ui, &short, active, p);
+                        if resp.clicked() {
+                            view.page = index;
                         }
-                    });
-                neutral_pill(
-                    ui,
-                    &format!("{} / {}", view.page + 1, self.pages.len()),
-                    p.muted,
-                    p,
-                );
-            }
-
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if short != page.name {
+                            resp.on_hover_text(&page.name);
+                        }
+                    }
+                } else {
+                    egui::ComboBox::from_id_salt("office-page")
+                        .width(190.0_f32.min(ui.available_width().max(110.0_f32)))
+                        .truncate()
+                        .selected_text(&self.pages[view.page].name)
+                        .show_ui(ui, |ui| {
+                            for (index, page) in self.pages.iter().enumerate() {
+                                ui.selectable_value(&mut view.page, index, &page.name);
+                            }
+                        });
+                    ui.label(
+                        RichText::new(format!("{} / {}", view.page + 1, self.pages.len()))
+                            .monospace()
+                            .size(11.0_f32)
+                            .color(p.muted),
+                    );
+                }
+            },
+            |ui| {
                 if has_formulas {
                     let f_label = match formula_count {
                         Some(n) => format!("Formulas ({n})"),
                         None => "Formulas".to_owned(),
                     };
-                    let f_active = view.expressions;
-                    let v_active = !view.expressions;
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(f_label)
-                                    .size(theme::SMALL_TEXT)
-                                    .color(if f_active { p.ink(p.accent) } else { p.text }),
-                            )
-                            .small()
-                            .selected(f_active),
+                    if compact_seg_button(ui, &f_label, view.expressions, p)
+                        .on_hover_text(
+                            "Inspect stored worksheet formula records without recalculation",
                         )
-                        .on_hover_text("Inspect stored worksheet formula records without recalculation")
                         .clicked()
                     {
                         view.expressions = true;
                     }
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Values")
-                                    .size(theme::SMALL_TEXT)
-                                    .color(if v_active { p.ink(p.accent) } else { p.text }),
-                            )
-                            .small()
-                            .selected(v_active),
-                        )
+                    if compact_seg_button(ui, "Values", !view.expressions, p)
                         .on_hover_text("Browse stored cell values")
                         .clicked()
                     {
                         view.expressions = false;
                     }
-                }
-                if !view.expressions {
+                } else if !view.hosted_chrome {
                     if let Some(cap) = values_caption {
-                        let resp = neutral_pill_resp(ui, cap, p.muted, p);
-                        resp.on_hover_text(
+                        ui.label(
+                            RichText::new(cap)
+                                .monospace()
+                                .size(11.0_f32)
+                                .color(p.muted),
+                        )
+                        .on_hover_text(
                             "Stored cell values · no display formatting or formula recalculation",
                         );
                     }
                 }
-            });
-        });
+            },
+        );
 
-        // Swap TableView immediately if user switched sheet in the toolbar above.
+        // Swap TableView immediately if user switched sheet in the strip above.
         if view.page != before {
             let saved = std::mem::take(table);
             view.sheet_tables.insert(before, saved);
-            *table = view.sheet_tables.remove(&view.page).unwrap_or_default();
+            *table = view.sheet_tables.remove(&view.page).unwrap_or_else(|| {
+                let mut t = data_view::TableView::default();
+                if view.hosted_chrome && !view.doc_search.is_empty() {
+                    t.set_filter(view.doc_search.clone());
+                }
+                t
+            });
             view.active_table_page = Some(view.page);
         }
-
-        ui.add_space(5.0_f32);
 
         let page = &self.pages[view.page];
         match &page.body {
@@ -591,6 +698,7 @@ impl Book {
     fn ui_document(&self, ui: &mut Ui, view: &mut View) {
         let p = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
+        let total = self.pages.len();
         let page = &self.pages[view.page];
         let PageBody::Document(blocks) = &page.body else {
             return;
@@ -602,68 +710,110 @@ impl Book {
         } else {
             blocks.iter().map(|b| b.count_matches(&needle_lower)).sum()
         };
-        let words: usize = blocks.iter().map(DocBlock::word_count).sum();
-        let tables = blocks
+
+        let headings: Vec<(usize, u8, &str)> = blocks
             .iter()
-            .filter(|b| matches!(b, DocBlock::Table { .. }))
-            .count();
-
-        toolbar_strip(ui, |ui| {
-            tinted_pill(ui, self.format_badge, theme::BLUE, p);
-            neutral_pill(
-                ui,
-                &format!(
-                    "{words} {}",
-                    if words == 1 { "word" } else { "words" }
-                ),
-                p.muted,
-                p,
-            );
-            if tables > 0 {
-                neutral_pill(
-                    ui,
-                    &format!(
-                        "{tables} {}",
-                        if tables == 1 { "table" } else { "tables" }
-                    ),
-                    p.muted,
-                    p,
-                );
-            }
-            ui.separator();
-            ui.add(
-                egui::TextEdit::singleline(&mut view.doc_search)
-                    .desired_width(180.0_f32)
-                    .hint_text("Find in document…"),
-            );
-            if !needle_lower.is_empty() {
-                let color = if match_count > 0 { p.amber } else { p.muted };
-                neutral_pill(
-                    ui,
-                    &format!(
-                        "{match_count} {}",
-                        if match_count == 1 { "match" } else { "matches" }
-                    ),
-                    p.ink(color),
-                    p,
-                );
-                if ui.small_button("×").on_hover_text("Clear search").clicked() {
-                    view.doc_search.clear();
+            .enumerate()
+            .filter_map(|(idx, b)| match b {
+                DocBlock::Heading { level, text } if !text.trim().is_empty() => {
+                    Some((idx, *level, text.as_str()))
                 }
-            }
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                let copy_id = ui.id().with(("office-doc-copy", view.page));
-                copy_button_with_feedback(
-                    ui,
-                    copy_id,
-                    "Copy document",
-                    "Copy extracted document text",
-                    || blocks_plain_text(blocks),
-                );
-            });
-        });
+                _ => None,
+            })
+            .collect();
+        let has_sections = total > 1;
+        let has_outline = headings.len() >= 2;
+        let doc_outline_open = has_outline && view.show_outline.unwrap_or(false);
+        let show_bar = !view.hosted_chrome || has_sections || has_outline || !needle_lower.is_empty();
 
-        ui.add_space(6.0_f32);
+        // 0px top bar for plain hosted documents; crisp 28px hairline bar when outline/sections/search apply.
+        if show_bar {
+            let cur_page = view.page;
+            slim_hairline_strip(
+                ui,
+                |ui| {
+                    if has_sections {
+                        if ui
+                            .add_enabled(
+                                view.page > 0,
+                                egui::Button::new(RichText::new("‹").size(13.0_f32))
+                                    .small()
+                                    .frame_when_inactive(false),
+                            )
+                            .on_hover_text("Previous section")
+                            .clicked()
+                        {
+                            view.page = view.page.saturating_sub(1);
+                            view.jump_to_heading = None;
+                        }
+                        ui.label(
+                            RichText::new(format!("Section {} / {total}", view.page + 1))
+                                .monospace()
+                                .size(11.5_f32)
+                                .color(p.text),
+                        );
+                        if ui
+                            .add_enabled(
+                                view.page + 1 < total,
+                                egui::Button::new(RichText::new("›").size(13.0_f32))
+                                    .small()
+                                    .frame_when_inactive(false),
+                            )
+                            .on_hover_text("Next section")
+                            .clicked()
+                        {
+                            view.page += 1;
+                            view.jump_to_heading = None;
+                        }
+                    }
+                    if has_outline {
+                        let outline_lbl = format!("Outline ({})", headings.len());
+                        if compact_seg_button(ui, &outline_lbl, doc_outline_open, p)
+                            .on_hover_text("Toggle document heading outline")
+                            .clicked()
+                        {
+                            view.show_outline = Some(!doc_outline_open);
+                        }
+                    }
+                    if !view.hosted_chrome {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut view.doc_search)
+                                .desired_width(160.0_f32)
+                                .hint_text("Find in document…"),
+                        );
+                    }
+                    if !needle_lower.is_empty() {
+                        let color = if match_count > 0 { p.amber } else { p.muted };
+                        neutral_pill(
+                            ui,
+                            &format!(
+                                "{match_count} {}",
+                                if match_count == 1 { "match" } else { "matches" }
+                            ),
+                            p.ink(color),
+                            p,
+                        );
+                        if !view.hosted_chrome
+                            && ui.small_button("×").on_hover_text("Clear search").clicked()
+                        {
+                            view.doc_search.clear();
+                        }
+                    }
+                },
+                |ui| {
+                    if !view.hosted_chrome {
+                        let copy_id = ui.id().with(("office-doc-copy", cur_page));
+                        copy_button_with_feedback(
+                            ui,
+                            copy_id,
+                            "Copy document",
+                            "Copy extracted document text",
+                            || blocks_plain_text(blocks),
+                        );
+                    }
+                },
+            );
+        }
 
         if blocks.is_empty() {
             render_status_plate(
@@ -676,12 +826,13 @@ impl Book {
             return;
         }
 
-        let visible: Vec<&DocBlock> = if needle_lower.is_empty() {
-            blocks.iter().collect()
+        let visible: Vec<(usize, &DocBlock)> = if needle_lower.is_empty() {
+            blocks.iter().enumerate().collect()
         } else {
             blocks
                 .iter()
-                .filter(|b| b.count_matches(&needle_lower) > 0)
+                .enumerate()
+                .filter(|(_, b)| b.count_matches(&needle_lower) > 0)
                 .collect()
         };
 
@@ -696,39 +847,114 @@ impl Book {
             return;
         }
 
-        egui::ScrollArea::vertical()
-            .id_salt(("office-paper", view.page, &needle_lower))
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let avail = ui.available_width().max(1.0_f32);
-                let plate_w = avail.min(DOC_PLATE_MAX_W);
-                let pad_x = ((avail - plate_w) * 0.5_f32).max(0.0_f32);
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0_f32;
-                    if pad_x > 1.0_f32 {
-                        ui.add_space(pad_x);
-                    }
-                    let frame = egui::Frame::new()
-                        .fill(p.panel)
-                        .stroke(Stroke::new(1.0_f32, p.border))
-                        .corner_radius(8)
-                        .shadow(card_shadow(dark))
-                        .inner_margin(egui::Margin::symmetric(26, 22))
-                        .show(ui, |ui| {
-                            ui.set_width((plate_w - 52.0_f32).max(140.0_f32));
-                            render_doc_blocks(ui, &visible, &needle_lower, false, view.page);
-                        });
-                    design::specimen_card_chrome(
-                        ui.painter(),
-                        frame.response.rect,
-                        8.0_f32,
-                        None,
-                        p,
-                        dark,
-                    );
+        let render_paper = |ui: &mut Ui, jump_to: &mut Option<usize>| {
+            egui::ScrollArea::vertical()
+                .id_salt(("office-paper", view.page, &needle_lower))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let avail = ui.available_width().max(1.0_f32);
+                    let plate_w = avail.min(DOC_PLATE_MAX_W);
+                    let pad_x = ((avail - plate_w) * 0.5_f32).max(0.0_f32);
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0_f32;
+                        if pad_x > 1.0_f32 {
+                            ui.add_space(pad_x);
+                        }
+                        let frame = egui::Frame::new()
+                            .fill(p.panel)
+                            .stroke(Stroke::new(1.0_f32, p.border))
+                            .corner_radius(8)
+                            .shadow(card_shadow(dark))
+                            .inner_margin(egui::Margin::symmetric(26, 22))
+                            .show(ui, |ui| {
+                                ui.set_width((plate_w - 52.0_f32).max(140.0_f32));
+                                render_doc_blocks(
+                                    ui,
+                                    &visible,
+                                    &needle_lower,
+                                    false,
+                                    view.page,
+                                    jump_to,
+                                );
+                            });
+                        design::specimen_card_chrome(
+                            ui.painter(),
+                            frame.response.rect,
+                            8.0_f32,
+                            None,
+                            p,
+                            dark,
+                        );
+                    });
+                    ui.add_space(12.0_f32);
                 });
-                ui.add_space(12.0_f32);
+        };
+
+        if doc_outline_open {
+            let avail_w = ui.available_width().max(1.0_f32);
+            let stage_h = ui.available_height().max(220.0_f32);
+            let outline_w = (avail_w * 0.24_f32).clamp(170.0_f32, 236.0_f32);
+            let mut jump_to = view.jump_to_heading.take();
+            ui.horizontal_top(|ui| {
+                egui::Frame::new()
+                    .fill(p.panel)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(6)
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.set_width((outline_w - 14.0_f32).max(120.0_f32));
+                        ui.set_min_height((stage_h - 14.0_f32).max(160.0_f32));
+                        ui.label(design::caption("OUTLINE", p.muted));
+                        ui.add_space(4.0_f32);
+                        egui::ScrollArea::vertical()
+                            .id_salt(("office-doc-outline", view.page))
+                            .auto_shrink([false, false])
+                            .max_height((stage_h - 40.0_f32).max(140.0_f32))
+                            .show(ui, |ui| {
+                                for &(block_idx, level, text) in &headings {
+                                    let indent = (level.saturating_sub(1) as f32) * 10.0_f32;
+                                    let short = document::truncate_words(text, 34);
+                                    ui.horizontal(|ui| {
+                                        if indent > 0.0_f32 {
+                                            ui.add_space(indent);
+                                        }
+                                        let resp = ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(&short)
+                                                        .size(if level == 1 {
+                                                            theme::SMALL_TEXT
+                                                        } else {
+                                                            11.5_f32
+                                                        })
+                                                        .color(if level <= 2 {
+                                                            p.text
+                                                        } else {
+                                                            p.muted
+                                                        }),
+                                                )
+                                                .small()
+                                                .frame_when_inactive(false),
+                                            )
+                                            .on_hover_text(text);
+                                        if resp.clicked() {
+                                            jump_to = Some(block_idx);
+                                        }
+                                    });
+                                }
+                            });
+                    });
+                ui.add_space(6.0_f32);
+                ui.vertical(|ui| {
+                    render_paper(ui, &mut jump_to);
+                });
             });
+            view.jump_to_heading = jump_to;
+        } else {
+            let mut jump_to = view.jump_to_heading.take();
+            render_paper(ui, &mut jump_to);
+            view.jump_to_heading = jump_to;
+        }
     }
 
     fn ui_presentation(&self, ui: &mut Ui, view: &mut View) {
@@ -749,13 +975,13 @@ impl Book {
             let home_key = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Home));
             let end_key = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::End));
             if prev_key && view.page > 0 {
-                view.page -= 1;
+                view.page = view.page.saturating_sub(1);
             } else if next_key && view.page + 1 < total {
                 view.page += 1;
             } else if home_key {
                 view.page = 0;
             } else if end_key {
-                view.page = total - 1;
+                view.page = total.saturating_sub(1);
             }
         }
 
@@ -771,108 +997,130 @@ impl Book {
             self.pages
                 .iter()
                 .enumerate()
-                .filter_map(|(i, pg)| match &pg.body {
-                    PageBody::Document(blocks)
-                        if blocks.iter().any(|b| b.count_matches(&needle_lower) > 0) =>
-                    {
-                        Some(i)
-                    }
-                    _ => None,
-                })
+                .filter_map(|(i, pg)| page_matches_query(pg, &needle_lower).then_some(i))
                 .collect()
         };
 
-        toolbar_strip(ui, |ui| {
-            tinted_pill(ui, self.format_badge, theme::ACCENT, p);
-            ui.separator();
-            if ui
-                .add_enabled(view.page > 0, egui::Button::new("← Prev").small())
-                .on_hover_text("Previous slide (Left arrow)")
-                .clicked()
-            {
-                view.page -= 1;
-            }
-            neutral_pill(
-                ui,
-                &format!("Slide {} / {total}", view.page + 1),
-                p.text,
-                p,
-            );
-            if ui
-                .add_enabled(view.page + 1 < total, egui::Button::new("Next →").small())
-                .on_hover_text("Next slide (Right arrow)")
-                .clicked()
-            {
-                view.page += 1;
-            }
-            if total > 1 {
-                let outline_label = RichText::new("Outline")
-                    .size(theme::SMALL_TEXT)
-                    .color(if outline_open { p.ink(p.accent) } else { p.text });
+        let has_slide_notes = self.pages[view.page]
+            .notes
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+
+        // ONE crisp 28px frameless hairline strip: ‹ Slide N / M › + Outline + speaker notes toggle.
+        let cur_page = view.page;
+        slim_hairline_strip(
+            ui,
+            |ui| {
                 if ui
-                    .add(egui::Button::new(outline_label).small().selected(outline_open))
-                    .on_hover_text("Toggle slide outline switcher")
+                    .add_enabled(
+                        view.page > 0,
+                        egui::Button::new(RichText::new("‹").size(13.0_f32))
+                            .small()
+                            .frame_when_inactive(false),
+                    )
+                    .on_hover_text("Previous slide (Left arrow)")
                     .clicked()
                 {
-                    view.show_outline = Some(!outline_open);
+                    view.page = view.page.saturating_sub(1);
                 }
-            }
-            ui.separator();
-            ui.add(
-                egui::TextEdit::singleline(&mut view.doc_search)
-                    .desired_width(160.0_f32)
-                    .hint_text("Find in slides…"),
-            );
-            if !needle_lower.is_empty() {
-                let color = if !matching_slides.is_empty() {
-                    p.amber
-                } else {
-                    p.muted
-                };
-                neutral_pill(
-                    ui,
-                    &format!(
-                        "{} {}",
-                        matching_slides.len(),
-                        if matching_slides.len() == 1 {
-                            "slide"
-                        } else {
-                            "slides"
-                        }
-                    ),
-                    p.ink(color),
-                    p,
+                ui.label(
+                    RichText::new(format!("Slide {} / {total}", view.page + 1))
+                        .monospace()
+                        .size(11.5_f32)
+                        .color(p.text),
                 );
-                if !matching_slides.is_empty() && !matching_slides.contains(&view.page) {
-                    if ui
-                        .small_button("Jump")
-                        .on_hover_text("Jump to first matching slide")
+                if ui
+                    .add_enabled(
+                        view.page + 1 < total,
+                        egui::Button::new(RichText::new("›").size(13.0_f32))
+                            .small()
+                            .frame_when_inactive(false),
+                    )
+                    .on_hover_text("Next slide (Right arrow)")
+                    .clicked()
+                {
+                    view.page += 1;
+                }
+                if total > 1 {
+                    if compact_seg_button(ui, "Outline", outline_open, p)
+                        .on_hover_text("Toggle slide outline switcher")
                         .clicked()
                     {
-                        view.page = matching_slides[0];
+                        view.show_outline = Some(!outline_open);
                     }
                 }
-                if ui.small_button("×").on_hover_text("Clear search").clicked() {
-                    view.doc_search.clear();
+                if !view.hosted_chrome {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut view.doc_search)
+                            .desired_width(150.0_f32)
+                            .hint_text("Find in slides…"),
+                    );
                 }
-            }
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                let copy_id = ui.id().with(("office-slide-copy", view.page));
-                let slide_blocks = match &self.pages[view.page].body {
-                    PageBody::Document(b) => b.as_slice(),
-                    _ => &[],
+                if !needle_lower.is_empty() {
+                    let color = if !matching_slides.is_empty() {
+                        p.amber
+                    } else {
+                        p.muted
+                    };
+                    neutral_pill(
+                        ui,
+                        &format!(
+                            "{} {}",
+                            matching_slides.len(),
+                            if matching_slides.len() == 1 {
+                                "slide"
+                            } else {
+                                "slides"
+                            }
+                        ),
+                        p.ink(color),
+                        p,
+                    );
+                    if !matching_slides.is_empty() && !matching_slides.contains(&view.page) {
+                        if ui
+                            .small_button("Jump")
+                            .on_hover_text("Jump to first matching slide")
+                            .clicked()
+                        {
+                            view.page = matching_slides[0];
+                        }
+                    }
+                    if !view.hosted_chrome
+                        && ui.small_button("×").on_hover_text("Clear search").clicked()
+                    {
+                        view.doc_search.clear();
+                    }
+                }
+            },
+            |ui| {
+                if !view.hosted_chrome {
+                    let copy_id = ui.id().with(("office-slide-copy", cur_page));
+                    let slide_blocks = match &self.pages[cur_page].body {
+                        PageBody::Document(b) => b.as_slice(),
+                        _ => &[],
+                    };
+                    copy_button_with_feedback(
+                        ui,
+                        copy_id,
+                        "Copy slide",
+                        "Copy current slide text",
+                        || blocks_plain_text(slide_blocks),
+                    );
+                }
+                let notes_label = if has_slide_notes { "Notes •" } else { "Notes" };
+                let notes_hover = if has_slide_notes {
+                    "Toggle speaker notes for this slide"
+                } else {
+                    "Toggle speaker notes (no notes on this slide)"
                 };
-                copy_button_with_feedback(
-                    ui,
-                    copy_id,
-                    "Copy slide",
-                    "Copy current slide text",
-                    || blocks_plain_text(slide_blocks),
-                );
-            });
-        });
-
-        ui.add_space(6.0_f32);
+                if compact_seg_button(ui, notes_label, view.show_notes, p)
+                    .on_hover_text(notes_hover)
+                    .clicked()
+                {
+                    view.show_notes = !view.show_notes;
+                }
+            },
+        );
 
         let stage_h = ui.available_height().max(260.0_f32);
         ui.horizontal_top(|ui| {
@@ -994,13 +1242,16 @@ impl Book {
 
                                     match &slide.body {
                                         PageBody::Document(blocks) if !blocks.is_empty() => {
-                                            let refs: Vec<&DocBlock> = blocks.iter().collect();
+                                            let refs: Vec<(usize, &DocBlock)> =
+                                                blocks.iter().enumerate().collect();
+                                            let mut no_jump = None;
                                             render_doc_blocks(
                                                 ui,
                                                 &refs,
                                                 &needle_lower,
                                                 true,
                                                 view.page + 500,
+                                                &mut no_jump,
                                             );
                                         }
                                         _ => {
@@ -1049,6 +1300,55 @@ impl Book {
                                 dark,
                             );
                         });
+                        if view.show_notes {
+                            ui.add_space(8.0_f32);
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0_f32;
+                                if pad_x > 1.0_f32 {
+                                    ui.add_space(pad_x);
+                                }
+                                let notes_text = self.pages[view.page]
+                                    .notes
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                egui::Frame::new()
+                                    .fill(p.field)
+                                    .stroke(Stroke::new(1.0_f32, p.hairline))
+                                    .corner_radius(8)
+                                    .inner_margin(egui::Margin::symmetric(20, 12))
+                                    .show(ui, |ui| {
+                                        ui.set_width((card_w - 40.0_f32).max(160.0_f32));
+                                        ui.label(design::caption("SPEAKER NOTES", p.muted));
+                                        ui.add_space(4.0_f32);
+                                        if let Some(notes) = notes_text {
+                                            let fmt = egui::TextFormat {
+                                                font_id: FontId::proportional(theme::SMALL_TEXT),
+                                                line_height: Some(theme::SMALL_TEXT * 1.45_f32),
+                                                color: p.text,
+                                                ..Default::default()
+                                            };
+                                            let mut job = egui::text::LayoutJob::default();
+                                            append_highlighted(
+                                                &mut job,
+                                                notes,
+                                                &fmt,
+                                                &needle_lower,
+                                                p,
+                                                dark,
+                                            );
+                                            ui.add(egui::Label::new(job).wrap().selectable(true));
+                                        } else {
+                                            ui.label(
+                                                RichText::new("No speaker notes on this slide.")
+                                                    .size(theme::SMALL_TEXT)
+                                                    .italics()
+                                                    .color(p.muted),
+                                            );
+                                        }
+                                    });
+                            });
+                        }
                         ui.add_space(12.0_f32);
                     });
             });
@@ -1090,58 +1390,75 @@ fn formula_explorer_ui(
         view.formula_filter = FormulaFilter::All;
     }
 
-    // Filter bar
-    ui.horizontal_wrapped(|ui| {
-        ui.add(
-            egui::TextEdit::singleline(&mut view.formula_query)
-                .desired_width(210.0_f32)
-                .hint_text("Filter cell, formula, or value…"),
-        );
-        if !view.formula_query.is_empty()
-            && ui.small_button("×").on_hover_text("Clear filter").clicked()
-        {
-            view.formula_query.clear();
-        }
-        ui.separator();
-        let mut filters: Vec<(FormulaFilter, String, Option<Color32>)> =
-            vec![(FormulaFilter::All, format!("All ({})", cells.len()), None)];
-        if error_count > 0 {
-            filters.push((
-                FormulaFilter::Errors,
-                format!("Errors ({error_count})"),
-                Some(CORAL),
-            ));
-        }
-        if special_count > 0 {
-            filters.push((
-                FormulaFilter::Special,
-                format!("Shared/Array ({special_count})"),
-                Some(p.amber),
-            ));
-        }
-        for (kind, label, tone) in filters {
-            let active = view.formula_filter == kind;
-            let color = if active {
-                p.ink(tone.unwrap_or(p.accent))
-            } else if let Some(t) = tone {
-                p.ink(t)
-            } else {
-                p.text
-            };
-            if ui
-                .add(
-                    egui::Button::new(RichText::new(label).size(theme::SMALL_TEXT).color(color))
-                        .small()
-                        .selected(active),
-                )
-                .clicked()
-            {
-                view.formula_filter = kind;
-            }
-        }
-    });
+    // Filter bar (omit duplicate search input when hosted_chrome drives formula_query via ViewCommand::Find)
+    let show_formula_bar = !view.hosted_chrome || error_count > 0 || special_count > 0;
+    if show_formula_bar {
+        ui.scope(|ui| {
+            ui.spacing_mut().interact_size.y = 22.0_f32;
+            ui.horizontal_wrapped(|ui| {
+                if !view.hosted_chrome {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut view.formula_query)
+                            .desired_width(210.0_f32)
+                            .hint_text("Filter cell, formula, or value…"),
+                    );
+                    if !view.formula_query.is_empty()
+                        && ui.small_button("×").on_hover_text("Clear filter").clicked()
+                    {
+                        view.formula_query.clear();
+                    }
+                    ui.separator();
+                }
+                let mut filters: Vec<(FormulaFilter, String, Option<Color32>)> =
+                    vec![(FormulaFilter::All, format!("All ({})", cells.len()), None)];
+                if error_count > 0 {
+                    filters.push((
+                        FormulaFilter::Errors,
+                        format!("Errors ({error_count})"),
+                        Some(CORAL),
+                    ));
+                }
+                if special_count > 0 {
+                    filters.push((
+                        FormulaFilter::Special,
+                        format!("Shared/Array ({special_count})"),
+                        Some(p.amber),
+                    ));
+                }
+                for (kind, label, tone) in filters {
+                    let active = view.formula_filter == kind;
+                    let fill = if active { p.selection } else { Color32::TRANSPARENT };
+                    let color = if active {
+                        p.ink_on(tone.unwrap_or(p.accent), fill)
+                    } else if let Some(t) = tone {
+                        p.ink(t)
+                    } else {
+                        p.muted
+                    };
+                    let mut btn = egui::Button::new(
+                        RichText::new(label).size(11.5_f32).color(color),
+                    )
+                    .small()
+                    .corner_radius(4);
+                    if active {
+                        btn = btn
+                            .fill(fill)
+                            .stroke(Stroke::new(
+                                0.75_f32,
+                                tone.unwrap_or(p.accent).gamma_multiply(0.45_f32),
+                            ));
+                    } else {
+                        btn = btn.frame_when_inactive(false);
+                    }
+                    if ui.add(btn).clicked() {
+                        view.formula_filter = kind;
+                    }
+                }
+            });
+        });
 
-    ui.add_space(5.0_f32);
+        ui.add_space(4.0_f32);
+    }
 
     let q_lower = view.formula_query.trim().to_lowercase();
     let exact_addr = formulas::position(view.formula_query.trim());
@@ -1203,7 +1520,7 @@ fn formula_explorer_ui(
         let up = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp));
         let down = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
         if up && selected_in_filtered > 0 {
-            selected_in_filtered -= 1;
+            selected_in_filtered = selected_in_filtered.saturating_sub(1);
         } else if down && selected_in_filtered + 1 < filtered.len() {
             selected_in_filtered += 1;
         }
@@ -1657,7 +1974,7 @@ fn formula_explorer_ui(
                                 if dependents.len() > 16 {
                                     neutral_pill(
                                         ui,
-                                        &format!("+{} more", dependents.len() - 16),
+                                        &format!("+{} more", dependents.len().saturating_sub(16)),
                                         p.muted,
                                         p,
                                     );
@@ -1906,16 +2223,17 @@ fn looks_like_cell_ref(token: &str) -> bool {
 
 fn render_doc_blocks(
     ui: &mut Ui,
-    blocks: &[&DocBlock],
+    blocks: &[(usize, &DocBlock)],
     needle_lower: &str,
     slide_mode: bool,
     salt: usize,
+    jump_to: &mut Option<usize>,
 ) {
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
     let body_size = if slide_mode { 16.5_f32 } else { theme::BODY_TEXT };
 
-    for (idx, block) in blocks.iter().enumerate() {
+    for (idx, &(orig_idx, block)) in blocks.iter().enumerate() {
         match block {
             DocBlock::Heading { level, text } => {
                 if idx > 0 {
@@ -1958,7 +2276,11 @@ fn render_doc_blocks(
                 };
                 let mut job = egui::text::LayoutJob::default();
                 append_highlighted(&mut job, text, &fmt, needle_lower, p, dark);
-                ui.add(egui::Label::new(job).wrap().selectable(true));
+                let resp = ui.add(egui::Label::new(job).wrap().selectable(true));
+                if *jump_to == Some(orig_idx) {
+                    resp.scroll_to_me(Some(Align::TOP));
+                    *jump_to = None;
+                }
                 if *level == 1 {
                     paint_heading_underline(ui, p);
                 }
@@ -2176,19 +2498,69 @@ fn card_shadow(dark: bool) -> egui::Shadow {
     }
 }
 
-fn toolbar_strip(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
-    let dark = ui.visuals().dark_mode;
-    let p = theme::palette(ui);
-    let bar = egui::Frame::new()
-        .fill(p.header)
-        .stroke(Stroke::new(1.0_f32, p.border))
-        .corner_radius(6)
-        .inner_margin(egui::Margin::symmetric(10, 5))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width().max(1.0_f32));
-            ui.horizontal_wrapped(add);
+/// Sleek 28px frameless hairline strip (`2px` top + `24px` height-bounded `Sides` + `1px` bottom + `1px` hairline).
+fn slim_hairline_strip(
+    ui: &mut Ui,
+    add_left: impl FnOnce(&mut Ui),
+    add_right: impl FnOnce(&mut Ui),
+) {
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0_f32;
+        ui.add_space(2.0_f32);
+        ui.scope(|ui| {
+            ui.spacing_mut().interact_size.y = 22.0_f32;
+            ui.spacing_mut().item_spacing.x = 4.0_f32;
+            egui::Sides::new()
+                .shrink_left()
+                .height(24.0_f32)
+                .spacing(8.0_f32)
+                .show(ui, add_left, add_right);
         });
-    design::specimen_card_chrome(ui.painter(), bar.response.rect, 6.0_f32, None, p, dark);
+        ui.add_space(1.0_f32);
+        design::divider_h(ui);
+    });
+}
+
+fn compact_seg_button(
+    ui: &mut Ui,
+    label: &str,
+    active: bool,
+    p: theme::Palette,
+) -> egui::Response {
+    let fill = if active { p.selection } else { Color32::TRANSPARENT };
+    let fg = if active {
+        p.ink_on(p.accent, fill)
+    } else {
+        p.muted
+    };
+    let mut rt = RichText::new(label).size(11.5_f32).color(fg);
+    if active {
+        rt = rt.strong();
+    }
+    let mut btn = egui::Button::new(rt)
+        .small()
+        .corner_radius(4)
+        .wrap_mode(egui::TextWrapMode::Extend);
+    if active {
+        btn = btn
+            .fill(fill)
+            .stroke(Stroke::new(0.75_f32, p.accent.gamma_multiply(0.45_f32)));
+    } else {
+        btn = btn.frame_when_inactive(false);
+    }
+    ui.add(btn)
+}
+
+fn page_matches_query(pg: &Page, needle_lower: &str) -> bool {
+    let body_hit = match &pg.body {
+        PageBody::Document(blocks) => blocks.iter().any(|b| b.count_matches(needle_lower) > 0),
+        _ => false,
+    };
+    body_hit
+        || pg
+            .notes
+            .as_deref()
+            .is_some_and(|notes| count_ci(notes, needle_lower) > 0)
 }
 
 fn tinted_pill(ui: &mut Ui, text: &str, color: Color32, p: theme::Palette) {
@@ -2692,6 +3064,118 @@ fn pptx_blocks(root: roxmltree::Node<'_, '_>) -> Vec<DocBlock> {
         collect_pptx_tree(root, &mut out);
     }
     out
+}
+
+fn resolve_zip_path(base_dir: &str, target: &str) -> String {
+    if let Some(abs) = target.strip_prefix('/') {
+        return abs.to_owned();
+    }
+    let mut parts: Vec<&str> = base_dir
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    for seg in target.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    parts.join("/")
+}
+
+fn pptx_slide_notes(zip: &mut zip::ZipArchive<Cursor<&[u8]>>, slide_path: &str) -> Option<String> {
+    let (dir, file) = match slide_path.rsplit_once('/') {
+        Some((d, f)) => (d, f),
+        None => ("", slide_path),
+    };
+    let rels_path = if dir.is_empty() {
+        format!("_rels/{file}.rels")
+    } else {
+        format!("{dir}/_rels/{file}.rels")
+    };
+    let rels_xml = xml_member(zip, &rels_path).ok()?;
+    let rels_doc = roxmltree::Document::parse(&rels_xml).ok()?;
+    let target = rels_doc
+        .descendants()
+        .find(|n| {
+            n.has_tag_name("Relationship")
+                && n.attribute("Type")
+                    .is_some_and(|t| t.to_ascii_lowercase().ends_with("/notesslide"))
+        })
+        .and_then(|n| n.attribute("Target"))?;
+    let notes_path = resolve_zip_path(dir, target);
+    let notes_xml = xml_member(zip, &notes_path).ok()?;
+    let notes_doc = roxmltree::Document::parse(&notes_xml).ok()?;
+
+    let mut paragraphs = Vec::new();
+    for sp in notes_doc
+        .descendants()
+        .filter(|n| n.tag_name().name() == "sp")
+    {
+        let ph_type = sp
+            .descendants()
+            .find(|n| n.tag_name().name() == "ph")
+            .and_then(|n| n.attribute("type"))
+            .unwrap_or("");
+        if matches!(ph_type, "sldImg" | "sldNum" | "hdr" | "ftr" | "dt") {
+            continue;
+        }
+        let Some(tx_body) = sp.children().find(|n| n.tag_name().name() == "txBody") else {
+            continue;
+        };
+        for p in tx_body.children().filter(|n| n.tag_name().name() == "p") {
+            let text = ooxml_paragraph_text(p);
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                paragraphs.push(trimmed.to_owned());
+            }
+        }
+    }
+    if paragraphs.is_empty() {
+        None
+    } else {
+        Some(paragraphs.join("\n\n"))
+    }
+}
+
+fn odp_slide_notes(slide: roxmltree::Node<'_, '_>) -> Option<String> {
+    let notes_node = slide
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "notes")?;
+    let mut paragraphs = Vec::new();
+    for frame in notes_node
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "frame")
+    {
+        let class = frame
+            .attributes()
+            .find(|a| a.name() == "class")
+            .map(|a| a.value());
+        if matches!(
+            class,
+            Some("page" | "page-thumbnail" | "header" | "footer" | "date-time" | "page-number")
+        ) {
+            continue;
+        }
+        for p in frame
+            .descendants()
+            .filter(|n| n.is_element() && matches!(n.tag_name().name(), "p" | "h"))
+        {
+            let text = odf_text_content(p);
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                paragraphs.push(trimmed.to_owned());
+            }
+        }
+    }
+    if paragraphs.is_empty() {
+        None
+    } else {
+        Some(paragraphs.join("\n\n"))
+    }
 }
 
 fn odf_text_content(node: roxmltree::Node<'_, '_>) -> String {

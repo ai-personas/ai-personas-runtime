@@ -1,5 +1,14 @@
 use super::*;
+use crate::desktop::renderers::kicad::diff::{
+    paint_kicad_diff_interactive, KicadDiffViewState,
+};
 use crate::desktop::renderers::{probe_path, ShellAction};
+
+#[derive(Clone, Default)]
+struct KicadComparisonUiState {
+    kicad_diff_state: KicadDiffViewState,
+    show_kicad_line_diff: bool,
+}
 
 fn revision(reference: &str) -> &str {
     reference.rsplit_once('@').map_or("?", |(_, n)| n)
@@ -238,7 +247,9 @@ impl App {
                 }
             }
             if history.page.pending.is_some() {
-                ui.add(egui::Spinner::new().size(13.));
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::Vec2::splat(13.0_f32), egui::Sense::hover());
+                design::calm_spinner(ui, rect, p.ink(theme::TEAL));
             }
         });
         ui.add_space(4.0_f32);
@@ -283,7 +294,9 @@ impl App {
             self.revision_detail(ui, row, action);
         } else if history.page.pending.is_some() {
             ui.horizontal(|ui| {
-                ui.add(egui::Spinner::new().size(13.0_f32));
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::Vec2::splat(13.0_f32), egui::Sense::hover());
+                design::calm_spinner(ui, rect, p.ink(theme::TEAL));
                 ui.weak("Locating this revision…");
             });
         } else {
@@ -767,6 +780,35 @@ impl App {
             } else if let Some(result) = comp_result {
                 match result {
                     Ok(comparison) => {
+                        if let compare::Content::KicadDiff { text_diff, .. } = &comparison.content {
+                            if let Some(compare::Content::Lines {
+                                rows, shortened, ..
+                            }) = (**text_diff).as_ref()
+                            {
+                                let key_matches =
+                                    self.file_history.diff_view.as_ref().is_some_and(|(a, b, _)| {
+                                        *a == comparison.before.reference
+                                            && *b == comparison.after.reference
+                                    });
+                                if !key_matches {
+                                    let diff = DiffView::from_aligned_lines(
+                                        comparison.after.path.clone(),
+                                        rows.iter().map(|l| (l.old, l.new, l.text.clone(), l.gap)),
+                                    )
+                                    .with_toolbar(true)
+                                    .with_truncated(*shortened)
+                                    .with_id_salt(format!(
+                                        "file-history-diff-{}-{}",
+                                        comparison.before.reference, comparison.after.reference
+                                    ));
+                                    self.file_history.diff_view = Some((
+                                        comparison.before.reference.clone(),
+                                        comparison.after.reference.clone(),
+                                        diff,
+                                    ));
+                                }
+                            }
+                        }
                         let diff_view = self
                             .file_history
                             .diff_view
@@ -1015,7 +1057,20 @@ fn show_comparison(
     design::specimen_card_chrome(ui.painter(), card_resp.rect, 6.0_f32, None, p, dark);
     ui.add_space(6.0_f32);
 
-    match &comparison.content {
+    show_comparison_content(ui, previous, current, &comparison.content, diff_view, action);
+}
+
+fn show_comparison_content(
+    ui: &mut Ui,
+    previous: &compare::File,
+    current: &compare::File,
+    content: &compare::Content,
+    diff_view: Option<&mut crate::desktop::renderers::diff::DiffView>,
+    action: &mut Option<Action>,
+) {
+    let p = theme::palette(ui);
+
+    match content {
         compare::Content::Identical => {
             design::state_card(
                 ui,
@@ -1150,6 +1205,71 @@ fn show_comparison(
                     },
                 );
             }
+        }
+        compare::Content::KicadDiff { diff, text_diff } => {
+            let state_id = egui::Id::new((
+                "file-history-kicad-diff-state",
+                &previous.reference,
+                &current.reference,
+            ));
+            let mut kicad_ui_state = ui
+                .data_mut(|d| d.get_temp::<KicadComparisonUiState>(state_id))
+                .unwrap_or_default();
+            let has_line_diff = text_diff.is_some();
+            if !has_line_diff {
+                kicad_ui_state.show_kicad_line_diff = false;
+            }
+
+            let chips = diff.summary_chips();
+            let summary = diff.summary_line();
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                if has_line_diff {
+                    design::segmented_tabs(
+                        ui,
+                        (
+                            "file-history-kicad-mode",
+                            &previous.reference,
+                            &current.reference,
+                        ),
+                        &mut kicad_ui_state.show_kicad_line_diff,
+                        &[(false, "Visual Diff", None), (true, "Line Diff", None)],
+                        Some(TEAL),
+                    );
+                }
+                for (chip_text, chip_color) in &chips {
+                    design::pill_tag(ui, chip_text, *chip_color, true, false);
+                }
+                ui.label(RichText::new(summary).size(12.0_f32).color(p.muted));
+            });
+            ui.add_space(6.0_f32);
+
+            if kicad_ui_state.show_kicad_line_diff {
+                if let Some(inner_content) = (**text_diff).as_ref() {
+                    show_comparison_content(
+                        ui,
+                        previous,
+                        current,
+                        inner_content,
+                        diff_view,
+                        action,
+                    );
+                }
+            } else {
+                let viewport_h = ui.ctx().content_rect().height();
+                let avail_h = ui
+                    .available_height()
+                    .max(viewport_h * 0.48_f32)
+                    .clamp(280.0_f32, 560.0_f32);
+                paint_kicad_diff_interactive(
+                    ui,
+                    diff,
+                    &mut kicad_ui_state.kicad_diff_state,
+                    avail_h,
+                );
+            }
+
+            ui.data_mut(|d| d.insert_temp(state_id, kicad_ui_state));
         }
     }
 }

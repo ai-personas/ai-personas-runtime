@@ -1,0 +1,4430 @@
+//! Canvas-first interactive KiCad Schematic, PCB, Footprint, and Symbol Library viewport.
+//!
+//! Renders KiCad IR edge-to-edge with zero permanent vertical toolbar chrome,
+//! floating translucent HUD overlays (top-left summary + layers popover,
+//! bottom-left surveyor scale bar + cursor coordinates, bottom-center zoom/grid/nets
+//! dock, and an on-demand top-right inspector card), frustum-culled vector painting,
+//! exact triangulated copper zone meshes, net highlighting, and spatial-grid picking.
+
+use std::collections::{BTreeMap, HashSet};
+
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, CursorIcon, FontId, Margin, Pos2, Rect, RichText, Sense,
+    Shape, Stroke, StrokeKind, TextureId, Ui, UiBuilder, Vec2,
+};
+
+use super::geom::{self, BBox};
+use super::model::{
+    HitId, KicadDoc, LabelKind, PadKind, PadShape, PcbDoc, PcbGraphic, PcbPad, PcbTrack, PcbVia,
+    PcbZone, SchLabel, SchPrim, SchematicDoc, SpatialGrid,
+};
+use super::palette::{self, SchPalette};
+use crate::desktop::renderers::{
+    MetadataChip, RenderedView, ShellAction, ViewCapabilities, ViewCommand,
+};
+use crate::desktop::theme;
+
+const MIN_ZOOM: f32 = 0.15;
+const MAX_ZOOM: f32 = 64.0;
+const UNRELATED_ALPHA: f32 = 0.24;
+const LOD_MIN_TEXT_PX: f32 = 5.5;
+const HUD_INSET: f32 = 10.0;
+
+// ---------------------------------------------------------------------------
+// Shared Viewport Transform & Low-Level Vector Primitives (also used by diff.rs)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ViewportXform {
+    pub world_center: [f64; 2],
+    pub screen_center: Pos2,
+    pub scale: f64,
+    pub flip_x: bool,
+    pub visible_world: BBox,
+}
+
+impl ViewportXform {
+    pub(crate) fn compute(
+        bounds: BBox,
+        canvas_rect: Rect,
+        zoom: f32,
+        pan: Vec2,
+        flip_x: bool,
+        pad_px: f64,
+    ) -> (Self, f64) {
+        let bw = bounds.width().max(1e-3);
+        let bh = bounds.height().max(1e-3);
+        let inner_w = (canvas_rect.width() as f64 - pad_px * 2.0).max(8.0);
+        let inner_h = (canvas_rect.height() as f64 - pad_px * 2.0).max(8.0);
+        let fit_scale = (inner_w / bw).min(inner_h / bh).max(1e-4);
+        let scale = (fit_scale * (zoom.max(1e-3) as f64)).max(1e-4);
+        let world_center = if bounds.valid {
+            bounds.center()
+        } else {
+            [0.0, 0.0]
+        };
+        let screen_center = canvas_rect.center() + pan;
+
+        let inv = |pos: Pos2| -> [f64; 2] {
+            let sx = (pos.x - screen_center.x) as f64 / scale;
+            let sy = (pos.y - screen_center.y) as f64 / scale;
+            let wx = if flip_x {
+                world_center[0] - sx
+            } else {
+                world_center[0] + sx
+            };
+            let wy = world_center[1] + sy;
+            [wx, wy]
+        };
+        let p0 = inv(canvas_rect.min);
+        let p1 = inv(canvas_rect.max);
+        let visible_world = BBox {
+            min: [p0[0].min(p1[0]), p0[1].min(p1[1])],
+            max: [p0[0].max(p1[0]), p0[1].max(p1[1])],
+            valid: true,
+        };
+
+        (
+            Self {
+                world_center,
+                screen_center,
+                scale,
+                flip_x,
+                visible_world,
+            },
+            fit_scale,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn to_screen(&self, pt: [f64; 2]) -> Pos2 {
+        let dx = if self.flip_x {
+            self.world_center[0] - pt[0]
+        } else {
+            pt[0] - self.world_center[0]
+        };
+        let dy = pt[1] - self.world_center[1];
+        Pos2::new(
+            self.screen_center.x + (dx * self.scale) as f32,
+            self.screen_center.y + (dy * self.scale) as f32,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn to_world(&self, pos: Pos2) -> [f64; 2] {
+        let sx = (pos.x - self.screen_center.x) as f64 / self.scale;
+        let sy = (pos.y - self.screen_center.y) as f64 / self.scale;
+        let wx = if self.flip_x {
+            self.world_center[0] - sx
+        } else {
+            self.world_center[0] + sx
+        };
+        let wy = self.world_center[1] + sy;
+        [wx, wy]
+    }
+
+    #[inline]
+    pub(crate) fn rect_to_screen(&self, bbox: BBox) -> Rect {
+        let a = self.to_screen(bbox.min);
+        let b = self.to_screen(bbox.max);
+        Rect::from_min_max(
+            Pos2::new(a.x.min(b.x), a.y.min(b.y)),
+            Pos2::new(a.x.max(b.x), a.y.max(b.y)),
+        )
+    }
+
+    #[inline]
+    pub(crate) fn len_px(&self, mm: f64) -> f32 {
+        (mm * self.scale) as f32
+    }
+}
+
+#[inline]
+pub(crate) fn scale_alpha(color: Color32, factor: f32) -> Color32 {
+    let a = ((color.a() as f32) * factor.clamp(0.0, 1.0)).round() as u8;
+    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), a)
+}
+
+#[inline]
+pub(crate) fn with_alpha(color: Color32, alpha: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+}
+
+pub(crate) fn nice_scale_bar_mm(px_per_mm: f64) -> Option<(f64, f32)> {
+    if !px_per_mm.is_finite() || px_per_mm <= 0.0 {
+        return None;
+    }
+    const STEPS: [f64; 14] = [
+        0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0, 500.0,
+    ];
+    let mut best: Option<(f64, f32)> = None;
+    for &mm in &STEPS {
+        let px = (mm * px_per_mm) as f32;
+        if (56.0_f32..=138.0_f32).contains(&px) {
+            best = Some((mm, px));
+        }
+    }
+    if best.is_some() {
+        return best;
+    }
+    STEPS
+        .iter()
+        .map(|&mm| (mm, (mm * px_per_mm) as f32))
+        .filter(|&(_, px)| (28.0_f32..=180.0_f32).contains(&px))
+        .min_by(|a, b| (a.1 - 88.0_f32).abs().total_cmp(&(b.1 - 88.0_f32).abs()))
+}
+
+pub(crate) fn format_scale_mm(mm: f64) -> String {
+    if mm >= 1.0 && (mm - mm.round()).abs() < 1e-6 {
+        format!("{:.0} mm", mm)
+    } else if mm >= 0.1 {
+        format!("{mm:.1} mm")
+    } else {
+        format!("{mm:.2} mm")
+    }
+}
+
+pub(crate) fn paint_triangulated_mesh(
+    painter: &egui::Painter,
+    xf: &ViewportXform,
+    verts: &[[f64; 2]],
+    tris: &[[u32; 3]],
+    color: Color32,
+) {
+    if verts.len() < 3 || tris.is_empty() || color.a() == 0 {
+        return;
+    }
+    let mut mesh = egui::Mesh::with_texture(TextureId::default());
+    mesh.vertices.reserve(verts.len());
+    for pt in verts {
+        mesh.colored_vertex(xf.to_screen(*pt), color);
+    }
+    mesh.indices.reserve(tris.len() * 3);
+    let n = verts.len() as u32;
+    for tri in tris {
+        if tri[0] < n && tri[1] < n && tri[2] < n {
+            mesh.add_triangle(tri[0], tri[1], tri[2]);
+        }
+    }
+    if !mesh.indices.is_empty() {
+        painter.add(Shape::mesh(mesh));
+    }
+}
+
+pub(crate) fn paint_zone_fill(
+    painter: &egui::Painter,
+    xf: &ViewportXform,
+    zone: &PcbZone,
+    fill_color: Color32,
+    outline_color: Color32,
+) {
+    if zone.bbox.valid && !zone.bbox.intersects(xf.visible_world) {
+        return;
+    }
+    if !zone.keepout && !zone.filled_polys.is_empty() {
+        for (verts, tris) in &zone.filled_polys {
+            paint_triangulated_mesh(painter, xf, verts, tris, fill_color);
+        }
+    }
+    if (zone.keepout || zone.filled_polys.is_empty()) && zone.outline.len() >= 2 {
+        let mut pts: Vec<Pos2> = zone.outline.iter().map(|p| xf.to_screen(*p)).collect();
+        if pts.len() >= 3 {
+            pts.push(pts[0]);
+        }
+        painter.add(Shape::line(pts, Stroke::new(1.0_f32, outline_color)));
+    }
+}
+
+pub(crate) fn paint_pcb_track(
+    painter: &egui::Painter,
+    xf: &ViewportXform,
+    track: &PcbTrack,
+    color: Color32,
+    min_px: f32,
+) {
+    if track.pts.len() < 2 {
+        return;
+    }
+    if track.bbox.valid
+        && !track
+            .bbox
+            .expand(track.width.max(0.2))
+            .intersects(xf.visible_world)
+    {
+        return;
+    }
+    let w_px = xf.len_px(track.width).max(min_px);
+    let stroke = Stroke::new(w_px, color);
+    if track.pts.len() == 2 {
+        let a = xf.to_screen(track.pts[0]);
+        let b = xf.to_screen(track.pts[1]);
+        painter.line_segment([a, b], stroke);
+        if w_px >= 2.6 {
+            let r = w_px * 0.5;
+            painter.circle_filled(a, r, color);
+            painter.circle_filled(b, r, color);
+        }
+    } else {
+        let pts: Vec<Pos2> = track.pts.iter().map(|p| xf.to_screen(*p)).collect();
+        let cap_r = w_px * 0.5;
+        let first = pts[0];
+        let last = *pts.last().unwrap_or(&first);
+        if w_px >= 2.6 {
+            painter.circle_filled(first, cap_r, color);
+            painter.circle_filled(last, cap_r, color);
+            if !track.is_arc && w_px >= 3.2 && pts.len() <= 32 {
+                for pt in pts.iter().skip(1).take(pts.len().saturating_sub(2)) {
+                    painter.circle_filled(*pt, cap_r, color);
+                }
+            }
+        }
+        painter.add(Shape::line(pts, stroke));
+    }
+}
+
+pub(crate) fn pad_world_polygon(
+    center: [f64; 2],
+    size: [f64; 2],
+    angle_deg: f64,
+    shape: PadShape,
+) -> Vec<[f64; 2]> {
+    let hx = (size[0] * 0.5).max(1e-4);
+    let hy = (size[1] * 0.5).max(1e-4);
+    let local: Vec<[f64; 2]> = match shape {
+        PadShape::Circle => {
+            let r = hx.max(hy);
+            let segs = 16usize;
+            (0..segs)
+                .map(|i| {
+                    let a = (i as f64) * std::f64::consts::TAU / (segs as f64);
+                    [r * a.cos(), r * a.sin()]
+                })
+                .collect()
+        }
+        PadShape::Rect => vec![[-hx, -hy], [hx, -hy], [hx, hy], [-hx, hy]],
+        PadShape::RoundRect(ratio) => {
+            let r = (ratio.clamp(0.0, 0.5) * size[0].min(size[1])).min(hx.min(hy));
+            if r <= 1e-4 {
+                vec![[-hx, -hy], [hx, -hy], [hx, hy], [-hx, hy]]
+            } else {
+                let mut pts = Vec::with_capacity(16);
+                let corners = [
+                    ([hx - r, -hy + r], -std::f64::consts::FRAC_PI_2, 0.0),
+                    ([hx - r, hy - r], 0.0, std::f64::consts::FRAC_PI_2),
+                    (
+                        [-hx + r, hy - r],
+                        std::f64::consts::FRAC_PI_2,
+                        std::f64::consts::PI,
+                    ),
+                    (
+                        [-hx + r, -hy + r],
+                        std::f64::consts::PI,
+                        std::f64::consts::PI * 1.5,
+                    ),
+                ];
+                let steps = 3usize;
+                for (c, a0, a1) in corners {
+                    for s in 0..=steps {
+                        let a = a0 + (a1 - a0) * (s as f64 / steps as f64);
+                        pts.push([c[0] + r * a.cos(), c[1] + r * a.sin()]);
+                    }
+                }
+                pts
+            }
+        }
+        PadShape::Oval => {
+            let mut pts = Vec::with_capacity(18);
+            let steps = 7usize;
+            if hx >= hy {
+                let r = hy;
+                let off = (hx - r).max(0.0);
+                for s in 0..=steps {
+                    let a = -std::f64::consts::FRAC_PI_2
+                        + std::f64::consts::PI * (s as f64 / steps as f64);
+                    pts.push([off + r * a.cos(), r * a.sin()]);
+                }
+                for s in 0..=steps {
+                    let a = std::f64::consts::FRAC_PI_2
+                        + std::f64::consts::PI * (s as f64 / steps as f64);
+                    pts.push([-off + r * a.cos(), r * a.sin()]);
+                }
+            } else {
+                let r = hx;
+                let off = (hy - r).max(0.0);
+                for s in 0..=steps {
+                    let a = std::f64::consts::PI * (s as f64 / steps as f64);
+                    pts.push([r * a.cos(), off + r * a.sin()]);
+                }
+                for s in 0..=steps {
+                    let a = std::f64::consts::PI + std::f64::consts::PI * (s as f64 / steps as f64);
+                    pts.push([r * a.cos(), -off + r * a.sin()]);
+                }
+            }
+            pts
+        }
+    };
+
+    local
+        .into_iter()
+        .map(|p| {
+            let r = geom::rotate_ccw_ydown(p, angle_deg);
+            [center[0] + r[0], center[1] + r[1]]
+        })
+        .collect()
+}
+
+pub(crate) fn paint_pcb_pad(
+    painter: &egui::Painter,
+    xf: &ViewportXform,
+    pad: &PcbPad,
+    color: Color32,
+    hole_bg: Color32,
+    outline: Option<Stroke>,
+) {
+    let max_r = pad.size[0].max(pad.size[1]) * 0.5;
+    let pad_box = BBox {
+        min: [pad.at_board[0] - max_r, pad.at_board[1] - max_r],
+        max: [pad.at_board[0] + max_r, pad.at_board[1] + max_r],
+        valid: true,
+    };
+    if !pad_box.intersects(xf.visible_world) {
+        return;
+    }
+
+    let center_px = xf.to_screen(pad.at_board);
+    let w_px = xf.len_px(pad.size[0]);
+    let h_px = xf.len_px(pad.size[1]);
+
+    if pad.kind != PadKind::NpThruHole {
+        if w_px < 1.8 && h_px < 1.8 {
+            let r = w_px.max(h_px).max(1.2) * 0.5;
+            painter.circle_filled(center_px, r, color);
+        } else if matches!(pad.shape, PadShape::Circle) {
+            let r = (w_px.max(h_px) * 0.5).max(1.0);
+            painter.circle_filled(center_px, r, color);
+            if let Some(st) = outline {
+                painter.circle_stroke(center_px, r, st);
+            }
+        } else {
+            let mut poly: Vec<Pos2> =
+                pad_world_polygon(pad.at_board, pad.size, pad.abs_angle_deg, pad.shape)
+                    .into_iter()
+                    .map(|p| xf.to_screen(p))
+                    .collect();
+            if xf.flip_x {
+                poly.reverse();
+            }
+            painter.add(Shape::convex_polygon(
+                poly,
+                color,
+                outline.unwrap_or(Stroke::NONE),
+            ));
+        }
+    }
+
+    if let Some([dx, dy]) = pad.drill {
+        let dx_px = xf.len_px(dx);
+        let dy_px = xf.len_px(dy);
+        if dx_px.max(dy_px) >= 1.2 {
+            if (dx - dy).abs() < 1e-3 {
+                let r = (dx_px * 0.5).max(0.8);
+                painter.circle_filled(center_px, r, hole_bg);
+                if pad.kind == PadKind::NpThruHole {
+                    painter.circle_stroke(
+                        center_px,
+                        r,
+                        Stroke::new(1.1_f32, Color32::from_rgb(186, 200, 214)),
+                    );
+                }
+            } else {
+                let mut poly: Vec<Pos2> =
+                    pad_world_polygon(pad.at_board, [dx, dy], pad.abs_angle_deg, PadShape::Oval)
+                        .into_iter()
+                        .map(|p| xf.to_screen(p))
+                        .collect();
+                if xf.flip_x {
+                    poly.reverse();
+                }
+                let rim = if pad.kind == PadKind::NpThruHole {
+                    Stroke::new(1.1_f32, Color32::from_rgb(186, 200, 214))
+                } else {
+                    Stroke::NONE
+                };
+                painter.add(Shape::convex_polygon(poly, hole_bg, rim));
+            }
+        }
+    }
+}
+
+pub(crate) fn paint_pcb_via(
+    painter: &egui::Painter,
+    xf: &ViewportXform,
+    via: &PcbVia,
+    ring_color: Color32,
+    hole_bg: Color32,
+    min_r_px: f32,
+) {
+    let r_w = via.size * 0.5;
+    let via_box = BBox {
+        min: [via.at[0] - r_w, via.at[1] - r_w],
+        max: [via.at[0] + r_w, via.at[1] + r_w],
+        valid: true,
+    };
+    if !via_box.intersects(xf.visible_world) {
+        return;
+    }
+    let c = xf.to_screen(via.at);
+    let outer_r = (xf.len_px(via.size) * 0.5).max(min_r_px);
+    painter.circle_filled(c, outer_r, ring_color);
+    let drill_r = xf.len_px(via.drill) * 0.5;
+    if outer_r >= 2.2 && drill_r >= 0.7 {
+        painter.circle_filled(c, drill_r.min(outer_r * 0.72), hole_bg);
+    }
+}
+
+pub(crate) fn paint_pcb_graphic(
+    painter: &egui::Painter,
+    xf: &ViewportXform,
+    g: &PcbGraphic,
+    color: Color32,
+    min_stroke_px: f32,
+) {
+    match g {
+        PcbGraphic::Line { a, b, width, .. } => {
+            let mut bb = BBox::empty();
+            bb.include(*a);
+            bb.include(*b);
+            if !bb.expand(*width).intersects(xf.visible_world) {
+                return;
+            }
+            let w_px = xf.len_px(*width).max(min_stroke_px);
+            painter.line_segment([xf.to_screen(*a), xf.to_screen(*b)], Stroke::new(w_px, color));
+        }
+        PcbGraphic::Rect {
+            min,
+            max,
+            width,
+            fill,
+            ..
+        } => {
+            let mut bb = BBox::empty();
+            bb.include(*min);
+            bb.include(*max);
+            if !bb.expand(*width).intersects(xf.visible_world) {
+                return;
+            }
+            let r = xf.rect_to_screen(bb);
+            if *fill {
+                painter.rect_filled(r, CornerRadius::ZERO, with_alpha(color, color.a() / 3));
+            }
+            let w_px = xf.len_px(*width).max(min_stroke_px);
+            painter.rect_stroke(
+                r,
+                CornerRadius::ZERO,
+                Stroke::new(w_px, color),
+                StrokeKind::Middle,
+            );
+        }
+        PcbGraphic::Circle {
+            center,
+            radius,
+            width,
+            fill,
+            ..
+        } => {
+            let bb = BBox {
+                min: [center[0] - radius, center[1] - radius],
+                max: [center[0] + radius, center[1] + radius],
+                valid: true,
+            };
+            if !bb.expand(*width).intersects(xf.visible_world) {
+                return;
+            }
+            let c = xf.to_screen(*center);
+            let r = xf.len_px(*radius).max(0.75);
+            if *fill {
+                painter.circle_filled(c, r, with_alpha(color, color.a() / 3));
+            }
+            let w_px = xf.len_px(*width).max(min_stroke_px);
+            painter.circle_stroke(c, r, Stroke::new(w_px, color));
+        }
+        PcbGraphic::Poly {
+            pts, width, fill, ..
+        } => {
+            if pts.len() < 2 {
+                return;
+            }
+            let mut bb = BBox::empty();
+            for p in pts {
+                bb.include(*p);
+            }
+            if !bb.expand(*width).intersects(xf.visible_world) {
+                return;
+            }
+            if *fill && pts.len() >= 3 {
+                let tris = geom::triangulate_polygon(pts);
+                paint_triangulated_mesh(painter, xf, pts, &tris, with_alpha(color, color.a() / 3));
+            }
+            let spts: Vec<Pos2> = pts.iter().map(|p| xf.to_screen(*p)).collect();
+            let w_px = xf.len_px(*width).max(min_stroke_px);
+            painter.add(Shape::line(spts, Stroke::new(w_px, color)));
+        }
+    }
+}
+
+pub(crate) fn paint_sch_prim(
+    painter: &egui::Painter,
+    xf: &ViewportXform,
+    prim: &SchPrim,
+    stroke_color: Color32,
+    fill_color: Color32,
+    min_stroke_px: f32,
+) {
+    match prim {
+        SchPrim::Rect {
+            min,
+            max,
+            width,
+            fill,
+        } => {
+            let mut bb = BBox::empty();
+            bb.include(*min);
+            bb.include(*max);
+            let r = xf.rect_to_screen(bb);
+            if *fill {
+                painter.rect_filled(r, CornerRadius::ZERO, fill_color);
+            }
+            let w_px = xf.len_px((*width).max(0.18)).max(min_stroke_px);
+            painter.rect_stroke(
+                r,
+                CornerRadius::ZERO,
+                Stroke::new(w_px, stroke_color),
+                StrokeKind::Middle,
+            );
+        }
+        SchPrim::Circle {
+            center,
+            radius,
+            width,
+            fill,
+        } => {
+            let c = xf.to_screen(*center);
+            let r = xf.len_px(*radius).max(0.8);
+            if *fill {
+                painter.circle_filled(c, r, fill_color);
+            }
+            let w_px = xf.len_px((*width).max(0.18)).max(min_stroke_px);
+            painter.circle_stroke(c, r, Stroke::new(w_px, stroke_color));
+        }
+        SchPrim::Polyline { pts, width, fill } => {
+            if pts.len() < 2 {
+                return;
+            }
+            if *fill && pts.len() >= 3 {
+                let tris = geom::triangulate_polygon(pts);
+                paint_triangulated_mesh(painter, xf, pts, &tris, fill_color);
+            }
+            let spts: Vec<Pos2> = pts.iter().map(|p| xf.to_screen(*p)).collect();
+            let w_px = xf.len_px((*width).max(0.18)).max(min_stroke_px);
+            painter.add(Shape::line(spts, Stroke::new(w_px, stroke_color)));
+        }
+    }
+}
+
+pub(crate) fn paint_sch_label_flag(
+    painter: &egui::Painter,
+    xf: &ViewportXform,
+    label: &SchLabel,
+    color: Color32,
+    bg_fill: Color32,
+    draw_text: bool,
+) {
+    let pos = xf.to_screen(label.at);
+    let show_text = draw_text && xf.scale >= 1.35;
+    let font_px = xf.len_px(2.0).clamp(7.5, 14.0);
+    let pad_h = xf.len_px(0.85).clamp(2.5, 9.0);
+    let tip_len = xf.len_px(0.95).clamp(2.5, 9.5);
+
+    let (sin, cos) = label.angle_deg.to_radians().sin_cos();
+    let dir_x = cos as f32;
+    let dir_y = -(sin as f32);
+    let perp_x = -dir_y;
+    let perp_y = dir_x;
+
+    match label.kind {
+        LabelKind::Local => {
+            painter.circle_filled(pos, (xf.len_px(0.28)).clamp(1.2, 3.0), color);
+            if show_text {
+                let galley = painter.layout_no_wrap(
+                    label.text.clone(),
+                    FontId::monospace(font_px),
+                    color,
+                );
+                let anchor = Pos2::new(pos.x + 3.0, pos.y - galley.size().y - 1.5);
+                painter.galley(anchor, galley, color);
+            }
+        }
+        LabelKind::Global | LabelKind::Hierarchical => {
+            let text_galley = if show_text {
+                Some(painter.layout_no_wrap(
+                    label.text.clone(),
+                    FontId::monospace(font_px),
+                    color,
+                ))
+            } else {
+                None
+            };
+            let body_w = text_galley
+                .as_ref()
+                .map(|g| g.size().x + 8.0)
+                .unwrap_or_else(|| xf.len_px(3.2).clamp(6.0, 26.0));
+            let hh = text_galley
+                .as_ref()
+                .map(|g| (g.size().y * 0.5 + 2.0).max(pad_h))
+                .unwrap_or(pad_h);
+
+            let pt = |u: f32, v: f32| -> Pos2 {
+                Pos2::new(
+                    pos.x + dir_x * u + perp_x * v,
+                    pos.y + dir_y * u + perp_y * v,
+                )
+            };
+
+            let poly = match label.shape.as_str() {
+                "output" => vec![
+                    pt(0.0, -hh),
+                    pt(body_w, -hh),
+                    pt(body_w + tip_len, 0.0),
+                    pt(body_w, hh),
+                    pt(0.0, hh),
+                ],
+                "bidirectional" | "tri_state" => vec![
+                    pt(0.0, 0.0),
+                    pt(tip_len, -hh),
+                    pt(tip_len + body_w, -hh),
+                    pt(tip_len * 2.0 + body_w, 0.0),
+                    pt(tip_len + body_w, hh),
+                    pt(tip_len, hh),
+                ],
+                _ => vec![
+                    // "input" / default arrow pointing to anchor
+                    pt(0.0, 0.0),
+                    pt(tip_len, -hh),
+                    pt(tip_len + body_w, -hh),
+                    pt(tip_len + body_w, hh),
+                    pt(tip_len, hh),
+                ],
+            };
+            painter.add(Shape::convex_polygon(
+                poly,
+                bg_fill,
+                Stroke::new(1.1_f32, color),
+            ));
+            if let Some(galley) = text_galley {
+                let text_center = pt(tip_len + body_w * 0.5, 0.0);
+                let top_left = Pos2::new(
+                    text_center.x - galley.size().x * 0.5,
+                    text_center.y - galley.size().y * 0.5,
+                );
+                painter.galley(top_left, galley, color);
+            }
+        }
+    }
+}
+
+/// Try to chain `Edge.Cuts` line segments into closed board-outline polygons for substrate fill.
+pub(crate) fn extract_edge_cuts_loops(doc: &PcbDoc) -> Vec<Vec<[f64; 2]>> {
+    let mut loops = Vec::new();
+    let mut segs: Vec<([f64; 2], [f64; 2])> = Vec::new();
+
+    for g in &doc.graphics {
+        match g {
+            PcbGraphic::Line { a, b, layer, .. } if layer == "Edge.Cuts" => {
+                segs.push((*a, *b));
+            }
+            PcbGraphic::Rect {
+                min, max, layer, ..
+            } if layer == "Edge.Cuts" => {
+                loops.push(vec![
+                    *min,
+                    [max[0], min[1]],
+                    *max,
+                    [min[0], max[1]],
+                ]);
+            }
+            PcbGraphic::Poly { pts, layer, .. } if layer == "Edge.Cuts" && pts.len() >= 3 => {
+                loops.push(pts.clone());
+            }
+            _ => {}
+        }
+    }
+
+    if segs.len() >= 3 && segs.len() <= 2048 {
+        let mut used = vec![false; segs.len()];
+        let eps = 0.08_f64;
+        let near = |p: [f64; 2], q: [f64; 2]| (p[0] - q[0]).hypot(p[1] - q[1]) <= eps;
+
+        for start_i in 0..segs.len() {
+            if used[start_i] {
+                continue;
+            }
+            used[start_i] = true;
+            let mut chain = vec![segs[start_i].0, segs[start_i].1];
+            loop {
+                let Some(&tail) = chain.last() else {
+                    break;
+                };
+                if chain.len() >= 4 && near(tail, chain[0]) {
+                    chain.pop();
+                    loops.push(chain);
+                    break;
+                }
+                let mut found = None;
+                for j in 0..segs.len() {
+                    if used[j] {
+                        continue;
+                    }
+                    if near(tail, segs[j].0) {
+                        found = Some((j, segs[j].1));
+                        break;
+                    } else if near(tail, segs[j].1) {
+                        found = Some((j, segs[j].0));
+                        break;
+                    }
+                }
+                if let Some((j, next_pt)) = found {
+                    used[j] = true;
+                    chain.push(next_pt);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    loops
+}
+
+// ---------------------------------------------------------------------------
+// Interactive KicadCanvasView
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct FindMatch {
+    hit: HitId,
+    label: String,
+    bbox: BBox,
+}
+
+#[derive(Clone, Debug)]
+struct LayerEntry {
+    name: String,
+    short_label: &'static str,
+    color: Color32,
+    z_order: u8,
+    visible: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LayerPreset {
+    All,
+    Top,
+    Bottom,
+    Copper,
+    Edge,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CameraMode {
+    FitAll,
+    FitWidth,
+    Free,
+}
+
+pub struct KicadCanvasView {
+    doc: KicadDoc,
+    grid: SpatialGrid,
+    edge_loops: Vec<(Vec<[f64; 2]>, Vec<[u32; 3]>)>,
+    layers: Vec<LayerEntry>,
+    visible_layers: HashSet<String>,
+    flip_bottom: bool,
+
+    // Camera state
+    camera_mode: CameraMode,
+    zoom: f32,
+    pan: Vec2,
+    pending_focus_bbox: Option<BBox>,
+
+    // Display toggles
+    show_grid: bool,
+    show_nets: bool,
+
+    // Interactive selection & net highlight
+    selected: Option<HitId>,
+    hovered: Option<HitId>,
+    active_pcb_net: Option<i32>,
+    active_sch_net: Option<u32>,
+    cursor_world: Option<[f64; 2]>,
+
+    // Search state
+    find_query: String,
+    find_matches: Vec<FindMatch>,
+    find_cursor: usize,
+
+    // HUD exclusion rects from previous frame
+    prev_hud_rects: Vec<Rect>,
+    id_salt: egui::Id,
+}
+
+impl KicadCanvasView {
+    pub fn new(doc: KicadDoc) -> Self {
+        let grid = build_spatial_grid(&doc);
+        let (edge_loops, layers, visible_layers) = match &doc {
+            KicadDoc::Pcb(pcb) => {
+                let loops = triangulate_edge_loops(pcb);
+                let (entries, vis) = collect_pcb_layers(pcb, false);
+                (loops, entries, vis)
+            }
+            KicadDoc::Footprint(pcb) => {
+                let loops = triangulate_edge_loops(pcb);
+                let (entries, vis) = collect_pcb_layers(pcb, true);
+                (loops, entries, vis)
+            }
+            KicadDoc::Schematic(_) | KicadDoc::SymbolLib(_) => {
+                (Vec::new(), Vec::new(), HashSet::new())
+            }
+        };
+
+        let show_grid = matches!(doc, KicadDoc::Footprint(_) | KicadDoc::SymbolLib(_));
+        let camera_mode = if doc_is_tall_schematic(&doc) {
+            CameraMode::FitWidth
+        } else {
+            CameraMode::FitAll
+        };
+        let id_salt = egui::Id::new(("kicad-canvas", doc.kind_label(), doc.bounds().min[0].to_bits()));
+
+        Self {
+            doc,
+            grid,
+            edge_loops,
+            layers,
+            visible_layers,
+            flip_bottom: false,
+            camera_mode,
+            zoom: 1.0,
+            pan: Vec2::ZERO,
+            pending_focus_bbox: None,
+            show_grid,
+            show_nets: true,
+            selected: None,
+            hovered: None,
+            active_pcb_net: None,
+            active_sch_net: None,
+            cursor_world: None,
+            find_query: String::new(),
+            find_matches: Vec::new(),
+            find_cursor: 0,
+            prev_hud_rects: Vec::new(),
+            id_salt,
+        }
+    }
+
+    fn is_tall_schematic(&self) -> bool {
+        doc_is_tall_schematic(&self.doc)
+    }
+
+    fn sync_camera_for_mode(&mut self, bounds: BBox, rect: Rect) {
+        match self.camera_mode {
+            CameraMode::FitAll => {
+                self.zoom = 1.0;
+                self.pan = Vec2::ZERO;
+            }
+            CameraMode::FitWidth => {
+                let (w_zoom, w_pan) = compute_fit_width_camera(bounds, rect);
+                self.zoom = w_zoom;
+                self.pan = w_pan;
+            }
+            CameraMode::Free => {}
+        }
+    }
+
+    fn step_zoom(&mut self, factor: f32) {
+        let prev = self.zoom.max(1e-4_f32);
+        let next = (prev * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        let ratio = next / prev;
+        self.camera_mode = CameraMode::Free;
+        self.zoom = next;
+        self.pan *= ratio;
+    }
+
+    fn reset_view(&mut self) {
+        if self.is_tall_schematic() {
+            self.camera_mode = match self.camera_mode {
+                CameraMode::FitWidth => CameraMode::FitAll,
+                CameraMode::FitAll | CameraMode::Free => CameraMode::FitWidth,
+            };
+        } else {
+            self.camera_mode = CameraMode::FitAll;
+        }
+        if self.camera_mode == CameraMode::FitAll {
+            self.zoom = 1.0;
+            self.pan = Vec2::ZERO;
+        }
+        self.pending_focus_bbox = None;
+    }
+
+    fn clear_selection(&mut self) {
+        self.selected = None;
+        self.active_pcb_net = None;
+        self.active_sch_net = None;
+    }
+
+    fn is_pcb(&self) -> bool {
+        matches!(self.doc, KicadDoc::Pcb(_) | KicadDoc::Footprint(_))
+    }
+
+    fn effective_bounds(&self) -> BBox {
+        doc_effective_bounds(&self.doc)
+    }
+
+    fn apply_layer_preset(&mut self, preset: LayerPreset) {
+        self.visible_layers.clear();
+        for entry in &mut self.layers {
+            let show = match preset {
+                LayerPreset::All => true,
+                LayerPreset::Top => {
+                    entry.name.starts_with("F.")
+                        || entry.name == "Edge.Cuts"
+                        || entry.name == "*.Cu"
+                }
+                LayerPreset::Bottom => {
+                    entry.name.starts_with("B.")
+                        || entry.name == "Edge.Cuts"
+                        || entry.name == "*.Cu"
+                }
+                LayerPreset::Copper => entry.name.ends_with(".Cu") || entry.name == "Edge.Cuts",
+                LayerPreset::Edge => entry.name == "Edge.Cuts",
+            };
+            entry.visible = show;
+            if show {
+                self.visible_layers.insert(entry.name.clone());
+            }
+        }
+    }
+
+    fn sync_visible_set(&mut self) {
+        self.visible_layers.clear();
+        for entry in &self.layers {
+            if entry.visible {
+                self.visible_layers.insert(entry.name.clone());
+            }
+        }
+    }
+
+    fn is_layer_visible(&self, layer: &str) -> bool {
+        if layer == "*.Cu" {
+            return self.any_copper_visible();
+        }
+        if layer == "*.Mask" {
+            return self.visible_layers.contains("F.Mask")
+                || self.visible_layers.contains("B.Mask")
+                || self.visible_layers.contains("*.Mask");
+        }
+        if layer == "F.Silkscreen" {
+            return self.visible_layers.contains("F.SilkS")
+                || self.visible_layers.contains("F.Silkscreen");
+        }
+        if layer == "B.Silkscreen" {
+            return self.visible_layers.contains("B.SilkS")
+                || self.visible_layers.contains("B.Silkscreen");
+        }
+        self.visible_layers.contains(layer)
+    }
+
+    fn any_copper_visible(&self) -> bool {
+        self.visible_layers
+            .iter()
+            .any(|l| l.ends_with(".Cu") || l == "*.Cu")
+    }
+
+    fn pad_visible(&self, pad: &PcbPad, fp_layer: &str) -> bool {
+        match pad.kind {
+            PadKind::ThruHole | PadKind::NpThruHole => self.any_copper_visible(),
+            PadKind::Smd | PadKind::Connect => {
+                if pad.layers.is_empty() {
+                    self.is_layer_visible(fp_layer)
+                } else {
+                    pad.layers.iter().any(|l| {
+                        (l.ends_with(".Cu") || l == "*.Cu") && self.is_layer_visible(l)
+                    })
+                }
+            }
+        }
+    }
+
+    fn pad_color(&self, pad: &PcbPad, fp_layer: &str) -> Color32 {
+        match pad.kind {
+            PadKind::ThruHole => Color32::from_rgb(228, 194, 102),
+            PadKind::NpThruHole => Color32::from_rgb(168, 184, 198),
+            PadKind::Smd | PadKind::Connect => {
+                let cu = pad
+                    .layers
+                    .iter()
+                    .find(|l| l.ends_with(".Cu"))
+                    .map(String::as_str)
+                    .unwrap_or(fp_layer);
+                palette::pcb_layer_style(cu).color
+            }
+        }
+    }
+
+    fn active_net_label(&self) -> Option<String> {
+        match &self.doc {
+            KicadDoc::Pcb(pcb) | KicadDoc::Footprint(pcb) => self.active_pcb_net.map(|nid| {
+                pcb.nets
+                    .get(&nid)
+                    .filter(|s| !s.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| format!("Net #{nid}"))
+            }),
+            KicadDoc::Schematic(sch) | KicadDoc::SymbolLib(sch) => {
+                self.active_sch_net.map(|nid| {
+                    sch.net_names
+                        .get(nid as usize)
+                        .filter(|s| !s.is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| format!("Net #{nid}"))
+                })
+            }
+        }
+    }
+
+    fn apply_find(&mut self, query: String) {
+        let trimmed = query.trim().to_owned();
+        if trimmed.is_empty() {
+            self.find_query.clear();
+            self.find_matches.clear();
+            self.find_cursor = 0;
+            return;
+        }
+        if trimmed.eq_ignore_ascii_case(&self.find_query) && !self.find_matches.is_empty() {
+            self.cycle_find(1);
+            return;
+        }
+
+        let needle = trimmed.to_ascii_lowercase();
+        let mut matches = Vec::new();
+        match &self.doc {
+            KicadDoc::Pcb(pcb) | KicadDoc::Footprint(pcb) => {
+                for (i, fp) in pcb.footprints.iter().enumerate() {
+                    if fp.reference.to_ascii_lowercase().contains(&needle)
+                        || fp.value.to_ascii_lowercase().contains(&needle)
+                        || fp.lib_id.to_ascii_lowercase().contains(&needle)
+                    {
+                        let mut bb = fp.bbox;
+                        if !bb.valid {
+                            bb.include(fp.at);
+                        }
+                        matches.push(FindMatch {
+                            hit: HitId::PcbFootprint(i),
+                            label: format!("{} ({})", fp.reference, fp.value),
+                            bbox: bb.expand(1.5),
+                        });
+                    }
+                    for (pi, pad) in fp.pads.iter().enumerate() {
+                        if !pad.net_name.is_empty()
+                            && pad.net_name.to_ascii_lowercase().contains(&needle)
+                        {
+                            let mut bb = BBox::empty();
+                            bb.include(pad.at_board);
+                            matches.push(FindMatch {
+                                hit: HitId::PcbPad(i, pi),
+                                label: format!("{}.{} [{}]", fp.reference, pad.number, pad.net_name),
+                                bbox: bb.expand(pad.size[0].max(pad.size[1]).max(1.0)),
+                            });
+                        }
+                    }
+                }
+                for (i, tr) in pcb.tracks.iter().enumerate() {
+                    if let Some(net) = pcb.nets.get(&tr.net_id) {
+                        if !net.is_empty() && net.to_ascii_lowercase().contains(&needle) {
+                            matches.push(FindMatch {
+                                hit: HitId::PcbTrack(i),
+                                label: format!("Track [{net}]"),
+                                bbox: tr.bbox.expand(1.0),
+                            });
+                            if matches.len() >= 120 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            KicadDoc::Schematic(sch) | KicadDoc::SymbolLib(sch) => {
+                for (i, sym) in sch.symbols.iter().enumerate() {
+                    if sym.reference.to_ascii_lowercase().contains(&needle)
+                        || sym.value.to_ascii_lowercase().contains(&needle)
+                        || sym.lib_id.to_ascii_lowercase().contains(&needle)
+                        || sym.footprint.to_ascii_lowercase().contains(&needle)
+                    {
+                        let mut bb = sym.bbox;
+                        if !bb.valid {
+                            bb.include(sym.at);
+                        }
+                        matches.push(FindMatch {
+                            hit: HitId::SchSymbol(i),
+                            label: format!("{} ({})", sym.reference, sym.value),
+                            bbox: bb.expand(2.5),
+                        });
+                    }
+                }
+                for (i, lbl) in sch.labels.iter().enumerate() {
+                    if lbl.text.to_ascii_lowercase().contains(&needle) {
+                        let mut bb = BBox::empty();
+                        bb.include(lbl.at);
+                        matches.push(FindMatch {
+                            hit: HitId::SchLabel(i),
+                            label: format!("Label {}", lbl.text),
+                            bbox: bb.expand(4.0),
+                        });
+                    }
+                }
+                for (i, sh) in sch.sheets.iter().enumerate() {
+                    if sh.name.to_ascii_lowercase().contains(&needle)
+                        || sh.file.to_ascii_lowercase().contains(&needle)
+                    {
+                        let mut bb = BBox::empty();
+                        bb.include(sh.at);
+                        bb.include([sh.at[0] + sh.size[0], sh.at[1] + sh.size[1]]);
+                        matches.push(FindMatch {
+                            hit: HitId::SchSheet(i),
+                            label: format!("Sheet {}", sh.name),
+                            bbox: bb.expand(3.0),
+                        });
+                    }
+                }
+            }
+        }
+
+        self.find_query = trimmed;
+        self.find_matches = matches;
+        self.find_cursor = 0;
+        if let Some(first) = self.find_matches.first() {
+            self.pending_focus_bbox = Some(first.bbox);
+        }
+    }
+
+    fn cycle_find(&mut self, step: isize) {
+        if self.find_matches.is_empty() {
+            return;
+        }
+        let len = self.find_matches.len() as isize;
+        let next = ((self.find_cursor as isize + step).rem_euclid(len)) as usize;
+        self.find_cursor = next;
+        if let Some(m) = self.find_matches.get(next) {
+            self.pending_focus_bbox = Some(m.bbox);
+        }
+    }
+
+    fn focus_bbox_now(&mut self, target: BBox, canvas_rect: Rect) {
+        if !target.valid {
+            return;
+        }
+        let bounds = self.effective_bounds();
+        let (_, fit_scale) =
+            ViewportXform::compute(bounds, canvas_rect, 1.0, Vec2::ZERO, self.flip_bottom, 24.0);
+        let tw = target.width().max(4.0);
+        let th = target.height().max(4.0);
+        let desired_scale = ((canvas_rect.width() as f64 * 0.45) / tw)
+            .min((canvas_rect.height() as f64 * 0.45) / th);
+        let next_zoom = (desired_scale / fit_scale.max(1e-4))
+            .clamp(MIN_ZOOM as f64, MAX_ZOOM as f64) as f32;
+        self.camera_mode = CameraMode::Free;
+        self.zoom = next_zoom.max(1.0);
+        let actual_scale = fit_scale * (self.zoom as f64);
+        let wc = bounds.center();
+        let tc = target.center();
+        let dx = if self.flip_bottom {
+            wc[0] - tc[0]
+        } else {
+            tc[0] - wc[0]
+        };
+        let dy = tc[1] - wc[1];
+        self.pan = Vec2::new(-(dx * actual_scale) as f32, -(dy * actual_scale) as f32);
+    }
+
+    fn copy_summary(&self) -> String {
+        if let Some(hit) = self.selected {
+            match (&self.doc, hit) {
+                (KicadDoc::Pcb(pcb) | KicadDoc::Footprint(pcb), HitId::PcbFootprint(i)) => {
+                    if let Some(fp) = pcb.footprints.get(i) {
+                        return format!(
+                            "{} | {} | {} | Layer {} | ({:.2}, {:.2} mm, {:.1}°) | {} pads",
+                            fp.reference,
+                            fp.value,
+                            fp.lib_id,
+                            fp.layer,
+                            fp.at[0],
+                            fp.at[1],
+                            fp.angle_deg,
+                            fp.pads.len()
+                        );
+                    }
+                }
+                (KicadDoc::Pcb(pcb) | KicadDoc::Footprint(pcb), HitId::PcbPad(fi, pi)) => {
+                    if let Some(fp) = pcb.footprints.get(fi) {
+                        if let Some(pad) = fp.pads.get(pi) {
+                            return format!(
+                                "{}.{} | Net: {} | {:.2}×{:.2} mm | ({:.2}, {:.2} mm)",
+                                fp.reference,
+                                pad.number,
+                                if pad.net_name.is_empty() {
+                                    "<unconnected>"
+                                } else {
+                                    &pad.net_name
+                                },
+                                pad.size[0],
+                                pad.size[1],
+                                pad.at_board[0],
+                                pad.at_board[1]
+                            );
+                        }
+                    }
+                }
+                (KicadDoc::Pcb(pcb) | KicadDoc::Footprint(pcb), HitId::PcbTrack(i)) => {
+                    if let Some(tr) = pcb.tracks.get(i) {
+                        let net = pcb.nets.get(&tr.net_id).map(String::as_str).unwrap_or("—");
+                        return format!(
+                            "Track | Net: {net} | Layer {} | Width {:.3} mm",
+                            tr.layer, tr.width
+                        );
+                    }
+                }
+                (KicadDoc::Pcb(pcb) | KicadDoc::Footprint(pcb), HitId::PcbVia(i)) => {
+                    if let Some(v) = pcb.vias.get(i) {
+                        let net = pcb.nets.get(&v.net_id).map(String::as_str).unwrap_or("—");
+                        return format!(
+                            "Via | Net: {net} | Size {:.3} mm / Drill {:.3} mm | ({:.2}, {:.2} mm)",
+                            v.size, v.drill, v.at[0], v.at[1]
+                        );
+                    }
+                }
+                (KicadDoc::Pcb(pcb) | KicadDoc::Footprint(pcb), HitId::PcbZone(i)) => {
+                    if let Some(z) = pcb.zones.get(i) {
+                        return format!(
+                            "Zone | Net: {} | Layer {} | {}",
+                            if z.net_name.is_empty() {
+                                "—"
+                            } else {
+                                &z.net_name
+                            },
+                            z.layer,
+                            if z.keepout { "Keepout" } else { "Copper Pour" }
+                        );
+                    }
+                }
+                (KicadDoc::Schematic(sch) | KicadDoc::SymbolLib(sch), HitId::SchSymbol(i)) => {
+                    if let Some(sym) = sch.symbols.get(i) {
+                        return format!(
+                            "{} | {} | {} | Footprint: {} | ({:.2}, {:.2} mm, {:.0}°) | {} pins",
+                            sym.reference,
+                            sym.value,
+                            sym.lib_id,
+                            if sym.footprint.is_empty() {
+                                "—"
+                            } else {
+                                &sym.footprint
+                            },
+                            sym.at[0],
+                            sym.at[1],
+                            sym.angle_deg,
+                            sym.pins.len()
+                        );
+                    }
+                }
+                (KicadDoc::Schematic(sch) | KicadDoc::SymbolLib(sch), HitId::SchLabel(i)) => {
+                    if let Some(lbl) = sch.labels.get(i) {
+                        return format!(
+                            "Label {} ({:?}) at ({:.2}, {:.2} mm)",
+                            lbl.text, lbl.kind, lbl.at[0], lbl.at[1]
+                        );
+                    }
+                }
+                (KicadDoc::Schematic(sch) | KicadDoc::SymbolLib(sch), HitId::SchWire(i)) => {
+                    if let Some(w) = sch.wires.get(i) {
+                        let net = w
+                            .net_id
+                            .and_then(|id| sch.net_names.get(id as usize))
+                            .map(String::as_str)
+                            .unwrap_or("—");
+                        return format!(
+                            "{} | Net: {net} | {} pts",
+                            if w.is_bus { "Bus" } else { "Wire" },
+                            w.pts.len()
+                        );
+                    }
+                }
+                (KicadDoc::Schematic(sch) | KicadDoc::SymbolLib(sch), HitId::SchSheet(i)) => {
+                    if let Some(sh) = sch.sheets.get(i) {
+                        return format!("Sheet {} ({})", sh.name, sh.file);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(net) = self.active_net_label() {
+            return format!("{} · Net: {net}", self.doc.kind_label());
+        }
+        let counts: Vec<String> = self
+            .doc
+            .summary_counts()
+            .into_iter()
+            .map(|(k, v)| format!("{k}: {v}"))
+            .collect();
+        format!("{} · {}", self.doc.kind_label(), counts.join(" · "))
+    }
+
+    fn top_left_badge_text(&self) -> String {
+        match &self.doc {
+            KicadDoc::Pcb(pcb) => {
+                let bb = if pcb.edge_cuts_bbox.valid {
+                    pcb.edge_cuts_bbox
+                } else {
+                    pcb.bounds
+                };
+                let cu_count = count_copper_layers(pcb);
+                if bb.valid {
+                    format!(
+                        "PCB · {:.1} × {:.1} mm · {}L Cu",
+                        bb.width(),
+                        bb.height(),
+                        cu_count
+                    )
+                } else {
+                    format!("PCB · {} parts · {}L Cu", pcb.footprints.len(), cu_count)
+                }
+            }
+            KicadDoc::Footprint(pcb) => {
+                let pads: usize = pcb.footprints.iter().map(|f| f.pads.len()).sum();
+                let name = pcb
+                    .footprints
+                    .first()
+                    .map(|f| f.lib_id.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Footprint");
+                if pcb.bounds.valid {
+                    format!(
+                        "FOOTPRINT · {name} · {:.2} × {:.2} mm · {pads} pads",
+                        pcb.bounds.width(),
+                        pcb.bounds.height()
+                    )
+                } else {
+                    format!("FOOTPRINT · {name} · {pads} pads")
+                }
+            }
+            KicadDoc::Schematic(sch) => {
+                let nets = sch.net_names.len();
+                if nets > 0 {
+                    format!("SCHEMATIC · {} parts · {} nets", sch.symbols.len(), nets)
+                } else {
+                    format!(
+                        "SCHEMATIC · {} parts · {} wires",
+                        sch.symbols.len(),
+                        sch.wires.len()
+                    )
+                }
+            }
+            KicadDoc::SymbolLib(sch) => {
+                let pins: usize = sch.symbols.iter().map(|s| s.pins.len()).sum();
+                format!("SYMBOL LIB · {} symbols · {} pins", sch.symbols.len(), pins)
+            }
+        }
+    }
+
+    fn pick_at_world(&self, wp: [f64; 2], pick_r: f64) -> Option<HitId> {
+        let candidates = self.grid.query_point(wp, pick_r);
+        if candidates.is_empty() {
+            return None;
+        }
+        match &self.doc {
+            KicadDoc::Pcb(pcb) | KicadDoc::Footprint(pcb) => {
+                let mut best: Option<(u8, f64, HitId)> = None;
+                let mut consider = |prio: u8, dist: f64, id: HitId| {
+                    let better = match best {
+                        None => true,
+                        Some((bp, bd, _)) => prio < bp || (prio == bp && dist < bd),
+                    };
+                    if better {
+                        best = Some((prio, dist, id));
+                    }
+                };
+
+                for hit in candidates {
+                    match hit {
+                        HitId::PcbPad(fi, pi) => {
+                            if let Some(fp) = pcb.footprints.get(fi) {
+                                if let Some(pad) = fp.pads.get(pi) {
+                                    if !self.pad_visible(pad, &fp.layer) {
+                                        continue;
+                                    }
+                                    let d = point_to_pad_dist(wp, pad);
+                                    if d <= pick_r {
+                                        consider(0, d, hit);
+                                    }
+                                }
+                            }
+                        }
+                        HitId::PcbVia(vi) => {
+                            if self.any_copper_visible() {
+                                if let Some(v) = pcb.vias.get(vi) {
+                                    let d = ((wp[0] - v.at[0]).hypot(wp[1] - v.at[1]) - v.size * 0.5)
+                                        .max(0.0);
+                                    if d <= pick_r {
+                                        consider(1, d, hit);
+                                    }
+                                }
+                            }
+                        }
+                        HitId::PcbTrack(ti) => {
+                            if let Some(tr) = pcb.tracks.get(ti) {
+                                if !self.is_layer_visible(&tr.layer) {
+                                    continue;
+                                }
+                                let mut min_d = f64::INFINITY;
+                                for seg in tr.pts.windows(2) {
+                                    let d = geom::dist_point_to_segment(wp, seg[0], seg[1]);
+                                    if d < min_d {
+                                        min_d = d;
+                                    }
+                                }
+                                let eff = (min_d - tr.width * 0.5).max(0.0);
+                                if eff <= pick_r {
+                                    consider(2, eff, hit);
+                                }
+                            }
+                        }
+                        HitId::PcbFootprint(fi) => {
+                            if let Some(fp) = pcb.footprints.get(fi) {
+                                if fp.bbox.expand(pick_r * 0.5).contains(wp) {
+                                    let c = fp.bbox.center();
+                                    let d = (wp[0] - c[0]).hypot(wp[1] - c[1]);
+                                    consider(3, d, hit);
+                                }
+                            }
+                        }
+                        HitId::PcbZone(zi) => {
+                            if let Some(z) = pcb.zones.get(zi) {
+                                if self.is_layer_visible(&z.layer) && z.bbox.contains(wp) {
+                                    if point_in_zone(wp, z) {
+                                        consider(4, 0.0, hit);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                best.map(|(_, _, id)| id)
+            }
+            KicadDoc::Schematic(sch) | KicadDoc::SymbolLib(sch) => {
+                let mut best: Option<(u8, f64, HitId)> = None;
+                let mut consider = |prio: u8, dist: f64, id: HitId| {
+                    let better = match best {
+                        None => true,
+                        Some((bp, bd, _)) => prio < bp || (prio == bp && dist < bd),
+                    };
+                    if better {
+                        best = Some((prio, dist, id));
+                    }
+                };
+
+                for hit in candidates {
+                    match hit {
+                        HitId::SchLabel(li) => {
+                            if let Some(lbl) = sch.labels.get(li) {
+                                let d = (wp[0] - lbl.at[0]).hypot(wp[1] - lbl.at[1]);
+                                if d <= pick_r.max(2.6) {
+                                    consider(0, d, hit);
+                                }
+                            }
+                        }
+                        HitId::SchWire(wi) => {
+                            if let Some(w) = sch.wires.get(wi) {
+                                let mut min_d = f64::INFINITY;
+                                for seg in w.pts.windows(2) {
+                                    let d = geom::dist_point_to_segment(wp, seg[0], seg[1]);
+                                    if d < min_d {
+                                        min_d = d;
+                                    }
+                                }
+                                if min_d <= pick_r.max(0.8) {
+                                    consider(1, min_d, hit);
+                                }
+                            }
+                        }
+                        HitId::SchSymbol(si) => {
+                            if let Some(sym) = sch.symbols.get(si) {
+                                if sym.bbox.expand(pick_r).contains(wp) {
+                                    let c = sym.bbox.center();
+                                    let d = (wp[0] - c[0]).hypot(wp[1] - c[1]);
+                                    consider(2, d, hit);
+                                }
+                            }
+                        }
+                        HitId::SchSheet(si) => {
+                            if let Some(sh) = sch.sheets.get(si) {
+                                let bb = BBox {
+                                    min: sh.at,
+                                    max: [sh.at[0] + sh.size[0], sh.at[1] + sh.size[1]],
+                                    valid: true,
+                                };
+                                if bb.contains(wp) {
+                                    consider(3, 0.0, hit);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                best.map(|(_, _, id)| id)
+            }
+        }
+    }
+
+    fn apply_click_hit(&mut self, hit: Option<HitId>, click_world: [f64; 2], pick_r: f64) {
+        self.selected = hit;
+        let Some(hit) = hit else {
+            self.active_pcb_net = None;
+            self.active_sch_net = None;
+            return;
+        };
+        match (&self.doc, hit) {
+            (KicadDoc::Pcb(pcb) | KicadDoc::Footprint(pcb), HitId::PcbPad(fi, pi)) => {
+                let net_id = pcb
+                    .footprints
+                    .get(fi)
+                    .and_then(|f| f.pads.get(pi))
+                    .map(|p| p.net_id)
+                    .filter(|&id| id > 0);
+                self.active_pcb_net = net_id;
+            }
+            (KicadDoc::Pcb(pcb) | KicadDoc::Footprint(pcb), HitId::PcbVia(vi)) => {
+                self.active_pcb_net = pcb.vias.get(vi).map(|v| v.net_id).filter(|&id| id > 0);
+            }
+            (KicadDoc::Pcb(pcb) | KicadDoc::Footprint(pcb), HitId::PcbTrack(ti)) => {
+                self.active_pcb_net = pcb.tracks.get(ti).map(|t| t.net_id).filter(|&id| id > 0);
+            }
+            (KicadDoc::Pcb(pcb) | KicadDoc::Footprint(pcb), HitId::PcbZone(zi)) => {
+                self.active_pcb_net = pcb.zones.get(zi).map(|z| z.net_id).filter(|&id| id > 0);
+            }
+            (KicadDoc::Pcb(_) | KicadDoc::Footprint(_), HitId::PcbFootprint(_)) => {
+                self.active_pcb_net = None;
+            }
+            (KicadDoc::Schematic(sch) | KicadDoc::SymbolLib(sch), HitId::SchWire(wi)) => {
+                self.active_sch_net = sch.wires.get(wi).and_then(|w| w.net_id);
+            }
+            (KicadDoc::Schematic(sch) | KicadDoc::SymbolLib(sch), HitId::SchLabel(li)) => {
+                self.active_sch_net = sch.labels.get(li).and_then(|l| l.net_id);
+            }
+            (KicadDoc::Schematic(sch) | KicadDoc::SymbolLib(sch), HitId::SchSymbol(si)) => {
+                // If click landed directly on a symbol pin stem/tip, highlight that pin's net too!
+                let pin_net = sch.symbols.get(si).and_then(|sym| {
+                    sym.pins
+                        .iter()
+                        .filter(|p| !p.hidden)
+                        .find_map(|p| {
+                            let d = geom::dist_point_to_segment(click_world, p.tip, p.body);
+                            (d <= pick_r.max(1.2)).then_some(p.net_id).flatten()
+                        })
+                });
+                self.active_sch_net = pin_net;
+            }
+            (KicadDoc::Schematic(_) | KicadDoc::SymbolLib(_), HitId::SchSheet(_)) => {
+                self.active_sch_net = None;
+            }
+            _ => {}
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Painting: PCB / Footprint
+    // -----------------------------------------------------------------------
+
+    fn paint_pcb(&self, painter: &egui::Painter, rect: Rect, xf: &ViewportXform, pcb: &PcbDoc) {
+        painter.rect_filled(rect, CornerRadius::ZERO, palette::PCB_BG);
+
+        if self.show_grid {
+            paint_metric_grid(
+                painter,
+                rect,
+                xf,
+                &[0.1, 0.25, 0.5, 1.0, 2.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0],
+                Color32::from_rgba_unmultiplied(120, 156, 174, 22),
+                Color32::from_rgba_unmultiplied(120, 156, 174, 42),
+            );
+        }
+
+        // Board substrate fill under copper
+        if self.is_layer_visible("Edge.Cuts") {
+            if !self.edge_loops.is_empty() {
+                for (verts, tris) in &self.edge_loops {
+                    paint_triangulated_mesh(painter, xf, verts, tris, palette::PCB_SUBSTRATE);
+                }
+            } else if pcb.edge_cuts_bbox.valid {
+                let sr = xf.rect_to_screen(pcb.edge_cuts_bbox);
+                painter.rect_filled(sr, CornerRadius::same(2), palette::PCB_SUBSTRATE);
+            }
+        }
+
+        // Build ordered copper + technical layer draw list (bottom to top, reversed when flipped)
+        let mut draw_layers: Vec<&LayerEntry> =
+            self.layers.iter().filter(|l| l.visible).collect();
+        if self.flip_bottom {
+            draw_layers.sort_by(|a, b| {
+                let a_edge = a.name == "Edge.Cuts";
+                let b_edge = b.name == "Edge.Cuts";
+                a_edge
+                    .cmp(&b_edge)
+                    .then_with(|| b.z_order.cmp(&a.z_order))
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+        } else {
+            draw_layers.sort_by(|a, b| {
+                let a_edge = a.name == "Edge.Cuts";
+                let b_edge = b.name == "Edge.Cuts";
+                a_edge
+                    .cmp(&b_edge)
+                    .then_with(|| a.z_order.cmp(&b.z_order))
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+        }
+
+        let active_net = self.active_pcb_net;
+        let dim_for_net = |net_id: i32| -> f32 {
+            match active_net {
+                Some(target) if net_id != target => UNRELATED_ALPHA,
+                _ => 1.0,
+            }
+        };
+
+        // 1. Copper zones (by layer order)
+        for layer in &draw_layers {
+            if !layer.name.ends_with(".Cu") {
+                continue;
+            }
+            for zone in &pcb.zones {
+                if zone.layer != layer.name {
+                    continue;
+                }
+                let f = dim_for_net(zone.net_id);
+                let fill_alpha = if active_net == Some(zone.net_id) {
+                    108u8
+                } else {
+                    (66.0 * f).round() as u8
+                };
+                let fill_col = with_alpha(layer.color, fill_alpha);
+                let outline_col = scale_alpha(layer.color, 0.55 * f);
+                paint_zone_fill(painter, xf, zone, fill_col, outline_col);
+            }
+        }
+
+        // 2. Non-copper technical layers behind copper (Fab, Courtyard, User drawings)
+        for layer in &draw_layers {
+            if layer.name.ends_with(".Cu")
+                || layer.name == "Edge.Cuts"
+                || layer.name.contains("Silk")
+            {
+                continue;
+            }
+            let base_alpha = if active_net.is_some() {
+                UNRELATED_ALPHA
+            } else {
+                0.72
+            };
+            let col = scale_alpha(layer.color, base_alpha);
+            for g in &pcb.graphics {
+                if graphic_layer(g) == layer.name {
+                    paint_pcb_graphic(painter, xf, g, col, 0.8);
+                }
+            }
+            for fp in &pcb.footprints {
+                if fp.bbox.valid && !fp.bbox.expand(2.0).intersects(xf.visible_world) {
+                    continue;
+                }
+                for g in &fp.graphics {
+                    if graphic_layer(g) == layer.name {
+                        paint_pcb_graphic(painter, xf, g, col, 0.8);
+                    }
+                }
+            }
+        }
+
+        // 3. Copper tracks per layer (B.Cu -> In*.Cu -> F.Cu, or reversed when flipped)
+        for layer in &draw_layers {
+            if !layer.name.ends_with(".Cu") {
+                continue;
+            }
+            for tr in &pcb.tracks {
+                if tr.layer != layer.name {
+                    continue;
+                }
+                let f = dim_for_net(tr.net_id);
+                let col = if active_net == Some(tr.net_id) {
+                    brighten(layer.color, 0.25)
+                } else {
+                    scale_alpha(layer.color, f)
+                };
+                paint_pcb_track(painter, xf, tr, col, 1.25);
+            }
+        }
+
+        // 4. SMD pads per copper layer, then THT/NPTH pads on top of copper
+        for layer in &draw_layers {
+            if !layer.name.ends_with(".Cu") {
+                continue;
+            }
+            for fp in &pcb.footprints {
+                if fp.bbox.valid && !fp.bbox.expand(2.0).intersects(xf.visible_world) {
+                    continue;
+                }
+                for pad in &fp.pads {
+                    if !matches!(pad.kind, PadKind::Smd | PadKind::Connect) {
+                        continue;
+                    }
+                    let primary = pad
+                        .layers
+                        .iter()
+                        .find(|l| l.ends_with(".Cu"))
+                        .map(String::as_str)
+                        .unwrap_or(&fp.layer);
+                    if primary != layer.name {
+                        continue;
+                    }
+                    let f = dim_for_net(pad.net_id);
+                    let base = self.pad_color(pad, &fp.layer);
+                    let col = if active_net == Some(pad.net_id) {
+                        brighten(base, 0.28)
+                    } else {
+                        scale_alpha(base, f)
+                    };
+                    let outline = if active_net == Some(pad.net_id) {
+                        Some(Stroke::new(1.1_f32, Color32::WHITE))
+                    } else {
+                        None
+                    };
+                    paint_pcb_pad(painter, xf, pad, col, palette::PCB_BG, outline);
+                    if self.show_nets && active_net.is_none_or(|n| n == pad.net_id) {
+                        paint_pad_net_lod(painter, xf, pad);
+                    }
+                }
+            }
+        }
+
+        // Through-hole & NPTH pads
+        if self.any_copper_visible() {
+            for fp in &pcb.footprints {
+                if fp.bbox.valid && !fp.bbox.expand(2.0).intersects(xf.visible_world) {
+                    continue;
+                }
+                for pad in &fp.pads {
+                    if !matches!(pad.kind, PadKind::ThruHole | PadKind::NpThruHole) {
+                        continue;
+                    }
+                    let f = if pad.kind == PadKind::NpThruHole {
+                        if active_net.is_some() {
+                            UNRELATED_ALPHA
+                        } else {
+                            1.0
+                        }
+                    } else {
+                        dim_for_net(pad.net_id)
+                    };
+                    let base = self.pad_color(pad, &fp.layer);
+                    let col = if active_net == Some(pad.net_id) && pad.kind != PadKind::NpThruHole {
+                        brighten(base, 0.28)
+                    } else {
+                        scale_alpha(base, f)
+                    };
+                    let outline =
+                        if active_net == Some(pad.net_id) && pad.kind != PadKind::NpThruHole {
+                            Some(Stroke::new(1.1_f32, Color32::WHITE))
+                        } else {
+                            None
+                        };
+                    paint_pcb_pad(painter, xf, pad, col, palette::PCB_BG, outline);
+                    if self.show_nets
+                        && pad.kind == PadKind::ThruHole
+                        && active_net.is_none_or(|n| n == pad.net_id)
+                    {
+                        paint_pad_net_lod(painter, xf, pad);
+                    }
+                }
+            }
+        }
+
+        // 5. Vias
+        if self.any_copper_visible() {
+            let base_via = Color32::from_rgb(206, 214, 222);
+            for via in &pcb.vias {
+                let f = dim_for_net(via.net_id);
+                let col = if active_net == Some(via.net_id) {
+                    Color32::from_rgb(255, 240, 168)
+                } else {
+                    scale_alpha(base_via, f)
+                };
+                paint_pcb_via(painter, xf, via, col, palette::PCB_BG, 1.5);
+            }
+        }
+
+        // 6. Silkscreen graphics + Footprint RefDes labels (LOD >= 5.5 px)
+        for layer in &draw_layers {
+            if !layer.name.contains("Silk") {
+                continue;
+            }
+            let silk_alpha = if active_net.is_some() {
+                UNRELATED_ALPHA
+            } else {
+                0.92
+            };
+            let col = scale_alpha(layer.color, silk_alpha);
+            for g in &pcb.graphics {
+                if same_silk_layer(graphic_layer(g), &layer.name) {
+                    paint_pcb_graphic(painter, xf, g, col, 1.0);
+                }
+            }
+            let is_top_silk = layer.name.starts_with("F.");
+            let text_px = xf.len_px(1.05).min(14.5);
+            for fp in &pcb.footprints {
+                if fp.bbox.valid && !fp.bbox.expand(2.0).intersects(xf.visible_world) {
+                    continue;
+                }
+                for g in &fp.graphics {
+                    if same_silk_layer(graphic_layer(g), &layer.name) {
+                        paint_pcb_graphic(painter, xf, g, col, 1.0);
+                    }
+                }
+                let fp_is_top = !fp.layer.starts_with("B.");
+                if fp_is_top == is_top_silk && text_px >= LOD_MIN_TEXT_PX && !fp.reference.is_empty()
+                {
+                    let anchor_pt = if fp.bbox.valid {
+                        fp.bbox.center()
+                    } else {
+                        fp.at
+                    };
+                    let center = xf.to_screen(anchor_pt);
+                    let galley = painter.layout_no_wrap(
+                        fp.reference.clone(),
+                        FontId::monospace(text_px),
+                        col,
+                    );
+                    let pos = Pos2::new(
+                        center.x - galley.size().x * 0.5,
+                        center.y - galley.size().y * 0.5,
+                    );
+                    let pill = Rect::from_min_size(pos, galley.size()).expand2(Vec2::new(2.0, 0.5));
+                    painter.rect_filled(
+                        pill,
+                        CornerRadius::same(2),
+                        with_alpha(palette::PCB_BG, (170.0 * silk_alpha).round() as u8),
+                    );
+                    painter.galley(pos, galley, col);
+                }
+            }
+        }
+
+        // 7. Edge.Cuts crisp outline on top
+        if self.is_layer_visible("Edge.Cuts") {
+            let edge_col = palette::pcb_layer_style("Edge.Cuts").color;
+            for g in &pcb.graphics {
+                if graphic_layer(g) == "Edge.Cuts" {
+                    paint_pcb_graphic(painter, xf, g, edge_col, 1.6);
+                }
+            }
+            for fp in &pcb.footprints {
+                for g in &fp.graphics {
+                    if graphic_layer(g) == "Edge.Cuts" {
+                        paint_pcb_graphic(painter, xf, g, edge_col, 1.4);
+                    }
+                }
+            }
+        }
+
+        // 8. Find match amber halos & selection/hover highlight
+        self.paint_find_halos(painter, xf);
+        if let Some(hov) = self.hovered {
+            if Some(hov) != self.selected {
+                paint_pcb_hit_halo(
+                    painter,
+                    xf,
+                    pcb,
+                    hov,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 130),
+                    1.3,
+                );
+            }
+        }
+        if let Some(sel) = self.selected {
+            paint_pcb_hit_halo(painter, xf, pcb, sel, Color32::WHITE, 2.0);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Painting: Schematic / SymbolLib
+    // -----------------------------------------------------------------------
+
+    fn paint_schematic(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        xf: &ViewportXform,
+        sch: &SchematicDoc,
+        dark: bool,
+    ) {
+        let pal = SchPalette::for_theme(dark);
+        painter.rect_filled(rect, CornerRadius::ZERO, pal.bg);
+
+        if self.show_grid {
+            paint_metric_grid(
+                painter,
+                rect,
+                xf,
+                &[1.27, 2.54, 5.08, 10.16, 25.4, 50.8],
+                pal.grid,
+                scale_alpha(pal.paper_border, 0.35),
+            );
+        }
+
+        // Sheet border & subtle title block corner
+        if let Some([pw, ph]) = sch.paper_size {
+            let outer = xf.rect_to_screen(BBox {
+                min: [0.0, 0.0],
+                max: [pw, ph],
+                valid: true,
+            });
+            painter.rect_stroke(
+                outer,
+                CornerRadius::ZERO,
+                Stroke::new(1.1_f32, pal.paper_border),
+                StrokeKind::Inside,
+            );
+            let inset_mm = 5.0_f64.min(pw * 0.05).min(ph * 0.05);
+            let inner = xf.rect_to_screen(BBox {
+                min: [inset_mm, inset_mm],
+                max: [pw - inset_mm, ph - inset_mm],
+                valid: true,
+            });
+            painter.rect_stroke(
+                inner,
+                CornerRadius::ZERO,
+                Stroke::new(0.75_f32, scale_alpha(pal.paper_border, 0.65)),
+                StrokeKind::Inside,
+            );
+
+            // Title block box in bottom-right corner
+            let tb_w = 100.0_f64.min(pw * 0.36);
+            let tb_h = 26.0_f64.min(ph * 0.16);
+            let tb = xf.rect_to_screen(BBox {
+                min: [pw - inset_mm - tb_w, ph - inset_mm - tb_h],
+                max: [pw - inset_mm, ph - inset_mm],
+                valid: true,
+            });
+            painter.rect_stroke(
+                tb,
+                CornerRadius::ZERO,
+                Stroke::new(0.85_f32, scale_alpha(pal.paper_border, 0.8)),
+                StrokeKind::Inside,
+            );
+            let title_px = xf.len_px(3.2).clamp(4.0, 12.0);
+            if title_px >= LOD_MIN_TEXT_PX && !sch.title.is_empty() && tb.width() > 36.0 {
+                let g = painter.layout(
+                    sch.title.clone(),
+                    FontId::proportional(title_px),
+                    pal.note_text,
+                    (tb.width() - 8.0).max(16.0),
+                );
+                painter.galley(Pos2::new(tb.left() + 4.0, tb.top() + 3.0), g, pal.note_text);
+            }
+        }
+
+        let active_net = self.active_sch_net;
+        let net_dim = |net_id: Option<u32>| -> f32 {
+            match active_net {
+                Some(target) if net_id != Some(target) => UNRELATED_ALPHA,
+                _ => 1.0,
+            }
+        };
+
+        // 1. Hierarchical sub-sheet boxes
+        for sheet in &sch.sheets {
+            let bb = BBox {
+                min: sheet.at,
+                max: [sheet.at[0] + sheet.size[0], sheet.at[1] + sheet.size[1]],
+                valid: true,
+            };
+            if !bb.expand(4.0).intersects(xf.visible_world) {
+                continue;
+            }
+            let f = if active_net.is_some() {
+                UNRELATED_ALPHA
+            } else {
+                1.0
+            };
+            let sr = xf.rect_to_screen(bb);
+            painter.rect_filled(sr, CornerRadius::same(2), scale_alpha(pal.sheet_fill, f));
+            painter.rect_stroke(
+                sr,
+                CornerRadius::same(2),
+                Stroke::new(xf.len_px(0.25).max(1.3), scale_alpha(pal.sheet_stroke, f)),
+                StrokeKind::Middle,
+            );
+
+            let label_px = xf.len_px(1.5).clamp(4.0, 13.0);
+            if label_px >= LOD_MIN_TEXT_PX {
+                let name_g = painter.layout_no_wrap(
+                    sheet.name.clone(),
+                    FontId::proportional(label_px),
+                    scale_alpha(pal.sheet_stroke, f),
+                );
+                painter.galley(
+                    Pos2::new(sr.left() + 2.0, sr.top() - name_g.size().y - 2.0),
+                    name_g,
+                    scale_alpha(pal.sheet_stroke, f),
+                );
+                if !sheet.file.is_empty() {
+                    let file_g = painter.layout_no_wrap(
+                        sheet.file.clone(),
+                        FontId::monospace((label_px * 0.82).max(LOD_MIN_TEXT_PX)),
+                        scale_alpha(pal.note_text, f),
+                    );
+                    painter.galley(
+                        Pos2::new(sr.left() + 2.0, sr.bottom() + 2.0),
+                        file_g,
+                        scale_alpha(pal.note_text, f),
+                    );
+                }
+            }
+            let pin_px = xf.len_px(1.15).clamp(4.0, 11.0);
+            for (pname, pat) in &sheet.pins {
+                let p = xf.to_screen(*pat);
+                painter.circle_filled(p, 2.4, scale_alpha(pal.label_hier, f));
+                if pin_px >= LOD_MIN_TEXT_PX {
+                    let g = painter.layout_no_wrap(
+                        pname.clone(),
+                        FontId::monospace(pin_px),
+                        scale_alpha(pal.label_hier, f),
+                    );
+                    let on_right = (pat[0] - sheet.at[0]) > sheet.size[0] * 0.5;
+                    let tx = if on_right {
+                        p.x - g.size().x - 4.0
+                    } else {
+                        p.x + 4.0
+                    };
+                    painter.galley(
+                        Pos2::new(tx, p.y - g.size().y * 0.5),
+                        g,
+                        scale_alpha(pal.label_hier, f),
+                    );
+                }
+            }
+        }
+
+        // 2. Symbols (bodies, pins, refdes, values)
+        let is_symbol_lib = matches!(self.doc, KicadDoc::SymbolLib(_));
+        let show_ref_text = xf.scale >= 1.35;
+        let ref_px = xf.len_px(2.1).clamp(8.0, 13.5);
+        let val_px = (ref_px * 0.88).clamp(7.0, 12.5);
+        let show_pin_text = xf.scale >= 2.6;
+        let pin_text_px = xf.len_px(1.7).clamp(6.0, 11.5);
+        for (si, sym) in sch.symbols.iter().enumerate() {
+            if sym.bbox.valid && !sym.bbox.expand(6.0).intersects(xf.visible_world) {
+                continue;
+            }
+            let sym_touches_net = active_net.is_some_and(|target| {
+                sym.pins.iter().any(|p| p.net_id == Some(target))
+            });
+            let body_alpha = match active_net {
+                Some(_) if !sym_touches_net => UNRELATED_ALPHA,
+                _ => 1.0,
+            };
+            let s_stroke = scale_alpha(pal.symbol_stroke, body_alpha);
+            let s_fill = scale_alpha(pal.symbol_fill, body_alpha);
+
+            for prim in &sym.prims {
+                paint_sch_prim(painter, xf, prim, s_stroke, s_fill, 1.15);
+            }
+
+            let is_selected = self.selected == Some(HitId::SchSymbol(si));
+            for pin in &sym.pins {
+                if pin.hidden && !is_selected {
+                    continue;
+                }
+                let pf = net_dim(pin.net_id);
+                let pin_col = if active_net.is_some() && pin.net_id == active_net {
+                    brighten(pal.wire, 0.25)
+                } else {
+                    scale_alpha(pal.pin, pf)
+                };
+                let tip_s = xf.to_screen(pin.tip);
+                let body_s = xf.to_screen(pin.body);
+                let stem_w = xf.len_px(0.18).max(1.2);
+                painter.line_segment([tip_s, body_s], Stroke::new(stem_w, pin_col));
+                if xf.scale >= 1.8 {
+                    painter.circle_stroke(
+                        tip_s,
+                        xf.len_px(0.32).clamp(1.3, 3.2),
+                        Stroke::new(0.9_f32, pin_col),
+                    );
+                }
+                if show_pin_text {
+                    if !pin.number.is_empty() {
+                        let mid = Pos2::new((tip_s.x + body_s.x) * 0.5, (tip_s.y + body_s.y) * 0.5);
+                        let g = painter.layout_no_wrap(
+                            pin.number.clone(),
+                            FontId::monospace((pin_text_px * 0.92).max(LOD_MIN_TEXT_PX)),
+                            scale_alpha(pal.pin, pf),
+                        );
+                        painter.galley(
+                            Pos2::new(mid.x - g.size().x * 0.5, mid.y - g.size().y - 1.0),
+                            g,
+                            scale_alpha(pal.pin, pf),
+                        );
+                    }
+                    if !pin.name.is_empty() && pin.name != "~" {
+                        let dx = body_s.x - tip_s.x;
+                        let dy = body_s.y - tip_s.y;
+                        let len = dx.hypot(dy).max(1.0);
+                        let ux = dx / len;
+                        let uy = dy / len;
+                        let g = painter.layout_no_wrap(
+                            pin.name.clone(),
+                            FontId::monospace(pin_text_px),
+                            scale_alpha(pal.refdes, pf),
+                        );
+                        let anchor = if ux.abs() >= uy.abs() {
+                            if ux >= 0.0 {
+                                Pos2::new(body_s.x + 3.0, body_s.y - g.size().y * 0.5)
+                            } else {
+                                Pos2::new(body_s.x - g.size().x - 3.0, body_s.y - g.size().y * 0.5)
+                            }
+                        } else if uy >= 0.0 {
+                            Pos2::new(body_s.x - g.size().x * 0.5, body_s.y + 2.0)
+                        } else {
+                            Pos2::new(body_s.x - g.size().x * 0.5, body_s.y - g.size().y - 2.0)
+                        };
+                        painter.galley(anchor, g, scale_alpha(pal.refdes, pf));
+                    }
+                }
+            }
+
+            if sym.dnp && sym.bbox.valid {
+                let sr = xf.rect_to_screen(sym.bbox);
+                let dnp_col = scale_alpha(palette::DIFF_REMOVED, body_alpha * 0.75);
+                painter.line_segment(
+                    [sr.left_top(), sr.right_bottom()],
+                    Stroke::new(1.2_f32, dnp_col),
+                );
+                painter.line_segment(
+                    [sr.right_top(), sr.left_bottom()],
+                    Stroke::new(1.2_f32, dnp_col),
+                );
+            }
+
+            if show_ref_text {
+                let sr = if sym.bbox.valid {
+                    xf.rect_to_screen(sym.bbox)
+                } else {
+                    let c = xf.to_screen(sym.at);
+                    Rect::from_center_size(c, Vec2::splat(6.0))
+                };
+                if !sym.reference.is_empty() && !sym.reference.starts_with('#') {
+                    let g = painter.layout_no_wrap(
+                        sym.reference.clone(),
+                        FontId::monospace(ref_px),
+                        scale_alpha(pal.refdes, body_alpha),
+                    );
+                    painter.galley(
+                        Pos2::new(sr.center().x - g.size().x * 0.5, sr.top() - g.size().y - 2.0),
+                        g,
+                        scale_alpha(pal.refdes, body_alpha),
+                    );
+                }
+                if !sym.value.is_empty() {
+                    let val_text = if is_symbol_lib {
+                        let max_chars = (((sr.width() + xf.len_px(11.0)) / (val_px * 0.58))
+                            .floor() as usize)
+                            .max(6);
+                        truncate_chars(&sym.value, max_chars)
+                    } else if xf.scale < 2.5 {
+                        truncate_chars(&sym.value, 18)
+                    } else {
+                        sym.value.clone()
+                    };
+                    let g = painter.layout_no_wrap(
+                        val_text,
+                        FontId::proportional(val_px),
+                        scale_alpha(pal.value, body_alpha),
+                    );
+                    painter.galley(
+                        Pos2::new(sr.center().x - g.size().x * 0.5, sr.bottom() + 2.0),
+                        g,
+                        scale_alpha(pal.value, body_alpha),
+                    );
+                }
+            }
+        }
+
+        // 3. Wires & Buses
+        for wire in &sch.wires {
+            if wire.pts.len() < 2 {
+                continue;
+            }
+            if wire.bbox.valid && !wire.bbox.expand(1.0).intersects(xf.visible_world) {
+                continue;
+            }
+            let f = net_dim(wire.net_id);
+            let base = if wire.is_bus { pal.bus } else { pal.wire };
+            let is_hi = active_net.is_some() && wire.net_id == active_net;
+            let col = if is_hi {
+                brighten(base, 0.25)
+            } else {
+                scale_alpha(base, f)
+            };
+            let w_px = if wire.is_bus {
+                xf.len_px(wire.width.max(0.35)).max(2.5)
+            } else {
+                let base_w = xf.len_px(wire.width.max(0.16)).max(1.3);
+                if is_hi {
+                    (base_w * 1.45).max(2.4)
+                } else {
+                    base_w
+                }
+            };
+            let pts: Vec<Pos2> = wire.pts.iter().map(|p| xf.to_screen(*p)).collect();
+            painter.add(Shape::line(pts, Stroke::new(w_px, col)));
+        }
+
+        // 4. Junctions
+        let j_rad = xf.len_px(0.46).clamp(2.2, 6.5);
+        for j in &sch.junctions {
+            if !xf.visible_world.contains(j.at) {
+                continue;
+            }
+            let f = net_dim(j.net_id);
+            painter.circle_filled(xf.to_screen(j.at), j_rad, scale_alpha(pal.junction, f));
+        }
+
+        // 5. No-connect crosses
+        let nc_r = xf.len_px(0.55).clamp(2.5, 7.5);
+        let nc_col = scale_alpha(
+            pal.no_connect,
+            if active_net.is_some() {
+                UNRELATED_ALPHA
+            } else {
+                1.0
+            },
+        );
+        for nc in &sch.no_connects {
+            if !xf.visible_world.contains(nc.at) {
+                continue;
+            }
+            let c = xf.to_screen(nc.at);
+            let st = Stroke::new(1.25_f32, nc_col);
+            painter.line_segment(
+                [Pos2::new(c.x - nc_r, c.y - nc_r), Pos2::new(c.x + nc_r, c.y + nc_r)],
+                st,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x - nc_r, c.y + nc_r), Pos2::new(c.x + nc_r, c.y - nc_r)],
+                st,
+            );
+        }
+
+        // 6. Labels (Local, Global, Hierarchical)
+        let flag_bg = if dark {
+            Color32::from_rgba_unmultiplied(28, 36, 44, 215)
+        } else {
+            Color32::from_rgba_unmultiplied(253, 250, 238, 230)
+        };
+        for lbl in &sch.labels {
+            let lbox = BBox {
+                min: [lbl.at[0] - 12.0, lbl.at[1] - 6.0],
+                max: [lbl.at[0] + 24.0, lbl.at[1] + 6.0],
+                valid: true,
+            };
+            if !lbox.intersects(xf.visible_world) {
+                continue;
+            }
+            let f = net_dim(lbl.net_id);
+            let base = match lbl.kind {
+                LabelKind::Local => pal.label_local,
+                LabelKind::Global => pal.label_global,
+                LabelKind::Hierarchical => pal.label_hier,
+            };
+            let is_hi = active_net.is_some() && lbl.net_id == active_net;
+            let col = if is_hi {
+                brighten(base, 0.25)
+            } else {
+                scale_alpha(base, f)
+            };
+            paint_sch_label_flag(
+                painter,
+                xf,
+                lbl,
+                col,
+                scale_alpha(flag_bg, f),
+                self.show_nets || is_hi,
+            );
+        }
+
+        // 7. Free text notes
+        let note_alpha = if active_net.is_some() {
+            UNRELATED_ALPHA
+        } else {
+            0.9
+        };
+        for t in &sch.texts {
+            let sz = xf.len_px(t.size.max(1.27) * 1.45).clamp(4.0, 15.0);
+            if sz < LOD_MIN_TEXT_PX || t.text.is_empty() {
+                continue;
+            }
+            let pos = xf.to_screen(t.at);
+            if !rect.expand(120.0).contains(pos) {
+                continue;
+            }
+            let col = scale_alpha(pal.note_text, note_alpha);
+            let g = painter.layout_no_wrap(t.text.clone(), FontId::proportional(sz), col);
+            painter.galley(pos, g, col);
+        }
+
+        // 8. Find halos + Selection / Hover halo
+        self.paint_find_halos(painter, xf);
+        let sel_col = if dark {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(24, 96, 198)
+        };
+        if let Some(hov) = self.hovered {
+            if Some(hov) != self.selected {
+                paint_sch_hit_halo(painter, xf, sch, hov, scale_alpha(sel_col, 0.55), 1.3);
+            }
+        }
+        if let Some(sel) = self.selected {
+            paint_sch_hit_halo(painter, xf, sch, sel, sel_col, 2.0);
+        }
+    }
+
+    fn paint_find_halos(&self, painter: &egui::Painter, xf: &ViewportXform) {
+        if self.find_matches.is_empty() {
+            return;
+        }
+        let amber = palette::DIFF_MODIFIED;
+        for (idx, m) in self.find_matches.iter().enumerate() {
+            if !m.bbox.valid || !m.bbox.intersects(xf.visible_world) {
+                continue;
+            }
+            let sr = xf.rect_to_screen(m.bbox).expand(4.0);
+            let active = idx == self.find_cursor;
+            painter.rect_filled(
+                sr,
+                CornerRadius::same(5),
+                with_alpha(amber, if active { 46 } else { 22 }),
+            );
+            painter.rect_stroke(
+                sr,
+                CornerRadius::same(5),
+                Stroke::new(
+                    if active { 2.2_f32 } else { 1.3_f32 },
+                    with_alpha(amber, if active { 245 } else { 175 }),
+                ),
+                StrokeKind::Outside,
+            );
+            if active {
+                painter.rect_stroke(
+                    sr.expand(3.5),
+                    CornerRadius::same(7),
+                    Stroke::new(1.0_f32, with_alpha(amber, 120)),
+                    StrokeKind::Outside,
+                );
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Floating HUD Overlays (0px reserved vertical height!)
+    // -----------------------------------------------------------------------
+
+    fn paint_hud_overlays(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        xf: &ViewportXform,
+        p: theme::Palette,
+        dark: bool,
+        hud_rects: &mut Vec<Rect>,
+    ) {
+        let on_dark_canvas = self.is_pcb() || dark;
+        let hud_bg = if on_dark_canvas {
+            Color32::from_rgba_unmultiplied(18, 25, 31, 224)
+        } else {
+            Color32::from_rgba_unmultiplied(252, 250, 244, 232)
+        };
+        let hud_border = if on_dark_canvas {
+            Color32::from_rgba_unmultiplied(84, 108, 124, 155)
+        } else {
+            Color32::from_rgba_unmultiplied(166, 158, 144, 185)
+        };
+        let hud_text = if on_dark_canvas {
+            Color32::from_rgb(232, 240, 246)
+        } else {
+            Color32::from_rgb(30, 34, 38)
+        };
+        let hud_muted = if on_dark_canvas {
+            Color32::from_rgb(148, 170, 184)
+        } else {
+            Color32::from_rgb(94, 98, 96)
+        };
+
+        // 1. Top-left compact badge + Layers popover (PCB) or Grid toggle (Schematic)
+        let tl_max = Rect::from_min_max(
+            Pos2::new(rect.left() + HUD_INSET, rect.top() + HUD_INSET),
+            Pos2::new(
+                (rect.right() - HUD_INSET).max(rect.left() + 140.0),
+                (rect.top() + HUD_INSET + 34.0).min(rect.bottom()),
+            ),
+        );
+        let badge_text = self.top_left_badge_text();
+        let is_pcb = self.is_pcb();
+        let tl_resp = ui.scope_builder(
+            UiBuilder::new()
+                .id_salt((self.id_salt, "tl-hud"))
+                .max_rect(tl_max)
+                .layout(egui::Layout::left_to_right(Align::Center)),
+            |ui| {
+                egui::Frame::new()
+                    .fill(hud_bg)
+                    .stroke(Stroke::new(0.9_f32, hud_border))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(8, 3))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(
+                            RichText::new(badge_text)
+                                .monospace()
+                                .size(11.0_f32)
+                                .color(hud_text),
+                        );
+                        if is_pcb {
+                            let visible_cnt =
+                                self.layers.iter().filter(|l| l.visible).count();
+                            let layers_btn = ui.add(
+                                egui::Button::new(
+                                    RichText::new(format!("Layers ({visible_cnt}) ▾"))
+                                        .size(11.0_f32)
+                                        .color(if on_dark_canvas {
+                                            Color32::from_rgb(142, 212, 196)
+                                        } else {
+                                            p.accent
+                                        }),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::new(0.75_f32, hud_border))
+                                .corner_radius(CornerRadius::same(4))
+                                .min_size(Vec2::new(0.0, 20.0)),
+                            );
+                            let pop_w = 236.0_f32
+                                .min((ui.ctx().content_rect().width() - 24.0).max(160.0));
+                            egui::Popup::from_toggle_button_response(&layers_btn)
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                .width(pop_w)
+                                .show(|ui| {
+                                    self.show_layers_popover(ui, p);
+                                });
+                        } else {
+                            let grid_btn = ui.add(
+                                egui::Button::new(
+                                    RichText::new("Grid")
+                                        .size(11.0_f32)
+                                        .color(if self.show_grid {
+                                            p.accent
+                                        } else {
+                                            hud_muted
+                                        }),
+                                )
+                                .fill(if self.show_grid {
+                                    scale_alpha(p.accent, 0.16)
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .stroke(Stroke::new(0.75_f32, hud_border))
+                                .corner_radius(CornerRadius::same(4))
+                                .min_size(Vec2::new(0.0, 20.0)),
+                            );
+                            if grid_btn.clicked() {
+                                self.show_grid = !self.show_grid;
+                            }
+                        }
+                    })
+                    .response
+                    .rect
+            },
+        );
+        hud_rects.push(tl_resp.inner);
+
+        // 2. Bottom-left surveyor scale bar + live cursor coordinates
+        let painter = ui.painter().with_clip_rect(rect);
+        let mut scale_bar_right = rect.left() + HUD_INSET;
+        if let Some((step_mm, bar_px)) = nice_scale_bar_mm(xf.scale) {
+            let label = format_scale_mm(step_mm);
+            let zero_g =
+                painter.layout_no_wrap("0".to_owned(), FontId::monospace(9.5_f32), hud_muted);
+            let lbl_g = painter.layout_no_wrap(label, FontId::monospace(10.0_f32), hud_text);
+            let coord_g = self.cursor_world.map(|cw| {
+                painter.layout_no_wrap(
+                    format!("X {:.2}  Y {:.2} mm", cw[0], cw[1]),
+                    FontId::monospace(9.8_f32),
+                    hud_muted,
+                )
+            });
+
+            let pad_x = 8.0_f32;
+            let pad_y = 4.5_f32;
+            let bar_section_w = bar_px.max(zero_g.size().x + lbl_g.size().x + 12.0_f32);
+            let coord_w = coord_g.as_ref().map(|g| g.size().x + 12.0_f32).unwrap_or(0.0);
+            let show_coord =
+                bar_section_w + coord_w + pad_x * 2.0 + HUD_INSET * 2.0 < rect.width() * 0.48;
+            let box_w = bar_section_w + (if show_coord { coord_w } else { 0.0 }) + pad_x * 2.0;
+            let box_h = lbl_g.size().y + 10.5_f32 + pad_y * 2.0;
+
+            if box_w + HUD_INSET * 2.0 < rect.width() && box_h + HUD_INSET * 2.0 < rect.height() {
+                let sb_rect = Rect::from_min_size(
+                    Pos2::new(rect.left() + HUD_INSET, rect.bottom() - HUD_INSET - box_h),
+                    Vec2::new(box_w, box_h),
+                );
+                painter.rect(
+                    sb_rect,
+                    CornerRadius::same(5),
+                    hud_bg,
+                    Stroke::new(0.85_f32, hud_border),
+                    StrokeKind::Inside,
+                );
+                let x0 = sb_rect.left() + pad_x;
+                let x1 = x0 + bar_px;
+                let xm = (x0 + x1) * 0.5;
+                let ly = sb_rect.top() + pad_y;
+                painter.galley(Pos2::new(x0, ly), zero_g, hud_muted);
+                painter.galley(
+                    Pos2::new((x1 - lbl_g.size().x).max(x0 + 12.0), ly),
+                    lbl_g,
+                    hud_text,
+                );
+                let bt = sb_rect.bottom() - pad_y - 4.5;
+                let bb = sb_rect.bottom() - pad_y - 1.5;
+                painter.rect_filled(
+                    Rect::from_min_max(Pos2::new(x0, bt), Pos2::new(xm, bb)),
+                    CornerRadius::ZERO,
+                    if on_dark_canvas {
+                        Color32::from_rgb(142, 212, 190)
+                    } else {
+                        Color32::from_rgb(56, 124, 96)
+                    },
+                );
+                painter.rect_filled(
+                    Rect::from_min_max(Pos2::new(xm, bt), Pos2::new(x1, bb)),
+                    CornerRadius::ZERO,
+                    if on_dark_canvas {
+                        Color32::from_rgb(54, 84, 94)
+                    } else {
+                        Color32::from_rgb(186, 180, 168)
+                    },
+                );
+                painter.rect_stroke(
+                    Rect::from_min_max(Pos2::new(x0, bt), Pos2::new(x1, bb)),
+                    CornerRadius::ZERO,
+                    Stroke::new(0.8_f32, hud_text),
+                    StrokeKind::Outside,
+                );
+                let tick = Stroke::new(1.0_f32, hud_text);
+                painter.line_segment([Pos2::new(x0, bt - 2.5), Pos2::new(x0, bb + 1.5)], tick);
+                painter.line_segment(
+                    [Pos2::new(xm, bt - 1.5), Pos2::new(xm, bb + 0.5)],
+                    Stroke::new(0.85_f32, hud_muted),
+                );
+                painter.line_segment([Pos2::new(x1, bt - 2.5), Pos2::new(x1, bb + 1.5)], tick);
+
+                if show_coord {
+                    if let Some(cg) = coord_g {
+                        let sep_x = x0 + bar_section_w + 5.0;
+                        painter.line_segment(
+                            [
+                                Pos2::new(sep_x, sb_rect.top() + 5.0),
+                                Pos2::new(sep_x, sb_rect.bottom() - 5.0),
+                            ],
+                            Stroke::new(0.8_f32, hud_border),
+                        );
+                        painter.galley(
+                            Pos2::new(sep_x + 7.0, sb_rect.center().y - cg.size().y * 0.5),
+                            cg,
+                            hud_muted,
+                        );
+                    }
+                }
+                scale_bar_right = sb_rect.right();
+                hud_rects.push(sb_rect);
+            }
+        }
+
+        // 3. Bottom-center translucent floating control dock (26px tall)
+        if rect.width() >= 220.0 && rect.height() >= 84.0 {
+            let dock_h = 26.0_f32;
+            let active_net = self.active_net_label();
+            let has_find = !self.find_matches.is_empty();
+            let is_tall = self.is_tall_schematic();
+            let est_w = 224.0_f32
+                + if is_tall { 52.0 } else { 0.0 }
+                + if active_net.is_some() { 136.0 } else { 0.0 }
+                + if has_find { 84.0 } else { 0.0 }
+                + if self.flip_bottom { 56.0 } else { 0.0 };
+            let max_avail_w = (rect.width() - HUD_INSET * 2.0).max(160.0);
+            let dock_w = est_w.min(max_avail_w);
+            let ideal_left = rect.center().x - dock_w * 0.5;
+            // Nudge right gently if scale bar would overlap on narrow viewports
+            let left = ideal_left
+                .max(scale_bar_right + 8.0)
+                .min((rect.right() - HUD_INSET - dock_w).max(rect.left() + HUD_INSET));
+            let dock_rect = Rect::from_min_size(
+                Pos2::new(left, rect.bottom() - HUD_INSET - dock_h),
+                Vec2::new((rect.right() - HUD_INSET - left).max(120.0), dock_h),
+            );
+            let pct = (self.zoom * 100.0).round().max(1.0) as u32;
+            let dock_resp = ui.scope_builder(
+                UiBuilder::new()
+                    .id_salt((self.id_salt, "bc-dock"))
+                    .max_rect(dock_rect)
+                    .layout(egui::Layout::left_to_right(Align::Center)),
+                |ui| {
+                    egui::Frame::new()
+                        .fill(hud_bg)
+                        .stroke(Stroke::new(0.9_f32, hud_border))
+                        .corner_radius(CornerRadius::same(13))
+                        .inner_margin(Margin::symmetric(8, 2))
+                        .show(ui, |ui| {
+                            ui.set_height((dock_h - 4.0).max(18.0));
+                            ui.spacing_mut().item_spacing.x = 4.0;
+
+                            if dock_btn(ui, "−", hud_text, false).on_hover_text("Zoom out (-)").clicked() {
+                                self.step_zoom(1.0 / 1.25);
+                                ui.ctx().request_repaint();
+                            }
+                            let zoom_lbl = format!("{pct}%");
+                            let zoom_tip = if is_tall {
+                                "Click to cycle Fit Width / Fit All (0)"
+                            } else {
+                                "Click to fit view (0)"
+                            };
+                            if dock_btn(
+                                ui,
+                                &zoom_lbl,
+                                if self.camera_mode != CameraMode::Free {
+                                    hud_text
+                                } else if on_dark_canvas {
+                                    Color32::from_rgb(245, 196, 108)
+                                } else {
+                                    p.accent
+                                },
+                                false,
+                            )
+                            .on_hover_text(zoom_tip)
+                            .clicked()
+                            {
+                                self.reset_view();
+                                let bounds = self.effective_bounds();
+                                self.sync_camera_for_mode(bounds, rect);
+                                ui.ctx().request_repaint();
+                            }
+                            if dock_btn(ui, "+", hud_text, false).on_hover_text("Zoom in (+)").clicked() {
+                                self.step_zoom(1.25);
+                                ui.ctx().request_repaint();
+                            }
+
+                            if is_tall {
+                                let fit_w_active = self.camera_mode == CameraMode::FitWidth;
+                                let width_col = if fit_w_active {
+                                    if on_dark_canvas {
+                                        Color32::from_rgb(138, 214, 186)
+                                    } else {
+                                        p.accent
+                                    }
+                                } else {
+                                    hud_muted
+                                };
+                                let width_tip = if fit_w_active {
+                                    "Fit Width active — click for Fit All (0)"
+                                } else {
+                                    "Fit schematic width (0)"
+                                };
+                                if dock_btn(ui, "Width", width_col, fit_w_active)
+                                    .on_hover_text(width_tip)
+                                    .clicked()
+                                {
+                                    self.camera_mode = if fit_w_active {
+                                        CameraMode::FitAll
+                                    } else {
+                                        CameraMode::FitWidth
+                                    };
+                                    self.pending_focus_bbox = None;
+                                    let bounds = self.effective_bounds();
+                                    self.sync_camera_for_mode(bounds, rect);
+                                    ui.ctx().request_repaint();
+                                }
+                            }
+
+                            dock_sep(ui, hud_muted);
+
+                            if dock_btn(
+                                ui,
+                                "Grid",
+                                if self.show_grid {
+                                    if on_dark_canvas {
+                                        Color32::from_rgb(138, 214, 186)
+                                    } else {
+                                        p.accent
+                                    }
+                                } else {
+                                    hud_muted
+                                },
+                                self.show_grid,
+                            )
+                            .on_hover_text("Toggle coordinate grid (G)")
+                            .clicked()
+                            {
+                                self.show_grid = !self.show_grid;
+                            }
+
+                            if dock_btn(
+                                ui,
+                                "Nets",
+                                if self.show_nets {
+                                    if on_dark_canvas {
+                                        Color32::from_rgb(138, 214, 186)
+                                    } else {
+                                        p.accent
+                                    }
+                                } else {
+                                    hud_muted
+                                },
+                                self.show_nets,
+                            )
+                            .on_hover_text("Toggle pad/label net overlays")
+                            .clicked()
+                            {
+                                self.show_nets = !self.show_nets;
+                            }
+
+                            if self.flip_bottom {
+                                dock_sep(ui, hud_muted);
+                                if dock_btn(
+                                    ui,
+                                    "Flip B",
+                                    Color32::from_rgb(108, 206, 232),
+                                    true,
+                                )
+                                .on_hover_text("Viewing from bottom side (F to unflip)")
+                                .clicked()
+                                {
+                                    self.flip_bottom = false;
+                                }
+                            }
+
+                            if let Some(net_name) = active_net {
+                                dock_sep(ui, hud_muted);
+                                let short_net = truncate_chars(&net_name, 16);
+                                ui.label(
+                                    RichText::new(format!("Net: {short_net}"))
+                                        .monospace()
+                                        .size(10.5_f32)
+                                        .color(if on_dark_canvas {
+                                            Color32::from_rgb(248, 214, 114)
+                                        } else {
+                                            p.accent
+                                        }),
+                                );
+                                if dock_btn(ui, "×", hud_text, false)
+                                    .on_hover_text("Clear net highlight (Esc)")
+                                    .clicked()
+                                {
+                                    self.active_pcb_net = None;
+                                    self.active_sch_net = None;
+                                }
+                            }
+
+                            if has_find {
+                                dock_sep(ui, hud_muted);
+                                if dock_btn(ui, "◂", palette::DIFF_MODIFIED, false)
+                                    .on_hover_text("Previous match")
+                                    .clicked()
+                                {
+                                    self.cycle_find(-1);
+                                }
+                                let cur_match = self.find_matches.get(self.find_cursor).cloned();
+                                let match_txt = format!(
+                                    "{}/{}",
+                                    self.find_cursor + 1,
+                                    self.find_matches.len()
+                                );
+                                let hover_lbl = cur_match
+                                    .as_ref()
+                                    .map(|m| format!("Inspect {}", m.label))
+                                    .unwrap_or_else(|| "Inspect match".to_owned());
+                                if dock_btn(ui, &match_txt, palette::DIFF_MODIFIED, false)
+                                    .on_hover_text(hover_lbl)
+                                    .clicked()
+                                {
+                                    if let Some(m) = cur_match {
+                                        self.selected = Some(m.hit);
+                                        self.pending_focus_bbox = Some(m.bbox);
+                                    }
+                                }
+                                if dock_btn(ui, "▸", palette::DIFF_MODIFIED, false)
+                                    .on_hover_text("Next match")
+                                    .clicked()
+                                {
+                                    self.cycle_find(1);
+                                }
+                            }
+                        })
+                        .response
+                        .rect
+                },
+            );
+            hud_rects.push(dock_resp.inner);
+        }
+
+        // 4. Top-right floating inspector card (ONLY when an entity is selected)
+        if let Some(sel) = self.selected {
+            let cw = 264.0_f32.min((rect.width() - HUD_INSET * 2.0).max(160.0));
+            let ch = 290.0_f32.min((rect.height() - HUD_INSET * 2.0 - 44.0).max(120.0));
+            let card_rect = Rect::from_min_size(
+                Pos2::new(rect.right() - cw - HUD_INSET, rect.top() + HUD_INSET),
+                Vec2::new(cw, ch),
+            );
+            let actual = self.show_inspector_card(
+                ui,
+                card_rect,
+                sel,
+                hud_bg,
+                hud_border,
+                hud_text,
+                hud_muted,
+                p,
+                on_dark_canvas,
+            );
+            hud_rects.push(actual);
+        }
+    }
+
+    fn show_layers_popover(&mut self, ui: &mut Ui, p: theme::Palette) {
+        ui.vertical(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                for (label, preset) in [
+                    ("All", LayerPreset::All),
+                    ("Top", LayerPreset::Top),
+                    ("Bottom", LayerPreset::Bottom),
+                    ("Copper", LayerPreset::Copper),
+                    ("Edge", LayerPreset::Edge),
+                ] {
+                    if ui
+                        .add(egui::Button::new(RichText::new(label).size(11.0_f32)).small())
+                        .clicked()
+                    {
+                        self.apply_layer_preset(preset);
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            let flip_resp = ui.checkbox(&mut self.flip_bottom, "Flip B (mirror bottom view)");
+            if flip_resp.changed() {
+                ui.ctx().request_repaint();
+            }
+            ui.separator();
+
+            let mut changed = false;
+            egui::ScrollArea::vertical()
+                .id_salt((self.id_salt, "layers-scroll"))
+                .max_height(220.0_f32)
+                .show(ui, |ui| {
+                    for entry in &mut self.layers {
+                        ui.horizontal(|ui| {
+                            let is_visible = entry.visible;
+                            let (sw_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(10.0_f32), Sense::hover());
+                            ui.painter().rect_filled(
+                                sw_rect,
+                                CornerRadius::same(2),
+                                if is_visible {
+                                    entry.color
+                                } else {
+                                    scale_alpha(entry.color, 0.25)
+                                },
+                            );
+                            if ui
+                                .checkbox(
+                                    &mut entry.visible,
+                                    RichText::new(&entry.name)
+                                        .monospace()
+                                        .size(11.5_f32)
+                                        .color(if is_visible { p.text } else { p.muted }),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            ui.label(
+                                RichText::new(entry.short_label)
+                                    .size(10.5_f32)
+                                    .color(p.muted),
+                            );
+                        });
+                    }
+                });
+            if changed {
+                self.sync_visible_set();
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn show_inspector_card(
+        &mut self,
+        ui: &mut Ui,
+        card_rect: Rect,
+        sel: HitId,
+        hud_bg: Color32,
+        hud_border: Color32,
+        hud_text: Color32,
+        hud_muted: Color32,
+        p: theme::Palette,
+        on_dark_canvas: bool,
+    ) -> Rect {
+        let mut close_requested = false;
+        let mut set_pcb_net: Option<i32> = None;
+        let mut set_sch_net: Option<u32> = None;
+        let accent = if on_dark_canvas {
+            Color32::from_rgb(245, 196, 108)
+        } else {
+            p.accent
+        };
+
+        let resp = ui.scope_builder(
+            UiBuilder::new()
+                .id_salt((self.id_salt, "inspector-card"))
+                .max_rect(card_rect)
+                .layout(egui::Layout::top_down(Align::Min)),
+            |ui| {
+                egui::Frame::new()
+                    .fill(hud_bg)
+                    .stroke(Stroke::new(1.0_f32, hud_border))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        let inner_w = (card_rect.width() - 22.0).max(120.0);
+                        ui.set_width(inner_w);
+
+                        // Header row using egui::Sides with explicit .height(...)
+                        let title = inspector_title(&self.doc, sel);
+                        egui::Sides::new().height(20.0_f32).show(
+                            ui,
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(title)
+                                            .size(13.0_f32)
+                                            .strong()
+                                            .color(hud_text),
+                                    )
+                                    .truncate(),
+                                );
+                            },
+                            |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("×").size(12.5_f32).color(hud_muted),
+                                        )
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::NONE)
+                                        .min_size(Vec2::splat(18.0)),
+                                    )
+                                    .on_hover_text("Dismiss inspector (Esc)")
+                                    .clicked()
+                                {
+                                    close_requested = true;
+                                }
+                            },
+                        );
+
+                        ui.add_space(4.0);
+
+                        egui::ScrollArea::vertical()
+                            .id_salt((self.id_salt, "inspector-scroll"))
+                            .max_height((card_rect.height() - 48.0).max(60.0))
+                            .show(ui, |ui| match (&self.doc, sel) {
+                                (
+                                    KicadDoc::Pcb(pcb) | KicadDoc::Footprint(pcb),
+                                    HitId::PcbFootprint(fi),
+                                ) => {
+                                    if let Some(fp) = pcb.footprints.get(fi) {
+                                        inspector_kv(ui, "Value", &fp.value, hud_muted, hud_text);
+                                        inspector_kv(ui, "Footprint", &fp.lib_id, hud_muted, hud_text);
+                                        inspector_kv(ui, "Layer", &fp.layer, hud_muted, accent);
+                                        inspector_kv(
+                                            ui,
+                                            "Position",
+                                            &format!(
+                                                "({:.2}, {:.2} mm, {:.1}°)",
+                                                fp.at[0], fp.at[1], fp.angle_deg
+                                            ),
+                                            hud_muted,
+                                            hud_text,
+                                        );
+                                        if fp.dnp {
+                                            inspector_kv(
+                                                ui,
+                                                "Status",
+                                                "DNP (Do Not Populate)",
+                                                hud_muted,
+                                                palette::DIFF_REMOVED,
+                                            );
+                                        }
+                                        if !fp.pads.is_empty() {
+                                            ui.add_space(5.0);
+                                            ui.label(
+                                                RichText::new(format!("Pads ({})", fp.pads.len()))
+                                                    .size(11.0_f32)
+                                                    .strong()
+                                                    .color(hud_muted),
+                                            );
+                                            for pad in fp.pads.iter().take(48) {
+                                                let net_txt = if pad.net_name.is_empty() {
+                                                    "—"
+                                                } else {
+                                                    &pad.net_name
+                                                };
+                                                let active = self.active_pcb_net
+                                                    == Some(pad.net_id)
+                                                    && pad.net_id > 0;
+                                                let row_lbl =
+                                                    format!("#{:<3}  {}", pad.number, net_txt);
+                                                let resp = ui.add(
+                                                    egui::Button::new(
+                                                        RichText::new(row_lbl)
+                                                            .monospace()
+                                                            .size(10.5_f32)
+                                                            .color(if active {
+                                                                accent
+                                                            } else {
+                                                                hud_text
+                                                            }),
+                                                    )
+                                                    .fill(if active {
+                                                        scale_alpha(accent, 0.16)
+                                                    } else {
+                                                        Color32::TRANSPARENT
+                                                    })
+                                                    .stroke(Stroke::NONE)
+                                                    .min_size(Vec2::new(inner_w - 8.0, 17.0)),
+                                                );
+                                                if resp.clicked() && pad.net_id > 0 {
+                                                    set_pcb_net = Some(pad.net_id);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                (
+                                    KicadDoc::Pcb(pcb) | KicadDoc::Footprint(pcb),
+                                    HitId::PcbPad(fi, pi),
+                                ) => {
+                                    if let Some(fp) = pcb.footprints.get(fi) {
+                                        if let Some(pad) = fp.pads.get(pi) {
+                                            inspector_kv(
+                                                ui,
+                                                "RefDes",
+                                                &fp.reference,
+                                                hud_muted,
+                                                hud_text,
+                                            );
+                                            inspector_kv(
+                                                ui,
+                                                "Value",
+                                                &fp.value,
+                                                hud_muted,
+                                                hud_text,
+                                            );
+                                            inspector_kv(
+                                                ui,
+                                                "Footprint",
+                                                &fp.lib_id,
+                                                hud_muted,
+                                                hud_text,
+                                            );
+                                            inspector_kv(
+                                                ui,
+                                                "Net",
+                                                if pad.net_name.is_empty() {
+                                                    "<unconnected>"
+                                                } else {
+                                                    &pad.net_name
+                                                },
+                                                hud_muted,
+                                                accent,
+                                            );
+                                            inspector_kv(
+                                                ui,
+                                                "Type",
+                                                &format!("{:?} · {:?}", pad.kind, pad.shape),
+                                                hud_muted,
+                                                hud_text,
+                                            );
+                                            inspector_kv(
+                                                ui,
+                                                "Size",
+                                                &format!(
+                                                    "{:.2} × {:.2} mm",
+                                                    pad.size[0], pad.size[1]
+                                                ),
+                                                hud_muted,
+                                                hud_text,
+                                            );
+                                            if let Some([dx, dy]) = pad.drill {
+                                                inspector_kv(
+                                                    ui,
+                                                    "Drill",
+                                                    &format!("{dx:.2} × {dy:.2} mm"),
+                                                    hud_muted,
+                                                    hud_text,
+                                                );
+                                            }
+                                            inspector_kv(
+                                                ui,
+                                                "Position",
+                                                &format!(
+                                                    "({:.2}, {:.2} mm, {:.1}°)",
+                                                    pad.at_board[0],
+                                                    pad.at_board[1],
+                                                    pad.abs_angle_deg
+                                                ),
+                                                hud_muted,
+                                                hud_text,
+                                            );
+                                            if !pad.layers.is_empty() {
+                                                inspector_kv(
+                                                    ui,
+                                                    "Layers",
+                                                    &pad.layers.join(", "),
+                                                    hud_muted,
+                                                    hud_text,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                (
+                                    KicadDoc::Pcb(pcb) | KicadDoc::Footprint(pcb),
+                                    HitId::PcbTrack(ti),
+                                ) => {
+                                    if let Some(tr) = pcb.tracks.get(ti) {
+                                        let net = pcb
+                                            .nets
+                                            .get(&tr.net_id)
+                                            .map(String::as_str)
+                                            .unwrap_or("<unconnected>");
+                                        inspector_kv(ui, "Net", net, hud_muted, accent);
+                                        inspector_kv(ui, "Layer", &tr.layer, hud_muted, hud_text);
+                                        inspector_kv(
+                                            ui,
+                                            "Width",
+                                            &format!("{:.3} mm", tr.width),
+                                            hud_muted,
+                                            hud_text,
+                                        );
+                                        let len_mm: f64 = tr
+                                            .pts
+                                            .windows(2)
+                                            .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
+                                            .sum();
+                                        inspector_kv(
+                                            ui,
+                                            "Length",
+                                            &format!("{len_mm:.2} mm"),
+                                            hud_muted,
+                                            hud_text,
+                                        );
+                                    }
+                                }
+                                (
+                                    KicadDoc::Pcb(pcb) | KicadDoc::Footprint(pcb),
+                                    HitId::PcbVia(vi),
+                                ) => {
+                                    if let Some(v) = pcb.vias.get(vi) {
+                                        let net = pcb
+                                            .nets
+                                            .get(&v.net_id)
+                                            .map(String::as_str)
+                                            .unwrap_or("<unconnected>");
+                                        inspector_kv(ui, "Net", net, hud_muted, accent);
+                                        inspector_kv(
+                                            ui,
+                                            "Layers",
+                                            &format!("{} ↔ {}", v.layers.0, v.layers.1),
+                                            hud_muted,
+                                            hud_text,
+                                        );
+                                        inspector_kv(
+                                            ui,
+                                            "Diameter",
+                                            &format!("{:.3} mm (drill {:.3} mm)", v.size, v.drill),
+                                            hud_muted,
+                                            hud_text,
+                                        );
+                                        inspector_kv(
+                                            ui,
+                                            "Position",
+                                            &format!("({:.2}, {:.2} mm)", v.at[0], v.at[1]),
+                                            hud_muted,
+                                            hud_text,
+                                        );
+                                    }
+                                }
+                                (
+                                    KicadDoc::Pcb(pcb) | KicadDoc::Footprint(pcb),
+                                    HitId::PcbZone(zi),
+                                ) => {
+                                    if let Some(z) = pcb.zones.get(zi) {
+                                        inspector_kv(
+                                            ui,
+                                            "Net",
+                                            if z.net_name.is_empty() {
+                                                "—"
+                                            } else {
+                                                &z.net_name
+                                            },
+                                            hud_muted,
+                                            accent,
+                                        );
+                                        inspector_kv(ui, "Layer", &z.layer, hud_muted, hud_text);
+                                        inspector_kv(
+                                            ui,
+                                            "Kind",
+                                            if z.keepout { "Keepout" } else { "Copper Pour" },
+                                            hud_muted,
+                                            hud_text,
+                                        );
+                                        inspector_kv(
+                                            ui,
+                                            "Polygons",
+                                            &z.filled_polys.len().to_string(),
+                                            hud_muted,
+                                            hud_text,
+                                        );
+                                    }
+                                }
+                                (
+                                    KicadDoc::Schematic(sch) | KicadDoc::SymbolLib(sch),
+                                    HitId::SchSymbol(si),
+                                ) => {
+                                    if let Some(sym) = sch.symbols.get(si) {
+                                        inspector_kv(ui, "Value", &sym.value, hud_muted, hud_text);
+                                        inspector_kv(ui, "Library", &sym.lib_id, hud_muted, hud_text);
+                                        if !sym.footprint.is_empty() {
+                                            inspector_kv(
+                                                ui,
+                                                "Footprint",
+                                                &sym.footprint,
+                                                hud_muted,
+                                                hud_text,
+                                            );
+                                        }
+                                        inspector_kv(
+                                            ui,
+                                            "Position",
+                                            &format!(
+                                                "({:.2}, {:.2} mm, {:.0}°)",
+                                                sym.at[0], sym.at[1], sym.angle_deg
+                                            ),
+                                            hud_muted,
+                                            hud_text,
+                                        );
+                                        if sym.dnp {
+                                            inspector_kv(
+                                                ui,
+                                                "Status",
+                                                "DNP",
+                                                hud_muted,
+                                                palette::DIFF_REMOVED,
+                                            );
+                                        }
+                                        if !sym.pins.is_empty() {
+                                            ui.add_space(5.0);
+                                            ui.label(
+                                                RichText::new(format!("Pins ({})", sym.pins.len()))
+                                                    .size(11.0_f32)
+                                                    .strong()
+                                                    .color(hud_muted),
+                                            );
+                                            for pin in sym.pins.iter().take(48) {
+                                                let net_txt = pin
+                                                    .net_id
+                                                    .and_then(|id| sch.net_names.get(id as usize))
+                                                    .map(String::as_str)
+                                                    .unwrap_or("—");
+                                                let active = self.active_sch_net.is_some()
+                                                    && self.active_sch_net == pin.net_id;
+                                                let pname = if pin.name.is_empty() || pin.name == "~"
+                                                {
+                                                    &pin.elec_type
+                                                } else {
+                                                    &pin.name
+                                                };
+                                                let row_lbl = format!(
+                                                    "#{:<3} {}  [{}]",
+                                                    pin.number, pname, net_txt
+                                                );
+                                                let resp = ui.add(
+                                                    egui::Button::new(
+                                                        RichText::new(row_lbl)
+                                                            .monospace()
+                                                            .size(10.5_f32)
+                                                            .color(if active {
+                                                                accent
+                                                            } else {
+                                                                hud_text
+                                                            }),
+                                                    )
+                                                    .fill(if active {
+                                                        scale_alpha(accent, 0.16)
+                                                    } else {
+                                                        Color32::TRANSPARENT
+                                                    })
+                                                    .stroke(Stroke::NONE)
+                                                    .min_size(Vec2::new(inner_w - 8.0, 17.0)),
+                                                );
+                                                if resp.clicked() {
+                                                    if let Some(nid) = pin.net_id {
+                                                        set_sch_net = Some(nid);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                (
+                                    KicadDoc::Schematic(sch) | KicadDoc::SymbolLib(sch),
+                                    HitId::SchWire(wi),
+                                ) => {
+                                    if let Some(w) = sch.wires.get(wi) {
+                                        let net = w
+                                            .net_id
+                                            .and_then(|id| sch.net_names.get(id as usize))
+                                            .map(String::as_str)
+                                            .unwrap_or("<unnamed>");
+                                        inspector_kv(ui, "Net", net, hud_muted, accent);
+                                        inspector_kv(
+                                            ui,
+                                            "Kind",
+                                            if w.is_bus { "Bus" } else { "Wire" },
+                                            hud_muted,
+                                            hud_text,
+                                        );
+                                        inspector_kv(
+                                            ui,
+                                            "Vertices",
+                                            &w.pts.len().to_string(),
+                                            hud_muted,
+                                            hud_text,
+                                        );
+                                    }
+                                }
+                                (
+                                    KicadDoc::Schematic(sch) | KicadDoc::SymbolLib(sch),
+                                    HitId::SchLabel(li),
+                                ) => {
+                                    if let Some(l) = sch.labels.get(li) {
+                                        let net = l
+                                            .net_id
+                                            .and_then(|id| sch.net_names.get(id as usize))
+                                            .map(String::as_str)
+                                            .unwrap_or(&l.text);
+                                        inspector_kv(ui, "Net", net, hud_muted, accent);
+                                        inspector_kv(
+                                            ui,
+                                            "Scope",
+                                            &format!("{:?}", l.kind),
+                                            hud_muted,
+                                            hud_text,
+                                        );
+                                        if !l.shape.is_empty() {
+                                            inspector_kv(
+                                                ui,
+                                                "Direction",
+                                                &l.shape,
+                                                hud_muted,
+                                                hud_text,
+                                            );
+                                        }
+                                        inspector_kv(
+                                            ui,
+                                            "Position",
+                                            &format!(
+                                                "({:.2}, {:.2} mm, {:.0}°)",
+                                                l.at[0], l.at[1], l.angle_deg
+                                            ),
+                                            hud_muted,
+                                            hud_text,
+                                        );
+                                    }
+                                }
+                                (
+                                    KicadDoc::Schematic(sch) | KicadDoc::SymbolLib(sch),
+                                    HitId::SchSheet(si),
+                                ) => {
+                                    if let Some(sh) = sch.sheets.get(si) {
+                                        inspector_kv(ui, "File", &sh.file, hud_muted, accent);
+                                        inspector_kv(
+                                            ui,
+                                            "Size",
+                                            &format!("{:.1} × {:.1} mm", sh.size[0], sh.size[1]),
+                                            hud_muted,
+                                            hud_text,
+                                        );
+                                        inspector_kv(
+                                            ui,
+                                            "Pins",
+                                            &sh.pins.len().to_string(),
+                                            hud_muted,
+                                            hud_text,
+                                        );
+                                    }
+                                }
+                                _ => {}
+                            });
+                    })
+                    .response
+                    .rect
+            },
+        );
+
+        if close_requested {
+            self.selected = None;
+        }
+        if let Some(nid) = set_pcb_net {
+            self.active_pcb_net = Some(nid);
+        }
+        if let Some(nid) = set_sch_net {
+            self.active_sch_net = Some(nid);
+        }
+
+        resp.inner
+    }
+}
+
+impl RenderedView for KicadCanvasView {
+    fn renderer_id(&self) -> &str {
+        "builtin.kicad_canvas"
+    }
+
+    fn label(&self) -> &str {
+        match self.doc {
+            KicadDoc::Schematic(_) => "Schematic",
+            KicadDoc::Pcb(_) => "PCB Layout",
+            KicadDoc::Footprint(_) => "Footprint",
+            KicadDoc::SymbolLib(_) => "Symbol Lib",
+        }
+    }
+
+    fn capabilities(&self) -> ViewCapabilities {
+        ViewCapabilities {
+            searchable: true,
+            copyable: true,
+            zoomable: true,
+            wrappable: false,
+        }
+    }
+
+    fn on_command(&mut self, cmd: ViewCommand, ctx: &egui::Context) {
+        match cmd {
+            ViewCommand::ResetZoom => self.reset_view(),
+            ViewCommand::Find(query) => self.apply_find(query),
+            ViewCommand::Copy => ctx.copy_text(self.copy_summary()),
+            ViewCommand::ToggleWrap => {}
+        }
+    }
+
+    fn find_next(&mut self) {
+        self.cycle_find(1);
+    }
+
+    fn find_prev(&mut self) {
+        self.cycle_find(-1);
+    }
+
+    fn find_status(&self) -> Option<(usize, usize)> {
+        if self.find_query.is_empty() {
+            None
+        } else if self.find_matches.is_empty() {
+            Some((0, 0))
+        } else {
+            Some((self.find_cursor + 1, self.find_matches.len()))
+        }
+    }
+
+    fn metadata_chips(&self) -> Vec<MetadataChip> {
+        let mut chips = Vec::new();
+        match &self.doc {
+            KicadDoc::Pcb(pcb) => {
+                let bb = if pcb.edge_cuts_bbox.valid {
+                    pcb.edge_cuts_bbox
+                } else {
+                    pcb.bounds
+                };
+                if bb.valid {
+                    chips.push(MetadataChip::plain(format!(
+                        "{:.1} × {:.1} mm",
+                        bb.width(),
+                        bb.height()
+                    )));
+                }
+                chips.push(MetadataChip::tinted(
+                    format!("{}L Cu", count_copper_layers(pcb)),
+                    Color32::from_rgb(245, 148, 96),
+                ));
+                chips.push(MetadataChip::plain(format!(
+                    "{} footprints",
+                    pcb.footprints.len()
+                )));
+                chips.push(MetadataChip::plain(format!("{} tracks", pcb.tracks.len())));
+                if !pcb.vias.is_empty() {
+                    chips.push(MetadataChip::plain(format!("{} vias", pcb.vias.len())));
+                }
+                if !pcb.nets.is_empty() {
+                    chips.push(MetadataChip::plain(format!("{} nets", pcb.nets.len())));
+                }
+            }
+            KicadDoc::Footprint(pcb) => {
+                let pads: usize = pcb.footprints.iter().map(|f| f.pads.len()).sum();
+                chips.push(MetadataChip::tinted(
+                    format!("{pads} pads"),
+                    Color32::from_rgb(245, 148, 96),
+                ));
+                if pcb.bounds.valid {
+                    chips.push(MetadataChip::plain(format!(
+                        "{:.2} × {:.2} mm",
+                        pcb.bounds.width(),
+                        pcb.bounds.height()
+                    )));
+                }
+            }
+            KicadDoc::Schematic(sch) => {
+                chips.push(MetadataChip::tinted(
+                    format!("{} parts", sch.symbols.len()),
+                    Color32::from_rgb(92, 204, 134),
+                ));
+                chips.push(MetadataChip::plain(format!("{} wires", sch.wires.len())));
+                if !sch.net_names.is_empty() {
+                    chips.push(MetadataChip::plain(format!("{} nets", sch.net_names.len())));
+                }
+                if !sch.sheets.is_empty() {
+                    chips.push(MetadataChip::plain(format!("{} sheets", sch.sheets.len())));
+                }
+            }
+            KicadDoc::SymbolLib(sch) => {
+                let pins: usize = sch.symbols.iter().map(|s| s.pins.len()).sum();
+                chips.push(MetadataChip::tinted(
+                    format!("{} symbols", sch.symbols.len()),
+                    Color32::from_rgb(232, 122, 108),
+                ));
+                chips.push(MetadataChip::plain(format!("{pins} pins")));
+            }
+        }
+        chips
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _actions: &mut Vec<ShellAction>) {
+        let dark = ui.visuals().dark_mode;
+        let p = theme::palette(ui);
+
+        // Edge-to-edge canvas rect (ZERO permanent top toolbar!)
+        let avail = ui.available_rect_before_wrap();
+        let rect = Rect::from_min_size(
+            avail.min,
+            Vec2::new(avail.width().max(48.0), avail.height().max(48.0)),
+        );
+
+        let bounds = self.effective_bounds();
+        // Sync camera before input so FitWidth/FitAll transitions smoothly into drag/zoom
+        self.sync_camera_for_mode(bounds, rect);
+
+        // Apply deferred find/zoom focus once we know canvas dimensions
+        if let Some(target) = self.pending_focus_bbox.take() {
+            self.focus_bbox_now(target, rect);
+        }
+
+        // Keyboard shortcuts when canvas is active and no input/popup holds focus
+        if !ui.ctx().wants_keyboard_input() && !egui::Popup::is_any_open(ui.ctx()) {
+            let zoom_in = ui.input_mut(|i| {
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Plus)
+                    || i.consume_key(egui::Modifiers::SHIFT, egui::Key::Plus)
+                    || i.consume_key(egui::Modifiers::NONE, egui::Key::Equals)
+            });
+            let zoom_out =
+                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Minus));
+            let fit_key = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Num0));
+            let grid_key = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::G));
+            let flip_key = self.is_pcb()
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F));
+            let esc_key = (self.selected.is_some()
+                || self.active_pcb_net.is_some()
+                || self.active_sch_net.is_some())
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+
+            if fit_key {
+                self.reset_view();
+            } else if zoom_in {
+                self.step_zoom(1.25);
+            } else if zoom_out {
+                self.step_zoom(1.0 / 1.25);
+            }
+            if grid_key {
+                self.show_grid = !self.show_grid;
+            }
+            if flip_key {
+                self.flip_bottom = !self.flip_bottom;
+            }
+            if esc_key {
+                self.clear_selection();
+            }
+        }
+
+        let mut response = ui.allocate_rect(rect, Sense::click_and_drag());
+        let inspector_card_rect = self.selected.map(|_| {
+            let cw = 264.0_f32.min((rect.width() - HUD_INSET * 2.0).max(160.0));
+            let ch = 290.0_f32.min((rect.height() - HUD_INSET * 2.0 - 44.0).max(120.0));
+            Rect::from_min_size(
+                Pos2::new(rect.right() - cw - HUD_INSET, rect.top() + HUD_INSET),
+                Vec2::new(cw, ch),
+            )
+        });
+        let pointer_pos = ui.input(|i| i.pointer.hover_pos());
+        let press_origin = ui.input(|i| i.pointer.press_origin());
+        let interact_pos = response.interact_pointer_pos();
+        let popup_open = egui::Popup::is_any_open(ui.ctx());
+        let in_hud = |pos: Pos2| {
+            self.prev_hud_rects.iter().any(|r| r.contains(pos))
+                || inspector_card_rect.is_some_and(|cr| cr.contains(pos))
+        };
+        let pointer_in_hud = popup_open || pointer_pos.is_some_and(in_hud);
+        let press_in_hud =
+            popup_open || press_origin.is_some_and(in_hud) || interact_pos.is_some_and(in_hud);
+
+        // Drag pan (excluded over HUD)
+        if response.dragged() && !press_in_hud {
+            self.camera_mode = CameraMode::Free;
+            self.pan += ui.input(|i| i.pointer.delta());
+            response = response.on_hover_cursor(CursorIcon::Grabbing);
+        }
+
+        // Pointer-anchored scroll & pinch zoom (excluded over HUD)
+        if response.hovered() && !pointer_in_hud {
+            let (zoom_delta, scroll_y) =
+                ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta.y));
+            let factor = if (zoom_delta - 1.0_f32).abs() > 1e-4_f32 {
+                zoom_delta
+            } else if scroll_y.abs() > 0.01_f32 {
+                (scroll_y * 0.0028_f32).exp()
+            } else {
+                1.0_f32
+            };
+            if (factor - 1.0_f32).abs() > 1e-4_f32 {
+                let prev = self.zoom;
+                let next = (prev * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+                if let Some(cursor) = response.hover_pos() {
+                    let anchor = cursor - rect.center();
+                    let ratio = next / prev.max(1e-4_f32);
+                    self.pan = anchor * (1.0_f32 - ratio) + self.pan * ratio;
+                }
+                self.camera_mode = CameraMode::Free;
+                self.zoom = next;
+            }
+        }
+
+        if response.double_clicked() && !press_in_hud {
+            self.reset_view();
+        }
+
+        // Apply any FitAll/FitWidth mode change immediately on this frame
+        self.sync_camera_for_mode(bounds, rect);
+
+        // Compute current camera transform and gently clamp pan in free mode
+        let (mut xf, _) = ViewportXform::compute(
+            bounds,
+            rect,
+            self.zoom,
+            self.pan,
+            self.flip_bottom,
+            24.0,
+        );
+        if self.camera_mode == CameraMode::Free {
+            let max_pan_x = ((bounds.width() * xf.scale) as f32 * 0.72 + rect.width() * 0.42)
+                .max(120.0);
+            let max_pan_y = ((bounds.height() * xf.scale) as f32 * 0.72 + rect.height() * 0.42)
+                .max(120.0);
+            let clamped = Vec2::new(
+                self.pan.x.clamp(-max_pan_x, max_pan_x),
+                self.pan.y.clamp(-max_pan_y, max_pan_y),
+            );
+            if clamped != self.pan {
+                self.pan = clamped;
+                let (recomputed, _) = ViewportXform::compute(
+                    bounds,
+                    rect,
+                    self.zoom,
+                    self.pan,
+                    self.flip_bottom,
+                    24.0,
+                );
+                xf = recomputed;
+            }
+        }
+
+        // Hover picking & cursor coordinate readout
+        let pick_r = (7.5 / xf.scale).max(0.25);
+        if !pointer_in_hud {
+            if let Some(hp) = response.hover_pos() {
+                let wp = xf.to_world(hp);
+                self.cursor_world = Some(wp);
+                self.hovered = self.pick_at_world(wp, pick_r);
+                if self.hovered.is_some() && !response.dragged() {
+                    response = response.on_hover_cursor(CursorIcon::PointingHand);
+                }
+            } else {
+                self.cursor_world = None;
+                self.hovered = None;
+            }
+        } else {
+            self.hovered = None;
+        }
+
+        // Click picking & net highlight
+        if response.clicked() && !press_in_hud {
+            if let Some(click_pos) = response.interact_pointer_pos() {
+                let wp = xf.to_world(click_pos);
+                let hit = self.pick_at_world(wp, pick_r);
+                self.apply_click_hit(hit, wp, pick_r);
+            }
+        }
+
+        // Paint vector scene clipped strictly to canvas rect
+        let painter = ui.painter().with_clip_rect(rect);
+        match &self.doc {
+            KicadDoc::Pcb(pcb) | KicadDoc::Footprint(pcb) => {
+                self.paint_pcb(&painter, rect, &xf, pcb);
+            }
+            KicadDoc::Schematic(sch) | KicadDoc::SymbolLib(sch) => {
+                self.paint_schematic(&painter, rect, &xf, sch, dark);
+            }
+        }
+
+        // Paint translucent floating HUD overlays inside canvas rect
+        let mut next_hud_rects = Vec::with_capacity(6);
+        self.paint_hud_overlays(ui, rect, &xf, p, dark, &mut next_hud_rects);
+        self.prev_hud_rects = next_hud_rects;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal Helpers
+// ---------------------------------------------------------------------------
+
+fn doc_effective_bounds(doc: &KicadDoc) -> BBox {
+    match doc {
+        KicadDoc::Pcb(pcb) | KicadDoc::Footprint(pcb) => {
+            if pcb.bounds.valid {
+                pcb.bounds
+            } else if pcb.edge_cuts_bbox.valid {
+                pcb.edge_cuts_bbox
+            } else {
+                BBox {
+                    min: [-10.0, -10.0],
+                    max: [10.0, 10.0],
+                    valid: true,
+                }
+            }
+        }
+        KicadDoc::Schematic(sch) | KicadDoc::SymbolLib(sch) => {
+            if sch.bounds.valid {
+                sch.bounds
+            } else if let Some([pw, ph]) = sch.paper_size {
+                BBox {
+                    min: [0.0, 0.0],
+                    max: [pw, ph],
+                    valid: true,
+                }
+            } else {
+                BBox {
+                    min: [0.0, 0.0],
+                    max: [297.0, 210.0],
+                    valid: true,
+                }
+            }
+        }
+    }
+}
+
+fn doc_is_tall_schematic(doc: &KicadDoc) -> bool {
+    if !matches!(doc, KicadDoc::Schematic(_)) {
+        return false;
+    }
+    let bounds = doc_effective_bounds(doc);
+    bounds.valid && (bounds.height() / bounds.width().max(1.0)) > 2.2
+}
+
+/// Frame an ultra-tall schematic so its width fills ~62% of the viewport width,
+/// anchored cleanly near the top below the top-left HUD.
+fn compute_fit_width_camera(bounds: BBox, canvas_rect: Rect) -> (f32, Vec2) {
+    let (_, fit_scale) =
+        ViewportXform::compute(bounds, canvas_rect, 1.0, Vec2::ZERO, false, 24.0);
+    let bw = bounds.width().max(1.0);
+    let bh = bounds.height().max(1.0);
+    let target_w_px = ((canvas_rect.width() as f64) * 0.62)
+        .min((canvas_rect.width() as f64 - 24.0).max(8.0));
+    let desired_scale = target_w_px / bw;
+    let zoom = (desired_scale / fit_scale.max(1e-4)).clamp(1.0_f64, MAX_ZOOM as f64) as f32;
+    let actual_scale = fit_scale * (zoom as f64);
+
+    let top_margin_px = (HUD_INSET + 42.0_f32).min(canvas_rect.height() * 0.25);
+    let rendered_h = (bh * actual_scale) as f32;
+    let pan_y = if rendered_h > canvas_rect.height() - top_margin_px - 24.0 {
+        rendered_h * 0.5 - canvas_rect.height() * 0.5 + top_margin_px
+    } else {
+        0.0
+    };
+    (zoom, Vec2::new(0.0, pan_y))
+}
+
+fn build_spatial_grid(doc: &KicadDoc) -> SpatialGrid {
+    match doc {
+        KicadDoc::Pcb(pcb) | KicadDoc::Footprint(pcb) => {
+            let mut items = Vec::with_capacity(
+                pcb.footprints.len() * 4 + pcb.tracks.len() + pcb.vias.len() + pcb.zones.len(),
+            );
+            for (fi, fp) in pcb.footprints.iter().enumerate() {
+                if fp.bbox.valid {
+                    items.push((HitId::PcbFootprint(fi), fp.bbox));
+                }
+                for (pi, pad) in fp.pads.iter().enumerate() {
+                    let r = pad.size[0].max(pad.size[1]) * 0.5;
+                    items.push((
+                        HitId::PcbPad(fi, pi),
+                        BBox {
+                            min: [pad.at_board[0] - r, pad.at_board[1] - r],
+                            max: [pad.at_board[0] + r, pad.at_board[1] + r],
+                            valid: true,
+                        },
+                    ));
+                }
+            }
+            for (ti, tr) in pcb.tracks.iter().enumerate() {
+                if tr.bbox.valid {
+                    items.push((HitId::PcbTrack(ti), tr.bbox.expand(tr.width * 0.5)));
+                }
+            }
+            for (vi, v) in pcb.vias.iter().enumerate() {
+                let r = v.size * 0.5;
+                items.push((
+                    HitId::PcbVia(vi),
+                    BBox {
+                        min: [v.at[0] - r, v.at[1] - r],
+                        max: [v.at[0] + r, v.at[1] + r],
+                        valid: true,
+                    },
+                ));
+            }
+            for (zi, z) in pcb.zones.iter().enumerate() {
+                if z.bbox.valid {
+                    items.push((HitId::PcbZone(zi), z.bbox));
+                }
+            }
+            SpatialGrid::build(pcb.bounds, items.into_iter())
+        }
+        KicadDoc::Schematic(sch) | KicadDoc::SymbolLib(sch) => {
+            let mut items = Vec::with_capacity(
+                sch.symbols.len() + sch.wires.len() + sch.labels.len() + sch.sheets.len(),
+            );
+            for (si, sym) in sch.symbols.iter().enumerate() {
+                if sym.bbox.valid {
+                    items.push((HitId::SchSymbol(si), sym.bbox.expand(1.0)));
+                }
+            }
+            for (wi, w) in sch.wires.iter().enumerate() {
+                if w.bbox.valid {
+                    items.push((HitId::SchWire(wi), w.bbox.expand(0.6)));
+                }
+            }
+            for (li, l) in sch.labels.iter().enumerate() {
+                items.push((
+                    HitId::SchLabel(li),
+                    BBox {
+                        min: [l.at[0] - 4.0, l.at[1] - 2.5],
+                        max: [l.at[0] + 12.0, l.at[1] + 2.5],
+                        valid: true,
+                    },
+                ));
+            }
+            for (si, sh) in sch.sheets.iter().enumerate() {
+                items.push((
+                    HitId::SchSheet(si),
+                    BBox {
+                        min: sh.at,
+                        max: [sh.at[0] + sh.size[0], sh.at[1] + sh.size[1]],
+                        valid: true,
+                    },
+                ));
+            }
+            SpatialGrid::build(sch.bounds, items.into_iter())
+        }
+    }
+}
+
+fn triangulate_edge_loops(pcb: &PcbDoc) -> Vec<(Vec<[f64; 2]>, Vec<[u32; 3]>)> {
+    extract_edge_cuts_loops(pcb)
+        .into_iter()
+        .filter_map(|pts| {
+            let tris = geom::triangulate_polygon(&pts);
+            (!tris.is_empty()).then_some((pts, tris))
+        })
+        .collect()
+}
+
+fn collect_pcb_layers(pcb: &PcbDoc, is_footprint: bool) -> (Vec<LayerEntry>, HashSet<String>) {
+    let mut names: BTreeMap<String, ()> = BTreeMap::new();
+    for l in &pcb.layers {
+        names.insert(canonical_layer(&l.name).to_owned(), ());
+    }
+    for tr in &pcb.tracks {
+        names.insert(canonical_layer(&tr.layer).to_owned(), ());
+    }
+    for z in &pcb.zones {
+        names.insert(canonical_layer(&z.layer).to_owned(), ());
+    }
+    for g in &pcb.graphics {
+        names.insert(canonical_layer(graphic_layer(g)).to_owned(), ());
+    }
+    for fp in &pcb.footprints {
+        names.insert(canonical_layer(&fp.layer).to_owned(), ());
+        for g in &fp.graphics {
+            names.insert(canonical_layer(graphic_layer(g)).to_owned(), ());
+        }
+        for pad in &fp.pads {
+            for l in &pad.layers {
+                if !l.starts_with('*') {
+                    names.insert(canonical_layer(l).to_owned(), ());
+                }
+            }
+        }
+    }
+    if names.is_empty() {
+        for fallback in ["F.Cu", "B.Cu", "F.SilkS", "Edge.Cuts"] {
+            names.insert(fallback.to_owned(), ());
+        }
+    }
+
+    let mut entries: Vec<LayerEntry> = names
+        .into_keys()
+        .map(|name| {
+            let st = palette::pcb_layer_style(&name);
+            let default_vis = st.default_visible
+                || (is_footprint && matches!(name.as_str(), "F.Fab" | "F.CrtYd"));
+            LayerEntry {
+                name,
+                short_label: st.short_label,
+                color: st.color,
+                z_order: st.z_order,
+                visible: default_vis,
+            }
+        })
+        .collect();
+
+    entries.sort_by(|a, b| b.z_order.cmp(&a.z_order).then_with(|| a.name.cmp(&b.name)));
+    let vis: HashSet<String> = entries
+        .iter()
+        .filter(|e| e.visible)
+        .map(|e| e.name.clone())
+        .collect();
+    (entries, vis)
+}
+
+fn canonical_layer(layer: &str) -> &str {
+    match layer {
+        "F.Silkscreen" => "F.SilkS",
+        "B.Silkscreen" => "B.SilkS",
+        other => other,
+    }
+}
+
+fn same_silk_layer(a: &str, b: &str) -> bool {
+    canonical_layer(a) == canonical_layer(b)
+}
+
+fn graphic_layer(g: &PcbGraphic) -> &str {
+    match g {
+        PcbGraphic::Line { layer, .. }
+        | PcbGraphic::Rect { layer, .. }
+        | PcbGraphic::Circle { layer, .. }
+        | PcbGraphic::Poly { layer, .. } => layer.as_str(),
+    }
+}
+
+fn count_copper_layers(pcb: &PcbDoc) -> usize {
+    let mut cu: HashSet<&str> = HashSet::new();
+    for l in &pcb.layers {
+        if l.name.ends_with(".Cu") && !l.name.starts_with('*') {
+            cu.insert(l.name.as_str());
+        }
+    }
+    if cu.is_empty() {
+        for tr in &pcb.tracks {
+            if tr.layer.ends_with(".Cu") {
+                cu.insert(tr.layer.as_str());
+            }
+        }
+    }
+    cu.len().max(2)
+}
+
+fn brighten(c: Color32, amount: f32) -> Color32 {
+    let k = amount.clamp(0.0, 1.0);
+    let mix = |v: u8| -> u8 { (v as f32 + (255.0 - v as f32) * k).round().min(255.0) as u8 };
+    Color32::from_rgba_unmultiplied(mix(c.r()), mix(c.g()), mix(c.b()), c.a())
+}
+
+fn paint_metric_grid(
+    painter: &egui::Painter,
+    rect: Rect,
+    xf: &ViewportXform,
+    steps_mm: &[f64],
+    minor_col: Color32,
+    major_col: Color32,
+) {
+    let Some(&step) = steps_mm.iter().find(|&&s| s * xf.scale >= 18.0) else {
+        return;
+    };
+    let vis = xf.visible_world;
+    let x0 = (vis.min[0] / step).floor() as i64;
+    let x1 = (vis.max[0] / step).ceil() as i64;
+    let y0 = (vis.min[1] / step).floor() as i64;
+    let y1 = (vis.max[1] / step).ceil() as i64;
+    if (x1 - x0).abs() > 260 || (y1 - y0).abs() > 260 {
+        return;
+    }
+
+    for ix in x0..=x1 {
+        let wx = (ix as f64) * step;
+        let sx = xf.to_screen([wx, 0.0]).x;
+        let col = if ix % 5 == 0 { major_col } else { minor_col };
+        painter.line_segment(
+            [Pos2::new(sx, rect.top()), Pos2::new(sx, rect.bottom())],
+            Stroke::new(0.7_f32, col),
+        );
+    }
+    for iy in y0..=y1 {
+        let wy = (iy as f64) * step;
+        let sy = xf.to_screen([0.0, wy]).y;
+        let col = if iy % 5 == 0 { major_col } else { minor_col };
+        painter.line_segment(
+            [Pos2::new(rect.left(), sy), Pos2::new(rect.right(), sy)],
+            Stroke::new(0.7_f32, col),
+        );
+    }
+}
+
+fn paint_pad_net_lod(painter: &egui::Painter, xf: &ViewportXform, pad: &PcbPad) {
+    let w_px = xf.len_px(pad.size[0]);
+    let h_px = xf.len_px(pad.size[1]);
+    let min_dim = w_px.min(h_px);
+    if min_dim < 14.0 {
+        return;
+    }
+    let text = if !pad.net_name.is_empty() && min_dim >= 22.0 {
+        truncate_chars(&pad.net_name, 8)
+    } else if !pad.number.is_empty() {
+        pad.number.clone()
+    } else {
+        return;
+    };
+    let font_sz = (min_dim * 0.34).clamp(6.5, 11.0);
+    let g = painter.layout_no_wrap(text, FontId::monospace(font_sz), Color32::from_rgb(16, 22, 26));
+    if g.size().x <= w_px.max(h_px) * 0.92 {
+        let c = xf.to_screen(pad.at_board);
+        painter.galley(
+            Pos2::new(c.x - g.size().x * 0.5, c.y - g.size().y * 0.5),
+            g,
+            Color32::from_rgb(16, 22, 26),
+        );
+    }
+}
+
+fn paint_pcb_hit_halo(
+    painter: &egui::Painter,
+    xf: &ViewportXform,
+    pcb: &PcbDoc,
+    hit: HitId,
+    color: Color32,
+    width: f32,
+) {
+    match hit {
+        HitId::PcbFootprint(fi) => {
+            if let Some(fp) = pcb.footprints.get(fi) {
+                if fp.bbox.valid {
+                    let sr = xf.rect_to_screen(fp.bbox).expand(3.0);
+                    painter.rect_stroke(
+                        sr,
+                        CornerRadius::same(4),
+                        Stroke::new(width, color),
+                        StrokeKind::Outside,
+                    );
+                }
+            }
+        }
+        HitId::PcbPad(fi, pi) => {
+            if let Some(pad) = pcb.footprints.get(fi).and_then(|f| f.pads.get(pi)) {
+                let c = xf.to_screen(pad.at_board);
+                let r = (xf.len_px(pad.size[0].max(pad.size[1])) * 0.5 + 3.0).max(5.0);
+                painter.circle_stroke(c, r, Stroke::new(width, color));
+            }
+        }
+        HitId::PcbTrack(ti) => {
+            if let Some(tr) = pcb.tracks.get(ti) {
+                paint_pcb_track(painter, xf, tr, color, (xf.len_px(tr.width) + width).max(3.0));
+            }
+        }
+        HitId::PcbVia(vi) => {
+            if let Some(v) = pcb.vias.get(vi) {
+                let c = xf.to_screen(v.at);
+                let r = (xf.len_px(v.size) * 0.5 + 3.0).max(5.0);
+                painter.circle_stroke(c, r, Stroke::new(width, color));
+            }
+        }
+        HitId::PcbZone(zi) => {
+            if let Some(z) = pcb.zones.get(zi) {
+                if z.outline.len() >= 2 {
+                    let mut pts: Vec<Pos2> = z.outline.iter().map(|p| xf.to_screen(*p)).collect();
+                    if pts.len() >= 3 {
+                        pts.push(pts[0]);
+                    }
+                    painter.add(Shape::line(pts, Stroke::new(width, color)));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn paint_sch_hit_halo(
+    painter: &egui::Painter,
+    xf: &ViewportXform,
+    sch: &SchematicDoc,
+    hit: HitId,
+    color: Color32,
+    width: f32,
+) {
+    match hit {
+        HitId::SchSymbol(si) => {
+            if let Some(sym) = sch.symbols.get(si) {
+                if sym.bbox.valid {
+                    let sr = xf.rect_to_screen(sym.bbox).expand(4.0);
+                    painter.rect_stroke(
+                        sr,
+                        CornerRadius::same(4),
+                        Stroke::new(width, color),
+                        StrokeKind::Outside,
+                    );
+                }
+            }
+        }
+        HitId::SchWire(wi) => {
+            if let Some(w) = sch.wires.get(wi) {
+                if w.pts.len() >= 2 {
+                    let pts: Vec<Pos2> = w.pts.iter().map(|p| xf.to_screen(*p)).collect();
+                    painter.add(Shape::line(pts, Stroke::new(width + 1.5, color)));
+                }
+            }
+        }
+        HitId::SchLabel(li) => {
+            if let Some(l) = sch.labels.get(li) {
+                let c = xf.to_screen(l.at);
+                painter.circle_stroke(c, 7.0, Stroke::new(width, color));
+            }
+        }
+        HitId::SchSheet(si) => {
+            if let Some(sh) = sch.sheets.get(si) {
+                let bb = BBox {
+                    min: sh.at,
+                    max: [sh.at[0] + sh.size[0], sh.at[1] + sh.size[1]],
+                    valid: true,
+                };
+                let sr = xf.rect_to_screen(bb).expand(3.0);
+                painter.rect_stroke(
+                    sr,
+                    CornerRadius::same(4),
+                    Stroke::new(width, color),
+                    StrokeKind::Outside,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn point_to_pad_dist(wp: [f64; 2], pad: &PcbPad) -> f64 {
+    let rel = [wp[0] - pad.at_board[0], wp[1] - pad.at_board[1]];
+    let local = geom::rotate_ccw_ydown(rel, -pad.abs_angle_deg);
+    let hx = pad.size[0] * 0.5;
+    let hy = pad.size[1] * 0.5;
+    match pad.shape {
+        PadShape::Circle => (local[0].hypot(local[1]) - hx.max(hy)).max(0.0),
+        _ => {
+            let dx = (local[0].abs() - hx).max(0.0);
+            let dy = (local[1].abs() - hy).max(0.0);
+            dx.hypot(dy)
+        }
+    }
+}
+
+fn point_in_zone(wp: [f64; 2], zone: &PcbZone) -> bool {
+    if !zone.filled_polys.is_empty() {
+        for (verts, _) in &zone.filled_polys {
+            if point_in_poly(wp, verts) {
+                return true;
+            }
+        }
+        false
+    } else if zone.outline.len() >= 3 {
+        point_in_poly(wp, &zone.outline)
+    } else {
+        false
+    }
+}
+
+fn point_in_poly(p: [f64; 2], poly: &[[f64; 2]]) -> bool {
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = n.saturating_sub(1);
+    for i in 0..n {
+        let pi = poly[i];
+        let pj = poly[j];
+        let intersects = ((pi[1] > p[1]) != (pj[1] > p[1]))
+            && (p[0] < (pj[0] - pi[0]) * (p[1] - pi[1]) / (pj[1] - pi[1] + 1e-18) + pi[0]);
+        if intersects {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+fn inspector_title(doc: &KicadDoc, hit: HitId) -> String {
+    match (doc, hit) {
+        (KicadDoc::Pcb(pcb) | KicadDoc::Footprint(pcb), HitId::PcbFootprint(fi)) => pcb
+            .footprints
+            .get(fi)
+            .map(|f| {
+                if f.reference.is_empty() {
+                    f.lib_id.clone()
+                } else {
+                    f.reference.clone()
+                }
+            })
+            .unwrap_or_else(|| "Footprint".to_owned()),
+        (KicadDoc::Pcb(pcb) | KicadDoc::Footprint(pcb), HitId::PcbPad(fi, pi)) => pcb
+            .footprints
+            .get(fi)
+            .and_then(|f| {
+                f.pads
+                    .get(pi)
+                    .map(|p| format!("{} · Pad {}", f.reference, p.number))
+            })
+            .unwrap_or_else(|| "Pad".to_owned()),
+        (KicadDoc::Pcb(_) | KicadDoc::Footprint(_), HitId::PcbTrack(_)) => "Copper Track".to_owned(),
+        (KicadDoc::Pcb(_) | KicadDoc::Footprint(_), HitId::PcbVia(_)) => "Via".to_owned(),
+        (KicadDoc::Pcb(_) | KicadDoc::Footprint(_), HitId::PcbZone(_)) => "Copper Zone".to_owned(),
+        (KicadDoc::Schematic(sch) | KicadDoc::SymbolLib(sch), HitId::SchSymbol(si)) => sch
+            .symbols
+            .get(si)
+            .map(|s| {
+                if s.reference.is_empty() {
+                    s.lib_id.clone()
+                } else {
+                    s.reference.clone()
+                }
+            })
+            .unwrap_or_else(|| "Symbol".to_owned()),
+        (KicadDoc::Schematic(_) | KicadDoc::SymbolLib(_), HitId::SchWire(_)) => {
+            "Wire / Bus".to_owned()
+        }
+        (KicadDoc::Schematic(sch) | KicadDoc::SymbolLib(sch), HitId::SchLabel(li)) => sch
+            .labels
+            .get(li)
+            .map(|l| format!("Label · {}", l.text))
+            .unwrap_or_else(|| "Label".to_owned()),
+        (KicadDoc::Schematic(sch) | KicadDoc::SymbolLib(sch), HitId::SchSheet(si)) => sch
+            .sheets
+            .get(si)
+            .map(|s| format!("Sheet · {}", s.name))
+            .unwrap_or_else(|| "Sub-sheet".to_owned()),
+        _ => "Entity".to_owned(),
+    }
+}
+
+fn inspector_kv(ui: &mut Ui, key: &str, val: &str, key_col: Color32, val_col: Color32) {
+    if val.is_empty() {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(RichText::new(key).size(10.5_f32).color(key_col));
+        ui.label(RichText::new(val).monospace().size(11.0_f32).color(val_col));
+    });
+}
+
+fn dock_btn(ui: &mut Ui, label: &str, color: Color32, active: bool) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).monospace().size(11.0_f32).color(color))
+            .fill(if active {
+                scale_alpha(color, 0.16)
+            } else {
+                Color32::TRANSPARENT
+            })
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(4))
+            .min_size(Vec2::new(18.0, 20.0)),
+    )
+}
+
+fn dock_sep(ui: &mut Ui, muted: Color32) {
+    ui.label(RichText::new("·").size(11.0_f32).color(scale_alpha(muted, 0.6)));
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (idx, ch) in s.chars().enumerate() {
+        if idx >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}

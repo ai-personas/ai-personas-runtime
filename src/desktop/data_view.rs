@@ -302,64 +302,156 @@ pub fn parameters(ui: &mut Ui, value: &serde_json::Value) {
         _ => false,
     };
     let mut force_open: Option<bool> = None;
+    let mut needle = state.filter.trim().to_lowercase();
+    let mut filtering = !needle.is_empty();
+    let mut total_hits = if filtering {
+        json_match_count("Parameters", value, &needle)
+    } else {
+        0
+    };
+
     if has_children {
-        egui::Frame::new()
-            .fill(p.header)
-            .stroke(Stroke::new(1.0_f32, p.border))
-            .corner_radius(5)
-            .inner_margin(egui::Margin::symmetric(8, 5))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width().max(1.0_f32));
-                ui.horizontal_wrapped(|ui| {
-                    theme::glyph(ui, theme::Icon::Search, p.muted);
-                    let search_w = (ui.available_width() - 180.0_f32)
-                        .clamp(100.0_f32, 220.0_f32)
-                        .min(ui.available_width().max(40.0_f32));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.filter)
+        let mut filter_changed = false;
+        let avail_w = ui.available_width().max(1.0_f32);
+        let strip_resp = ui.scope(|ui| {
+            ui.set_width(avail_w);
+            ui.spacing_mut().interact_size.y = 20.0_f32;
+            ui.spacing_mut().button_padding = egui::vec2(6.0_f32, 2.0_f32);
+            ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 2.0_f32);
+
+            let draw_left = |ui: &mut Ui,
+                             filter: &mut String,
+                             filter_changed: &mut bool,
+                             filtering: bool,
+                             total_hits: usize| {
+                let (icon_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(13.0_f32, 13.0_f32), egui::Sense::hover());
+                theme::paint_icon(ui.painter(), icon_rect, theme::Icon::Search, p.muted);
+                let search_w = (ui.available_width() - if filtering { 92.0_f32 } else { 8.0_f32 })
+                    .clamp(96.0_f32, 190.0_f32)
+                    .min(ui.available_width().max(48.0_f32));
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(filter)
                             .hint_text("Filter keys or values…")
+                            .font(FontId::proportional(12.0_f32))
                             .desired_width(search_w),
+                    )
+                    .changed()
+                {
+                    *filter_changed = true;
+                }
+                if !filter.is_empty()
+                    && ui
+                        .add(
+                            egui::Button::new(RichText::new("×").size(12.0_f32).color(p.muted))
+                                .small()
+                                .frame(false),
+                        )
+                        .on_hover_text("Clear filter")
+                        .clicked()
+                {
+                    filter.clear();
+                    *filter_changed = true;
+                }
+                if filtering {
+                    ui.label(
+                        RichText::new(counted(total_hits, "match", "matches"))
+                            .monospace()
+                            .size(11.5_f32)
+                            .color(if total_hits > 0 { p.accent } else { p.muted }),
                     );
-                    if !state.filter.is_empty() && ui.small_button("Clear").clicked() {
-                        state.filter.clear();
-                    }
-                    ui.separator();
+                }
+            };
+
+            if avail_w >= 340.0_f32 {
+                egui::Sides::new()
+                    .height(22.0_f32)
+                    .spacing(6.0_f32)
+                    .shrink_left()
+                    .show(
+                        ui,
+                        |ui| {
+                            draw_left(ui, &mut state.filter, &mut filter_changed, filtering, total_hits);
+                        },
+                        |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Collapse").size(11.5_f32).color(p.muted),
+                                    )
+                                    .small()
+                                    .frame_when_inactive(false),
+                                )
+                                .on_hover_text("Collapse all nested objects and arrays")
+                                .clicked()
+                            {
+                                force_open = Some(false);
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Expand").size(11.5_f32).color(p.muted),
+                                    )
+                                    .small()
+                                    .frame_when_inactive(false),
+                                )
+                                .on_hover_text("Expand all nested objects and arrays")
+                                .clicked()
+                            {
+                                force_open = Some(true);
+                            }
+                        },
+                    );
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    draw_left(ui, &mut state.filter, &mut filter_changed, filtering, total_hits);
                     if ui
-                        .small_button("Expand all")
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Expand").size(11.5_f32).color(p.muted),
+                            )
+                            .small()
+                            .frame_when_inactive(false),
+                        )
                         .on_hover_text("Expand all nested objects and arrays")
                         .clicked()
                     {
                         force_open = Some(true);
                     }
                     if ui
-                        .small_button("Collapse all")
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Collapse").size(11.5_f32).color(p.muted),
+                            )
+                            .small()
+                            .frame_when_inactive(false),
+                        )
                         .on_hover_text("Collapse all nested objects and arrays")
                         .clicked()
                     {
                         force_open = Some(false);
                     }
                 });
-            });
-        ui.add_space(4.0_f32);
-    }
-
-    let needle = state.filter.trim().to_lowercase();
-    let filtering = !needle.is_empty();
-    let total_hits = if filtering {
-        json_match_count("Parameters", value, &needle)
-    } else {
-        0
-    };
-    if filtering {
-        ui.horizontal_wrapped(|ui| {
-            telemetry_pill(
-                ui,
-                &counted(total_hits, "match", "matches"),
-                if total_hits > 0 { p.accent } else { p.muted },
-                p,
-            );
+            }
         });
-        ui.add_space(2.0_f32);
+        let r = strip_resp.response.rect;
+        ui.painter().hline(
+            r.x_range(),
+            r.bottom() + 2.0_f32,
+            Stroke::new(1.0_f32, p.hairline),
+        );
+        ui.add_space(3.0_f32);
+
+        if filter_changed {
+            needle = state.filter.trim().to_lowercase();
+            filtering = !needle.is_empty();
+            total_hits = if filtering {
+                json_match_count("Parameters", value, &needle)
+            } else {
+                0
+            };
+        }
     }
 
     let key_col_base = (ui.available_width() * 0.28_f32).clamp(104.0_f32, 184.0_f32);
@@ -1102,6 +1194,113 @@ fn matches_sample_hash(matches: &[usize], page_start: usize, page_end: usize) ->
 
 const TABLE_PAGE: usize = 200;
 
+fn compact_mode_tab(ui: &mut Ui, active: bool, label: &str, p: theme::Palette) -> egui::Response {
+    let fill = if active { p.selection } else { Color32::TRANSPARENT };
+    let fg = if active {
+        p.ink_on(p.accent, fill)
+    } else {
+        p.muted
+    };
+    let mut rt = RichText::new(label).size(12.0_f32).color(fg);
+    if active {
+        rt = rt.strong();
+    }
+    let btn = egui::Button::new(rt)
+        .small()
+        .fill(fill)
+        .stroke(if active {
+            Stroke::new(0.75_f32, fg.gamma_multiply(0.45_f32))
+        } else {
+            Stroke::NONE
+        })
+        .frame_when_inactive(active)
+        .corner_radius(4);
+    ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn series_legend_toggle(
+    ui: &mut Ui,
+    enabled: bool,
+    dot_color: Color32,
+    short: &str,
+    full: &str,
+    p: theme::Palette,
+) -> bool {
+    let font = FontId::proportional(12.0_f32);
+    let chip_fill = if enabled {
+        dot_color.gamma_multiply(if p.dark { 0.14_f32 } else { 0.10_f32 })
+    } else {
+        Color32::TRANSPARENT
+    };
+    let text_col = if enabled {
+        p.ink_on(dot_color, chip_fill)
+    } else {
+        p.muted
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(short.to_owned(), font, text_col);
+    let size = egui::vec2(galley.size().x + 22.0_f32, 20.0_f32);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let bg = if resp.hovered() {
+            if enabled {
+                dot_color.gamma_multiply(if p.dark { 0.22_f32 } else { 0.16_f32 })
+            } else {
+                p.hover
+            }
+        } else {
+            chip_fill
+        };
+        if bg != Color32::TRANSPARENT {
+            painter.rect_filled(rect, 4.0_f32, bg);
+        }
+        if enabled {
+            painter.rect_stroke(
+                rect,
+                4.0_f32,
+                Stroke::new(0.75_f32, dot_color.gamma_multiply(0.42_f32)),
+                egui::StrokeKind::Inside,
+            );
+        } else if resp.hovered() {
+            painter.rect_stroke(
+                rect,
+                4.0_f32,
+                Stroke::new(0.75_f32, p.hairline),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let dot_center = egui::pos2(rect.left() + 8.5_f32, rect.center().y);
+        if enabled {
+            painter.circle_filled(dot_center, 3.8_f32, dot_color);
+        } else {
+            painter.circle_stroke(
+                dot_center,
+                3.4_f32,
+                Stroke::new(1.2_f32, p.muted.gamma_multiply(0.70_f32)),
+            );
+        }
+        let text_pos = egui::pos2(
+            rect.left() + 16.0_f32,
+            rect.center().y - galley.size().y * 0.5_f32,
+        );
+        painter.galley(text_pos, galley, text_col);
+    }
+    let tip = if short != full {
+        format!(
+            "{full}\nClick to {}",
+            if enabled { "hide series" } else { "plot series" }
+        )
+    } else if enabled {
+        "Click to hide series".to_owned()
+    } else {
+        "Click to plot series".to_owned()
+    };
+    resp.on_hover_text(tip).clicked()
+}
+
 impl TableView {
     pub fn with_header(header: Option<bool>) -> Self {
         Self {
@@ -1125,6 +1324,38 @@ impl TableView {
             self.matches.iter().position(|&idx| idx == data_idx)
         } else {
             Some(data_idx)
+        }
+    }
+
+    fn sync_index(&mut self, data: &[Vec<String>], has_header: bool, header_offset: usize) {
+        let filtered = !self.filter.trim().is_empty();
+        let indexed = filtered || self.order.column.is_some();
+        self.matches.clear();
+        if filtered {
+            let needle = self.filter.trim().to_lowercase();
+            self.matches.extend(data.iter().enumerate().filter_map(|(i, row)| {
+                row.iter()
+                    .any(|cell| cell.to_lowercase().contains(&needle))
+                    .then_some(i)
+            }));
+        } else if indexed {
+            self.matches.extend(0..data.len());
+        }
+        self.unranked = self.order.apply(&mut self.matches, data);
+        self.filter_header = Some(has_header);
+
+        // Preserve selected row identity across sort, filter, and header toggles.
+        let preserved_pos = self
+            .selected_row
+            .and_then(|raw| raw.checked_sub(header_offset))
+            .and_then(|data_idx| self.result_position(data_idx, indexed, data.len()));
+        if let Some(pos) = preserved_pos {
+            self.record = pos;
+            self.page = pos / TABLE_PAGE;
+            self.scroll_to_selected = true;
+        } else {
+            self.page = 0;
+            self.record = 0;
         }
     }
 
@@ -1188,129 +1419,519 @@ impl TableView {
                 self.expanded_blob = None;
             }
         }
-        let filtered_preview = !self.filter.trim().is_empty();
-        let top_bar = egui::Frame::new()
-            .fill(p.header)
-            .stroke(Stroke::new(1.0_f32, p.border))
-            .corner_radius(6)
-            .inner_margin(egui::Margin::symmetric(10, 6))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width().max(1.0_f32));
-                ui.horizontal_wrapped(|ui| {
-                    let prev_layout = self.layout;
-                    ui.selectable_value(&mut self.layout, Layout::Table, "Table");
-                    ui.selectable_value(&mut self.layout, Layout::Record, "Record")
-                        .on_hover_text(
-                            "Read one row with its column names and copy individual fields",
-                        );
-                    ui.selectable_value(&mut self.layout, Layout::Plot, "Plot");
-                    if prev_layout == Layout::Record
-                        && self.layout == Layout::Table
-                        && self.selected_row.is_some()
-                    {
-                        self.scroll_to_selected = true;
-                    }
-                    if show_header_toggle {
-                        ui.separator();
-                        ui.checkbox(&mut self.header, "Header row")
-                            .on_hover_text("First row is column names");
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        let header_offset_preview = usize::from(self.header).min(rows.len());
-                        let total_data_rows = rows.len().saturating_sub(header_offset_preview);
-                        let selected_preview_data = self
-                            .selected_row
-                            .and_then(|raw| raw.checked_sub(header_offset_preview))
-                            .filter(|&idx| idx < total_data_rows);
-                        let count_label = if filtered_preview && self.filter_header == Some(self.header) {
-                            format!(
-                                "{} / {} rows · {}",
-                                format_count(self.matches.len()),
-                                format_count(total_data_rows),
-                                counted(columns, "col", "cols")
-                            )
-                        } else {
-                            format!(
-                                "{} · {}",
-                                counted(total_data_rows, "row", "rows"),
-                                counted(columns, "col", "cols")
-                            )
-                        };
-                        let pill_fg = if filtered_preview { p.accent } else { p.muted };
-                        telemetry_pill(ui, &count_label, pill_fg, p);
-                        if self.layout == Layout::Table {
-                            if let Some(sel_idx) = selected_preview_data {
-                                let sel_visible_pos = if filtered_preview {
-                                    (self.filter_header == Some(self.header))
-                                        .then(|| self.matches.iter().position(|&idx| idx == sel_idx))
-                                        .flatten()
-                                } else if self.order.column.is_some()
-                                    && self.filter_header == Some(self.header)
-                                {
-                                    self.matches.iter().position(|&idx| idx == sel_idx)
+        // Keep filter/sort index synchronized before rendering the single 28px hairline bar
+        // so pagination & record steppers reflect accurate counts immediately.
+        let initial_header_offset = usize::from(self.header).min(rows.len());
+        let initial_data = &rows[initial_header_offset..];
+        if self.layout != Layout::Plot && self.filter_header != Some(self.header) {
+            self.sync_index(initial_data, self.header, initial_header_offset);
+        }
+        let bar_has_header = self.header;
+        let bar_label = |c: usize| {
+            if bar_has_header {
+                rows.first()
+                    .and_then(|r| r.get(c))
+                    .filter(|name| !name.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| format!("Column {}", c + 1))
+            } else {
+                format!("Column {}", c + 1)
+            }
+        };
+        let bar_filtered = !self.filter.trim().is_empty();
+        let bar_indexed = bar_filtered || self.order.column.is_some();
+        let bar_count = if bar_indexed {
+            self.matches.len()
+        } else {
+            initial_data.len()
+        };
+        let bar_pages = bar_count.div_ceil(TABLE_PAGE).max(1);
+        self.page = self.page.min(bar_pages.saturating_sub(1));
+        if bar_count > 0 {
+            self.record = self.record.min(bar_count.saturating_sub(1));
+        } else {
+            self.record = 0;
+        }
+
+        let mut filter_changed = false;
+        let mut reordered = false;
+        let avail_bar_w = ui.available_width().max(1.0_f32);
+        let bar_resp = ui.scope(|ui| {
+            ui.set_width(avail_bar_w);
+            ui.spacing_mut().interact_size.y = 22.0_f32;
+            ui.spacing_mut().button_padding = egui::vec2(6.0_f32, 2.0_f32);
+            ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 3.0_f32);
+
+            let render_left = |ui: &mut Ui,
+                               layout: &mut Layout,
+                               header: &mut bool,
+                               order: &mut RowOrder,
+                               scroll_to_selected: &mut bool,
+                               selected_row: Option<usize>,
+                               unranked: usize,
+                               reordered: &mut bool| {
+                let prev_layout = *layout;
+                if compact_mode_tab(ui, *layout == Layout::Table, "Table", p).clicked() {
+                    *layout = Layout::Table;
+                }
+                if compact_mode_tab(ui, *layout == Layout::Record, "Record", p)
+                    .on_hover_text("Read one row with its column names and copy individual fields")
+                    .clicked()
+                {
+                    *layout = Layout::Record;
+                }
+                if compact_mode_tab(ui, *layout == Layout::Plot, "Plot", p).clicked() {
+                    *layout = Layout::Plot;
+                }
+                if prev_layout == Layout::Record
+                    && *layout == Layout::Table
+                    && selected_row.is_some()
+                {
+                    *scroll_to_selected = true;
+                }
+                if show_header_toggle {
+                    ui.separator();
+                    let hdr_active = *header;
+                    let fill = if hdr_active {
+                        p.plinth
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let fg = if hdr_active { p.text } else { p.muted };
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Hdr").size(11.5_f32).color(fg))
+                                .small()
+                                .fill(fill)
+                                .stroke(if hdr_active {
+                                    Stroke::new(0.75_f32, p.hairline)
                                 } else {
-                                    Some(sel_idx)
-                                };
-                                if let Some(pos) = sel_visible_pos {
-                                    if ui
-                                        .small_button("×")
-                                        .on_hover_text("Clear row selection (Esc)")
-                                        .clicked()
-                                    {
-                                        self.selected_row = None;
-                                        self.selected_col = None;
-                                    } else if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(format!(
-                                                    "Row {} · Record →",
-                                                    format_count(sel_idx + 1)
-                                                ))
-                                                .monospace()
-                                                .size(11.5_f32)
-                                                .color(p.ink(p.accent)),
-                                            )
-                                            .small(),
-                                        )
-                                        .on_hover_text("Open detail record for selected row (Enter or double-click)")
-                                        .clicked()
-                                    {
-                                        self.record = pos;
-                                        self.page = pos / TABLE_PAGE;
-                                        self.layout = Layout::Record;
-                                    }
-                                } else if filtered_preview && self.filter_header == Some(self.header)
-                                {
-                                    if ui
-                                        .small_button("×")
-                                        .on_hover_text("Clear row selection")
-                                        .clicked()
-                                    {
-                                        self.selected_row = None;
-                                        self.selected_col = None;
-                                    } else {
-                                        telemetry_pill(
-                                            ui,
-                                            &format!("Row {} · filtered", format_count(sel_idx + 1)),
-                                            p.muted,
-                                            p,
-                                        );
-                                    }
+                                    Stroke::NONE
+                                })
+                                .frame_when_inactive(hdr_active)
+                                .corner_radius(4),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Toggle whether first row is column headers")
+                        .clicked()
+                    {
+                        *header = !*header;
+                    }
+                }
+                if *layout != Layout::Plot {
+                    ui.separator();
+                    *reordered |= order.controls(ui, columns, &bar_label, unranked);
+                }
+            };
+
+            let render_right_plot_ltr =
+                |ui: &mut Ui, x: &mut Option<usize>, y: &mut BTreeSet<usize>, picker_open: &mut bool| {
+                    ui.label(RichText::new("X").size(11.5_f32).color(p.muted));
+                    let combo_w = ui.available_width().clamp(84.0_f32, 155.0_f32);
+                    egui::ComboBox::from_id_salt("plot-x")
+                        .width(combo_w)
+                        .truncate()
+                        .selected_text(x.map(&bar_label).unwrap_or_else(|| "Row number".into()))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(x, None, "Row number");
+                            for c in 0..columns {
+                                let full = bar_label(c);
+                                let short = truncate_inline(&full, 34);
+                                let resp = ui.selectable_value(x, Some(c), &short);
+                                if short != full {
+                                    resp.on_hover_text(full);
                                 }
                             }
+                        });
+                    if columns > 8 {
+                        let arrow = if *picker_open { "▾" } else { "▸" };
+                        if ui
+                            .small_button(format!("Series ({}/{}) {arrow}", y.len(), columns))
+                            .on_hover_text("Show or hide searchable series selector")
+                            .clicked()
+                        {
+                            *picker_open = !*picker_open;
                         }
-                    });
+                        if ui.small_button("All").clicked() {
+                            y.extend(0..columns);
+                        }
+                        if ui.small_button("None").clicked() {
+                            y.clear();
+                        }
+                    }
+                };
+
+            let single_row_min_w = if self.layout == Layout::Plot {
+                if columns > 8 { 580.0_f32 } else { 440.0_f32 }
+            } else {
+                let mut w = 440.0_f32;
+                if show_header_toggle {
+                    w += 42.0_f32;
+                }
+                if self.order.column.is_some() {
+                    w += 108.0_f32;
+                }
+                if bar_filtered {
+                    w += 68.0_f32;
+                }
+                if (self.layout == Layout::Table && bar_pages > 1)
+                    || (self.layout == Layout::Record && bar_count > 0)
+                {
+                    w += 96.0_f32;
+                }
+                w
+            };
+            if avail_bar_w >= single_row_min_w {
+                let active_layout = self.layout;
+                let mut next_layout = self.layout;
+                egui::Sides::new()
+                    .height(24.0_f32)
+                    .spacing(8.0_f32)
+                    .shrink_left()
+                    .show(
+                        ui,
+                        |ui| {
+                            render_left(
+                                ui,
+                                &mut next_layout,
+                                &mut self.header,
+                                &mut self.order,
+                                &mut self.scroll_to_selected,
+                                self.selected_row,
+                                self.unranked,
+                                &mut reordered,
+                            );
+                        },
+                        |ui| {
+                            if active_layout == Layout::Plot {
+                                // Right-to-left order inside Sides right side
+                                if columns > 8 {
+                                    if ui.small_button("None").clicked() {
+                                        self.y.clear();
+                                    }
+                                    if ui.small_button("All").clicked() {
+                                        self.y.extend(0..columns);
+                                    }
+                                    let arrow = if self.plot_state.series_picker_open {
+                                        "▾"
+                                    } else {
+                                        "▸"
+                                    };
+                                    if ui
+                                        .small_button(format!(
+                                            "Series ({}/{}) {arrow}",
+                                            self.y.len(),
+                                            columns
+                                        ))
+                                        .on_hover_text("Show or hide searchable series selector")
+                                        .clicked()
+                                    {
+                                        self.plot_state.series_picker_open =
+                                            !self.plot_state.series_picker_open;
+                                    }
+                                }
+                                let combo_w = if columns > 8 { 130.0_f32 } else { 155.0_f32 };
+                                egui::ComboBox::from_id_salt("plot-x")
+                                    .width(combo_w)
+                                    .truncate()
+                                    .selected_text(
+                                        self.x.map(&bar_label).unwrap_or_else(|| "Row number".into()),
+                                    )
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut self.x, None, "Row number");
+                                        for c in 0..columns {
+                                            let full = bar_label(c);
+                                            let short = truncate_inline(&full, 34);
+                                            let resp = ui.selectable_value(&mut self.x, Some(c), &short);
+                                            if short != full {
+                                                resp.on_hover_text(full);
+                                            }
+                                        }
+                                    });
+                                ui.label(RichText::new("X").size(11.5_f32).color(p.muted))
+                                    .on_hover_text(if bar_indexed {
+                                        "Horizontal axis (plot uses all loaded rows in file order)"
+                                    } else {
+                                        "Horizontal axis"
+                                    });
+                            } else {
+                                // Right-to-left order: pagination/record stepper at far right, then Filter
+                                if active_layout == Layout::Table && bar_pages > 1 {
+                                    let page_start = self.page.saturating_mul(TABLE_PAGE);
+                                    let page_end = self
+                                        .page
+                                        .saturating_add(1)
+                                        .saturating_mul(TABLE_PAGE)
+                                        .min(bar_count);
+                                    if ui
+                                        .add_enabled(
+                                            self.page + 1 < bar_pages,
+                                            egui::Button::new(RichText::new("▶").size(11.0_f32))
+                                                .small(),
+                                        )
+                                        .on_hover_text("Next page")
+                                        .clicked()
+                                    {
+                                        self.page = self.page.saturating_add(1);
+                                        if self.selected_row.is_none() {
+                                            self.record = self.page.saturating_mul(TABLE_PAGE);
+                                        }
+                                    }
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{}/{}",
+                                            format_count(self.page + 1),
+                                            format_count(bar_pages)
+                                        ))
+                                        .monospace()
+                                        .size(11.5_f32)
+                                        .color(p.muted),
+                                    )
+                                    .on_hover_text(format!(
+                                        "Rows {}–{} of {}",
+                                        format_count(page_start.saturating_add(1)),
+                                        format_count(page_end),
+                                        format_count(bar_count)
+                                    ));
+                                    if ui
+                                        .add_enabled(
+                                            self.page > 0,
+                                            egui::Button::new(RichText::new("◀").size(11.0_f32))
+                                                .small(),
+                                        )
+                                        .on_hover_text("Previous page")
+                                        .clicked()
+                                    {
+                                        self.page = self.page.saturating_sub(1);
+                                        if self.selected_row.is_none() {
+                                            self.record = self.page.saturating_mul(TABLE_PAGE);
+                                        }
+                                    }
+                                    ui.separator();
+                                } else if active_layout == Layout::Record && bar_count > 0 {
+                                    if ui
+                                        .add_enabled(
+                                            self.record + 1 < bar_count,
+                                            egui::Button::new(RichText::new("▶").size(11.0_f32))
+                                                .small(),
+                                        )
+                                        .on_hover_text("Next record (↓)")
+                                        .clicked()
+                                    {
+                                        self.record = self.record.saturating_add(1);
+                                    }
+                                    ui.label(
+                                        RichText::new(format!("/{}", format_count(bar_count)))
+                                            .monospace()
+                                            .size(11.5_f32)
+                                            .color(p.muted),
+                                    );
+                                    let mut position = self.record.saturating_add(1);
+                                    ui.add(
+                                        egui::DragValue::new(&mut position)
+                                            .range(1..=bar_count),
+                                    )
+                                    .on_hover_text("Jump to a record in current results");
+                                    self.record = position.saturating_sub(1);
+                                    if ui
+                                        .add_enabled(
+                                            self.record > 0,
+                                            egui::Button::new(RichText::new("◀").size(11.0_f32))
+                                                .small(),
+                                        )
+                                        .on_hover_text("Previous record (↑)")
+                                        .clicked()
+                                    {
+                                        self.record = self.record.saturating_sub(1);
+                                    }
+                                    ui.separator();
+                                }
+                                if bar_filtered {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("×").size(12.0_f32).color(p.muted),
+                                            )
+                                            .small()
+                                            .frame(false),
+                                        )
+                                        .on_hover_text("Clear filter")
+                                        .clicked()
+                                    {
+                                        self.filter.clear();
+                                        filter_changed = true;
+                                    }
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{}/{}",
+                                            format_count(bar_count),
+                                            format_count(initial_data.len())
+                                        ))
+                                        .monospace()
+                                        .size(11.0_f32)
+                                        .color(p.accent),
+                                    )
+                                    .on_hover_text(format!(
+                                        "Matched {} of {} rows",
+                                        format_count(bar_count),
+                                        format_count(initial_data.len())
+                                    ));
+                                }
+                                filter_changed |= ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut self.filter)
+                                            .hint_text("Filter…")
+                                            .font(FontId::proportional(12.0_f32))
+                                            .desired_width(140.0_f32),
+                                    )
+                                    .changed();
+                            }
+                        },
+                    );
+                self.layout = next_layout;
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    render_left(
+                        ui,
+                        &mut self.layout,
+                        &mut self.header,
+                        &mut self.order,
+                        &mut self.scroll_to_selected,
+                        self.selected_row,
+                        self.unranked,
+                        &mut reordered,
+                    );
+                    if self.layout == Layout::Plot {
+                        ui.separator();
+                        render_right_plot_ltr(
+                            ui,
+                            &mut self.x,
+                            &mut self.y,
+                            &mut self.plot_state.series_picker_open,
+                        );
+                    } else {
+                        ui.separator();
+                        let fw = ui.available_width().clamp(96.0_f32, 140.0_f32);
+                        filter_changed |= ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.filter)
+                                    .hint_text("Filter…")
+                                    .font(FontId::proportional(12.0_f32))
+                                    .desired_width(fw),
+                            )
+                            .changed();
+                        if bar_filtered {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}/{}",
+                                    format_count(bar_count),
+                                    format_count(initial_data.len())
+                                ))
+                                .monospace()
+                                .size(11.0_f32)
+                                .color(p.accent),
+                            );
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("×").size(12.0_f32).color(p.muted),
+                                    )
+                                    .small()
+                                    .frame(false),
+                                )
+                                .on_hover_text("Clear filter")
+                                .clicked()
+                            {
+                                self.filter.clear();
+                                filter_changed = true;
+                            }
+                        }
+                        if self.layout == Layout::Table && bar_pages > 1 {
+                            ui.separator();
+                            if ui
+                                .add_enabled(
+                                    self.page > 0,
+                                    egui::Button::new(RichText::new("◀").size(11.0_f32)).small(),
+                                )
+                                .clicked()
+                            {
+                                self.page = self.page.saturating_sub(1);
+                                if self.selected_row.is_none() {
+                                    self.record = self.page.saturating_mul(TABLE_PAGE);
+                                }
+                            }
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}/{}",
+                                    format_count(self.page + 1),
+                                    format_count(bar_pages)
+                                ))
+                                .monospace()
+                                .size(11.5_f32)
+                                .color(p.muted),
+                            );
+                            if ui
+                                .add_enabled(
+                                    self.page + 1 < bar_pages,
+                                    egui::Button::new(RichText::new("▶").size(11.0_f32)).small(),
+                                )
+                                .clicked()
+                            {
+                                self.page = self.page.saturating_add(1);
+                                if self.selected_row.is_none() {
+                                    self.record = self.page.saturating_mul(TABLE_PAGE);
+                                }
+                            }
+                        } else if self.layout == Layout::Record && bar_count > 0 {
+                            ui.separator();
+                            if ui
+                                .add_enabled(
+                                    self.record > 0,
+                                    egui::Button::new(RichText::new("◀").size(11.0_f32)).small(),
+                                )
+                                .clicked()
+                            {
+                                self.record = self.record.saturating_sub(1);
+                            }
+                            let mut position = self.record.saturating_add(1);
+                            ui.add(egui::DragValue::new(&mut position).range(1..=bar_count));
+                            self.record = position.saturating_sub(1);
+                            ui.label(
+                                RichText::new(format!("/{}", format_count(bar_count)))
+                                    .monospace()
+                                    .size(11.5_f32)
+                                    .color(p.muted),
+                            );
+                            if ui
+                                .add_enabled(
+                                    self.record + 1 < bar_count,
+                                    egui::Button::new(RichText::new("▶").size(11.0_f32)).small(),
+                                )
+                                .clicked()
+                            {
+                                self.record = self.record.saturating_add(1);
+                            }
+                        }
+                    }
                 });
-            });
-        design::specimen_card_chrome(ui.painter(), top_bar.response.rect, 6.0_f32, None, p, dark);
-        ui.add_space(6.0_f32);
+            }
+        });
+        let bar_rect = bar_resp.response.rect;
+        ui.painter().hline(
+            bar_rect.x_range(),
+            bar_rect.bottom() + 2.0_f32,
+            Stroke::new(1.0_f32, p.hairline),
+        );
+        ui.add_space(4.0_f32);
+
         let has_header = self.header;
         let header_offset = usize::from(has_header).min(rows.len());
         let label = |c: usize| {
             if has_header {
                 rows.first()
                     .and_then(|r| r.get(c))
-                    .filter(|name| !name.is_empty()).cloned()
+                    .filter(|name| !name.is_empty())
+                    .cloned()
                     .unwrap_or_else(|| format!("Column {}", c + 1))
             } else {
                 format!("Column {}", c + 1)
@@ -1319,120 +1940,26 @@ impl TableView {
         let data = &rows[header_offset..];
         let rich_data = rich_rows.map(|rr| &rr[header_offset.min(rr.len())..]);
         if self.layout == Layout::Plot {
-            if self.order.column.is_some() || !self.filter.trim().is_empty() {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new("Plot uses all loaded rows in file order.")
-                            .size(theme::SMALL_TEXT)
-                            .color(p.muted),
-                    )
-                    .wrap(),
-                );
-                ui.add_space(2.0_f32);
-            }
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("Horizontal axis")
-                        .size(theme::SMALL_TEXT)
-                        .color(p.muted),
-                );
-                let line_w = ui.max_rect().width().max(1.0_f32);
-                let avail_x = ui.available_width();
-                let combo_w = (if avail_x >= 90.0_f32 { avail_x } else { line_w })
-                    .min(210.0_f32)
-                    .min(line_w)
-                    .max(1.0_f32);
-                egui::ComboBox::from_id_salt("plot-x")
-                    .width(combo_w)
-                    .truncate()
-                    .selected_text(self.x.map(label).unwrap_or_else(|| "Row number".into()))
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.x, None, "Row number");
-                        for c in 0..columns {
-                            let full = label(c);
-                            let short = truncate_inline(&full, 34);
-                            let resp = ui.selectable_value(&mut self.x, Some(c), &short);
-                            if short != full {
-                                resp.on_hover_text(full);
-                            }
-                        }
-                    });
-                ui.separator();
-                if ui
-                    .checkbox(&mut self.plot_state.log_y, "Log Y")
-                    .on_hover_text("Plot vertical axis on base-10 logarithmic scale (positive values only)")
-                    .changed()
-                {
-                    self.plot_state.reset_view();
-                }
-                let transformed = self.plot_state.is_transformed();
-                let fit_label = if transformed {
-                    format!("Fit ({:.1}×)", self.plot_state.zoom_display().clamp(0.1, 9999.0))
-                } else {
-                    "Fit".to_owned()
-                };
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(fit_label)
-                                .size(theme::SMALL_TEXT)
-                                .color(if transformed { p.ink(p.accent) } else { p.muted }),
-                        )
-                        .small(),
-                    )
-                    .on_hover_text("Reset pan and zoom to fit all data (or double-click plot)")
-                    .clicked()
-                {
-                    self.plot_state.reset_view();
-                }
-                if columns > 8 {
-                    ui.separator();
-                    let arrow = if self.plot_state.series_picker_open {
-                        "▾"
-                    } else {
-                        "▸"
-                    };
-                    if ui
-                        .small_button(format!("Series ({}/{}) {arrow}", self.y.len(), columns))
-                        .on_hover_text("Show or hide searchable series selector")
-                        .clicked()
-                    {
-                        self.plot_state.series_picker_open = !self.plot_state.series_picker_open;
-                    }
-                    if ui.small_button("All").clicked() {
-                        self.y.extend(0..columns);
-                    }
-                    if ui.small_button("None").clicked() {
-                        self.y.clear();
-                    }
-                }
-            });
+            let plot_colors = plot_series_colors(p);
             if columns <= 8 {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new("Series")
-                            .size(theme::SMALL_TEXT)
-                            .color(p.muted),
-                    );
+                    ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
                     for c in 0..columns {
                         let full = label(c);
-                        let short = truncate_inline(&full, 30);
-                        let mut enabled = self.y.contains(&c);
-                        let resp = ui.checkbox(&mut enabled, &short);
-                        if resp.changed() {
+                        let short = truncate_inline(&full, 28);
+                        let enabled = self.y.contains(&c);
+                        let rank = self.y.iter().take_while(|&&y_col| y_col < c).count();
+                        let dot_col = plot_colors[rank % plot_colors.len()];
+                        if series_legend_toggle(ui, enabled, dot_col, &short, &full, p) {
                             if enabled {
-                                self.y.insert(c);
-                            } else {
                                 self.y.remove(&c);
+                            } else {
+                                self.y.insert(c);
                             }
-                        }
-                        if short != full {
-                            resp.on_hover_text(full);
                         }
                     }
                 });
             } else if self.plot_state.series_picker_open {
-                ui.add_space(4.0_f32);
                 egui::Frame::new()
                     .fill(p.panel)
                     .stroke(Stroke::new(1.0_f32, p.border))
@@ -1464,6 +1991,7 @@ impl TableView {
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
                                 ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
                                     let mut shown = 0_usize;
                                     for c in 0..columns {
                                         let full = label(c);
@@ -1472,17 +2000,17 @@ impl TableView {
                                         }
                                         shown += 1;
                                         let short = truncate_inline(&full, 28);
-                                        let mut enabled = self.y.contains(&c);
-                                        let resp = ui.checkbox(&mut enabled, &short);
-                                        if resp.changed() {
+                                        let enabled = self.y.contains(&c);
+                                        let rank =
+                                            self.y.iter().take_while(|&&y_col| y_col < c).count();
+                                        let dot_col = plot_colors[rank % plot_colors.len()];
+                                        if series_legend_toggle(ui, enabled, dot_col, &short, &full, p)
+                                        {
                                             if enabled {
-                                                self.y.insert(c);
-                                            } else {
                                                 self.y.remove(&c);
+                                            } else {
+                                                self.y.insert(c);
                                             }
-                                        }
-                                        if short != full {
-                                            resp.on_hover_text(full);
                                         }
                                     }
                                     if shown == 0 {
@@ -1495,6 +2023,31 @@ impl TableView {
                                 });
                             });
                     });
+            } else if !self.y.is_empty() {
+                // Compact color-dot legend chips for active series when picker is collapsed.
+                let active_cols: Vec<usize> = self.y.iter().copied().collect();
+                let max_chips = 10_usize;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
+                    for (rank, &c) in active_cols.iter().take(max_chips).enumerate() {
+                        let full = label(c);
+                        let short = truncate_inline(&full, 24);
+                        let dot_col = plot_colors[rank % plot_colors.len()];
+                        if series_legend_toggle(ui, true, dot_col, &short, &full, p) {
+                            self.y.remove(&c);
+                        }
+                    }
+                    if active_cols.len() > max_chips {
+                        let extra = active_cols.len().saturating_sub(max_chips);
+                        if ui
+                            .small_button(format!("+{extra} more"))
+                            .on_hover_text("Open series picker")
+                            .clicked()
+                        {
+                            self.plot_state.series_picker_open = true;
+                        }
+                    }
+                });
             }
             ui.add_space(4.0_f32);
             let selection = (has_header, self.x, self.y.clone());
@@ -1523,8 +2076,8 @@ impl TableView {
             }
             let x_label_text = self.x.map(label).unwrap_or_else(|| "Row number".into());
             let avail_h = ui.available_height();
-            let height = (avail_h - 42.0_f32).clamp(180.0_f32, 540.0_f32);
-            if avail_h >= 220.0_f32 {
+            let height = (avail_h - 8.0_f32).clamp(200.0_f32, 640.0_f32);
+            if avail_h >= 210.0_f32 {
                 plot(ui, &self.series, &x_label_text, height, &mut self.plot_state);
             } else {
                 egui::ScrollArea::vertical()
@@ -1535,95 +2088,15 @@ impl TableView {
                     });
             }
         } else {
-            let mut changed = false;
-            let mut reordered = false;
-            ui.horizontal_wrapped(|ui| {
-                let avail = ui.available_width().max(80.0_f32);
-                let reserve = if self.filter.is_empty() {
-                    24.0_f32
-                } else {
-                    82.0_f32
-                };
-                let filter_w = (avail - reserve).min(270.0_f32).max(110.0_f32).min(avail);
-                theme::glyph(ui, theme::Icon::Search, p.muted);
-                changed |= ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.filter)
-                            .hint_text("Filter any column…")
-                            .desired_width(filter_w),
-                    )
-                    .changed();
-                if !self.filter.is_empty() && ui.small_button("Clear").clicked() {
-                    self.filter.clear();
-                    changed = true;
-                }
-                ui.separator();
-                reordered = self.order.controls(ui, columns, &label);
-            });
             let filtered = !self.filter.trim().is_empty();
             let indexed = filtered || self.order.column.is_some();
-            if changed || reordered || self.filter_header != Some(has_header) {
-                self.matches.clear();
-                if filtered {
-                    let needle = self.filter.trim().to_lowercase();
-                    self.matches.extend(data.iter().enumerate().filter_map(|(i, row)| {
-                        row.iter()
-                            .any(|cell| cell.to_lowercase().contains(&needle))
-                            .then_some(i)
-                    }));
-                } else if indexed {
-                    self.matches.extend(0..data.len());
-                }
-                self.unranked = self.order.apply(&mut self.matches, data);
-                self.filter_header = Some(has_header);
-
-                // Preserve selected row identity across sort, filter, and header toggles.
-                let preserved_pos = self
-                    .selected_row
-                    .and_then(|raw| raw.checked_sub(header_offset))
-                    .and_then(|data_idx| self.result_position(data_idx, indexed, data.len()));
-                if let Some(pos) = preserved_pos {
-                    self.record = pos;
-                    self.page = pos / TABLE_PAGE;
-                    self.scroll_to_selected = true;
-                } else {
-                    self.page = 0;
-                    self.record = 0;
-                }
-                if changed || reordered {
+            if filter_changed || reordered || self.filter_header != Some(has_header) {
+                self.sync_index(data, has_header, header_offset);
+                if filter_changed || reordered {
                     ui.ctx().request_repaint();
                 }
             }
             let count = if indexed { self.matches.len() } else { data.len() };
-            if filtered || self.unranked > 0 {
-                ui.horizontal_wrapped(|ui| {
-                    if filtered {
-                        telemetry_pill(
-                            ui,
-                            &format!(
-                                "Matched {} / {}",
-                                format_count(count),
-                                format_count(data.len())
-                            ),
-                            p.accent,
-                            p,
-                        );
-                    }
-                    if self.unranked > 0 {
-                        ui.label(
-                            RichText::new(format!(
-                                "Unranked: {} · kept at end in file order",
-                                format_count(self.unranked)
-                            ))
-                            .size(theme::SMALL_TEXT)
-                            .color(p.muted),
-                        )
-                        .on_hover_text(
-                            "Missing or empty cells, or cells that are not decimal numbers in a numeric sort.",
-                        );
-                    }
-                });
-            }
             if count == 0 {
                 ui.add_space(6.0_f32);
                 let empty_card = egui::Frame::new()
@@ -1710,7 +2183,7 @@ impl TableView {
                 return;
             }
             if self.layout == Layout::Record {
-                self.record = self.record.min(count - 1);
+                self.record = self.record.min(count.saturating_sub(1));
                 let mut back_to_table = false;
                 if !ui.ctx().wants_keyboard_input() {
                     let (esc, up, down) = ui.input_mut(|i| {
@@ -1723,60 +2196,11 @@ impl TableView {
                     if esc {
                         back_to_table = true;
                     } else if up && self.record > 0 {
-                        self.record -= 1;
+                        self.record = self.record.saturating_sub(1);
                     } else if down && self.record + 1 < count {
-                        self.record += 1;
+                        self.record = self.record.saturating_add(1);
                     }
                 }
-                ui.add_space(2.0_f32);
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("← Table")
-                                    .size(theme::SMALL_TEXT)
-                                    .color(p.ink(p.accent)),
-                            )
-                            .small(),
-                        )
-                        .on_hover_text("Return to table with this row selected (Esc)")
-                        .clicked()
-                    {
-                        back_to_table = true;
-                    }
-                    ui.separator();
-                    if ui
-                        .add_enabled(
-                            self.record > 0,
-                            egui::Button::new(RichText::new("Previous").size(theme::SMALL_TEXT))
-                                .small(),
-                        )
-                        .clicked()
-                    {
-                        self.record -= 1;
-                    }
-                    let mut position = self.record + 1;
-                    ui.add(egui::DragValue::new(&mut position).range(1..=count))
-                        .on_hover_text("Go to a record in the current results");
-                    self.record = position - 1;
-                    ui.label(
-                        RichText::new(format!("of {}", format_count(count)))
-                            .monospace()
-                            .size(theme::SMALL_TEXT)
-                            .color(p.muted),
-                    );
-                    if ui
-                        .add_enabled(
-                            position < count,
-                            egui::Button::new(RichText::new("Next").size(theme::SMALL_TEXT))
-                                .small(),
-                        )
-                        .clicked()
-                    {
-                        self.record += 1;
-                    }
-                });
-                ui.add_space(4.0_f32);
                 self.page = self.record / TABLE_PAGE;
                 let index = if indexed { self.matches[self.record] } else { self.record };
                 self.selected_row = Some(header_offset + index);
@@ -1806,8 +2230,8 @@ impl TableView {
                 return;
             }
             let pages = count.div_ceil(TABLE_PAGE).max(1);
-            self.page = self.page.min(pages - 1);
-            let initial_page_start = self.page * TABLE_PAGE;
+            self.page = self.page.min(pages.saturating_sub(1));
+            let initial_page_start = self.page.saturating_mul(TABLE_PAGE);
             // Keyboard navigation (Up / Down / Enter / Esc) when no text input is focused.
             if !ui.ctx().wants_keyboard_input() {
                 let current_sel_pos = self
@@ -1825,8 +2249,8 @@ impl TableView {
                 });
                 if nav.0 {
                     let next_pos = current_sel_pos
-                        .map(|pos| (pos + 1).min(count - 1))
-                        .unwrap_or_else(|| initial_page_start.min(count - 1));
+                        .map(|pos| pos.saturating_add(1).min(count.saturating_sub(1)))
+                        .unwrap_or_else(|| initial_page_start.min(count.saturating_sub(1)));
                     let data_idx = if indexed { self.matches[next_pos] } else { next_pos };
                     self.selected_row = Some(header_offset + data_idx);
                     self.record = next_pos;
@@ -1835,7 +2259,7 @@ impl TableView {
                 } else if nav.1 {
                     let prev_pos = current_sel_pos
                         .map(|pos| pos.saturating_sub(1))
-                        .unwrap_or_else(|| initial_page_start.min(count - 1));
+                        .unwrap_or_else(|| initial_page_start.min(count.saturating_sub(1)));
                     let data_idx = if indexed { self.matches[prev_pos] } else { prev_pos };
                     self.selected_row = Some(header_offset + data_idx);
                     self.record = prev_pos;
@@ -1858,65 +2282,14 @@ impl TableView {
                     }
                 }
             }
-            self.page = self.page.min(pages - 1);
-            let page_start = self.page * TABLE_PAGE;
-            let page_end = ((self.page + 1) * TABLE_PAGE).min(count);
+            self.page = self.page.min(pages.saturating_sub(1));
+            let page_start = self.page.saturating_mul(TABLE_PAGE);
+            let page_end = self
+                .page
+                .saturating_add(1)
+                .saturating_mul(TABLE_PAGE)
+                .min(count);
             let page_len = page_end.saturating_sub(page_start);
-            if pages > 1 {
-                ui.add_space(2.0_f32);
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(
-                            self.page > 0,
-                            egui::Button::new(
-                                RichText::new("Previous rows").size(theme::SMALL_TEXT),
-                            )
-                            .small(),
-                        )
-                        .clicked()
-                    {
-                        self.page -= 1;
-                        if self.selected_row.is_none() {
-                            self.record = self.page * TABLE_PAGE;
-                        }
-                    }
-                    telemetry_pill(
-                        ui,
-                        &format!(
-                            "Page {} / {}",
-                            format_count(self.page + 1),
-                            format_count(pages)
-                        ),
-                        p.text,
-                        p,
-                    );
-                    if ui
-                        .add_enabled(
-                            self.page + 1 < pages,
-                            egui::Button::new(RichText::new("Next rows").size(theme::SMALL_TEXT))
-                                .small(),
-                        )
-                        .clicked()
-                    {
-                        self.page += 1;
-                        if self.selected_row.is_none() {
-                            self.record = self.page * TABLE_PAGE;
-                        }
-                    }
-                    ui.label(
-                        RichText::new(format!(
-                            "Rows {}–{} of {}",
-                            format_count(page_start + 1),
-                            format_count(page_end),
-                            format_count(count)
-                        ))
-                        .monospace()
-                        .size(theme::SMALL_TEXT)
-                        .color(p.muted),
-                    );
-                });
-            }
-            ui.add_space(4.0_f32);
             let sorted_col = self.order.column;
             let fields: Vec<usize> = sorted_col
                 .into_iter()
@@ -3108,32 +3481,8 @@ fn plot(
             max[axis] += 0.5_f64;
         }
     }
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 12.0_f32;
-        for (i, (label, _)) in series.iter().enumerate() {
-            let plot_color = colors[i % colors.len()];
-            let label_color = p.ink_on(plot_color, p.panel);
-            let short = truncate_inline(label, 32);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0_f32;
-                let (dot, _) =
-                    ui.allocate_exact_size(egui::Vec2::splat(8.0_f32), egui::Sense::hover());
-                ui.painter().circle_filled(dot.center(), 3.5_f32, plot_color);
-                let resp = ui.label(
-                    RichText::new(&short)
-                        .size(theme::SMALL_TEXT)
-                        .color(label_color),
-                );
-                if short != *label {
-                    resp.on_hover_text(label);
-                }
-            });
-        }
-    });
-    ui.add_space(4.0_f32);
     let outer_w = ui.available_width().max(1.0_f32);
-    let (outer, mut response) =
-        ui.allocate_exact_size(egui::vec2(outer_w, height), egui::Sense::click_and_drag());
+    let (outer, _) = ui.allocate_exact_size(egui::vec2(outer_w, height), egui::Sense::hover());
     let left_pad = 72.0_f32.min(outer.width() * 0.35_f32);
     let right_pad = 18.0_f32;
     let top_pad = 14.0_f32;
@@ -3163,8 +3512,48 @@ fn plot(
         outer.max - egui::vec2(right_pad, bottom_pad),
     );
 
+    // Precompute the floating 24px translucent top-right HUD pill bounds so canvas gestures
+    // never fight clicks or hovers over `[Fit | Log Y]`.
+    let hud_font = FontId::proportional(11.5_f32);
+    let transformed = state.is_transformed();
+    let fit_label = if transformed {
+        format!("Fit {:.1}×", state.zoom_display().clamp(0.1, 9999.0))
+    } else {
+        "Fit".to_owned()
+    };
+    let fit_w = ui
+        .painter()
+        .layout_no_wrap(fit_label.clone(), hud_font.clone(), p.text)
+        .size()
+        .x
+        + 12.0_f32;
+    let log_w = ui
+        .painter()
+        .layout_no_wrap("Log Y".to_owned(), hud_font, p.text)
+        .size()
+        .x
+        + 12.0_f32;
+    let hud_h = 24.0_f32;
+    let hud_w = fit_w + log_w + 20.0_f32;
+    let show_hud = rect.width() >= hud_w + 16.0_f32 && rect.height() >= hud_h + 16.0_f32;
+    let hud_rect = egui::Rect::from_min_size(
+        egui::pos2((rect.right() - hud_w - 6.0_f32).max(rect.left() + 4.0_f32), rect.top() + 6.0_f32),
+        egui::vec2(hud_w, hud_h),
+    );
+    let pointer_in_hud = show_hud
+        && ui
+            .ctx()
+            .pointer_hover_pos()
+            .is_some_and(|pos| hud_rect.contains(pos));
+
+    let mut response = ui.interact(
+        outer,
+        ui.id().with("data-plot-canvas"),
+        egui::Sense::click_and_drag(),
+    );
+
     // Interactive left-drag pan, scroll-wheel / pinch zoom around cursor, and double-click reset.
-    if response.dragged_by(egui::PointerButton::Primary) {
+    if !pointer_in_hud && response.dragged_by(egui::PointerButton::Primary) {
         response = response.on_hover_cursor(egui::CursorIcon::Grabbing);
         let delta = ui.input(|i| i.pointer.delta());
         if delta.x.abs() > 0.0_f32 || delta.y.abs() > 0.0_f32 {
@@ -3177,10 +3566,13 @@ fn plot(
             state.y_range[0] += dy;
             state.y_range[1] += dy;
         }
-    } else if response.hover_pos().is_some_and(|c| rect.contains(c)) {
+    } else if !pointer_in_hud && response.hover_pos().is_some_and(|c| rect.contains(c)) {
         response = response.on_hover_cursor(egui::CursorIcon::Grab);
     }
-    if response.hovered() && response.hover_pos().is_some_and(|c| rect.contains(c)) {
+    if !pointer_in_hud
+        && response.hovered()
+        && response.hover_pos().is_some_and(|c| rect.contains(c))
+    {
         let (scroll_y, zoom_pinch, modifiers) =
             ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta(), i.modifiers));
         let zoom_factor = if zoom_pinch.is_finite() && (zoom_pinch - 1.0_f32).abs() > 1e-3_f32 {
@@ -3214,7 +3606,7 @@ fn plot(
             });
         }
     }
-    if response.double_clicked() {
+    if !pointer_in_hud && response.double_clicked() {
         state.reset_view();
     }
 
@@ -3333,7 +3725,9 @@ fn plot(
         }
     };
     let mut nearest: Option<(f32, &str, egui::Color32, [f64; 2], egui::Pos2)> = None;
-    let hover = response.hover_pos().filter(|cursor| rect.contains(*cursor));
+    let hover = (!pointer_in_hud)
+        .then(|| response.hover_pos().filter(|cursor| rect.contains(*cursor)))
+        .flatten();
     let pixels = ui.ctx().pixels_per_point();
     let plot_painter = ui.painter().with_clip_rect(rect);
     let hover_bounds = rect.expand(12.0_f32);
@@ -3403,7 +3797,7 @@ fn plot(
             "{label}\n{x_label}: {}\nValue{y_suffix}: {}\nScroll to zoom · Drag to pan · Double-click to fit",
             value[0], value[1]
         ));
-    } else {
+    } else if !pointer_in_hud {
         response.on_hover_text("Scroll to zoom · Drag to pan · Double-click to fit");
     }
     let tick = 6.0_f32;
@@ -3422,6 +3816,86 @@ fn plot(
             [egui::pos2(cx, cy), egui::pos2(cx, cy + dy)],
             tick_stroke,
         );
+    }
+
+    // Floating 24px translucent top-right HUD pill `[Fit | Log Y]` inside the plot canvas.
+    if show_hud {
+        let hud_bg = if p.dark {
+            Color32::from_rgba_unmultiplied(p.header.r(), p.header.g(), p.header.b(), 218)
+        } else {
+            Color32::from_rgba_unmultiplied(p.panel.r(), p.panel.g(), p.panel.b(), 226)
+        };
+        painter.rect_filled(hud_rect, 6.0_f32, hud_bg);
+        painter.rect_stroke(
+            hud_rect,
+            6.0_f32,
+            Stroke::new(0.75_f32, p.border.gamma_multiply(0.92_f32)),
+            egui::StrokeKind::Inside,
+        );
+        let hud_inner = hud_rect.shrink2(egui::vec2(4.0_f32, 2.0_f32));
+        let mut hud_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("plot-hud-pill")
+                .max_rect(hud_inner)
+                .layout(egui::Layout::left_to_right(Align::Center)),
+        );
+        hud_ui.set_clip_rect(hud_rect.intersect(ui.clip_rect()));
+        hud_ui.spacing_mut().interact_size.y = 20.0_f32;
+        hud_ui.spacing_mut().button_padding = egui::vec2(5.0_f32, 1.0_f32);
+        hud_ui.spacing_mut().item_spacing.x = 3.0_f32;
+
+        let fit_fg = if transformed { p.ink(p.accent) } else { p.muted };
+        if hud_ui
+            .add(
+                egui::Button::new(RichText::new(&fit_label).size(11.5_f32).color(fit_fg))
+                    .small()
+                    .frame_when_inactive(false)
+                    .corner_radius(4),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Reset pan and zoom to fit all data (or double-click plot)")
+            .clicked()
+        {
+            state.reset_view();
+        }
+        let div_x = hud_ui.cursor().min.x + 1.0_f32;
+        hud_ui.painter().line_segment(
+            [
+                egui::pos2(div_x, hud_rect.top() + 5.0_f32),
+                egui::pos2(div_x, hud_rect.bottom() - 5.0_f32),
+            ],
+            Stroke::new(0.75_f32, p.hairline),
+        );
+        hud_ui.add_space(3.0_f32);
+
+        let log_active = state.log_y;
+        let log_fill = if log_active {
+            p.selection
+        } else {
+            Color32::TRANSPARENT
+        };
+        let log_fg = if log_active {
+            p.ink_on(p.accent, log_fill)
+        } else {
+            p.muted
+        };
+        if hud_ui
+            .add(
+                egui::Button::new(RichText::new("Log Y").size(11.5_f32).color(log_fg))
+                    .small()
+                    .fill(log_fill)
+                    .frame_when_inactive(log_active)
+                    .corner_radius(4),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(
+                "Toggle base-10 logarithmic vertical scale (positive values only)",
+            )
+            .clicked()
+        {
+            state.log_y = !state.log_y;
+            state.reset_view();
+        }
     }
     let missing: usize = series
         .iter()

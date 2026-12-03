@@ -1,8 +1,8 @@
 use super::{
-    super::{design, document, source_page, theme},
+    super::{design, theme},
     classify_bits, format_bits, BitClass, Radix, Trace,
 };
-use eframe::egui::{self, Color32, FontId, Pos2, Rect, RichText, Stroke, Ui};
+use eframe::egui::{self, Align, Color32, FontId, Pos2, Rect, RichText, Stroke, Ui};
 use std::collections::HashSet;
 
 #[derive(Default, PartialEq, Eq)]
@@ -11,7 +11,6 @@ enum Tab {
     Waveform,
     Assignments,
     Signals,
-    Source,
 }
 
 #[derive(Default)]
@@ -32,19 +31,48 @@ pub(in super::super) struct View {
     tree_hidden: bool,
     initialized: bool,
     initialized_digest: String,
-    page: usize,
 }
 
 fn short_value(v: &str, max_chars: usize) -> String {
     let chars: Vec<char> = v.chars().collect();
     if chars.len() > max_chars && max_chars >= 6 {
-        let side = (max_chars - 1) / 2;
+        let side = max_chars.saturating_sub(1) / 2;
         let head: String = chars[..side].iter().collect();
-        let tail: String = chars[chars.len() - side..].iter().collect();
+        let tail: String = chars[chars.len().saturating_sub(side)..].iter().collect();
         format!("{head}…{tail}")
     } else {
         v.into()
     }
+}
+
+fn compact_tab(ui: &mut Ui, active: bool, label: &str, p: theme::Palette) -> egui::Response {
+    let fill = if active {
+        p.selection
+    } else {
+        Color32::TRANSPARENT
+    };
+    let fg = if active {
+        p.ink_on(p.accent, fill)
+    } else {
+        p.muted
+    };
+    let mut rt = RichText::new(label).size(12.0_f32).color(fg);
+    if active {
+        rt = rt.strong();
+    }
+    ui.add(
+        egui::Button::new(rt)
+            .small()
+            .fill(fill)
+            .stroke(if active {
+                Stroke::new(0.75_f32, fg.gamma_multiply(0.45_f32))
+            } else {
+                Stroke::NONE
+            })
+            .frame_when_inactive(active)
+            .corner_radius(4),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn bit_color(p: theme::Palette, bg: Color32, class: BitClass, bus_slot: usize) -> Color32 {
@@ -82,34 +110,35 @@ fn nice_tick_step(span: f64, max_ticks: usize) -> f64 {
     (step * mag).max(1.0)
 }
 
-fn pill(ui: &mut Ui, text: &str, color: Color32, p: theme::Palette) {
+fn pill(ui: &mut Ui, text: &str, color: Color32, p: theme::Palette) -> egui::Response {
     let galley = ui
         .painter()
-        .layout_no_wrap(text.to_owned(), FontId::monospace(11.5_f32), color);
-    let size = galley.size() + egui::vec2(14.0_f32, 4.0_f32);
-    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        .layout_no_wrap(text.to_owned(), FontId::monospace(11.0_f32), color);
+    let size = egui::vec2(galley.size().x + 12.0_f32, 18.0_f32);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
-        painter.rect_filled(rect, 5.0_f32, p.plinth);
+        painter.rect_filled(rect, 4.0_f32, p.plinth);
         painter.rect_stroke(
             rect,
-            5.0_f32,
+            4.0_f32,
             Stroke::new(0.75_f32, p.hairline),
             egui::StrokeKind::Inside,
         );
         let text_pos = egui::pos2(
-            rect.left() + 7.0_f32,
+            rect.left() + 6.0_f32,
             rect.center().y - galley.size().y * 0.5_f32,
         );
         painter.galley(text_pos, galley, color);
     }
+    resp
 }
 
 impl View {
     fn sync_trace(&mut self, trace: &Trace) {
         if self.initialized && self.initialized_digest == trace.digest {
             if !trace.records.is_empty() && self.cursor >= trace.records.len() {
-                self.cursor = trace.records.len() - 1;
+                self.cursor = trace.records.len().saturating_sub(1);
             }
             return;
         }
@@ -238,114 +267,473 @@ impl View {
     }
 
     fn body(&mut self, ui: &mut Ui, trace: &Trace, name: &str) {
-        let dark = ui.visuals().dark_mode;
         let p = theme::palette(ui);
         let total = trace.records.len();
+        let prev_cursor = self.cursor;
         let clock = if trace.scale.is_some() {
             format!("1 tick = {}", trace.time(1))
         } else {
             "No timescale".into()
         };
+        let summary = format!(
+            "{} signals · {} edges · {clock} · {} B",
+            trace.signals.len(),
+            total,
+            trace.source.len()
+        );
 
-        // Top studio control bar: Tabs | Radix | Summary pill | Copy timing
-        let summary = format!("{} sig · {} edges · {clock}", trace.signals.len(), total);
+        // Keyboard navigation when no text input is focused.
+        if total > 0 && !ui.ctx().wants_keyboard_input() {
+            if self.tab == Tab::Waveform {
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)) {
+                    self.step_edge(trace, false);
+                } else if ui
+                    .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight))
+                {
+                    self.step_edge(trace, true);
+                }
+            } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
+                let next = self.cursor.saturating_sub(1);
+                self.set_cursor_row(trace, next);
+            } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown))
+            {
+                let next = self.cursor.saturating_add(1).min(total.saturating_sub(1));
+                self.set_cursor_row(trace, next);
+            }
+        }
+
+        let cur_tick = self.active_tick(trace);
+        let min_t = trace.first_tick() as f64;
+        let max_t = (trace.last_tick as f64).max(min_t + 1.0);
+        let full_span = (max_t - min_t).max(1.0);
+        let selected_label = self
+            .selected_track
+            .and_then(|d| trace.declarations.get(d))
+            .map(|d| d.leaf.as_str())
+            .unwrap_or("signal");
+        let active_sig = self
+            .selected_track
+            .and_then(|d| trace.declarations.get(d))
+            .map(|d| d.signal);
+        let has_prev_edge = active_sig.is_some_and(|s| trace.prev_edge(s, cur_tick).is_some());
+        let has_next_edge = active_sig.is_some_and(|s| trace.next_edge(s, cur_tick).is_some());
+
         let mut copy_timing = false;
-        let bar = egui::Frame::new()
-            .fill(p.header)
-            .stroke(Stroke::new(1.0_f32, p.border))
-            .corner_radius(6)
-            .inner_margin(egui::Margin::symmetric(10, 5))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width().max(1.0_f32));
-                let pill_w = ui
-                    .painter()
-                    .layout_no_wrap(summary.clone(), FontId::monospace(11.5_f32), p.muted)
-                    .size()
-                    .x
-                    + 14.0_f32;
-                let copy_w = if self.tab != Tab::Source {
-                    ui.painter()
-                        .layout_no_wrap(
-                            "Copy timing".to_owned(),
-                            egui::TextStyle::Button.resolve(ui.style()),
-                            p.text,
-                        )
-                        .size()
-                        .x
-                        + ui.spacing().button_padding.x * 2.0_f32
-                        + 12.0_f32
-                } else {
-                    0.0_f32
-                };
-                let right_needed = pill_w + copy_w + 16.0_f32;
-                let mut wrap_right = false;
+        let mut copy_source = false;
+        let mut do_fit = false;
+        let mut do_zoom_out = false;
+        let mut do_zoom_in = false;
+        let mut do_step_edge: Option<bool> = None;
+        let mut do_set_cursor_row: Option<usize> = None;
 
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0_f32;
-                    ui.selectable_value(&mut self.tab, Tab::Waveform, "Waveform");
-                    ui.selectable_value(&mut self.tab, Tab::Assignments, "Register");
-                    ui.selectable_value(&mut self.tab, Tab::Signals, "Signals");
-                    ui.selectable_value(&mut self.tab, Tab::Source, "Source");
+        // Single slim 28px frameless hairline bar:
+        // [Wave | Reg | Sig] · [Bin | Hex | Dec] · [▾ Tree] · [Fit − +] · [◀ ▶ Edge] · [Ref] · [Copy]
+        let avail_bar_w = ui.available_width().max(1.0_f32);
+        let bar_resp = ui.scope(|ui| {
+            ui.set_width(avail_bar_w);
+            ui.spacing_mut().interact_size.y = 22.0_f32;
+            ui.spacing_mut().button_padding = egui::vec2(5.0_f32, 2.0_f32);
+            ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 3.0_f32);
 
-                    if self.tab != Tab::Source {
-                        ui.separator();
-                        for r in [Radix::Bin, Radix::Hex, Radix::Dec] {
-                            let active = self.radix == r;
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(r.label())
-                                            .monospace()
-                                            .size(12.0_f32)
-                                            .color(if active { p.accent } else { p.text }),
-                                    )
-                                    .small()
-                                    .selected(active),
-                                )
-                                .on_hover_text("Display multi-bit values in this radix")
-                                .clicked()
-                            {
-                                self.radix = r;
-                            }
-                        }
+            let render_copy = |ui: &mut Ui, copy_timing: &mut bool, copy_source: &mut bool| {
+                let resp = ui
+                    .add(
+                        egui::Button::new(RichText::new("Copy").size(12.0_f32).color(p.text))
+                            .small()
+                            .frame_when_inactive(false)
+                            .corner_radius(4),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(format!(
+                        "Copy timing report (right-click for VCD source)\n{summary}"
+                    ));
+                if resp.clicked() {
+                    *copy_timing = true;
+                }
+                resp.context_menu(|ui| {
+                    if ui.button("Copy timing report").clicked() {
+                        *copy_timing = true;
+                        ui.close();
                     }
-
-                    if ui.available_size_before_wrap().x >= right_needed {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if self.tab != Tab::Source
-                                && ui
-                                    .small_button("Copy timing")
-                                    .on_hover_text(
-                                        "Copy file name, SHA-256, timescale, cursor state, and Δt reference interval.",
-                                    )
-                                    .clicked()
-                            {
-                                copy_timing = true;
-                            }
-                            pill(ui, &summary, p.muted, p);
-                        });
-                    } else {
-                        wrap_right = true;
+                    if ui.button("Copy raw VCD source").clicked() {
+                        *copy_source = true;
+                        ui.close();
                     }
                 });
+            };
 
-                if wrap_right {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0_f32;
-                        pill(ui, &summary, p.muted, p);
-                        if self.tab != Tab::Source
+            let render_controls = |ui: &mut Ui,
+                                   tab: &mut Tab,
+                                   radix: &mut Radix,
+                                   tree_hidden: &mut bool,
+                                   ref_tick: &mut Option<u64>,
+                                   reference: &mut Option<usize>,
+                                   search: &mut String,
+                                   cursor: usize,
+                                   do_fit: &mut bool,
+                                   do_zoom_out: &mut bool,
+                                   do_zoom_in: &mut bool,
+                                   do_step_edge: &mut Option<bool>,
+                                   do_set_cursor_row: &mut Option<usize>| {
+                if compact_tab(ui, *tab == Tab::Waveform, "Wave", p)
+                    .on_hover_text("Digital waveform viewer")
+                    .clicked()
+                {
+                    *tab = Tab::Waveform;
+                }
+                if compact_tab(ui, *tab == Tab::Assignments, "Reg", p)
+                    .on_hover_text("Chronological assignment register")
+                    .clicked()
+                {
+                    *tab = Tab::Assignments;
+                }
+                if compact_tab(ui, *tab == Tab::Signals, "Sig", p)
+                    .on_hover_text("Declared signals and live values")
+                    .clicked()
+                {
+                    *tab = Tab::Signals;
+                }
+
+                ui.separator();
+
+                for r in [Radix::Bin, Radix::Hex, Radix::Dec] {
+                    let active = *radix == r;
+                    let fill = if active {
+                        p.plinth
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let fg = if active {
+                        p.ink_on(p.accent, fill)
+                    } else {
+                        p.muted
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(r.label())
+                                    .monospace()
+                                    .size(11.5_f32)
+                                    .color(fg),
+                            )
+                            .small()
+                            .fill(fill)
+                            .stroke(if active {
+                                Stroke::new(0.75_f32, p.hairline)
+                            } else {
+                                Stroke::NONE
+                            })
+                            .frame_when_inactive(active)
+                            .corner_radius(4),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Display multi-bit values in this radix")
+                        .clicked()
+                    {
+                        *radix = r;
+                    }
+                }
+
+                if total == 0 {
+                    return;
+                }
+
+                ui.separator();
+
+                if *tab == Tab::Waveform {
+                    let tree_lbl = if *tree_hidden { "▸ Tree" } else { "▾ Tree" };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(tree_lbl)
+                                    .size(11.5_f32)
+                                    .color(if *tree_hidden { p.muted } else { p.text }),
+                            )
+                            .small()
+                            .frame_when_inactive(false)
+                            .corner_radius(4),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Toggle signal hierarchy browser")
+                        .clicked()
+                    {
+                        *tree_hidden = !*tree_hidden;
+                    }
+
+                    ui.separator();
+
+                    if ui
+                        .small_button("Fit")
+                        .on_hover_text("Fit entire trace timeline (double-click canvas)")
+                        .clicked()
+                    {
+                        *do_fit = true;
+                    }
+                    if ui.small_button("−").on_hover_text("Zoom out timeline").clicked() {
+                        *do_zoom_out = true;
+                    }
+                    if ui.small_button("+").on_hover_text("Zoom in timeline").clicked() {
+                        *do_zoom_in = true;
+                    }
+
+                    ui.separator();
+
+                    if ui
+                        .add_enabled(
+                            has_prev_edge,
+                            egui::Button::new(RichText::new("◀").size(11.0_f32)).small(),
+                        )
+                        .on_hover_text(format!(
+                            "Jump to previous transition on {selected_label} (←)"
+                        ))
+                        .clicked()
+                    {
+                        *do_step_edge = Some(false);
+                    }
+                    if ui
+                        .add_enabled(
+                            has_next_edge,
+                            egui::Button::new(RichText::new("▶").size(11.0_f32)).small(),
+                        )
+                        .on_hover_text(format!("Jump to next transition on {selected_label} (→)"))
+                        .clicked()
+                    {
+                        *do_step_edge = Some(true);
+                    }
+                    ui.label(RichText::new("Edge").size(11.5_f32).color(p.muted))
+                        .on_hover_text(format!(
+                            "Step edges on selected track: {selected_label} (← / →)"
+                        ));
+
+                    ui.separator();
+
+                    let has_ref = ref_tick.is_some();
+                    let ref_fill = if has_ref {
+                        p.selection
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let ref_fg = if has_ref {
+                        p.ink_on(p.accent, ref_fill)
+                    } else {
+                        p.text
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Ref").size(11.5_f32).color(ref_fg))
+                                .small()
+                                .fill(ref_fill)
+                                .frame_when_inactive(has_ref)
+                                .corner_radius(4),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(
+                            "Pin current cursor as reference marker (or Shift+click canvas)",
+                        )
+                        .clicked()
+                    {
+                        *ref_tick = Some(cur_tick);
+                        *reference = Some(cursor);
+                    }
+                    if has_ref
+                        && ui
+                            .add(
+                                egui::Button::new(RichText::new("×").size(11.5_f32).color(p.muted))
+                                    .small()
+                                    .frame(false),
+                            )
+                            .on_hover_text("Clear reference marker")
+                            .clicked()
+                    {
+                        *ref_tick = None;
+                        *reference = None;
+                    }
+                } else {
+                    if ui
+                        .add_enabled(
+                            cursor > 0,
+                            egui::Button::new(RichText::new("◀").size(11.0_f32)).small(),
+                        )
+                        .on_hover_text("Previous record (↑)")
+                        .clicked()
+                    {
+                        *do_set_cursor_row = Some(cursor.saturating_sub(1));
+                    }
+                    let mut n = cursor.saturating_add(1);
+                    if ui
+                        .add(egui::DragValue::new(&mut n).range(1..=total))
+                        .on_hover_text("Jump to record number")
+                        .changed()
+                    {
+                        *do_set_cursor_row = Some(n.saturating_sub(1));
+                    }
+                    ui.label(
+                        RichText::new(format!("/{total}"))
+                            .monospace()
+                            .size(11.5_f32)
+                            .color(p.muted),
+                    );
+                    if ui
+                        .add_enabled(
+                            cursor + 1 < total,
+                            egui::Button::new(RichText::new("▶").size(11.0_f32)).small(),
+                        )
+                        .on_hover_text("Next record (↓)")
+                        .clicked()
+                    {
+                        *do_set_cursor_row = Some(cursor.saturating_add(1));
+                    }
+
+                    ui.separator();
+
+                    let has_ref = reference.is_some();
+                    let ref_fill = if has_ref {
+                        p.selection
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let ref_fg = if has_ref {
+                        p.ink_on(p.accent, ref_fill)
+                    } else {
+                        p.text
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Ref").size(11.5_f32).color(ref_fg))
+                                .small()
+                                .fill(ref_fill)
+                                .frame_when_inactive(has_ref)
+                                .corner_radius(4),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Pin this record’s time to measure Δt against other records")
+                        .clicked()
+                    {
+                        *reference = Some(cursor);
+                        *ref_tick = trace.records.get(cursor).map(|r| r.tick);
+                    }
+                    if has_ref
+                        && ui
+                            .add(
+                                egui::Button::new(RichText::new("×").size(11.5_f32).color(p.muted))
+                                    .small()
+                                    .frame(false),
+                            )
+                            .on_hover_text("Clear reference marker")
+                            .clicked()
+                    {
+                        *reference = None;
+                        *ref_tick = None;
+                    }
+
+                    if *tab == Tab::Signals {
+                        ui.separator();
+                        ui.add(
+                            egui::TextEdit::singleline(search)
+                                .hint_text("Filter signals…")
+                                .font(FontId::proportional(12.0_f32))
+                                .desired_width(130.0_f32),
+                        );
+                        if !search.is_empty()
                             && ui
-                                .small_button("Copy timing")
-                                .on_hover_text(
-                                    "Copy file name, SHA-256, timescale, cursor state, and Δt reference interval.",
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("×").size(11.5_f32).color(p.muted),
+                                    )
+                                    .small()
+                                    .frame(false),
                                 )
+                                .on_hover_text("Clear filter")
                                 .clicked()
                         {
-                            copy_timing = true;
+                            search.clear();
                         }
-                    });
+                    }
                 }
-            });
+            };
+
+            if avail_bar_w >= 620.0_f32 {
+                egui::Sides::new()
+                    .height(24.0_f32)
+                    .spacing(6.0_f32)
+                    .shrink_left()
+                    .show(
+                        ui,
+                        |ui| {
+                            render_controls(
+                                ui,
+                                &mut self.tab,
+                                &mut self.radix,
+                                &mut self.tree_hidden,
+                                &mut self.ref_tick,
+                                &mut self.reference,
+                                &mut self.search,
+                                self.cursor,
+                                &mut do_fit,
+                                &mut do_zoom_out,
+                                &mut do_zoom_in,
+                                &mut do_step_edge,
+                                &mut do_set_cursor_row,
+                            );
+                        },
+                        |ui| {
+                            render_copy(ui, &mut copy_timing, &mut copy_source);
+                        },
+                    );
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    render_controls(
+                        ui,
+                        &mut self.tab,
+                        &mut self.radix,
+                        &mut self.tree_hidden,
+                        &mut self.ref_tick,
+                        &mut self.reference,
+                        &mut self.search,
+                        self.cursor,
+                        &mut do_fit,
+                        &mut do_zoom_out,
+                        &mut do_zoom_in,
+                        &mut do_step_edge,
+                        &mut do_set_cursor_row,
+                    );
+                    ui.separator();
+                    render_copy(ui, &mut copy_timing, &mut copy_source);
+                });
+            }
+        });
+
+        let bar_rect = bar_resp.response.rect;
+        ui.painter().hline(
+            bar_rect.x_range(),
+            bar_rect.bottom() + 2.0_f32,
+            Stroke::new(1.0_f32, p.hairline),
+        );
+        ui.add_space(4.0_f32);
+
+        if do_fit {
+            self.fit_timeline(trace);
+        }
+        if do_zoom_out {
+            let mid = (self.view_start + self.view_end) * 0.5;
+            let next_span = ((self.view_end - self.view_start) * 1.5).min(full_span * 1.04);
+            self.view_start = (mid - next_span * 0.5).max(min_t);
+            self.view_end = (self.view_start + next_span).max(self.view_start + 1.0);
+        }
+        if do_zoom_in {
+            let lo = self.view_start.max(0.0) as u64;
+            let hi = self.view_end.ceil().max(self.view_start + 1.0) as u64;
+            let mid = cur_tick.clamp(lo, hi.max(lo)) as f64;
+            let next_span = ((self.view_end - self.view_start) / 1.5).max(1.0);
+            self.view_start = (mid - next_span * 0.5).max(min_t);
+            self.view_end = (self.view_start + next_span).max(self.view_start + 1.0);
+        }
+        if let Some(forward) = do_step_edge {
+            self.step_edge(trace, forward);
+        }
+        if let Some(row) = do_set_cursor_row {
+            self.set_cursor_row(trace, row);
+        }
         if copy_timing {
             let ct = self.active_tick(trace);
             ui.ctx().copy_text(trace.report_with_ticks(
@@ -356,23 +744,8 @@ impl View {
                 self.ref_tick,
                 self.radix,
             ));
-        }
-        design::specimen_card_chrome(ui.painter(), bar.response.rect, 6.0_f32, None, p, dark);
-        ui.add_space(6.0_f32);
-
-        if self.tab == Tab::Source {
-            if ui.small_button("Copy source").clicked() {
-                ui.ctx().copy_text(trace.source.clone());
-            }
-            let text = if trace.source.len() > 64 * 1024 {
-                source_page(ui, &trace.source, &mut self.page)
-            } else {
-                &trace.source
-            };
-            egui::ScrollArea::both()
-                .id_salt(("vcd-source", self.page))
-                .show(ui, |ui| document::code(ui, text, "vcd"));
-            return;
+        } else if copy_source {
+            ui.ctx().copy_text(trace.source.clone());
         }
 
         if total == 0 {
@@ -383,191 +756,17 @@ impl View {
             return;
         }
 
+        let cursor_changed = self.cursor != prev_cursor;
         match self.tab {
             Tab::Waveform => self.waveform_view(ui, trace),
-            Tab::Assignments => self.register_view(ui, trace, name),
-            Tab::Signals => self.signals_view(ui, trace, name),
-            Tab::Source => {}
+            Tab::Assignments => self.register_view(ui, trace, cursor_changed),
+            Tab::Signals => self.signals_view(ui, trace),
         }
     }
 
     fn waveform_view(&mut self, ui: &mut Ui, trace: &Trace) {
         let p = theme::palette(ui);
         let cur_tick = self.active_tick(trace);
-        let selected_label = self
-            .selected_track
-            .and_then(|d| trace.declarations.get(d))
-            .map(|d| d.leaf.as_str())
-            .unwrap_or("signal");
-
-        // Keyboard left/right edge stepping when not typing in search.
-        if !ui.ctx().wants_keyboard_input() {
-            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)) {
-                self.step_edge(trace, false);
-            } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight))
-            {
-                self.step_edge(trace, true);
-            }
-        }
-
-        // Waveform controls & Δt measurement banner
-        let min_t = trace.first_tick() as f64;
-        let max_t = (trace.last_tick as f64).max(min_t + 1.0);
-        let full_span = (max_t - min_t).max(1.0);
-
-        ui.horizontal_wrapped(|ui| {
-            let tree_lbl = if self.tree_hidden {
-                "▸ Signals"
-            } else {
-                "▾ Signals"
-            };
-            if ui
-                .small_button(tree_lbl)
-                .on_hover_text("Toggle signal hierarchy browser")
-                .clicked()
-            {
-                self.tree_hidden = !self.tree_hidden;
-            }
-            if ui
-                .small_button("Fit")
-                .on_hover_text("Fit entire trace timeline")
-                .clicked()
-            {
-                self.fit_timeline(trace);
-            }
-            if ui.small_button("−").on_hover_text("Zoom out timeline").clicked() {
-                let mid = (self.view_start + self.view_end) * 0.5;
-                let next_span = ((self.view_end - self.view_start) * 1.5).min(full_span * 1.04);
-                self.view_start = (mid - next_span * 0.5).max(min_t);
-                self.view_end = (self.view_start + next_span).max(self.view_start + 1.0);
-            }
-            if ui.small_button("+").on_hover_text("Zoom in timeline").clicked() {
-                let lo = self.view_start.max(0.0) as u64;
-                let hi = self.view_end.ceil().max(self.view_start + 1.0) as u64;
-                let mid = cur_tick.clamp(lo, hi.max(lo)) as f64;
-                let next_span = ((self.view_end - self.view_start) / 1.5).max(1.0);
-                self.view_start = (mid - next_span * 0.5).max(min_t);
-                self.view_end = (self.view_start + next_span).max(self.view_start + 1.0);
-            }
-
-            ui.separator();
-
-            let active_sig = self
-                .selected_track
-                .and_then(|d| trace.declarations.get(d))
-                .map(|d| d.signal);
-            let has_prev = active_sig.is_some_and(|s| trace.prev_edge(s, cur_tick).is_some());
-            let has_next = active_sig.is_some_and(|s| trace.next_edge(s, cur_tick).is_some());
-
-            if ui
-                .add_enabled(has_prev, egui::Button::new("◀ Prev edge").small())
-                .on_hover_text(format!("Jump to previous transition on {selected_label} (←)"))
-                .clicked()
-            {
-                self.step_edge(trace, false);
-            }
-            if ui
-                .add_enabled(has_next, egui::Button::new("Next edge ▶").small())
-                .on_hover_text(format!("Jump to next transition on {selected_label} (→)"))
-                .clicked()
-            {
-                self.step_edge(trace, true);
-            }
-
-            ui.separator();
-
-            if ui
-                .small_button("Set ref")
-                .on_hover_text("Pin current cursor as reference marker (or Shift+click on canvas)")
-                .clicked()
-            {
-                self.ref_tick = Some(cur_tick);
-                self.reference = Some(self.cursor);
-            }
-            if self.ref_tick.is_some() && ui.small_button("Clear ref").clicked() {
-                self.ref_tick = None;
-                self.reference = None;
-            }
-        });
-
-        // Δt measurement banner
-        ui.add_space(4.0_f32);
-        egui::Frame::new()
-            .fill(p.panel)
-            .stroke(Stroke::new(1.0_f32, p.border))
-            .corner_radius(6)
-            .inner_margin(egui::Margin::symmetric(10, 5))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width().max(1.0_f32));
-                let sel_badge = self
-                    .selected_track
-                    .filter(|&i| i < trace.declarations.len())
-                    .map(|sel_idx| {
-                        let d = &trace.declarations[sel_idx];
-                        let sig = &trace.signals[d.signal];
-                        let raw = trace.state_at_tick(d.signal, cur_tick);
-                        let fmt = format_bits(&raw, sig.width, self.radix);
-                        let col = bit_color(p, p.panel, classify_bits(&raw, sig.width), sel_idx);
-                        let text = format!("{} = {}", d.leaf, short_value(&fmt, 22));
-                        let w = ui
-                            .painter()
-                            .layout_no_wrap(text.clone(), FontId::monospace(11.5_f32), col)
-                            .size()
-                            .x
-                            + 14.0_f32;
-                        (text, col, w)
-                    });
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(design::caption("Cursor", p.muted));
-                    ui.label(
-                        RichText::new(trace.time(cur_tick.into()))
-                            .monospace()
-                            .strong()
-                            .color(p.accent),
-                    );
-                    if let Some(rt) = self.ref_tick {
-                        ui.separator();
-                        let ref_col = p.ink_on(Color32::from_rgb(86, 178, 240), p.panel);
-                        ui.label(design::caption("Ref", p.muted));
-                        ui.label(
-                            RichText::new(trace.time(rt.into()))
-                                .monospace()
-                                .color(ref_col),
-                        );
-                        ui.separator();
-                        ui.label(design::caption("Δt", p.muted));
-                        let dt_col = p.ink_on(p.amber, p.panel);
-                        ui.label(
-                            RichText::new(trace.time_delta(rt, cur_tick))
-                                .monospace()
-                                .strong()
-                                .color(dt_col),
-                        );
-                    } else {
-                        ui.separator();
-                        ui.small(
-                            RichText::new(
-                                "Click: cursor · Shift+click: reference · Scroll: zoom · Drag: pan · Double-click: fit",
-                            )
-                            .color(p.muted),
-                        );
-                    }
-                    if let Some((text, col, badge_w)) = sel_badge {
-                        if ui.available_size_before_wrap().x >= badge_w + 12.0_f32 {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    pill(ui, &text, col, p);
-                                },
-                            );
-                        } else {
-                            pill(ui, &text, col, p);
-                        }
-                    }
-                });
-            });
-
-        ui.add_space(6.0_f32);
 
         let avail = ui.available_size();
         let total_w = avail.x.max(200.0_f32);
@@ -870,6 +1069,143 @@ impl View {
             });
     }
 
+    fn paint_canvas_header(
+        &self,
+        ui: &mut Ui,
+        trace: &Trace,
+        outer: Rect,
+        header_rect: Rect,
+        latest_tick: u64,
+    ) {
+        let p = theme::palette(ui);
+        let hp = ui.painter().with_clip_rect(outer);
+        hp.rect_filled(
+            header_rect,
+            egui::CornerRadius {
+                nw: 7,
+                ne: 7,
+                sw: 0,
+                se: 0,
+            },
+            p.header,
+        );
+        hp.hline(
+            outer.x_range(),
+            header_rect.bottom(),
+            Stroke::new(1.0_f32, p.hairline),
+        );
+        let header_inner = header_rect.shrink2(egui::vec2(8.0_f32, 1.0_f32));
+        if header_inner.width() < 24.0_f32 || header_inner.height() < 12.0_f32 {
+            return;
+        }
+        let clock = if trace.scale.is_some() {
+            format!("1 tick = {}", trace.time(1))
+        } else {
+            "No timescale".into()
+        };
+        let help_tip = format!(
+            "Click: move cursor\nShift+click: pin reference marker\nScroll: zoom timeline\nDrag: pan timeline\nDouble-click: fit full trace\n← / →: step selected signal edges\n\n{} signals · {} edges · {clock}",
+            trace.signals.len(),
+            trace.records.len()
+        );
+        let sel_badge = self
+            .selected_track
+            .filter(|&i| i < trace.declarations.len())
+            .map(|sel_idx| {
+                let d = &trace.declarations[sel_idx];
+                let sig = &trace.signals[d.signal];
+                let raw = trace.state_at_tick(d.signal, latest_tick);
+                let fmt = format_bits(&raw, sig.width, self.radix);
+                let col = bit_color(p, p.plinth, classify_bits(&raw, sig.width), sel_idx);
+                let text = format!("{} = {}", d.leaf, short_value(&fmt, 20));
+                let tip = format!(
+                    "{} ({} bit{})\nHex: {} · Dec: {} · Bin: {raw}",
+                    d.path,
+                    sig.width,
+                    if sig.width == 1 { "" } else { "s" },
+                    format_bits(&raw, sig.width, Radix::Hex),
+                    format_bits(&raw, sig.width, Radix::Dec),
+                );
+                (text, col, tip)
+            });
+
+        let mut hdr_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("vcd-canvas-hdr")
+                .max_rect(header_inner)
+                .layout(egui::Layout::top_down(Align::Min)),
+        );
+        hdr_ui.set_clip_rect(header_rect.intersect(ui.clip_rect()));
+        hdr_ui.spacing_mut().interact_size.y = 20.0_f32;
+        hdr_ui.spacing_mut().item_spacing.x = 6.0_f32;
+
+        egui::Sides::new()
+            .height(header_inner.height().max(18.0_f32))
+            .spacing(6.0_f32)
+            .shrink_left()
+            .truncate()
+            .show(
+                &mut hdr_ui,
+                |ui| {
+                    ui.label(RichText::new("Cursor").size(11.0_f32).color(p.muted));
+                    ui.label(
+                        RichText::new(trace.time(latest_tick.into()))
+                            .monospace()
+                            .size(11.5_f32)
+                            .strong()
+                            .color(p.accent),
+                    );
+                    if let Some(rt) = self.ref_tick {
+                        ui.label(RichText::new("·").size(11.0_f32).color(p.muted));
+                        let ref_col = p.ink_on(Color32::from_rgb(86, 178, 240), p.header);
+                        ui.label(RichText::new("Ref").size(11.0_f32).color(p.muted));
+                        ui.label(
+                            RichText::new(trace.time(rt.into()))
+                                .monospace()
+                                .size(11.5_f32)
+                                .color(ref_col),
+                        );
+                        ui.label(RichText::new("·").size(11.0_f32).color(p.muted));
+                        let dt_col = p.ink_on(p.amber, p.header);
+                        ui.label(RichText::new("Δt").size(11.0_f32).color(p.muted));
+                        ui.label(
+                            RichText::new(trace.time_delta(rt, latest_tick))
+                                .monospace()
+                                .size(11.5_f32)
+                                .strong()
+                                .color(dt_col),
+                        );
+                    }
+                },
+                |ui| {
+                    // Right-to-left: '?' hover icon at far right, then active signal=val chip.
+                    let (qrect, qresp) = ui.allocate_exact_size(
+                        egui::vec2(18.0_f32, 18.0_f32),
+                        egui::Sense::hover(),
+                    );
+                    if ui.is_rect_visible(qrect) {
+                        let qcol = if qresp.hovered() { p.text } else { p.muted };
+                        ui.painter().circle_stroke(
+                            qrect.center(),
+                            7.5_f32,
+                            Stroke::new(1.0_f32, qcol.gamma_multiply(0.75_f32)),
+                        );
+                        ui.painter().text(
+                            qrect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "?",
+                            FontId::monospace(10.5_f32),
+                            qcol,
+                        );
+                    }
+                    qresp.on_hover_text(&help_tip);
+                    if let Some((text, col, tip)) = &sel_badge {
+                        pill(ui, text, *col, p).on_hover_text(tip);
+                    }
+                },
+            );
+    }
+
     fn waveform_canvas(
         &mut self,
         ui: &mut Ui,
@@ -882,9 +1218,20 @@ impl View {
         let bg = p.canvas;
         ui.painter().rect_filled(outer, 7.0_f32, bg);
 
+        let header_h = 24.0_f32;
+        let header_rect = Rect::from_min_max(
+            outer.min,
+            egui::pos2(outer.max.x, (outer.min.y + header_h).min(outer.max.y)),
+        );
+
         if self.pinned.is_empty() {
+            self.paint_canvas_header(ui, trace, outer, header_rect, self.active_tick(trace));
             ui.painter().text(
-                outer.center(),
+                Rect::from_min_max(
+                    egui::pos2(outer.min.x, header_rect.max.y),
+                    outer.max,
+                )
+                .center(),
                 egui::Align2::CENTER_CENTER,
                 "Pin signals from the left tree to inspect digital waveforms.",
                 FontId::proportional(theme::BODY_TEXT),
@@ -899,13 +1246,13 @@ impl View {
             return;
         }
 
-        let ruler_h = 30.0_f32;
+        let ruler_h = 26.0_f32;
         let label_w = (outer.width() * 0.28_f32).clamp(115.0_f32, 185.0_f32);
         let row_h = 36.0_f32;
 
         let ruler_rect = Rect::from_min_max(
-            outer.min,
-            egui::pos2(outer.max.x, (outer.min.y + ruler_h).min(outer.max.y)),
+            egui::pos2(outer.min.x, header_rect.max.y),
+            egui::pos2(outer.max.x, (header_rect.max.y + ruler_h).min(outer.max.y)),
         );
         let tracks_rect = Rect::from_min_max(
             egui::pos2(outer.min.x, ruler_rect.max.y),
@@ -1043,11 +1390,23 @@ impl View {
             }
         }
 
+        // Paint integrated 24px header bar inside canvas frame (uses latest cursor/ref/selected track).
+        let latest_tick = self.active_tick(trace);
+        self.paint_canvas_header(ui, trace, outer, header_rect, latest_tick);
+
         // Paint ruler background & corner header.
         let painter = ui.painter().with_clip_rect(outer);
-        painter.rect_filled(ruler_rect, 0.0_f32, p.header);
+        painter.rect_filled(
+            ruler_rect,
+            0.0_f32,
+            p.panel.lerp_to_gamma(p.header, 0.55_f32),
+        );
         painter.hline(outer.x_range(), ruler_rect.bottom(), Stroke::new(1.0_f32, p.border));
-        painter.vline(gutter_rect.right(), outer.y_range(), Stroke::new(1.0_f32, p.border));
+        painter.vline(
+            gutter_rect.right(),
+            ruler_rect.top()..=outer.bottom(),
+            Stroke::new(1.0_f32, p.border),
+        );
         painter.text(
             egui::pos2(ruler_rect.left() + 8.0_f32, ruler_rect.center().y),
             egui::Align2::LEFT_CENTER,
@@ -1089,7 +1448,6 @@ impl View {
         }
 
         // Paint Δt span highlight in ruler if reference cursor is set.
-        let latest_tick = self.active_tick(trace);
         if let Some(rt) = self.ref_tick {
             let x_a = tick_to_x(rt as f64);
             let x_b = tick_to_x(latest_tick as f64);
@@ -1369,7 +1727,9 @@ impl View {
                             let max_chars = ((inner_w / 6.8_f32).floor() as usize).max(2);
                             let shown = if label.len() > max_chars {
                                 if max_chars >= 4 {
-                                    format!("{}…", &label[..max_chars - 1])
+                                    let prefix: String =
+                                        label.chars().take(max_chars.saturating_sub(1)).collect();
+                                    format!("{prefix}…")
                                 } else {
                                     "…".into()
                                 }
@@ -1510,161 +1870,105 @@ impl View {
         }
     }
 
-    fn cursor_summary_card(&mut self, ui: &mut Ui, trace: &Trace, name: &str) {
+    fn cursor_summary_strip(&self, ui: &mut Ui, trace: &Trace) {
         let p = theme::palette(ui);
-        let total = trace.records.len();
-        let initial = self.cursor;
-        if !ui.ctx().wants_keyboard_input() && total > 0 {
-            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
-                let next = self.cursor.saturating_sub(1);
-                self.set_cursor_row(trace, next);
-            } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
-                let next = (self.cursor + 1).min(total - 1);
-                self.set_cursor_row(trace, next);
-            }
-        }
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(self.cursor > 0, egui::Button::new("Previous").small())
-                .clicked()
-            {
-                let next = self.cursor - 1;
-                self.set_cursor_row(trace, next);
-            }
-            ui.label("Record");
-            let mut n = self.cursor + 1;
-            if ui
-                .add(egui::DragValue::new(&mut n).range(1..=total))
-                .changed()
-            {
-                self.set_cursor_row(trace, n - 1);
-            }
-            ui.weak(format!("of {total}"));
-            if ui
-                .add_enabled(self.cursor + 1 < total, egui::Button::new("Next").small())
-                .clicked()
-            {
-                let next = self.cursor + 1;
-                self.set_cursor_row(trace, next);
-            }
-            ui.separator();
-            if ui
-                .small_button("Set reference")
-                .on_hover_text("Pin this record’s time, then select another record to compare.")
-                .clicked()
-            {
-                self.reference = Some(self.cursor);
-                self.ref_tick = Some(trace.records[self.cursor].tick);
-            }
-            if self.reference.is_some() && ui.small_button("Clear reference").clicked() {
-                self.reference = None;
-                self.ref_tick = None;
-            }
-            if ui.available_size_before_wrap().x >= 96.0_f32 {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.small(RichText::new("↑/↓ navigate").color(p.muted));
-                });
-            } else {
-                ui.small(RichText::new("↑/↓ navigate").color(p.muted));
-            }
-        });
-
         let r = &trace.records[self.cursor];
         let sig = &trace.signals[r.signal];
         let prev_raw = trace.state(r.signal, self.cursor);
         let next_raw = trace.value(self.cursor);
         let prev_fmt = format_bits(&prev_raw, sig.width, self.radix);
         let next_fmt = format_bits(&next_raw, sig.width, self.radix);
-        egui::Frame::new()
-            .fill(p.panel)
-            .stroke(Stroke::new(1.0_f32, p.border))
-            .inner_margin(10)
-            .corner_radius(7)
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                let mut copy_card_timing = false;
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(design::caption("Cursor", p.muted));
-                    ui.label(design::display(&trace.time(r.tick.into()), 22.0_f32));
-                    ui.label(RichText::new(format!("#{}", self.cursor + 1)).color(p.muted));
-                    if ui.available_size_before_wrap().x >= 104.0_f32 {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .small_button("Copy timing")
-                                .on_hover_text(
-                                    "Copy file name, SHA-256, time basis, selected assignment and reference interval.",
-                                )
-                                .clicked()
-                            {
-                                copy_card_timing = true;
-                            }
-                        });
-                    } else if ui
-                        .small_button("Copy timing")
-                        .on_hover_text(
-                            "Copy file name, SHA-256, time basis, selected assignment and reference interval.",
-                        )
-                        .clicked()
-                    {
-                        copy_card_timing = true;
-                    }
-                });
-                if copy_card_timing {
-                    ui.ctx().copy_text(trace.report_with_ticks(
-                        name,
-                        self.cursor,
-                        r.tick,
-                        self.reference,
-                        self.ref_tick,
-                        self.radix,
-                    ));
-                }
-                let transition = format!(
-                    "{} [{}]  ·  {prev_fmt} → {next_fmt}",
-                    trace.declarations[sig.primary].path, sig.code
-                );
-                let full_tip = format!(
-                    "{}\nBinary: {prev_raw} → {next_raw}\nHex: {} → {}\nDec: {} → {}",
-                    trace.declarations[sig.primary].path,
-                    format_bits(&prev_raw, sig.width, Radix::Hex),
-                    format_bits(&next_raw, sig.width, Radix::Hex),
-                    format_bits(&prev_raw, sig.width, Radix::Dec),
-                    format_bits(&next_raw, sig.width, Radix::Dec),
-                );
-                ui.add(egui::Label::new(RichText::new(&transition).monospace()).truncate())
-                    .on_hover_text(full_tip);
-                if let Some(a) = self.reference {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(design::caption("Cursor − reference", p.muted));
-                        ui.colored_label(
-                            p.accent,
-                            RichText::new(trace.interval(a, self.cursor)).strong(),
+        let transition = format!(
+            "{} [{}]  {prev_fmt} → {next_fmt}",
+            trace.declarations[sig.primary].path, sig.code
+        );
+        let full_tip = format!(
+            "{}\nBinary: {prev_raw} → {next_raw}\nHex: {} → {}\nDec: {} → {}",
+            trace.declarations[sig.primary].path,
+            format_bits(&prev_raw, sig.width, Radix::Hex),
+            format_bits(&next_raw, sig.width, Radix::Hex),
+            format_bits(&prev_raw, sig.width, Radix::Dec),
+            format_bits(&next_raw, sig.width, Radix::Dec),
+        );
+
+        let strip = ui.scope(|ui| {
+            ui.set_width(ui.available_width().max(1.0_f32));
+            ui.spacing_mut().interact_size.y = 20.0_f32;
+            ui.spacing_mut().item_spacing.x = 6.0_f32;
+            egui::Sides::new()
+                .height(22.0_f32)
+                .spacing(8.0_f32)
+                .shrink_left()
+                .truncate()
+                .show(
+                    ui,
+                    |ui| {
+                        ui.label(RichText::new("Cursor").size(11.0_f32).color(p.muted));
+                        ui.label(
+                            RichText::new(trace.time(r.tick.into()))
+                                .monospace()
+                                .size(12.0_f32)
+                                .strong()
+                                .color(p.accent),
                         );
-                        let first = &trace.records[a];
-                        let path = &trace.declarations[trace.signals[first.signal].primary].path;
+                        ui.label(
+                            RichText::new(format!("#{}", self.cursor + 1))
+                                .monospace()
+                                .size(11.5_f32)
+                                .color(p.muted),
+                        );
+                        ui.label(RichText::new("·").size(11.5_f32).color(p.muted));
                         ui.add(
                             egui::Label::new(
-                                RichText::new(format!(
-                                    "from #{} at {} · {path}",
-                                    a + 1,
-                                    trace.time(first.tick.into())
-                                ))
-                                .weak(),
+                                RichText::new(&transition)
+                                    .monospace()
+                                    .size(11.5_f32)
+                                    .color(p.text),
                             )
                             .truncate(),
                         )
-                        .on_hover_text(trace.assignment(a));
-                    });
-                }
-            });
-        let _ = initial;
+                        .on_hover_text(full_tip);
+                    },
+                    |ui| {
+                        if let Some(a) = self.reference {
+                            let first = &trace.records[a];
+                            let path = &trace.declarations[trace.signals[first.signal].primary].path;
+                            let tip = format!(
+                                "Reference #{} at {} · {path}\n{}",
+                                a + 1,
+                                trace.time(first.tick.into()),
+                                trace.assignment(a)
+                            );
+                            ui.label(
+                                RichText::new(format!("Δt {}", trace.interval(a, self.cursor)))
+                                    .monospace()
+                                    .size(11.5_f32)
+                                    .strong()
+                                    .color(p.ink(p.amber)),
+                            )
+                            .on_hover_text(tip);
+                        } else {
+                            ui.label(
+                                RichText::new("↑/↓ navigate")
+                                    .size(11.0_f32)
+                                    .color(p.muted),
+                            );
+                        }
+                    },
+                );
+        });
+        let r = strip.response.rect;
+        ui.painter().hline(
+            r.x_range(),
+            r.bottom() + 2.0_f32,
+            Stroke::new(1.0_f32, p.hairline),
+        );
+        ui.add_space(4.0_f32);
     }
 
-    fn register_view(&mut self, ui: &mut Ui, trace: &Trace, name: &str) {
+    fn register_view(&mut self, ui: &mut Ui, trace: &Trace, cursor_changed: bool) {
         let p = theme::palette(ui);
-        let initial = self.cursor;
-        self.cursor_summary_card(ui, trace, name);
-        ui.add_space(6.0_f32);
+        self.cursor_summary_strip(ui, trace);
 
         let total = trace.records.len();
         let row_h = 24.0_f32;
@@ -1704,7 +2008,7 @@ impl View {
             .id_salt("vcd-rows")
             .max_height(ui.available_height().clamp(160.0_f32, 1600.0_f32))
             .auto_shrink([false, false]);
-        if self.cursor != initial {
+        if cursor_changed {
             area = area.vertical_scroll_offset(
                 self.cursor.saturating_sub(3) as f32 * row_h,
             );
@@ -1790,24 +2094,8 @@ impl View {
         });
     }
 
-    fn signals_view(&mut self, ui: &mut Ui, trace: &Trace, name: &str) {
-        self.cursor_summary_card(ui, trace, name);
-        ui.add_space(6.0_f32);
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .hint_text("Filter signals by path or ID…")
-                    .desired_width(240.0_f32),
-            );
-            if !self.search.is_empty() && ui.small_button("×").clicked() {
-                self.search.clear();
-            }
-            ui.small(format!(
-                "State after record #{} in file order.",
-                self.cursor + 1
-            ));
-        });
-        ui.add_space(4.0_f32);
+    fn signals_view(&mut self, ui: &mut Ui, trace: &Trace) {
+        self.cursor_summary_strip(ui, trace);
         self.signals_table(ui, trace);
     }
 

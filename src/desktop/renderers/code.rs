@@ -291,9 +291,9 @@ impl CodeView {
             return;
         }
         self.active_match = if self.active_match == 0 {
-            self.matches.len() - 1
+            self.matches.len().saturating_sub(1)
         } else {
-            self.active_match - 1
+            self.active_match.saturating_sub(1)
         };
         let line = self.matches[self.active_match].line;
         self.focused_line = Some(line);
@@ -371,7 +371,26 @@ impl CodeView {
                 self.render_code_body(ui, p, dark);
             });
 
-        design::specimen_card_chrome(ui.painter(), plate.response.rect, 6.0_f32, None, p, dark);
+        let plate_rect = plate.response.rect;
+        design::specimen_card_chrome(ui.painter(), plate_rect, 6.0_f32, None, p, dark);
+
+        if !self.show_toolbar && !self.query.is_empty() {
+            let (prev, next) = render_floating_match_pill(
+                ui,
+                &self.id_salt,
+                plate_rect,
+                self.active_match,
+                self.matches.len(),
+                self.matches_capped,
+                p,
+                dark,
+            );
+            if prev {
+                self.prev_match();
+            } else if next {
+                self.next_match();
+            }
+        }
     }
 
     fn clear_caches(&mut self) {
@@ -1139,6 +1158,28 @@ impl RenderedView for CodeView {
         }
     }
 
+    fn find_next(&mut self) {
+        self.next_match();
+    }
+
+    fn find_prev(&mut self) {
+        self.prev_match();
+    }
+
+    fn find_status(&self) -> Option<(usize, usize)> {
+        if self.query.is_empty() {
+            None
+        } else if self.matches.is_empty() {
+            Some((0, 0))
+        } else {
+            Some((self.active_match.saturating_add(1), self.matches.len()))
+        }
+    }
+
+    fn set_hosted_chrome(&mut self, hosted: bool) {
+        self.show_toolbar = !hosted;
+    }
+
     fn metadata_chips(&self) -> Vec<MetadataChip> {
         let mut chips = vec![
             MetadataChip::tinted(self.display_lang.clone(), theme::ACCENT),
@@ -1184,6 +1225,7 @@ impl SyntectCodeView {
         };
         let code = CodeView::new(text, lang)
             .with_filename(&input.display_name)
+            .with_toolbar(false)
             .with_truncated(truncated)
             .with_id_salt(format!("syntect-code:{}", input.display_name));
         Ok(Self {
@@ -1220,6 +1262,22 @@ impl RenderedView for SyntectCodeView {
         self.code.on_command(cmd, ctx);
     }
 
+    fn find_next(&mut self) {
+        self.code.find_next();
+    }
+
+    fn find_prev(&mut self) {
+        self.code.find_prev();
+    }
+
+    fn find_status(&self) -> Option<(usize, usize)> {
+        self.code.find_status()
+    }
+
+    fn set_hosted_chrome(&mut self, hosted: bool) {
+        self.code.set_hosted_chrome(hosted);
+    }
+
     fn metadata_chips(&self) -> Vec<MetadataChip> {
         let mut chips = self.code.metadata_chips();
         chips.push(MetadataChip::plain(format!(
@@ -1237,13 +1295,13 @@ impl RenderedView for SyntectCodeView {
     }
 }
 
-/// Rich Markdown document view with readable ~780px reading plate,
-/// collapsible H1–H3 Heading Outline (TOC), Find, and Copy.
+/// Rich Markdown document view with readable ~760–860px editorial measure,
+/// floating translucent Outline pill (overlay card or wide side rail), and host-wired Find/Copy.
 pub struct MarkdownDocView {
     text: String,
     base_dir: Option<PathBuf>,
     headings: Vec<document::MarkdownHeading>,
-    show_toc: bool,
+    toc_override: Option<bool>,
     query: String,
     match_count: usize,
     active_match: usize,
@@ -1258,12 +1316,11 @@ impl MarkdownDocView {
     pub fn new(text: String, base_dir: Option<PathBuf>, truncated: bool) -> Self {
         let headings = document::markdown_headings(&text);
         let word_count = text.split_whitespace().count();
-        let show_toc = headings.len() >= 2;
         Self {
             text,
             base_dir,
             headings,
-            show_toc,
+            toc_override: None,
             query: String::new(),
             match_count: 0,
             active_match: 0,
@@ -1312,9 +1369,9 @@ impl MarkdownDocView {
             return;
         }
         self.active_match = if self.active_match == 0 {
-            self.match_count - 1
+            self.match_count.saturating_sub(1)
         } else {
-            self.active_match - 1
+            self.active_match.saturating_sub(1)
         };
         self.pending_scroll_match = true;
     }
@@ -1357,20 +1414,22 @@ impl MarkdownDocView {
         }
     }
 
-    fn render_reading_plate(&mut self, ui: &mut Ui, p: theme::Palette, dark: bool) {
+    fn render_reading_plate(&mut self, ui: &mut Ui, p: theme::Palette, dark: bool) -> Rect {
         let avail_w = ui.available_width().max(180.0_f32);
-        let plate_w = (avail_w - 8.0_f32).min(780.0_f32).max(180.0_f32);
-        let pad_x = ((avail_w - plate_w) * 0.5_f32).max(0.0_f32);
-        let inner_margin = if plate_w < 520.0_f32 {
-            egui::Margin::symmetric(14, 14)
+        let inner_margin = if avail_w < 560.0_f32 {
+            egui::Margin::symmetric(12, 10)
+        } else if avail_w < 780.0_f32 {
+            egui::Margin::symmetric(16, 12)
         } else {
-            egui::Margin::symmetric(28, 22)
+            egui::Margin::symmetric(20, 14)
         };
+        let plate_w = avail_w.min(860.0_f32).max(180.0_f32);
+        let pad_x = ((avail_w - plate_w) * 0.5_f32).max(0.0_f32);
         let scroll_heading = self.pending_scroll_heading.take();
         let scroll_match = std::mem::take(&mut self.pending_scroll_match);
 
         let body_id = egui::Id::new((&self.id_salt, "body", self.text.len()));
-        egui::ScrollArea::vertical()
+        let scroll_out = egui::ScrollArea::vertical()
             .id_salt(body_id)
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -1383,10 +1442,11 @@ impl MarkdownDocView {
                     let frame = egui::Frame::new()
                         .fill(p.panel)
                         .stroke(Stroke::new(1.0_f32, p.border))
-                        .corner_radius(8)
+                        .corner_radius(6)
                         .inner_margin(inner_margin)
                         .show(ui, |ui| {
-                            let content_w = (plate_w - inner_margin.sum().x).max(120.0_f32);
+                            let content_w =
+                                (plate_w - inner_margin.sum().x - 2.0_f32).max(120.0_f32);
                             ui.set_width(content_w);
                             if self.query.is_empty() && scroll_heading.is_none() {
                                 self.match_count = 0;
@@ -1411,22 +1471,198 @@ impl MarkdownDocView {
                                 if self.match_count == 0 {
                                     self.active_match = 0;
                                 } else if self.active_match >= self.match_count {
-                                    self.active_match = self.match_count - 1;
+                                    self.active_match = self.match_count.saturating_sub(1);
                                 }
                             }
-                            ui.add_space(10.0_f32);
+                            ui.add_space(6.0_f32);
                         });
                     design::specimen_card_chrome(
                         ui.painter(),
                         frame.response.rect,
-                        8.0_f32,
+                        6.0_f32,
                         None,
                         p,
                         dark,
                     );
                 });
-                ui.add_space(12.0_f32);
+                ui.add_space(4.0_f32);
             });
+        scroll_out.inner_rect
+    }
+
+    fn render_floating_outline_pill(
+        &self,
+        ui: &mut Ui,
+        plate_rect: Rect,
+        show_toc: bool,
+        p: theme::Palette,
+        dark: bool,
+    ) -> (bool, Option<Rect>) {
+        let vis = plate_rect.intersect(ui.clip_rect());
+        if vis.width() < 140.0_f32 || vis.height() < 40.0_f32 {
+            return (false, None);
+        }
+        let pill_h = 24.0_f32;
+        let top = vis.top() + 8.0_f32;
+        let pill_rect = Rect::from_min_max(
+            egui::pos2(vis.left() + 8.0_f32, top),
+            egui::pos2(
+                (vis.right() - 16.0_f32).max(vis.left() + 80.0_f32),
+                (top + pill_h).min(vis.bottom()),
+            ),
+        );
+
+        let base_bg = if show_toc {
+            p.panel
+                .lerp_to_gamma(p.accent, if dark { 0.24_f32 } else { 0.14_f32 })
+        } else {
+            p.panel
+        };
+        let fill = Color32::from_rgba_unmultiplied(
+            base_bg.r(),
+            base_bg.g(),
+            base_bg.b(),
+            if dark { 228 } else { 238 },
+        );
+        let stroke = if show_toc {
+            Stroke::new(0.9_f32, p.accent.gamma_multiply(0.55_f32))
+        } else {
+            Stroke::new(0.85_f32, p.border)
+        };
+        let ink = if show_toc {
+            p.ink_on(p.accent, fill)
+        } else {
+            p.ink_on(p.text, fill)
+        };
+
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt((&self.id_salt, "floating-outline-pill"))
+                .max_rect(pill_rect)
+                .layout(egui::Layout::right_to_left(Align::Center)),
+        );
+        child.spacing_mut().interact_size.y = pill_h;
+        child.spacing_mut().button_padding = egui::vec2(9.0_f32, 2.0_f32);
+        let resp = child
+            .add(
+                egui::Button::new(
+                    RichText::new(format!("Outline ({})", self.headings.len()))
+                        .size(11.5_f32)
+                        .color(ink),
+                )
+                .fill(fill)
+                .stroke(stroke)
+                .corner_radius(egui::CornerRadius::same(12))
+                .min_size(egui::vec2(0.0_f32, pill_h))
+                .wrap_mode(egui::TextWrapMode::Extend),
+            )
+            .on_hover_text(if show_toc {
+                "Hide heading outline"
+            } else {
+                "Show heading outline"
+            });
+        (resp.clicked(), Some(resp.rect))
+    }
+
+    fn render_toc_overlay_card(
+        &mut self,
+        ui: &mut Ui,
+        plate_rect: Rect,
+        pill_rect: Option<Rect>,
+        p: theme::Palette,
+        dark: bool,
+    ) {
+        let vis = plate_rect.intersect(ui.clip_rect());
+        if vis.width() < 160.0_f32 || vis.height() < 80.0_f32 {
+            return;
+        }
+        let card_w = 248.0_f32.min((vis.width() - 24.0_f32).max(140.0_f32));
+        let card_scroll_h = (vis.height() - 84.0_f32).clamp(64.0_f32, 320.0_f32);
+        let card_pos = egui::pos2(
+            (vis.right() - 16.0_f32 - card_w).max(vis.left() + 8.0_f32),
+            vis.top() + 36.0_f32,
+        );
+        let card_bg = Color32::from_rgba_unmultiplied(
+            p.panel.r(),
+            p.panel.g(),
+            p.panel.b(),
+            if dark { 246 } else { 250 },
+        );
+
+        let had_heading_before = self.pending_scroll_heading;
+        let mut close_overlay = false;
+        let area_resp = egui::Area::new(egui::Id::new((&self.id_salt, "toc-overlay-card")))
+            .order(egui::Order::Foreground)
+            .fixed_pos(card_pos)
+            .movable(false)
+            .constrain(true)
+            .show(ui.ctx(), |ui| {
+                let card = egui::Frame::new()
+                    .fill(card_bg)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(8)
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .shadow(p.elevated_shadow())
+                    .show(ui, |ui| {
+                        ui.set_width((card_w - 22.0_f32).max(120.0_f32));
+                        egui::Sides::new().height(20.0_f32).show(
+                            ui,
+                            |ui| {
+                                ui.label(design::caption("Outline", p.muted));
+                            },
+                            |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("×").size(12.5_f32).color(p.muted),
+                                        )
+                                        .frame(false)
+                                        .min_size(egui::vec2(18.0_f32, 18.0_f32)),
+                                    )
+                                    .on_hover_text("Close outline")
+                                    .clicked()
+                                {
+                                    close_overlay = true;
+                                }
+                            },
+                        );
+                        ui.add_space(4.0_f32);
+                        let toc_id = egui::Id::new((&self.id_salt, "toc-overlay-scroll"));
+                        egui::ScrollArea::vertical()
+                            .id_salt(toc_id)
+                            .max_height(card_scroll_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                self.render_outline_entries(ui, p);
+                            });
+                    });
+                design::specimen_card_chrome(
+                    ui.painter(),
+                    card.response.rect,
+                    8.0_f32,
+                    None,
+                    p,
+                    dark,
+                );
+                card.response.rect
+            });
+
+        let card_rect = area_resp.inner;
+        let clicked_heading = self.pending_scroll_heading != had_heading_before;
+        let pressed_escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let clicked_outside = ui.input(|i| {
+            if !i.pointer.primary_pressed() {
+                return false;
+            }
+            let Some(pos) = i.pointer.interact_pos() else {
+                return false;
+            };
+            !card_rect.contains(pos) && !pill_rect.is_some_and(|r| r.contains(pos))
+        });
+
+        if close_overlay || clicked_heading || pressed_escape || clicked_outside {
+            self.toc_override = Some(false);
+        }
     }
 }
 
@@ -1453,6 +1689,24 @@ impl RenderedView for MarkdownDocView {
             ViewCommand::Find(query) => self.set_query(query),
             ViewCommand::Copy => ctx.copy_text(self.text.clone()),
             ViewCommand::ResetZoom | ViewCommand::ToggleWrap => {}
+        }
+    }
+
+    fn find_next(&mut self) {
+        self.next_match();
+    }
+
+    fn find_prev(&mut self) {
+        self.prev_match();
+    }
+
+    fn find_status(&self) -> Option<(usize, usize)> {
+        if self.query.is_empty() {
+            None
+        } else if self.match_count == 0 {
+            Some((0, 0))
+        } else {
+            Some((self.active_match.saturating_add(1), self.match_count))
         }
     }
 
@@ -1485,131 +1739,23 @@ impl RenderedView for MarkdownDocView {
         chips
     }
 
-    fn ui(&mut self, ui: &mut Ui, actions: &mut Vec<ShellAction>) {
+    fn ui(&mut self, ui: &mut Ui, _actions: &mut Vec<ShellAction>) {
         let dark = ui.visuals().dark_mode;
         let p = theme::palette(ui);
 
-        egui::Frame::new()
-            .fill(p.header)
-            .stroke(Stroke::new(1.0_f32, p.border))
-            .corner_radius(6)
-            .inner_margin(egui::Margin::symmetric(10, 5))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width().max(1.0_f32));
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
-                    if !self.headings.is_empty() {
-                        let toc_label = RichText::new(format!("Outline ({})", self.headings.len()))
-                            .size(12.0_f32)
-                            .color(if self.show_toc { p.accent } else { p.text });
-                        if ui
-                            .add(egui::Button::new(toc_label).small().selected(self.show_toc))
-                            .on_hover_text("Toggle heading outline")
-                            .clicked()
-                        {
-                            self.show_toc = !self.show_toc;
-                        }
-                    }
-                    let mins = (self.word_count / 200).max(1);
-                    mini_pill(
-                        ui,
-                        &format!("{} words · {mins}m", format_usize(self.word_count)),
-                        p.muted,
-                        p,
-                    );
-                    if self.truncated {
-                        mini_pill(ui, "TRUNCATED", p.amber, p);
-                    }
-
-                    let mut query_draft = self.query.clone();
-                    let find_resp = ui.add(
-                        egui::TextEdit::singleline(&mut query_draft)
-                            .hint_text("Find in document…")
-                            .desired_width(150.0_f32),
-                    );
-                    if find_resp.changed() {
-                        self.set_query(query_draft);
-                    }
-                    if find_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        if ui.input(|i| i.modifiers.shift) {
-                            self.prev_match();
-                        } else {
-                            self.next_match();
-                        }
-                        find_resp.request_focus();
-                    }
-
-                    if !self.query.is_empty() {
-                        let chip_text = if self.match_count == 0 {
-                            "0 matches".to_owned()
-                        } else {
-                            format!("{} / {}", self.active_match + 1, self.match_count)
-                        };
-                        let tone = if self.match_count == 0 {
-                            Color32::from_rgb(228, 108, 102)
-                        } else {
-                            p.amber
-                        };
-                        let fill = tone.gamma_multiply(if dark { 0.18 } else { 0.13 });
-                        let ink = p.ink_on(tone, fill);
-                        egui::Frame::new()
-                            .fill(fill)
-                            .stroke(Stroke::new(0.75_f32, tone.gamma_multiply(0.35_f32)))
-                            .corner_radius(4)
-                            .inner_margin(egui::Margin::symmetric(6, 1))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(chip_text)
-                                        .monospace()
-                                        .size(11.0_f32)
-                                        .color(ink),
-                                );
-                            });
-                        if ui
-                            .add_enabled(self.match_count > 0, egui::Button::new("▲").small())
-                            .on_hover_text("Previous match")
-                            .clicked()
-                        {
-                            self.prev_match();
-                        }
-                        if ui
-                            .add_enabled(self.match_count > 0, egui::Button::new("▼").small())
-                            .on_hover_text("Next match")
-                            .clicked()
-                        {
-                            self.next_match();
-                        }
-                        if ui
-                            .small_button("×")
-                            .on_hover_text("Clear search")
-                            .clicked()
-                        {
-                            self.set_query(String::new());
-                        }
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .small_button("Copy")
-                            .on_hover_text("Copy Markdown source")
-                            .clicked()
-                        {
-                            ui.ctx().copy_text(self.text.clone());
-                            actions.push(ShellAction::Toast(
-                                "Copied Markdown to clipboard".into(),
-                            ));
-                        }
-                    });
-                });
-            });
-
-        ui.add_space(6.0_f32);
-
-        let avail_w = ui.available_width();
+        let avail_w = ui.available_width().max(180.0_f32);
         let avail_h = ui.available_height().max(120.0_f32);
+        let wide_rail = avail_w >= 980.0_f32;
+        let has_headings = !self.headings.is_empty();
+        let show_toc = has_headings
+            && self
+                .toc_override
+                .unwrap_or(wide_rail && self.headings.len() >= 2);
 
-        if self.show_toc && !self.headings.is_empty() && avail_w >= 860.0_f32 {
-            let toc_w = 224.0_f32;
+        let mut close_rail = false;
+        let plate_rect = if show_toc && wide_rail {
+            let toc_w = 216.0_f32;
+            let mut inner_plate_rect = ui.available_rect_before_wrap();
             ui.horizontal_top(|ui| {
                 ui.allocate_ui_with_layout(
                     egui::vec2(toc_w, avail_h),
@@ -1620,11 +1766,33 @@ impl RenderedView for MarkdownDocView {
                             .fill(p.panel)
                             .stroke(Stroke::new(1.0_f32, p.border))
                             .corner_radius(6)
-                            .inner_margin(egui::Margin::symmetric(10, 10))
+                            .inner_margin(egui::Margin::symmetric(10, 8))
                             .show(ui, |ui| {
-                                ui.set_width((toc_w - 20.0_f32).max(60.0_f32));
-                                ui.label(design::caption("Outline", p.muted));
-                                ui.add_space(6.0_f32);
+                                ui.set_width((toc_w - 22.0_f32).max(60.0_f32));
+                                egui::Sides::new().height(20.0_f32).show(
+                                    ui,
+                                    |ui| {
+                                        ui.label(design::caption("Outline", p.muted));
+                                    },
+                                    |ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("×")
+                                                        .size(12.5_f32)
+                                                        .color(p.muted),
+                                                )
+                                                .frame(false)
+                                                .min_size(egui::vec2(18.0_f32, 18.0_f32)),
+                                            )
+                                            .on_hover_text("Hide outline rail")
+                                            .clicked()
+                                        {
+                                            close_rail = true;
+                                        }
+                                    },
+                                );
+                                ui.add_space(4.0_f32);
                                 let toc_id = egui::Id::new((&self.id_salt, "toc-side"));
                                 egui::ScrollArea::vertical()
                                     .id_salt(toc_id)
@@ -1643,48 +1811,52 @@ impl RenderedView for MarkdownDocView {
                         );
                     },
                 );
-                ui.add_space(8.0_f32);
+                ui.add_space(6.0_f32);
                 let body_w = ui.available_width().max(200.0_f32);
                 ui.allocate_ui_with_layout(
                     egui::vec2(body_w, avail_h),
                     egui::Layout::top_down(Align::Min),
                     |ui| {
                         ui.set_width(body_w);
-                        self.render_reading_plate(ui, p, dark);
+                        inner_plate_rect = self.render_reading_plate(ui, p, dark);
                     },
                 );
             });
+            inner_plate_rect
         } else {
-            if self.show_toc && !self.headings.is_empty() {
-                let drawer = egui::Frame::new()
-                    .fill(p.panel)
-                    .stroke(Stroke::new(1.0_f32, p.border))
-                    .corner_radius(6)
-                    .inner_margin(egui::Margin::symmetric(10, 8))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width().max(1.0_f32));
-                        ui.label(design::caption("Outline", p.muted));
-                        ui.add_space(4.0_f32);
-                        let toc_id = egui::Id::new((&self.id_salt, "toc-drawer"));
-                        egui::ScrollArea::vertical()
-                            .id_salt(toc_id)
-                            .max_height(160.0_f32)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                self.render_outline_entries(ui, p);
-                            });
-                    });
-                design::specimen_card_chrome(
-                    ui.painter(),
-                    drawer.response.rect,
-                    6.0_f32,
-                    None,
-                    p,
-                    dark,
-                );
-                ui.add_space(6.0_f32);
+            self.render_reading_plate(ui, p, dark)
+        };
+
+        if close_rail {
+            self.toc_override = Some(false);
+        }
+
+        if has_headings {
+            let (pill_clicked, pill_rect) =
+                self.render_floating_outline_pill(ui, plate_rect, show_toc, p, dark);
+            if pill_clicked {
+                self.toc_override = Some(!show_toc);
+            } else if show_toc && !wide_rail {
+                self.render_toc_overlay_card(ui, plate_rect, pill_rect, p, dark);
             }
-            self.render_reading_plate(ui, p, dark);
+        }
+
+        if !self.query.is_empty() {
+            let (prev, next) = render_floating_match_pill(
+                ui,
+                &self.id_salt,
+                plate_rect,
+                self.active_match,
+                self.match_count,
+                false,
+                p,
+                dark,
+            );
+            if prev {
+                self.prev_match();
+            } else if next {
+                self.next_match();
+            }
         }
     }
 }
@@ -3436,6 +3608,115 @@ fn find_matches_ci(haystack: &str, needle: &str) -> Vec<(usize, usize)> {
         }
     }
     out
+}
+
+/// Renders a tiny translucent 24px bottom-right floating search match pill (`3 / 14 ▲ ▼`).
+/// Returns `(prev_clicked, next_clicked)`.
+#[allow(clippy::too_many_arguments)]
+fn render_floating_match_pill(
+    ui: &mut Ui,
+    id_salt: &str,
+    plate_rect: Rect,
+    active_match: usize,
+    match_count: usize,
+    capped: bool,
+    p: theme::Palette,
+    dark: bool,
+) -> (bool, bool) {
+    let vis = plate_rect.intersect(ui.clip_rect());
+    if vis.width() < 140.0_f32 || vis.height() < 48.0_f32 {
+        return (false, false);
+    }
+    let pill_h = 24.0_f32;
+    let inset_r = 16.0_f32;
+    let inset_b = 14.0_f32;
+    let top = (vis.bottom() - inset_b - pill_h).max(vis.top() + 4.0_f32);
+    let pill_rect = Rect::from_min_max(
+        egui::pos2(vis.left() + 8.0_f32, top),
+        egui::pos2(
+            (vis.right() - inset_r).max(vis.left() + 80.0_f32),
+            (top + pill_h).min(vis.bottom()),
+        ),
+    );
+
+    let pill_bg = Color32::from_rgba_unmultiplied(
+        p.panel.r(),
+        p.panel.g(),
+        p.panel.b(),
+        if dark { 232 } else { 240 },
+    );
+    let tone = if match_count == 0 {
+        Color32::from_rgb(228, 108, 102)
+    } else {
+        p.amber
+    };
+    let count_ink = p.ink_on(tone, pill_bg);
+    let btn_ink = p.ink_on(p.text, pill_bg);
+    let label = if match_count == 0 {
+        "0 matches".to_owned()
+    } else {
+        let suffix = if capped { "+" } else { "" };
+        format!(
+            "{} / {}{}",
+            active_match.saturating_add(1),
+            match_count,
+            suffix
+        )
+    };
+
+    let mut prev = false;
+    let mut next = false;
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt((id_salt, "floating-find-pill"))
+            .max_rect(pill_rect)
+            .layout(egui::Layout::right_to_left(Align::Center)),
+    );
+    egui::Frame::new()
+        .fill(pill_bg)
+        .stroke(Stroke::new(0.85_f32, p.border))
+        .corner_radius(egui::CornerRadius::same(12))
+        .inner_margin(egui::Margin::symmetric(8, 2))
+        .show(&mut child, |ui| {
+            ui.spacing_mut().interact_size.y = 18.0_f32;
+            ui.spacing_mut().item_spacing.x = 3.0_f32;
+            ui.spacing_mut().button_padding = egui::vec2(3.0_f32, 0.0_f32);
+            if match_count > 0 {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("▼").size(10.5_f32).color(btn_ink))
+                            .frame(false)
+                            .min_size(egui::vec2(18.0_f32, 18.0_f32)),
+                    )
+                    .on_hover_text("Next match")
+                    .clicked()
+                {
+                    next = true;
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("▲").size(10.5_f32).color(btn_ink))
+                            .frame(false)
+                            .min_size(egui::vec2(18.0_f32, 18.0_f32)),
+                    )
+                    .on_hover_text("Previous match")
+                    .clicked()
+                {
+                    prev = true;
+                }
+            }
+            ui.add(
+                egui::Label::new(
+                    RichText::new(label)
+                        .monospace()
+                        .size(11.0_f32)
+                        .color(count_ink),
+                )
+                .wrap_mode(egui::TextWrapMode::Extend)
+                .selectable(false),
+            );
+        });
+    (prev, next)
 }
 
 fn mini_pill(ui: &mut Ui, text: &str, color: Color32, p: theme::Palette) {

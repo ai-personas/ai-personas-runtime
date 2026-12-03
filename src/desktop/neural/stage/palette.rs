@@ -2,7 +2,9 @@
 //! or urgent need (sets Focus), or invoke Stage commands without menus.
 use super::{
     model::{clip, Need, NeedKind, NowState, StageModel},
-    state_color, Action, Actions, Focus, Tool, View,
+    state_color,
+    stream::DockMode,
+    Action, Actions, Focus, Tool, View,
 };
 use crate::desktop::theme;
 use eframe::egui::{
@@ -47,7 +49,7 @@ impl State {
     }
 
     fn ensure_cache(&mut self, view: &View) {
-        let generation = view.model.generation;
+        let generation = view.model.records_generation;
         if self
             .cache
             .as_ref()
@@ -149,6 +151,10 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("Finish run", "stop end finish", "Ask active run to settle"),
     ("Pause scheduling", "hold pause stop", "Hold global scheduling"),
     ("Resume waiting personas…", "wake resume continue", "Request fresh decisions"),
+    ("Live & Changes dock", "live minds stream changes dock bottom", "Open Live & Changes dock"),
+    ("Visual Delta Sequence", "delta diff visual sequence filmstrip changes", "Open Visual Delta Sequence dock"),
+    ("Expand Visual Delta Stage", "expand visual delta diff stage canvas compare", "Toggle full visual delta on Stage"),
+    ("Raw Activity Log", "raw activity log timeline events history", "Open Raw Activity Log dock"),
     ("Files & artifacts", "artifacts library assets files", "Browse workspace files"),
     ("File viewer…", "open file preview viewer", "Open a file preview"),
     ("Character Atlas", "map characters atlas", "Explore persona characters"),
@@ -170,13 +176,17 @@ fn command(index: usize) -> Action {
         6 => Action::FinishRun,
         7 => Action::Pause,
         8 => Action::ResumeAll,
-        9 => Action::OpenTool(Tool::Artifacts),
-        10 => Action::FileViewer,
-        11 => Action::OpenTool(Tool::Atlas),
-        12 => Action::OpenTool(Tool::Usage),
-        13 => Action::Settings,
-        14 => Action::Library,
-        15 => Action::OperatorDesk,
+        9 => Action::OpenDockMode(DockMode::LiveAndChanges),
+        10 => Action::OpenDockMode(DockMode::DeltaSequence),
+        11 => Action::ToggleDeltaStage,
+        12 => Action::OpenDockMode(DockMode::RawLog),
+        13 => Action::OpenTool(Tool::Artifacts),
+        14 => Action::FileViewer,
+        15 => Action::OpenTool(Tool::Atlas),
+        16 => Action::OpenTool(Tool::Usage),
+        17 => Action::Settings,
+        18 => Action::Library,
+        19 => Action::OperatorDesk,
         _ => Action::ToggleTheme,
     }
 }
