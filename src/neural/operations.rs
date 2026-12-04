@@ -1894,6 +1894,14 @@ fn validate_character_stance(
                                     )));
                                 }
                             }
+                        }
+                        // Packaging or looking up work does not resolve the
+                        // continuation choice. A formal departure is separate:
+                        // its validated operation releases responsibilities.
+                        if snapshot.development_version >= 21
+                            && !matches!(decision.work.status, Judgment::SharedSufficient)
+                            && !decision.operations.iter().any(|op| op.tool == "work.leave")
+                        {
                             let core_need_unsolved = snapshot.data["decision_continuity"]
                                 ["core_need_standing"]["original_need_satisfied_delivery_exists"]
                                 .as_bool()
@@ -1904,8 +1912,7 @@ fn validate_character_stance(
                                         .as_u64()
                                         == Some(0)
                                 });
-                            if snapshot.development_version >= 21
-                                && core_need_unsolved
+                            if core_need_unsolved
                                 && snapshot.data["decision_continuity"]["work_choice_on_wait"]
                                     .is_string()
                             {
@@ -1957,7 +1964,7 @@ fn validate_character_stance(
                                             ""
                                         };
                                         return Err(failure(format!(
-                                            "Your active exploration ({exploration:+.2}) and {forward_summary} remain strong while original_need still has no complete delivery{partial_note}. Either pivot to a genuinely different hypothesis, framework, method, or prototype with continuation.kind=\"ready\", or acknowledge \"exploration\" in character_stance.leading_drives and provide work_choice (open_result, basis, and independent.kind=\"none_identified\" or \"defer\" with reason >= 60 characters) explaining concretely why no distinct exploratory pivot is worthwhile right now."
+                                            "Your active exploration ({exploration:+.2}) and {forward_summary} remain strong while no current delivery stands as satisfying the original need{partial_note}. Either pivot to a genuinely different hypothesis, framework, method, or prototype with continuation.kind=\"ready\", or acknowledge \"exploration\" in character_stance.leading_drives and provide work_choice (open_result, basis, and independent.kind=\"none_identified\" or \"defer\" with reason >= 60 characters) explaining concretely why no distinct exploratory pivot is worthwhile right now."
                                         )));
                                     }
                                 }
