@@ -1902,25 +1902,22 @@ fn validate_character_stance(
     Ok(())
 }
 
-/// Reject a wait that nothing in the runtime can end: no other participant is
-/// active, the work remains unfinished, and the persona neither set its own
-/// timer, woke anyone, started anything that will report back, nor waits on a
-/// real open sub-activity/parent return. Checked transactionally against live
-/// state so concurrent waits cannot slip past each other. This forces no
-/// particular action; the persona still chooses to continue, set a timer,
-/// wake a peer, or stop honestly.
-fn validate_wait_can_end(
+/// Check the existing bases for a wait without an exact human request trigger.
+/// Check against live state in the adoption transaction so concurrent waits
+/// cannot slip past each other. Human request triggers are bound separately
+/// after synchronous operations have resolved their aliases.
+fn wait_allowed_without_human_return(
     db: &Connection,
     snapshot: &Snapshot,
     decision: &DecisionV4,
     wake_at_unix: Option<i64>,
     on_events: &[String],
-) -> Result<()> {
+) -> Result<bool> {
     if wake_at_unix.is_some()
         || snapshot.data["work"]["record"]["kind"] == "social"
         || snapshot.data["participation"]["accepted"] != true
     {
-        return Ok(());
+        return Ok(true);
     }
     // Live transactional peer liveness check (prevents concurrent-wait races and
     // cross-activity execution false positives).
@@ -1957,7 +1954,7 @@ fn validate_wait_can_end(
             || peer_has_inference
             || peer_has_outbox;
         if peer_active {
-            return Ok(());
+            return Ok(true);
         }
         if !matches!(p.continuation, Continuation::Stop { .. }) {
             wakeable_peer_ids.insert(p.persona);
@@ -2067,7 +2064,7 @@ fn validate_wait_can_end(
         )?
     };
     if !unfinished_outcomes && has_claimed_complete_delivery {
-        return Ok(());
+        return Ok(true);
     }
     // Sub-activity / parent returns are owned by personas who will act only when
     // an open child or parent activity actually exists (or is opened right here).
@@ -2078,12 +2075,12 @@ fn validate_wait_can_end(
                     && op.input["invitees"].as_array().is_some_and(|a| !a.is_empty())
             }))
     {
-        return Ok(());
+        return Ok(true);
     }
     if on_events.iter().any(|e| e.starts_with("requester_"))
         && super::activity_requests::has_open_parent_activity(db, &snapshot.work)?
     {
-        return Ok(());
+        return Ok(true);
     }
     let wakes_someone = decision.operations.iter().any(|op| {
         if tools::is_external(&op.tool) {
@@ -2116,14 +2113,14 @@ fn validate_wait_can_end(
         }
     });
     if wakes_someone {
-        return Ok(());
+        return Ok(true);
     }
     let has_work_job = store::job_index(db, true)?.iter().any(|job| {
         job["work"].as_str() == Some(snapshot.work.as_str())
             && matches!(job["state"].as_str(), Some("running" | "submitted"))
     });
     if has_work_job {
-        return Ok(());
+        return Ok(true);
     }
     let own_effects_pending: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM outbox WHERE actor=?1 AND work=?2 AND state IN ('pending','dispatched'))",
@@ -2131,11 +2128,9 @@ fn validate_wait_can_end(
         |r| r.get(0),
     )?;
     if own_effects_pending {
-        return Ok(());
+        return Ok(true);
     }
-    Err(failure(
-        "No other participant is active and work remains unfinished; an untimed wait without a waking operation has no scheduled wakeup and would leave the activity idle until external input arrives. Prefer continuing with ready to advance the remaining work, setting an explicit wake_at_unix for a timed wait, or waking a peer with a message/operation; only choose stop if your character and judgment genuinely conclude that no further participation is warranted.",
-    ))
+    Ok(false)
 }
 
 fn validate_workspace_relative_path(path: &str, tool: &str) -> Result<()> {
@@ -2220,7 +2215,9 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
         check_references(db,&decision.work.evidence)?;
         super::work_choice::validate(db, snapshot, decision)?;
         match &decision.continuation {Continuation::Ready{purpose} if purpose.trim().is_empty()=>return Err(failure("ready needs a purpose")),Continuation::Wait{reason,..}|Continuation::Stop{reason} if reason.trim().is_empty()=>return Err(failure("waiting/stopping needs a reason")),_=>{}}
-        if let Continuation::Wait{wake_at_unix,on_events,on_peer_settled,on_peer_publication,..}=&decision.continuation {
+        // Check existing liveness before operations can alter it. An exact human
+        // return can also justify waiting, but only once it has been bound below.
+        let has_other_wait_basis = if let Continuation::Wait{wake_at_unix,on_events,on_peer_settled,on_peer_publication,..}=&decision.continuation {
             if snapshot.development_version >= 20 {
                 if let Some(t) = *wake_at_unix {
                     let current_unix = now();
@@ -2233,8 +2230,10 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
             }
             super::peer_wait::validate_with_ops(snapshot, on_peer_settled, on_peer_publication, &decision.operations)?;
             if on_events.iter().any(|kind|kind.trim().is_empty()) {return Err(failure("Use nonblank event kinds for wait.on_events"));}
-            validate_wait_can_end(db, snapshot, decision, *wake_at_unix, on_events)?;
-        }
+            wait_allowed_without_human_return(db, snapshot, decision, *wake_at_unix, on_events)?
+        } else {
+            true
+        };
         let switching=!matches!(decision.next_model,NextModel::Preserve);
         if switching&&!snapshot.data["context_recovery"].is_null(){return Err(failure("Context recovery supplies metadata rather than full candidate, assessment, or experience bodies. Select and read the required records before activating or rolling back a character model."));}
         if switching {
@@ -2372,7 +2371,15 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
         part.cursor=snapshot.cursor;part.turn=part.turn.checked_add(1).ok_or_else(||failure("turn overflow"))?;
         part.continuation=decision.continuation.clone();part.last_judgment=Some(decision.work.clone());
         part.peer_request_cursors = match &mut part.continuation {
-            Continuation::Wait { on_events, .. } => super::human_requests::bind_waits(db, snapshot, on_events, &aliases, &part.peer_request_cursors)?,
+            Continuation::Wait { on_events, .. } => {
+                let cursors = super::human_requests::bind_waits(db, snapshot, on_events, &aliases, &part.peer_request_cursors)?;
+                if !has_other_wait_basis && !on_events.iter().any(|event| event.starts_with("human_request:")) {
+                    return Err(failure(
+                        "No other participant is active and work remains unfinished; an untimed wait without a waking operation or a specific outside request would leave the activity idle. If essential input is missing, wait for the exact open human request or the $id of a human.request created in this decision. Otherwise consider continuing with ready, setting an explicit wake_at_unix, or waking a peer; only choose stop if your character and judgment conclude that no further participation is warranted.",
+                    ));
+                }
+                cursors
+            },
             _ => BTreeMap::new(),
         };
         if snapshot.model.is_some() {
