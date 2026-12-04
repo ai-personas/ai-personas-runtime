@@ -1752,10 +1752,8 @@ struct RawSuppliedFile {
 
 #[derive(Clone)]
 struct RawCommandRun {
-    rowid: i64,
     id: u64,
     created: i64,
-    finished: i64,
     work_id: String,
     actor: String,
     from_is_operator: bool,
@@ -1864,7 +1862,6 @@ struct FlowEngine {
     parts_by_rowid: BTreeMap<i64, ParticipationTurn>,
     commands_by_rowid: BTreeMap<i64, RawCommandRun>,
     cmd_seq_by_inv_op: HashMap<(String, String), i64>,
-    cmd_seq_by_inv: HashMap<String, i64>,
     events_by_seq: BTreeMap<i64, RawEvent>,
 
     asset_producers: HashMap<String, ProducerInfo>,
@@ -1903,7 +1900,6 @@ impl FlowEngine {
             parts_by_rowid: BTreeMap::new(),
             commands_by_rowid: BTreeMap::new(),
             cmd_seq_by_inv_op: HashMap::new(),
-            cmd_seq_by_inv: HashMap::new(),
             events_by_seq: BTreeMap::new(),
             asset_producers: HashMap::new(),
             object_producers: HashMap::new(),
@@ -3241,14 +3237,11 @@ impl FlowEngine {
 
         let receipt_handle = format!("command_run:{vid}@{rev}");
         let receipt_digest = strip_object_prefix(digest).to_owned();
-        let finished = body.finished.unwrap_or(created);
         let elapsed_ms = elapsed_ms_between(body.started, body.finished);
 
         let raw_cmd = RawCommandRun {
-            rowid,
             id: stable_id("cmd", &rowid.to_string()),
             created,
-            finished,
             work_id,
             actor,
             from_is_operator,
@@ -3503,7 +3496,6 @@ impl FlowEngine {
                         self.cmd_seq_by_inv_op
                             .insert((inv_id.to_owned(), op_id), seq);
                     }
-                    self.cmd_seq_by_inv.entry(inv_id.to_owned()).or_insert(seq);
                     return true;
                 }
             }
@@ -3798,12 +3790,8 @@ impl FlowEngine {
             let linked_seq = raw
                 .invocation_id
                 .as_ref()
-                .and_then(|inv| {
-                    raw.operation_id
-                        .as_ref()
-                        .and_then(|op| self.cmd_seq_by_inv_op.get(&(inv.clone(), op.clone())).copied())
-                        .or_else(|| self.cmd_seq_by_inv.get(inv).copied())
-                });
+                .zip(raw.operation_id.as_ref())
+                .and_then(|(inv, op)| self.cmd_seq_by_inv_op.get(&(inv.clone(), op.clone())).copied());
             if let (Some(inv), Some(op)) = (&raw.invocation_id, &raw.operation_id) {
                 completed_inv_ops.insert((inv.clone(), op.clone()));
             }
@@ -4611,38 +4599,21 @@ impl FlowEngine {
             .as_deref()
             .and_then(|inv| turn_by_inv.get(inv).map(|(_, rid)| *rid));
 
-        let matched = if let Some(seq) = cmd_seq {
-            let mut prev_cursor = i64::MIN;
-            let mut found = None;
-            for pt in turns {
-                let is_different_inv = cmd.invocation_id.as_deref() != Some(pt.invocation_id.as_str());
-                let after_cmd_inv = cmd_inv_rowid.is_none_or(|rid| pt.rowid > rid);
-                if is_different_inv && after_cmd_inv && prev_cursor < seq && seq <= pt.cursor_seq {
-                    found = Some(*pt);
-                    break;
-                }
-                prev_cursor = pt.cursor_seq;
+        // This is cursor-based navigation, not evidence of bytes retained in the input.
+        // Without this operation's own result, another command or turn order is not a substitute.
+        let seq = cmd_seq?;
+        let mut prev_cursor = i64::MIN;
+        let mut matched = None;
+        for pt in turns {
+            let is_different_inv = cmd.invocation_id.as_deref() != Some(pt.invocation_id.as_str());
+            let after_cmd_inv = cmd_inv_rowid.is_none_or(|rid| pt.rowid > rid);
+            if is_different_inv && after_cmd_inv && prev_cursor < seq && seq <= pt.cursor_seq {
+                matched = Some(*pt);
+                break;
             }
-            found
-        } else {
-            None
-        };
-
-        let pt = matched.or_else(|| {
-            turns
-                .iter()
-                .copied()
-                .find(|pt| {
-                    if cmd.invocation_id.as_deref() == Some(pt.invocation_id.as_str()) {
-                        return false;
-                    }
-                    if let Some(cmd_rid) = cmd_inv_rowid {
-                        pt.rowid > cmd_rid
-                    } else {
-                        pt.accepted_at >= cmd.finished && pt.rowid > cmd.rowid
-                    }
-                })
-        })?;
+            prev_cursor = pt.cursor_seq;
+        }
+        let pt = matched?;
 
         // Enrich from full accepted TurnResponseSummary if loaded; otherwise use participation metadata.
         if let Some(resp) = self.turns_by_inv.get(&pt.invocation_id) {

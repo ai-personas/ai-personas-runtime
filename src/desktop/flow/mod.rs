@@ -96,8 +96,8 @@ impl FlowRelayKind {
     }
 }
 
-/// Deterministic link from a command's output to the next accepted turn of the same persona
-/// whose participation cursor consumed the command's `tool_result` event.
+/// Navigation to a later accepted turn whose cursor crossed this operation's tool result.
+/// This does not establish which output bytes were supplied to or used by the turn.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NextTurnReaction {
     pub invocation_id: String,
