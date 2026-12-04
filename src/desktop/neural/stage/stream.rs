@@ -2157,7 +2157,7 @@ fn show_live_dock_body(
     let inline_persona_chips = state.mode == DockMode::DeltaSequence
         && !delta_persona_items.is_empty()
         && hdr_bar_w >= 1160.0_f32
-        && delta_persona_items.len() <= 4;
+        && delta_persona_items.len() <= 5;
     let compact_tabs = hdr_bar_w < 860.0_f32;
 
     let mut next_mode: Option<DockMode> = None;
@@ -2715,7 +2715,7 @@ fn mind_card_width_for_row(avail_w: f32, count: usize, gap: f32, single_max: f32
         let max_w = if count == 2 { 440.0_f32 } else { 404.0_f32 };
         return all_w.min(max_w);
     }
-    for cols in [3usize, 2, 1] {
+    for cols in [4usize, 3, 2, 1] {
         if cols >= count {
             continue;
         }
@@ -6086,11 +6086,12 @@ fn paint_response_or_stance_well(
                                     }
                                     let st = resp.work_status.trim();
                                     if !st.is_empty() {
+                                        let st_label = humanize_work_status(st);
                                         let st_tone = work_status_tone(st, p);
                                         let sf = widgets::dual_wash(p, dark, st_tone);
                                         let si = p.ink_on(st_tone, sf);
                                         let sg = WidgetText::from(
-                                            RichText::new(st)
+                                            RichText::new(st_label)
                                                 .monospace()
                                                 .size(8.4_f32)
                                                 .strong()
@@ -6558,18 +6559,47 @@ fn format_duration_ms(ms: u64) -> String {
     }
 }
 
-fn work_status_tone(status: &str, p: theme::Palette) -> Color32 {
-    let lower = status.to_ascii_lowercase();
-    if lower.contains("ready") || lower.contains("done") || lower.contains("complete") {
-        theme::GREEN
-    } else if lower.contains("wait") || lower.contains("pause") || lower.contains("hold") {
-        p.amber
-    } else if lower.contains("block") || lower.contains("fail") || lower.contains("err") {
-        CORAL
-    } else if lower.contains("work") || lower.contains("active") || lower.contains("run") {
-        TEAL
+pub(super) fn humanize_work_status(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("ongoing") {
+        "Ongoing"
+    } else if trimmed.eq_ignore_ascii_case("partial") {
+        "Partial"
+    } else if trimmed.eq_ignore_ascii_case("blocked") {
+        "Blocked"
+    } else if trimmed.eq_ignore_ascii_case("individual_sufficient") {
+        "Slice ready"
+    } else if trimmed.eq_ignore_ascii_case("shared_sufficient") {
+        "Shared sufficient"
     } else {
-        p.muted
+        trimmed
+    }
+}
+
+fn work_status_tone(status: &str, p: theme::Palette) -> Color32 {
+    let trimmed = status.trim();
+    match trimmed {
+        "ongoing" => return TEAL,
+        "partial" => return p.amber,
+        "blocked" => return CORAL,
+        "individual_sufficient" => return p.accent,
+        "shared_sufficient" => return theme::GREEN,
+        _ => {}
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "ongoing" => TEAL,
+        "partial" => p.amber,
+        "blocked" => CORAL,
+        "individual_sufficient" | "slice ready" => p.accent,
+        "shared_sufficient" | "shared sufficient" => theme::GREEN,
+        _ if lower.contains("ready") || lower.contains("done") || lower.contains("complete") => {
+            theme::GREEN
+        }
+        _ if lower.contains("wait") || lower.contains("pause") || lower.contains("hold") => p.amber,
+        _ if lower.contains("block") || lower.contains("fail") || lower.contains("err") => CORAL,
+        _ if lower.contains("work") || lower.contains("active") || lower.contains("run") => TEAL,
+        _ => p.muted,
     }
 }
 
@@ -8048,7 +8078,7 @@ fn paint_flow_payload_well(
                     } else if !nt.continuation_detail.trim().is_empty() {
                         nt.continuation_detail.trim()
                     } else {
-                        nt.work_status.trim()
+                        humanize_work_status(&nt.work_status)
                     };
                     let nt_txt = format!("↻ Next turn: {}", clip(reason, 90));
                     let ng = WidgetText::from(
@@ -9803,15 +9833,16 @@ fn paint_next_turn_callout_card(
                                 );
                             },
                             |ui| {
-                                let turn_meta = if rx.work_status.is_empty() {
+                                let st = rx.work_status.trim();
+                                let turn_meta = if st.is_empty() {
                                     format!("Turn #{}", rx.turn_no)
                                 } else {
-                                    format!("Turn #{} · {}", rx.turn_no, rx.work_status)
+                                    format!("Turn #{} · {}", rx.turn_no, humanize_work_status(st))
                                 };
                                 paint_micro_tag(
                                     ui,
                                     &turn_meta,
-                                    work_status_tone(&rx.work_status, p),
+                                    work_status_tone(st, p),
                                     8.8_f32,
                                     p,
                                     dark,
@@ -10047,11 +10078,12 @@ fn paint_exchange_response_inspector(
                                                 .extra_letter_spacing(0.6_f32)
                                                 .color(p.ink(p.blue)),
                                         );
-                                        if !status.trim().is_empty() {
+                                        let st = status.trim();
+                                        if !st.is_empty() {
                                             paint_micro_tag(
                                                 ui,
-                                                status.trim(),
-                                                work_status_tone(status, p),
+                                                humanize_work_status(st),
+                                                work_status_tone(st, p),
                                                 8.6_f32,
                                                 p,
                                                 dark,

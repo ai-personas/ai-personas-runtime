@@ -276,14 +276,10 @@ impl App {
                                 if self.create_mode {
                                     let p = theme::palette(ui);
                                     let dark = ui.visuals().dark_mode;
-                                    let draft_hues: Vec<Color32> = self
-                                        .personas
-                                        .iter()
-                                        .enumerate()
+                                    let draft_hues: Vec<Color32> = persona_slug_ids(&self.personas)
+                                        .into_iter()
                                         .take(5)
-                                        .map(|(i, _)| {
-                                            neural::persona_color(&format!("persona-{}", i + 1))
-                                        })
+                                        .map(|slug_id| neural::persona_color(&slug_id))
                                         .collect();
                                     let lead_hue = draft_hues.first().copied().unwrap_or(p.accent);
                                     let lead_ink = p.ink(lead_hue);

@@ -770,6 +770,7 @@ fn internal(
                 ("moderate_friction_and_strain", &[("uncertainty", 0.35), ("ambiguity", 0.4), ("novelty", -0.3), ("evidence_conflict", 0.4), ("consequence", 0.4), ("reversibility", -0.3), ("urgency", 0.35), ("peer_relevance", 0.35), ("obligation_gap", 0.4), ("feasible_work", 0.35), ("progress", -0.35), ("repetition", 0.4), ("integration_gap", 0.35), ("social_opportunity", -0.25), ("criticism", 0.35), ("valence", -0.35), ("arousal", 0.35), ("dominance", -0.35)]),
                 ("uncharted_frontier", &[("novelty", 0.80), ("uncertainty", 0.75), ("ambiguity", 0.55), ("feasible_work", 0.75), ("obligation_gap", 0.55), ("repetition", -0.50), ("valence", 0.45), ("arousal", 0.45), ("dominance", 0.55)]),
                 ("unsolved_after_partial_setback", &[("uncertainty", 0.55), ("novelty", 0.40), ("feasible_work", 0.60), ("obligation_gap", 0.65), ("progress", -0.35), ("repetition", 0.35), ("evidence_conflict", 0.45), ("dominance", 0.30)]),
+                ("post_partial_room_conformity", &[("uncertainty", 0.55), ("novelty", 0.35), ("progress", 0.25), ("peer_relevance", 0.65), ("integration_gap", 0.40), ("obligation_gap", 0.30), ("feasible_work", 0.40), ("repetition", -0.25), ("evidence_conflict", 0.40)]),
             ];
             let mut diagnostic_probes = serde_json::Map::new();
             let mut max_saturated_axes = 0usize;
@@ -1891,6 +1892,74 @@ fn validate_character_stance(
                                     return Err(failure(format!(
                                         "Your active character_state strongly pulls toward continuing/exploring via {drive_list}, yet this decision chooses stop with no operations while work.status is not shared_sufficient. Either continue autonomously with continuation.kind=\"ready\" (or a constructive operation), or—if stopping genuinely fits best—acknowledge at least one of those active forward drives in character_stance.leading_drives and explicitly explain in character_stance.discretionary_effect and continuation.reason (>= 40 characters) why stopping overrides that pull."
                                     )));
+                                }
+                            }
+                            let core_need_unsolved = snapshot.data["decision_continuity"]
+                                ["core_need_standing"]["original_need_satisfied_delivery_exists"]
+                                .as_bool()
+                                .map(|satisfied| !satisfied)
+                                .unwrap_or_else(|| {
+                                    snapshot.data["decision_continuity"]["room_activity"]
+                                        ["claimed_complete_deliveries_count"]
+                                        .as_u64()
+                                        == Some(0)
+                                });
+                            if snapshot.development_version >= 21
+                                && core_need_unsolved
+                                && snapshot.data["decision_continuity"]["work_choice_on_wait"]
+                                    .is_string()
+                            {
+                                let exploration = values
+                                    .get("exploration")
+                                    .copied()
+                                    .unwrap_or(f64::NEG_INFINITY);
+                                let persistence = values
+                                    .get("persistence")
+                                    .copied()
+                                    .unwrap_or(f64::NEG_INFINITY);
+                                let initiative = values
+                                    .get("initiative")
+                                    .copied()
+                                    .unwrap_or(f64::NEG_INFINITY);
+                                if exploration >= 0.50
+                                    && (persistence >= 0.60 || initiative >= 0.60)
+                                {
+                                    let acknowledges_exploration = leading.contains("exploration");
+                                    let has_concrete_work_choice =
+                                        decision.work_choice.as_ref().is_some_and(|wc| {
+                                            match &wc.independent {
+                                                IndependentWork::NoneIdentified { reason }
+                                                | IndependentWork::Defer { reason, .. } => {
+                                                    reason.trim().chars().count() >= 60
+                                                }
+                                                IndependentWork::Pursue { .. } => false,
+                                            }
+                                        });
+                                    if !acknowledges_exploration || !has_concrete_work_choice {
+                                        let mut forward_parts = Vec::new();
+                                        if persistence >= 0.60 {
+                                            forward_parts
+                                                .push(format!("persistence ({persistence:+.2})"));
+                                        }
+                                        if initiative >= 0.60 {
+                                            forward_parts
+                                                .push(format!("initiative ({initiative:+.2})"));
+                                        }
+                                        let forward_summary = forward_parts.join(" / ");
+                                        let partial_note = if snapshot.data["decision_continuity"]
+                                            ["room_activity"]["partial_deliveries_count"]
+                                            .as_u64()
+                                            .unwrap_or(0)
+                                            > 0
+                                        {
+                                            " (only partial checkpoints)"
+                                        } else {
+                                            ""
+                                        };
+                                        return Err(failure(format!(
+                                            "Your active exploration ({exploration:+.2}) and {forward_summary} remain strong while original_need still has no complete delivery{partial_note}. Either pivot to a genuinely different hypothesis, framework, method, or prototype with continuation.kind=\"ready\", or acknowledge \"exploration\" in character_stance.leading_drives and provide work_choice (open_result, basis, and independent.kind=\"none_identified\" or \"defer\" with reason >= 60 characters) explaining concretely why no distinct exploratory pivot is worthwhile right now."
+                                        )));
+                                    }
                                 }
                             }
                         }

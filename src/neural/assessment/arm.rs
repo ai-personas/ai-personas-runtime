@@ -92,8 +92,18 @@ impl Numerics {
             baseline_eval.clone()
         };
         let (character_state, active_character_cue) = if projection >= 12 {
-            let mut state = if projection >= 14 {
+            let mut state = if projection >= 15 {
                 crate::persona_model::projection::character_state_with_history(
+                    p,
+                    contract,
+                    &evaluation,
+                    &baseline_eval,
+                    contextual,
+                    None,
+                    None,
+                )
+            } else if projection == 14 {
+                crate::persona_model::projection::character_state_with_history_v14(
                     p,
                     contract,
                     &evaluation,
@@ -128,8 +138,10 @@ impl Numerics {
                     }
                 }
             }
-            let cue = if projection >= 14 {
+            let cue = if projection >= 15 {
                 crate::persona_model::projection::recency_cue(&state)
+            } else if projection == 14 {
+                crate::persona_model::projection::recency_cue_v14(&state)
             } else {
                 crate::persona_model::projection::recency_cue_v13(&state)
             };

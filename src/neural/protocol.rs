@@ -21,10 +21,12 @@ pub struct CharacterStance {
     #[serde(default)]
     #[schemars(extend("items" = {"type": "string", "minLength": 1}))]
     pub restrained_axes: Vec<String>,
-    /// One concise, concrete sentence naming how your active leading drives and restrained axes
-    /// shape both this turn's concrete actions/operations AND your continuation (`ready` vs
-    /// `wait` vs `stop`), not merely reply tone (never boilerplate or a verbatim copy of
-    /// work.reason).
+    /// One concise, concrete sentence naming how your active leading drives (including
+    /// `exploration`, `persistence`, `initiative`, `challenge`) and restrained axes genuinely
+    /// steer both this turn's concrete actions/operations AND your continuation (`ready` vs
+    /// `wait` vs `stop`), not merely reply tone — never boilerplate, a verbatim copy of
+    /// work.reason, or citing a high forward drive like `persistence` merely to rationalize
+    /// stopping after a partial subtask.
     #[schemars(length(min = 1))]
     pub discretionary_effect: String,
 }
@@ -224,7 +226,7 @@ pub enum IndependentWork {
     Pursue { action: String },
     /// A specific avenue you see but choose not to pursue now. This is not a claim that it is blocked or exhausted.
     Defer { action: String, reason: String },
-    /// No useful independent step identified right now. Explain concretely why waiting or stopping fits better than starting another exploratory, analytical, or constructive step right now.
+    /// No worthwhile independent step or exploratory pivot identified right now. When original_need remains unresolved, explain concretely why stopping or waiting fits better than pivoting to a genuinely different hypothesis, formulation, method, or prototype.
     NoneIdentified { reason: String },
 }
 
@@ -239,7 +241,7 @@ pub enum Judgment {
     Blocked,
     /// Meaningful partial progress exists, but essential parts of your committed scope or the brief remain incomplete.
     Partial,
-    /// Your own committed part is complete and ready for peers, while team integration or peers' parts may still remain.
+    /// Your current committed slice is complete and ready for peers, while peers' parts or broader unsolved aspects of original_need may still remain (a partial checkpoint, not by itself a reason to stop when your character favors further exploration, invention, or pivoting to a new approach).
     IndividualSufficient,
     /// The collective work and converged delivery satisfy the brief as a whole, not merely your own slice.
     SharedSufficient,
@@ -471,8 +473,9 @@ pub enum Continuation {
         on_peer_publication: Vec<PeerPublication>,
     },
     /// Conclude participation only when your character and judgment genuinely determine no
-    /// further worthwhile work should be taken right now — never as an automatic post-reply
-    /// sign-off while `original_need` remains open and feasible avenues remain.
+    /// further worthwhile exploration, pivot, or refinement should be taken right now — never
+    /// as an automatic post-review or post-subtask sign-off while original_need remains
+    /// unsolved and your active character drives pull toward further discovery.
     Stop {
         reason: String,
     },

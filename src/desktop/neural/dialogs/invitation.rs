@@ -364,7 +364,7 @@ pub(super) fn show_body(
                 RichText::new(if social {
                     "An opening topic is optional. Each persona decides whether and how to join."
                 } else {
-                    "Describe what you want to receive. Each persona chooses its contribution, tools and collaborators."
+                    "Describe the task or open question. Each persona chooses its approach, tools, and collaborators."
                 })
                 .size(theme::SMALL_TEXT)
                 .color(p.muted),
@@ -377,7 +377,7 @@ pub(super) fn show_body(
     ui.strong(if social {
         "Opening topic"
     } else {
-        "Requested result"
+        "Task brief"
     });
     multiline(
         ui,
@@ -385,7 +385,7 @@ pub(super) fn show_body(
         if social {
             "Leave open for participants to choose…"
         } else {
-            "What should you be able to use when the work is done?"
+            "Describe the problem, goal, or exploration you want the team to pursue..."
         },
     );
     sources.picker.show(ui, &mut sources.files);

@@ -1952,10 +1952,15 @@ fn overview(
         .iter()
         .filter(|person| person.state == NowState::Paused)
         .count();
-    let scoped_waiting_or_stopped = scoped_personas
+    let scoped_waiting = scoped_personas
         .iter()
-        .filter(|person| matches!(person.state, NowState::Waiting | NowState::Stopped))
+        .filter(|person| person.state == NowState::Waiting)
         .count();
+    let scoped_stopped = scoped_personas
+        .iter()
+        .filter(|person| person.state == NowState::Stopped)
+        .count();
+    let scoped_waiting_or_stopped = scoped_waiting + scoped_stopped;
 
     let scope_crumb = view
         .scope_work
@@ -2017,9 +2022,15 @@ fn overview(
         "all idle".to_owned()
     } else if scoped_personas
         .iter()
-        .any(|person| person.state == NowState::Waiting)
+        .all(|person| person.state == NowState::Waiting)
     {
         "all waiting".to_owned()
+    } else if scoped_waiting > 0 && scoped_stopped > 0 {
+        format!("{scoped_waiting} waiting · {scoped_stopped} stopped")
+    } else if scoped_waiting > 0 {
+        format!("{scoped_waiting} waiting")
+    } else if scoped_stopped > 0 {
+        format!("{scoped_stopped} stopped")
     } else {
         "quiet".to_owned()
     };
@@ -2232,10 +2243,15 @@ fn overview(
             }
             let (dock_label, dock_tip) = live_dock_action_label(stream);
             if scoped_waiting_or_stopped > 0 {
+                let wake_label = if scoped_stopped > 0 {
+                    "Wake / Resume team"
+                } else {
+                    "Wake waiting team"
+                };
                 ui.add_space(6.0_f32);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(6.0_f32, 4.0_f32);
-                    if compact_action_button(ui, "Wake waiting team", TEAL, !view.busy).clicked() {
+                    if compact_action_button(ui, wake_label, TEAL, !view.busy).clicked() {
                         actions.push(Action::ResumeAll);
                     }
                     if secondary_link(ui, dock_label).on_hover_text(dock_tip).clicked() {
@@ -3481,7 +3497,14 @@ fn paint_next_turn_callout(ui: &mut Ui, rx: &NextTurnReaction, p: theme::Palette
         "↻ Consumed in next turn".to_owned()
     };
     let status_part = non_empty(&rx.work_status)
-        .map(|st| format!(" · [{}]", st.replace('_', " ")))
+        .map(|st| {
+            let label = stream::humanize_work_status(st);
+            if label.contains('_') {
+                format!(" · [{}]", label.replace('_', " "))
+            } else {
+                format!(" · [{label}]")
+            }
+        })
         .unwrap_or_default();
     let reason = non_empty(&rx.work_reason)
         .or_else(|| non_empty(&rx.continuation_detail))

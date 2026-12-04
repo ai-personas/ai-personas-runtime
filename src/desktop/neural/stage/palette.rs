@@ -150,7 +150,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("Run workspace", "start follow play go", "Follow live workspace activity"),
     ("Finish run", "stop end finish", "Ask active run to settle"),
     ("Pause scheduling", "hold pause stop", "Hold global scheduling"),
-    ("Resume waiting personas…", "wake resume continue", "Request fresh decisions"),
+    ("Wake / Resume personas…", "wake resume stopped continue", "Request fresh decisions"),
     ("Live & Changes dock", "live minds stream changes dock bottom", "Open Live & Changes dock"),
     ("Flow & Outputs dock", "flow outputs relay terminal command", "Open Flow & Outputs live relay dock"),
     ("Expand Flow & Outputs", "expand flow outputs relay stage", "Expand Flow & Outputs visual relay diagram in-place"),

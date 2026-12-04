@@ -239,7 +239,12 @@ impl Dialog {
                 accent: if name.trim().is_empty() {
                     PURPLE
                 } else {
-                    persona_color(name.trim())
+                    let slug = crate::desktop::start::slugify_persona_name(name);
+                    if slug.is_empty() {
+                        persona_color(&name.trim().to_ascii_lowercase())
+                    } else {
+                        persona_color(&slug)
+                    }
                 },
                 default_w: 530.0_f32,
                 default_h: 580.0_f32,
@@ -859,10 +864,13 @@ impl App {
                             } else {
                                 name.trim()
                             };
+                            let preview_slug = crate::desktop::start::slugify_persona_name(name);
                             let preview_hue = if name.trim().is_empty() {
                                 PURPLE
+                            } else if preview_slug.is_empty() {
+                                persona_color(&name.trim().to_ascii_lowercase())
                             } else {
-                                persona_color(preview_key)
+                                persona_color(&preview_slug)
                             };
                             let has_provider_before = self
                                 .records("personas")
@@ -932,7 +940,9 @@ impl App {
                                 for preset in crate::desktop::start::ARCHETYPE_PRESETS {
                                     let selected =
                                         matched_preset.is_some_and(|m| m.name == preset.name);
-                                    let hue = persona_color(preset.name);
+                                    let slug =
+                                        crate::desktop::start::slugify_persona_name(preset.name);
+                                    let hue = persona_color(&slug);
                                     let fill = p.field.lerp_to_gamma(
                                         hue,
                                         if dark {

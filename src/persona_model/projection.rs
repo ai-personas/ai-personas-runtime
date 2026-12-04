@@ -113,7 +113,31 @@ pub fn character_state_with_history(
         contextual,
         previous,
         appraisal_age_decisions,
-        true,
+        Some(15),
+    )
+}
+
+/// Legacy v14 character state projection retained for exact byte-level
+/// verification of historical `REPLAY_PROJECTION == 14` assessments and
+/// v14 decision snapshots.
+pub fn character_state_with_history_v14(
+    package: &ModelPackage,
+    contract: &FeatureContract,
+    current: &Evaluation,
+    baseline: &Evaluation,
+    contextual: bool,
+    previous: Option<&Evaluation>,
+    appraisal_age_decisions: Option<u64>,
+) -> Result<Value> {
+    character_state_with_history_impl(
+        package,
+        contract,
+        current,
+        baseline,
+        contextual,
+        previous,
+        appraisal_age_decisions,
+        Some(14),
     )
 }
 
@@ -137,7 +161,7 @@ pub fn character_state_with_history_v13(
         contextual,
         previous,
         appraisal_age_decisions,
-        false,
+        None,
     )
 }
 
@@ -150,8 +174,9 @@ fn character_state_with_history_impl(
     contextual: bool,
     previous: Option<&Evaluation>,
     appraisal_age_decisions: Option<u64>,
-    v14: bool,
+    projection_version: Option<u64>,
 ) -> Result<Value> {
+    let expanded_poles = projection_version.is_some_and(|v| v >= 14);
     let connections = package.appraisal_connections(contract)?;
 
     let mut strong_positive: Vec<(f64, &str)> = Vec::new();
@@ -193,7 +218,7 @@ fn character_state_with_history_impl(
         all_desc.iter().map(|(v, _)| *v).sum::<f64>() / (all_desc.len() as f64)
     };
 
-    let dominant_poles: Vec<(f64, &str)> = if v14 {
+    let dominant_poles: Vec<(f64, &str)> = if expanded_poles {
         let strong: Vec<(f64, &str)> = all_desc
             .iter()
             .copied()
@@ -220,7 +245,7 @@ fn character_state_with_history_impl(
     };
     let dominant_set: BTreeSet<&str> = dominant_poles.iter().map(|(_, axis)| *axis).collect();
 
-    let restrained_poles: Vec<(f64, &str)> = if v14 {
+    let restrained_poles: Vec<(f64, &str)> = if expanded_poles {
         let strong: Vec<(f64, &str)> = all_asc
             .iter()
             .copied()
@@ -445,8 +470,8 @@ fn character_state_with_history_impl(
             "strong_restraint": format_band(&strong_negative),
         },
     });
-    if v14 {
-        state["projection_version"] = json!(14);
+    if let Some(version) = projection_version {
+        state["projection_version"] = json!(version);
     }
     if !shifts.is_empty() {
         state["situational_shifts"] = Value::Array(shifts.into_iter().map(|(_, _, v)| v).collect());
@@ -528,6 +553,76 @@ fn format_modeled_affect_summary(state: &Value) -> Value {
 }
 
 fn build_continuation_pull(state: &Value) -> Value {
+    const FORWARD_DRIVE_AXES: [&str; 4] = [
+        "exploration",
+        "persistence",
+        "initiative",
+        "challenge",
+    ];
+    const VALUE_AXES: [&str; 5] = [
+        "exploration",
+        "persistence",
+        "initiative",
+        "challenge",
+        "verification",
+    ];
+    let Some(inclinations) = state.get("inclinations").and_then(Value::as_object) else {
+        return Value::Null;
+    };
+    let mut values = serde_json::Map::new();
+    let mut active: Vec<(f64, &str)> = Vec::new();
+    let mut restrained: Vec<(f64, &str)> = Vec::new();
+    let mut exploration: Option<f64> = None;
+    let mut persistence: Option<f64> = None;
+    let mut initiative: Option<f64> = None;
+    for axis in VALUE_AXES {
+        if let Some(raw) = inclinations
+            .get(axis)
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+        {
+            let v = round3(raw);
+            values.insert(axis.into(), json!(v));
+            match axis {
+                "exploration" => exploration = Some(v),
+                "persistence" => persistence = Some(v),
+                "initiative" => initiative = Some(v),
+                _ => {}
+            }
+            if FORWARD_DRIVE_AXES.contains(&axis) {
+                if v >= 0.35 {
+                    active.push((v, axis));
+                } else if v <= -0.20 {
+                    restrained.push((v, axis));
+                }
+            }
+        }
+    }
+    if values.is_empty() {
+        return Value::Null;
+    }
+    active.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    restrained.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    let active_forward_drives: Vec<String> = active
+        .into_iter()
+        .map(|(v, axis)| format!("{axis} {}", fmt_signed2(v)))
+        .collect();
+    let restrained_forward_drives: Vec<String> = restrained
+        .into_iter()
+        .map(|(v, axis)| format!("{axis} {}", fmt_signed2(v)))
+        .collect();
+    let exploratory_drive_active = exploration.is_some_and(|e| e >= 0.45)
+        && (persistence.is_some_and(|p| p >= 0.45)
+            || initiative.is_some_and(|i| i >= 0.45));
+    json!({
+        "values": Value::Object(values),
+        "active_forward_drives": active_forward_drives,
+        "restrained_forward_drives": restrained_forward_drives,
+        "exploratory_drive_active": exploratory_drive_active,
+    })
+}
+
+fn build_continuation_pull_v14(state: &Value) -> Value {
     const FORWARD_AXES: [&str; 5] = [
         "persistence",
         "exploration",
@@ -576,9 +671,19 @@ fn build_continuation_pull(state: &Value) -> Value {
     })
 }
 
-/// Compact v14 character recency cue derived from a projected `character_state`
+/// Compact v15 character recency cue derived from a projected `character_state`
 /// object, intended for placement at the tail of `snapshot.data`.
 pub fn recency_cue(state: &Value) -> Value {
+    recency_cue_with_continuation_pull(state, build_continuation_pull(state))
+}
+
+/// Legacy v14 compact character recency cue retained for exact verification of
+/// historical `REPLAY_PROJECTION == 14` assessments and v14 decision snapshots.
+pub fn recency_cue_v14(state: &Value) -> Value {
+    recency_cue_with_continuation_pull(state, build_continuation_pull_v14(state))
+}
+
+fn recency_cue_with_continuation_pull(state: &Value, continuation_pull: Value) -> Value {
     let meanings = standard_output_meanings();
     let format_poles = |key: &str, limit: usize| -> Vec<Value> {
         state[key]
@@ -604,7 +709,6 @@ pub fn recency_cue(state: &Value) -> Value {
     let dominant_poles = format_poles("dominant_poles", 6);
     let restrained_poles = format_poles("restrained_poles", 6);
     let top_tension = format_top_tension(state);
-    let continuation_pull = build_continuation_pull(state);
 
     let mut recent_or_situational_shifts: Vec<String> = Vec::new();
     let mut shifted_axes: BTreeSet<&str> = BTreeSet::new();

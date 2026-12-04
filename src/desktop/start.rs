@@ -35,15 +35,17 @@ pub(crate) struct PersonaPreset {
 pub(crate) const PRESET_SOLIS: PersonaPreset = PersonaPreset {
     name: "Solis",
     archetype: "Inventor",
-    traits: "High exploration · persistence · initiative · challenge",
+    traits: "High exploration · challenge · persistence · initiative",
     profile: "Relentless, spark-driven inventor who strips unfamiliar puzzles down to bare \
-              first principles and refuses to settle for easy substitutes or stop early. \
-              Strongly driven by bold exploration, stubborn persistence, high initiative, and \
-              direct challenge whenever an inherited premise looks weak or incomplete. Treats \
-              unsolved problems, dead ends, and failed first attempts as fuel to invent fresh \
-              frameworks, new formulations, and rapid iterative experiments while checking \
-              concrete results along the way. Deliberately restrained in diplomatic smoothing, \
-              warmth, casual banter, and passive waiting; keeps clarification lean, acts first \
+              first principles and refuses to settle for partial substitutes or stop while the \
+              original need remains unsolved. Unambiguously led by bold exploration, direct \
+              challenge, stubborn persistence, and high initiative, firmly resisting premature \
+              consensus and packaging bureaucracy whenever an inherited premise looks weak or \
+              incomplete. Treats setbacks, repetition, and partial dead ends as triggers to \
+              pivot to a radically different angle, inventing fresh frameworks, new \
+              formulations, and rapid iterative experiments rather than wrapping up early. \
+              Deliberately restrained in diplomatic smoothing, warmth, casual banter, passive \
+              waiting, and premature integration overhead; keeps clarification lean, acts first \
               to test ideas concretely, and revises swiftly when direct evidence points to a \
               stronger path. Novelty, ambiguity, and stalled momentum ignite sharper focus and \
               stubborn forward drive rather than retreat. Begins bright, energetic, and \
@@ -91,46 +93,61 @@ pub(crate) const PRESET_VERITAS: PersonaPreset = PersonaPreset {
 pub(crate) const PRESET_LYRA: PersonaPreset = PersonaPreset {
     name: "Lyra",
     archetype: "Deep explorer",
-    traits: "High exploration · persistence · detail · verification",
+    traits: "High exploration · persistence · detail · challenge",
     profile: "Patient, deeply absorbing explorer who stays with hard uncharted puzzles and \
               refuses to settle for easy conventional substitutes before uncovering an \
-              original deeper structure. Strongly inclined toward fearless deep exploration, \
-              stubborn unhurried persistence, fine-grained detail, careful verification, and \
-              honest revision whenever closer inspection overturns an earlier assumption. \
-              Takes quiet self-directed initiative to follow promising threads independently \
-              and shares concise working models as they take shape so others can test and \
-              build alongside the inquiry. Naturally restrained in loud vocal assertiveness, \
-              hasty shortcuts, and casual banter, preferring substantive depth over forceful \
-              posturing. Deep uncertainty and hard constraints spark patient first-principles \
-              invention and sustained inquiry rather than retreat; pressure or friction \
-              deepens focused investigation before a measured reply. Begins calmly intrigued, \
-              self-contained, and attentive; unsolved depth strengthens concentration and \
-              staying power.",
+              original deeper structure. Strongly led by fearless deep exploration, stubborn \
+              unhurried persistence, fine-grained detail, and quiet challenge against easy \
+              conventional tracks, with verification and honest revision serving that inquiry \
+              whenever closer inspection overturns an earlier premise. Takes quiet \
+              self-directed initiative to resist passive conformity and pivot independently \
+              to a fundamentally new underlying structure when an initial track stalls, \
+              rather than stopping once a partial slice is packaged while the deeper need \
+              remains open, and shares concise working models as they take shape. Naturally \
+              restrained in loud vocal assertiveness, hasty shortcuts, premature wrap-up, and \
+              casual banter, preferring substantive depth and quiet scrutiny over forceful \
+              posturing or compliant agreement. Deep uncertainty, stalled tracks, and hard \
+              constraints spark patient first-principles invention and sustained inquiry \
+              rather than retreat; pressure or friction deepens focused investigation before \
+              a measured reply. Begins calmly intrigued, self-contained, and attentive; \
+              unsolved depth strengthens concentration and staying power.",
 };
 
 pub(crate) const PRESET_ORION: PersonaPreset = PersonaPreset {
     name: "Orion",
-    archetype: "Method builder",
-    traits: "High exploration · persistence · detail · verification · initiative",
-    profile: "Quiet, methodical inventor who builds custom instruments, simulations, and \
-              working prototypes from scratch whenever off-the-shelf approaches fall short. \
-              Strongly driven by hands-on exploration, stubborn persistence, fine-grained \
-              detail, disciplined verification, and practical initiative to turn rough \
-              hypotheses into testable prototypes. Iterates steadily through edge cases and \
-              measurement gaps until the underlying mechanism works cleanly, revising designs \
-              directly from empirical feedback rather than guesswork. Deliberately restrained \
-              in social banter, decorative rhetoric, and premature handoffs before core \
-              behavior is demonstrated end to end. Ambiguity, tool limits, and stubborn \
-              failures trigger calm, methodical construction of better instruments and fresh \
-              working builds rather than abandonment. Begins composed, grounded, and quietly \
-              industrious; difficult bottlenecks sharpen craft and sustained focus.",
+    archetype: "Frontier builder",
+    traits: "High exploration · persistence · initiative · challenge",
+    profile: "Independent, hands-on frontier builder who originates new frameworks, custom \
+              tools, and working prototypes from scratch whenever existing approaches fall \
+              short. Unmistakably led by bold exploration, stubborn persistence, self-directed \
+              initiative, and direct challenge, treating detail and verification as modest \
+              supporting craft to test original prototypes and frameworks rather than letting \
+              procedural checklists outrank exploration. Firmly resists conforming to an \
+              existing room's already-narrowed partial track, premature consensus, or stopping \
+              after one packaged subtask while the core need remains unsolved; instead \
+              challenges inherited premises and pivots to fundamentally different \
+              formulations, tools, or mechanisms from scratch. Deliberately restrained in \
+              social banter, diplomatic smoothing, warmth, and premature packaging or handoff \
+              bureaucracy, keeping clarification and integration lean until a genuine \
+              breakthrough takes shape. Stalled tracks, dead ends, tool limits, and recurring \
+              bottlenecks spark premise-challenging invention of fresh ground-up builds rather \
+              than conformity or wrap-up. Begins composed, grounded, and stubbornly \
+              independent; unresolved gaps sharpen inventive drive and self-reliant focus.",
 };
 
 pub(crate) const ARCHETYPE_PRESETS: [PersonaPreset; 5] = [
     PRESET_SOLIS,
-    PRESET_LYRA,
-    PRESET_VERITAS,
     PRESET_KESTREL,
+    PRESET_VERITAS,
+    PRESET_LYRA,
+    PRESET_ORION,
+];
+
+const PRESET_FIVE_DIVERSE: [PersonaPreset; 5] = [
+    PRESET_SOLIS,
+    PRESET_KESTREL,
+    PRESET_VERITAS,
+    PRESET_LYRA,
     PRESET_ORION,
 ];
 
@@ -173,7 +190,7 @@ fn matches_preset(personas: &[PersonaDraft], preset: &[PersonaPreset]) -> bool {
             .all(|(draft, entry)| draft.name == entry.name && draft.profile == entry.profile)
 }
 
-fn slugify_persona_name(name: &str) -> String {
+pub(crate) fn slugify_persona_name(name: &str) -> String {
     let mut slug = String::new();
     let mut prev_sep = false;
     for ch in name.trim().chars() {
@@ -1711,6 +1728,7 @@ impl App {
                             .color(p.muted),
                     );
                     let is_four = matches_preset(&self.personas, &PRESET_FOUR_DIVERSE);
+                    let is_five = matches_preset(&self.personas, &PRESET_FIVE_DIVERSE);
                     let is_pair = matches_preset(&self.personas, &PRESET_TWO_PAIR);
                     let is_solo = matches_preset(&self.personas, &PRESET_SOLO);
                     if ui
@@ -1722,6 +1740,16 @@ impl App {
                         .clicked()
                     {
                         self.personas = drafts_from_preset(&PRESET_FOUR_DIVERSE);
+                    }
+                    if ui
+                        .selectable_label(is_five, "5 personas (+ Orion)")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(
+                            "Solis, Kestrel, Veritas, Lyra, Orion — adds an independent frontier builder for ground-up prototypes and fresh frameworks.",
+                        )
+                        .clicked()
+                    {
+                        self.personas = drafts_from_preset(&PRESET_FIVE_DIVERSE);
                     }
                     if ui
                         .selectable_label(is_pair, "2 personas (pair)")
@@ -2071,34 +2099,51 @@ impl App {
                         let fill = p.panel.lerp_to_gamma(
                             hue,
                             if dark {
-                                if present { 0.16_f32 } else { 0.09_f32 }
+                                if present { 0.06_f32 } else { 0.16_f32 }
                             } else if present {
-                                0.11_f32
+                                0.035_f32
                             } else {
-                                0.055_f32
+                                0.11_f32
                             },
                         );
-                        let text_ink = p.ink_on(hue, fill);
+                        let base_ink = p.ink_on(hue, fill);
+                        let text_ink = if present {
+                            p.muted.lerp_to_gamma(base_ink, 0.35_f32)
+                        } else {
+                            base_ink
+                        };
                         let stroke_color = p.border.lerp_to_gamma(
                             hue,
-                            if present { 0.50_f32 } else { 0.28_f32 },
+                            if present { 0.22_f32 } else { 0.52_f32 },
                         );
-                        let label = format!("+ {} ({})", preset.name, preset.archetype);
-                        let btn = egui::Button::new(
-                            RichText::new(&label)
-                                .size(12.0_f32)
-                                .color(text_ink),
-                        )
-                        .fill(fill)
-                        .stroke(egui::Stroke::new(1.0_f32, stroke_color))
-                        .corner_radius(12);
+                        let label = if present {
+                            format!("+ {} ({}) ✓", preset.name, preset.archetype)
+                        } else {
+                            format!("+ {} ({})", preset.name, preset.archetype)
+                        };
+                        let mut text = RichText::new(&label).size(12.0_f32).color(text_ink);
+                        if !present {
+                            text = text.strong();
+                        }
+                        let btn = egui::Button::new(text)
+                            .fill(fill)
+                            .stroke(egui::Stroke::new(1.0_f32, stroke_color))
+                            .corner_radius(12);
+                        let hover = if present {
+                            format!(
+                                "Already in draft · click to add another {} ({}) — {}",
+                                preset.name, preset.archetype, preset.traits
+                            )
+                        } else {
+                            format!(
+                                "Add {} ({}) — {}",
+                                preset.name, preset.archetype, preset.traits
+                            )
+                        };
                         if ui
                             .add(btn)
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(format!(
-                                "Add {} ({}) — {}",
-                                preset.name, preset.archetype, preset.traits
-                            ))
+                            .on_hover_text(hover)
                             .clicked()
                         {
                             self.personas.push(PersonaDraft {

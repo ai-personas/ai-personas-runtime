@@ -1,5 +1,5 @@
 //! Optional account of the owner's independent work. Validate a stated choice
-//! before effects; a reasoned wait does not require a second decision procedure.
+//! before effects; a reasoned wait or stop does not require a second decision procedure.
 use super::{
     context::{self, Snapshot},
     development, failure, human_requests,
@@ -56,6 +56,11 @@ fn basis(db: &Connection, s: &Snapshot, r: &str) -> bool {
                     .flatten()
                     .any(|v| v["reference"] == r)
             })
+        || d["deliveries"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|v| v["review"]["reference"] == r)
         || d["agreements"]
             .as_array()
             .into_iter()
@@ -134,12 +139,12 @@ pub(super) fn validate(db: &Connection, s: &Snapshot, decision: &DecisionV4) -> 
         };
     };
     if choice.open_result.trim().is_empty() || !basis(db, s, &choice.basis) {
-        return Err(failure("Identify the open part of the requested result and give work_choice.basis as an exact observation from THIS input (e.g. work.reference for the mandate, a supplied outcome view, or new_events[].experience for an actual return). A citation inside a note is not a read."));
+        return Err(failure("Identify the open part of the requested result and give work_choice.basis as an exact observation from THIS input (e.g. work.reference for the mandate, a supplied outcome or delivery view, or new_events[].experience for an actual return). A citation inside a note is not a read."));
     }
     let valid = match &choice.independent {
         IndependentWork::Pursue { action } => {
             if !matches!(decision.continuation, Continuation::Ready { .. }) {
-                return Err(failure("If you choose independent work to pursue next, stay ready. To wait instead, record why you defer that avenue or see no useful independent step."));
+                return Err(failure("If you choose independent work to pursue next, stay ready. To wait or stop instead, record why you defer that avenue or see no worthwhile independent step."));
             }
             !action.trim().is_empty()
         }

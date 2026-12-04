@@ -48,8 +48,22 @@ pub(super) fn comparison_then(db: &Connection, owner: &str, work: &str, call: &s
 }
 
 pub(super) fn frame(db: &Connection, part: &Participation, data: &Value) -> Result<Option<Value>> {
-    let has_accepted_complete_delivery = data["deliveries"]
-        .as_array()
+    let from = match part.continuation {
+        Continuation::Ready { .. } => "ready",
+        Continuation::Wait { .. } => "wait",
+        Continuation::Stop { .. } if part.pending_resume.is_some() => "stop_resumed",
+        Continuation::Stop { .. } => return Ok(None),
+    };
+    let deliveries = data["deliveries"].as_array();
+    let has_current_claimed_complete_delivery = deliveries
+        .into_iter()
+        .flatten()
+        .any(|d| {
+            d["scope"] == "claimed_complete"
+                && d["review"]["accepted"].as_bool() != Some(false)
+                && d["mandate"]["same_revision"].as_bool() != Some(false)
+        });
+    let has_accepted_complete_delivery = deliveries
         .into_iter()
         .flatten()
         .any(|d| {
@@ -57,13 +71,17 @@ pub(super) fn frame(db: &Connection, part: &Participation, data: &Value) -> Resu
                 && d["review"]["accepted"] == true
                 && d["mandate"]["same_revision"].as_bool() != Some(false)
         });
-    let unfinished = part.last_judgment.as_ref().is_some_and(|j| {
-        !j.remaining.is_empty()
-            || matches!(
-                j.status,
-                Judgment::Ongoing | Judgment::Partial | Judgment::Blocked
-            )
-    }) || (part.pending_resume.is_some() && !has_accepted_complete_delivery);
+    // Keep unfinished-need framing active across narrow subtask checkpoints
+    // until a current, unrejected claimed_complete delivery exists for the work.
+    let unfinished = !has_current_claimed_complete_delivery
+        || part.last_judgment.as_ref().is_some_and(|j| {
+            !j.remaining.is_empty()
+                || matches!(
+                    j.status,
+                    Judgment::Ongoing | Judgment::Partial | Judgment::Blocked
+                )
+        })
+        || (part.pending_resume.is_some() && !has_accepted_complete_delivery);
     // An individual judgment of sufficiency can coexist with unfinished shared
     // outcomes. Use their visible, authored states; don't infer feasibility.
     let outstanding = data["outcomes"].as_array().into_iter().flatten().any(|v| {
@@ -74,12 +92,6 @@ pub(super) fn frame(db: &Connection, part: &Participation, data: &Value) -> Resu
             .is_some_and(|items| !items.is_empty());
         state.is_some_and(|s| s != "withdrawn" && (s != "claimed_complete" || has_remaining))
     });
-    let from = match part.continuation {
-        Continuation::Ready { .. } => "ready",
-        Continuation::Wait { .. } => "wait",
-        Continuation::Stop { .. } if part.pending_resume.is_some() => "stop_resumed",
-        Continuation::Stop { .. } => return Ok(None),
-    };
     if !part.accepted || part.declined || part.departure.is_some() || part.closed_by_activity.is_some()
         || !(unfinished || outstanding)
         || data["work"]["record"]["kind"] != "task"

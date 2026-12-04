@@ -31,7 +31,7 @@ mod encounter;
 mod paused;
 mod questions;
 
-pub(super) const REPLAY_PROJECTION: u64 = 14;
+pub(super) const REPLAY_PROJECTION: u64 = 15;
 
 pub(super) fn schema() -> Value {
     schema_for_projection(REPLAY_PROJECTION)
