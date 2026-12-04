@@ -18,7 +18,7 @@ means for its actual work. Current mandate outcomes, adopted blockers, exact
 release and delivery evidence, required acceptance, accepted commitments and
 unresolved execution keep their separate meanings. An empty queue does not prove
 completion, and a pending queue does not by itself prove an unmet outcome.
-Closing work or retiring does not clear the queue, fabricate a disposition or
+Closing work or retiring does not clear the queue, synthesize a disposition or
 erase any original message. A prose correction and a structured disposition
 remain different recorded events.
 
@@ -121,7 +121,7 @@ and input receipt. The observation retains its arrival time; the receipt also
 records delivery time. A newly delivered input may satisfy an already authored
 requester-input wait. It does not resume Stop or Pause, cancel a running action,
 amend the mandate, or dispatch inference. An unavailable delivery retains its
-exact input and reason in the result view; it does not fabricate a persona account.
+exact input and reason in the result view; it does not synthesize a persona account.
 
 Use observation IDs shown by the work's requester-feedback view, including their
 full prefixes, rather than the earlier input's short `id` label. The runtime

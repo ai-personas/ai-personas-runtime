@@ -865,7 +865,11 @@ fn persona_chip(ui: &mut Ui, view: &View, id: &str, focus: &mut Focus) {
 }
 
 fn humanize_token(raw: &str) -> String {
-    let clean = raw.trim().replace('_', " ");
+    let trimmed = raw.trim();
+    if trimmed == "claimed_complete" {
+        return "Complete".to_owned();
+    }
+    let clean = trimmed.replace('_', " ");
     let mut chars = clean.chars();
     match chars.next() {
         None => String::new(),
@@ -2505,7 +2509,7 @@ fn overview_work_card(ui: &mut Ui, w: &WorkNode, focus: &mut Focus, p: theme::Pa
             } else if w.deliveries_verified > 0 {
                 status_pill(
                     ui,
-                    &format!("✓ {} verified", w.deliveries_verified),
+                    &format!("✓ {} checked", w.deliveries_verified),
                     theme::GREEN,
                     false,
                 );
@@ -5808,7 +5812,7 @@ fn work(
             if w.deliveries_verified > 0 {
                 status_pill(
                     ui,
-                    &format!("✓ {} verified", w.deliveries_verified),
+                    &format!("✓ {} checked", w.deliveries_verified),
                     TEAL,
                     false,
                 );
@@ -6539,8 +6543,8 @@ fn delivery(
         }
     });
 
-    // Verification & Review Card
-    section(ui, "Verification & review");
+    // Checks & Review Card
+    section(ui, "Checks & review");
     let current_brief = model
         .work(&d.work)
         .map(|w| w.brief.trim())
@@ -6631,7 +6635,7 @@ fn delivery(
         if !d.checks_list.is_empty() {
             ui.add_space(6.0_f32);
             egui::CollapsingHeader::new(
-                RichText::new(format!("Verification checks ({})", d.checks_list.len()))
+                RichText::new(format!("Recorded checks ({})", d.checks_list.len()))
                     .size(11.5_f32)
                     .color(p.muted),
             )

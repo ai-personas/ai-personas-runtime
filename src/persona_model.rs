@@ -473,7 +473,7 @@ impl ModelPackage {
 pub struct FeatureValue {
     /// Signed normalized value in [-1,1]; null means explicitly unknown.
     pub value: Option<f64>,
-    /// Exact verbatim colon-delimited handles supplied in the input (never JSON field paths or keys).
+    /// Exact verbatim colon-delimited handles supplied in the input (not JSON field paths or keys).
     pub evidence: Vec<String>,
     pub interpretation: String,
 }

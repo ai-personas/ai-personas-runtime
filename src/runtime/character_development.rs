@@ -28,7 +28,7 @@ pub(super) fn warning_sources(state: &State, actor: &str, audience: &f::Admissio
 pub(super) fn context(state: &State, actor: &str, audience: &f::Admission, exposure: &mut Exposure) -> Value {
     let Some(record) = &state.personas[actor].character_development else {
         return json!({"profile":"observed-character-maintenance-v1","status":"not_recorded",
-            "meaning":"Earlier maintenance counts are unknown to this projection. Current fragments express intended behavior; their presence alone does not prove practice or maturation."});
+            "meaning":"No earlier maintenance counts are recorded in this projection. Current fragments express your authored perspective and intended habits, which evolve as you apply and refine them."});
     };
     if !exposure_permitted(state, &record.exposure, audience) {
         return json!({"profile":"observed-character-maintenance-v1","status":"unavailable"});
@@ -45,7 +45,7 @@ pub(super) fn context(state: &State, actor: &str, audience: &f::Admission, expos
         "last_choice":{"invocation":record.last_invocation,"work":record.last_work,
             "at_unix":record.last_at_unix,"authored_maintenance":record.last_authored_maintenance,
             "adopted_fragment_operations":record.last_adopted_fragment_operations},
-        "meaning":"Your actual ordinary maintenance choices since tracking began, across your work. Initial authorship is excluded; earlier decisions are not counted. A revision proves an accepted change, not improved behavior. No-change remains legitimate and no count requires an edit. Consider recurring consequences alongside the habits and standards your fragments express. If useful, author a refinement grounded in experience and inspect its later effect; retaining the same explanation repeatedly does not itself demonstrate reflection or maturation. Task facts, procedures and progress notes remain supporting assets."
+        "meaning":"Recorded ordinary maintenance choices since tracking began across your work; initial authorship and earlier decisions are excluded from these counts. Revision counts record accepted edits, while how a refinement works in practice is observed over later work. No-change remains valid whenever current fragments already fit well, and no count requires an edit. Consider recurring outcomes alongside the perspective and habits your fragments express; when useful, author an experimental or experience-grounded refinement and revisit how it serves subsequent work. Task facts, procedures and progress notes remain supporting assets."
     })
 }
 

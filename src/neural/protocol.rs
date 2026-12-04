@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 #[serde(deny_unknown_fields)]
 pub struct CharacterStance {
     /// 1-3 distinct output inclination axis IDs from character_state.inclinations
-    /// (e.g. "verification", "exploration", optionally with value like "verification +0.82")
+    /// (e.g. "exploration", "collaboration", optionally with value like "exploration +0.82")
     /// currently pulling your priorities.
     #[schemars(length(min = 1))]
     #[schemars(extend("items" = {"type": "string", "minLength": 1}))]
@@ -184,8 +184,8 @@ pub fn parse_decision(bytes: &[u8]) -> super::Result<DecisionV4> {
 pub struct WorkJudgment {
     pub status: Judgment,
     pub reason: String,
-    /// Exact retained handles (kind:id@revision or object:digest). Use reason
-    /// for prose reasoning and remaining for unresolved prerequisites.
+    /// Exact retained handles (kind:id@revision or object:digest) supporting this judgment.
+    /// Use reason for prose reasoning and remaining for open work items.
     pub evidence: Vec<String>,
     /// Actual outstanding work, not a silently accepted reduction of the need.
     pub remaining: Vec<String>,
@@ -209,7 +209,7 @@ pub enum IndependentWork {
     Pursue { action: String },
     /// A specific avenue you see but choose not to pursue now. This is not a claim that it is blocked or exhausted.
     Defer { action: String, reason: String },
-    /// No useful independent step identified. Explain the limit of what you know and why another approach is not useful now; don't invent one.
+    /// No useful independent step identified right now. Explain concretely why waiting or stopping fits better than another independent step, without fabricating filler tasks.
     NoneIdentified { reason: String },
 }
 
@@ -224,7 +224,7 @@ pub enum Judgment {
     Blocked,
     /// Meaningful partial progress exists, but essential parts of your committed scope or the brief remain incomplete.
     Partial,
-    /// Your own committed part is complete and verified, while team integration or peers' parts may still remain.
+    /// Your own committed part is complete and ready for peers, while team integration or peers' parts may still remain.
     IndividualSufficient,
     /// The collective work and converged delivery satisfy the brief as a whole, not merely your own slice.
     SharedSufficient,
@@ -320,8 +320,8 @@ pub struct ContextChoice {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AppraisalChoice {
-    /// Why all-unknown input fits your next choice. This is not a judgment that
-    /// the situation lacks evidence, nor a request to invent feature values.
+    /// Why using all-unknown situational inputs (baseline character) fits your next choice,
+    /// rather than scoring situational axes for this step.
     Baseline { #[serde(default)] #[schemars(required)] reason: String },
     Evaluate { appraisal: Appraisal, reason: String },
     /// Hold the choice to receive your inclinations with the observations you appraised. You need not name an action first. Reselect cited text ranges and whole images. No work operation or reply at the pause.

@@ -55,12 +55,12 @@ pub struct Review {
     /// The particular claim, interface or intended use you assessed.
     #[arg(long)]
     pub criterion: String,
-    /// Your judgment on that criterion, with observations, conditions and remaining uncertainty.
+    /// Your assessment on that criterion, including key observations and any relevant notes.
     #[arg(long)]
     pub finding: String,
     #[arg(long)]
     pub verdict: Verdict,
-    /// Supporting exact references, including observed files, receipts or experiences.
+    /// Optional exact retained references associated with this review (such as files, receipts, or experiences).
     #[arg(long = "evidence")]
     #[serde(default)]
     pub evidence: Vec<String>,
@@ -383,7 +383,7 @@ pub(super) fn check_reliance(
             || reviewed.inputs != inputs
             || reviewed.mandate.as_deref() != Some(mandate)
         {
-            return Err(failure(format!("{reference} assessed different files, declared inputs or a different brief. Use result.reviews to inspect the differences. Historical context belongs in evidence; a current review must assess this package and brief.")));
+            return Err(failure(format!("{reference} does not match this package's exact artifacts, declared review_inputs, and current brief. Use result.reviews to inspect differences; pass reviews of earlier editions in evidence instead of reviews.")));
         }
     }
     Ok(())

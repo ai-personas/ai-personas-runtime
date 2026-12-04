@@ -330,13 +330,13 @@ impl App {
                                 "None unfinished".into()
                             }
                         } else if withdrawn_count > 0 {
-                            format!("Not claimed complete · {withdrawn_count} withdrawn")
+                            format!("In progress · {withdrawn_count} withdrawn")
                         } else {
-                            "Not claimed complete".into()
+                            "In progress".into()
                         },
                         PURPLE,
                         !unfinished.is_empty() || !qualified.is_empty(),
-                        "Individual commitments not claimed complete by their owners (excluding withdrawn).",
+                        "Individual commitments still in progress with their owners (excluding withdrawn).",
                     ),
                     (
                         "OPEN OUTSIDE STEPS",
@@ -486,7 +486,7 @@ impl App {
                                 waits.len()
                             ));
                         }
-                        ui.small("A match or a due timer permits reconsideration. It does not prove receipt, start a runner or lift a hold.");
+                        ui.small("A matching arrival or due timer queues this participant for reconsideration on the next run.");
                     }
                     if !turn_shares.is_empty() {
                         ui.add_space(7.0_f32);
@@ -739,13 +739,13 @@ impl App {
             for (label, note, outcomes, show_empty) in [
                 (
                     "Unfinished outcomes",
-                    "Not claimed complete by their owners. These are individual commitments, not an exhaustive list of the original need.",
+                    "Individual commitments currently in progress with their owners.",
                     &unfinished,
                     true,
                 ),
                 (
-                    "Completion claims with remaining notes",
-                    "The owner marked this scope complete and also listed remaining work or qualifications. This is not user acceptance.",
+                    "Completed with follow-up notes",
+                    "Marked complete by the owner with follow-up notes or open qualifications recorded alongside.",
                     &qualified,
                     false,
                 ),

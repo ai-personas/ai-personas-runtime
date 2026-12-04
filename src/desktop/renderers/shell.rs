@@ -1453,9 +1453,9 @@ impl ViewerShell {
                                     .gamma_multiply(if dark { 0.16_f32 } else { 0.12_f32 });
                                 let ink = p.ink_on(tone, fill);
                                 let status = if prov.verified {
-                                    "Verified ✓"
+                                    "Digest matched ✓"
                                 } else {
-                                    "Unverified"
+                                    "Digest unchecked"
                                 };
                                 let text = match &prov.label {
                                     Some(lbl) if !lbl.is_empty() => {

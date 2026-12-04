@@ -499,6 +499,8 @@ fn build_results(view: &View, query: &str) -> (Vec<Row>, usize) {
                     } else if d.checks > 0 {
                         let check_word = if d.checks == 1 { "check" } else { "checks" };
                         format!("{} {check_word} passed", d.checks)
+                    } else if d.scope == "claimed_complete" {
+                        "complete".to_owned()
                     } else {
                         d.scope.replace('_', " ")
                     };
@@ -554,7 +556,10 @@ fn build_results(view: &View, query: &str) -> (Vec<Row>, usize) {
                     } else {
                         o.short_title.as_str()
                     };
-                    let state_label = state_raw.replace('_', " ");
+                    let state_label = match state_raw {
+                        "claimed_complete" => "complete".to_owned(),
+                        other => other.replace('_', " "),
+                    };
                     let state_tone = match state_raw {
                         "withdrawn" => StatusTone::Muted,
                         "claimed_complete" | "complete" | "done" | "accepted" => StatusTone::Green,

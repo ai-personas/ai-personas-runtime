@@ -632,8 +632,9 @@ live catalogue, with numbered choices and a displayed default. Manual model
 entry and an optional capability check remain separate menu choices.
 Catalogue choices accept a listed number or an exact slug, including
 one absent from the list. Effort suggestions do not restrict selection. Direct
-configuration saves null capability digests and an empty evidenced-effort set;
-capability is unverified. Generated settings are saved before cohort setup.
+configuration saves null capability digests and an empty evidenced-effort set,
+leaving capability unchecked without restricting setup. Generated settings are
+saved before cohort setup.
 
 The probe has one durable request identity and no application duration, byte or
 observed-token quota. SIWC cannot use `max_output_tokens`, and no remote token or
@@ -645,7 +646,7 @@ model/effort without claiming proof, continue an unclaimed plan or select a new
 check. Every consumed identity and unknown outcome remains retained. Actual
 credential expiry and exact request/account/generation bindings still apply to
 a check. A later catalogue read does not invalidate its retained plan. Unavailable
-proof is never fabricated or silently rerun.
+proof is neither synthesized nor silently rerun.
 
 The proposed runtime uses the chosen number of voluntary continuing personas, recorded local
 self-authorship/work/message grants, the selected account/model/effort, local

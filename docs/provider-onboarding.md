@@ -110,8 +110,9 @@ account and credential generation; the plan keeps that catalogue's full record.
 Those are its four current fields; the strict input decoder rejects obsolete
 quota members. The native command requires an explicit model and effort; the
 dialogue resolves its displayed defaults to exact values before calling it.
-`effort_candidates_unverified` in catalogue output is only
-an illustrative list, not a required or provider-supported-effort list.
+`effort_candidates_unverified` in catalogue output is an optional
+illustrative list of candidate effort labels; it does not restrict selection or
+imply provider enforcement.
 The user may enter any nonempty model and effort identifiers without whitespace
 or control characters. Exact reported effort is retained without a closed local
 vocabulary; evidence requires the response to actually report the selected value.
@@ -165,7 +166,7 @@ No token, API key, executable, or alternate endpoint argument exists.
 
 The dialogue creates the same four-field request and passes only the current
 CLI arguments. Selecting an action is the request; no inert second-consent
-method or fabricated approval is recorded. First-release interfaces do not
+method or synthetic approval is recorded. First-release interfaces do not
 accept obsolete plan or dialogue-probe fields as compatibility aliases. Earlier
 files keep their bytes and original interpretation; they are not rewritten into
 new requests, new digests or fresh dispatches.

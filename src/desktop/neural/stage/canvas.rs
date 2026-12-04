@@ -4072,6 +4072,8 @@ fn paint_outcome_row(
         };
         let state_clean = if is_withdrawn {
             "withdrawn".to_owned()
+        } else if outcome.state == "claimed_complete" {
+            "complete".to_owned()
         } else {
             outcome.state.replace('_', " ")
         };
@@ -4167,7 +4169,7 @@ fn paint_readiness_footer(ui: &mut Ui, work: &WorkNode, card_fill: Color32, p: t
             if work.deliveries_verified > 0 {
                 ui.add(
                     egui::Label::new(
-                        RichText::new(format!("✓ {} verified", work.deliveries_verified))
+                        RichText::new(format!("✓ {} checked", work.deliveries_verified))
                             .monospace()
                             .size(10.0_f32)
                             .color(p.ink_on(theme::GREEN, card_fill)),
@@ -4363,9 +4365,9 @@ fn paint_delivery_filters(
         let verbose_labels = [
             format!("All ({total_n})"),
             if verified_n > 0 {
-                format!("✓ Verified ({verified_n})")
+                format!("✓ Checked ({verified_n})")
             } else {
-                "✓ Verified".into()
+                "✓ Checked".into()
             },
             if issues_n > 0 {
                 format!("! Issues ({issues_n})")
@@ -4399,7 +4401,7 @@ fn paint_delivery_filters(
     let [g_all, g_ver, g_iss, g_unrev] = galleys;
     let filters = [
         (DeliveryFilter::All, g_all, p.muted, "All deliveries"),
-        (DeliveryFilter::Verified, g_ver, theme::GREEN, "Verified checks passed"),
+        (DeliveryFilter::Verified, g_ver, theme::GREEN, "Checks passed"),
         (DeliveryFilter::Issues, g_iss, CORAL_ISSUE, "Check issues"),
         (DeliveryFilter::Unreviewed, g_unrev, p.amber, "Awaiting operator review"),
     ];

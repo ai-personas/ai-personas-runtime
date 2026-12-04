@@ -35,7 +35,7 @@ pub(super) fn check_shared_evidence(db:&Connection, actor:Option<&str>, referenc
             super::package_review::check_reference(db, reference)?;
         } else if store::exact(db, reference)?.reference.handle() != *reference {
             return Err(failure(
-                "Use the exact supporting reference returned by the workspace",
+                "Use the canonical exact reference handle returned by the workspace",
             ));
         }
     }
@@ -58,7 +58,7 @@ pub(super) fn check_appraisal_input(db: &Connection, snapshot: &Snapshot, apprai
         }
         for feature in known {
             if feature.evidence.is_empty() || feature.evidence.iter().any(|r| !snapshot.supplied_references.contains(r)) {
-                return Err(failure("Ground each known appraisal value in an exact reference supplied to this decision, such as work.reference or a received experience"));
+                return Err(failure("Link each known appraisal value to an exact reference supplied to this decision, such as work.reference or a received experience"));
             }
             if snapshot.development_version >= 7 {
                 for event in feature.evidence.iter().filter(|r| r.starts_with("experience:")) {
@@ -67,7 +67,7 @@ pub(super) fn check_appraisal_input(db: &Connection, snapshot: &Snapshot, apprai
             }
             if snapshot.development_version >= 10 && feature.evidence.iter().any(|r|
                 (r.starts_with("question_use:") || r.starts_with("development:")) && !super::development::observed(snapshot,r)) {
-                return Err(failure("A personal reminder or forecast is not its evidence. Select the exact question or application for a full read before citing that record in an appraisal."));
+                return Err(failure("Select the exact development or question_use record for a full read before referencing it in an appraisal."));
             }
         }
     }
@@ -882,7 +882,7 @@ fn internal(
             let x: PatchModel = decode(input)?;
             if x.patch.evidence.is_empty() {
                 return Err(failure(
-                    "parameter revision needs observed evidence references",
+                    "parameter revision requires at least one exact reference in evidence",
                 ));
             }
             check_references(db, &x.patch.evidence)?;
@@ -1150,7 +1150,7 @@ fn internal(
                 || x.supported_use.trim().is_empty()
             {
                 return Err(failure(
-                    "delivery needs a title, exact artifacts and supported use",
+                    "delivery requires a non-empty title, at least one artifact reference, and non-empty supported_use",
                 ));
             }
             check_references(db, &x.evidence)?;
@@ -1355,7 +1355,7 @@ fn switch_model(
                                 }
                                 Err(err) => {
                                     verify_err = Some(format!(
-                                        "Observed assessment {} failed verification: {err}",
+                                        "Assessment {} failed validation: {err}",
                                         r.reference.handle()
                                     ));
                                 }
@@ -1365,7 +1365,7 @@ fn switch_model(
                 }
                 if assessment.is_none() {
                     return Err(failure(verify_err.unwrap_or_else(|| {
-                        "observe completed comparative assessment before activating a revision"
+                        "read a completed comparative assessment before activating a revision"
                             .into()
                     })));
                 }
@@ -1380,7 +1380,7 @@ fn switch_model(
                     (origin.reference!=current.reference && (current_development.as_deref()!=Some(current.reference.handle().as_str())
                     || (!super::development::observed(snapshot,&current.reference.handle())
                         && super::character::observed_input(db,snapshot,&current.reference.handle(),"development")?.is_none()))) {
-                    return Err(failure("Read the changed development question, reconsider the assessment and name the current_development revision when activating"));
+                    return Err(failure("Read the updated development question and supply its latest handle in current_development when activating"));
                 }
                 current.body["adoptions"].as_array_mut().ok_or_else(||failure("Invalid development history"))?.push(
                     json!({"candidate":candidate,"origin":question,"reviewed_question":current.reference.handle(),"decision":snapshot.invocation,
@@ -1406,7 +1406,7 @@ fn switch_model(
             }
             check_references(db, evidence)?;
             if snapshot.development_version>=2 && !evidence.iter().any(|r|r.starts_with("experience:") && super::development::observed(snapshot,r)) {
-                return Err(failure("Rollback needs an observed experience that bears on this decision"));
+                return Err(failure("Rollback requires at least one supplied experience: reference in evidence"));
             }
             let mut ancestor = context::model(db, persona)?.predecessor;
             let mut found = false;
@@ -1955,7 +1955,7 @@ fn validate_wait_can_end(
         return Ok(());
     }
     Err(failure(
-        "No other participant is active and work remains unfinished; a wait without wake_at_unix can only be ended by a human who may never respond, idling the whole activity. Continue (ready), wait with an explicit wake_at_unix to reconsider, wake an active/waiting peer, or stop with an honest disposition.",
+        "No other participant is active and work remains unfinished; a wait without wake_at_unix has no scheduled wakeup and would leave the activity idle until external input arrives. Continue with ready, wait with an explicit wake_at_unix, wake an active or waiting peer, or stop with a status reason.",
     ))
 }
 
@@ -2026,7 +2026,7 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
             validate_wait_can_end(db, snapshot, decision, *wake_at_unix, on_events)?;
         }
         let switching=!matches!(decision.next_model,NextModel::Preserve);
-        if switching&&!snapshot.data["context_recovery"].is_null(){return Err(failure("Context recovery supplies metadata, not observed candidate/assessment bodies. Recover the needed evidence before activating or rolling back a character model."));}
+        if switching&&!snapshot.data["context_recovery"].is_null(){return Err(failure("Context recovery supplies metadata rather than full candidate, assessment, or experience bodies. Select and read the required records before activating or rolling back a character model."));}
         if switching {
             if persona.model.is_none() && !decision.operations.is_empty() {
                 return Err(failure("activate your initial character in a separate response with no operations; the next call uses the replacement model"));
@@ -2328,7 +2328,7 @@ pub fn validate_external(db: &Connection, persona: &Persona, op: &Operation, ver
         "persona.assess" => {
             let x: tools::AssessModel = decode(&op.input)?;
             if x.probes.is_empty() {
-                return Err(failure("assessment needs actual situations to compare"));
+                return Err(failure("Assessment requires at least one probe (hypothetical situation or replay_decision) to compare."));
             }
             let subject = super::assessment::Subject::resolve(db, persona, &x, version)?;
             for p in &x.probes {

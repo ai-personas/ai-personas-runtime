@@ -415,7 +415,7 @@ fn prepare_board(
                 "follow_through_gap" => ("Owner unavailable", Some(theme::ACCENT)),
                 "waiting_owner" => ("Waiting", Some(TEAL)),
                 "ready_owner" => ("Ready", Some(theme::GREEN)),
-                "claimed_complete" => ("Claimed complete", Some(PURPLE)),
+                "claimed_complete" => ("Complete", Some(PURPLE)),
                 _ => ("Status unavailable", None),
             }
         };
@@ -537,7 +537,7 @@ fn prepare_board(
                     excerpt(&deliv.title, 22)
                 };
                 let scope_text = match deliv.scope.as_str() {
-                    "claimed_complete" => "Claimed complete",
+                    "claimed_complete" => "Complete",
                     "partial" => "Partial delivery",
                     other if !other.is_empty() => other,
                     _ => "Delivery",
@@ -1308,7 +1308,7 @@ impl Board {
                 let headers = [
                     ("Needs follow-through", theme::ACCENT),
                     ("Active with participant", TEAL),
-                    ("Claimed complete", PURPLE),
+                    ("Complete", PURPLE),
                 ];
                 let lanes = &prepared.lanes;
                 let withdrawn = &prepared.withdrawn;
@@ -1397,7 +1397,7 @@ impl Board {
                     &[
                         (lanes[0].len(), theme::ACCENT, "Needs follow-through"),
                         (lanes[1].len(), TEAL, "Active with participant"),
-                        (lanes[2].len(), PURPLE, "Claimed complete"),
+                        (lanes[2].len(), PURPLE, "Complete"),
                     ],
                     4.5_f32,
                 );
@@ -2679,7 +2679,7 @@ fn outcome_card(
                         }
                         if !assumptions.is_empty() {
                             ui.add_space(4.0_f32);
-                            eyebrow(ui, "Assumptions");
+                            eyebrow(ui, "Working premises");
                             for item in assumptions.iter().filter_map(Value::as_str) {
                                 ui.add(egui::Label::new(format!("• {item}")).wrap());
                             }

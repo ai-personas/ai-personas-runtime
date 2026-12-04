@@ -316,7 +316,7 @@ fn cited_reviews(body: &Value) -> Vec<&str> {
 pub(super) fn scope(body: &Value) -> (&str, egui::Color32) {
     match s(body, "scope") {
         "partial" => ("Partial delivery", theme::ACCENT),
-        "claimed_complete" => ("Author claims complete", TEAL),
+        "claimed_complete" => ("Complete", TEAL),
         other if !other.is_empty() => (other, TEAL),
         _ => ("Scope not recorded", theme::ACCENT),
     }
@@ -1407,9 +1407,9 @@ impl App {
             (lbl, col, hover)
         } else if check_tally.all_passed() {
             let lbl = if check_tally.total > 1 {
-                format!("✓ Verified · {}", check_tally.total)
+                format!("✓ Checks passed · {}", check_tally.total)
             } else {
-                "✓ Verified".to_owned()
+                "✓ Checks passed".to_owned()
             };
             let mut hover = check_badge
                 .map(|(_, _, h)| h.clone())
@@ -1422,7 +1422,7 @@ impl App {
             let hover = review_badge
                 .as_ref()
                 .map(|(_, _, h)| h.clone())
-                .unwrap_or_else(|| "Operator verdict: Accepted (0 receiving checks recorded).".to_owned());
+                .unwrap_or_else(|| "Operator verdict: Accepted.\nClick to inspect Checks & reviews.".to_owned());
             ("✓ Accepted".to_owned(), theme::BLUE, hover)
         } else if operator_accepted == Some(false) {
             let hover = review_badge
@@ -1882,9 +1882,9 @@ impl App {
                     );
                 }
                 let seal_label = if check_tally.total > 1 {
-                    format!("VERIFIED SEAL · {}", check_tally.total)
+                    format!("CHECKS PASSED · {}", check_tally.total)
                 } else {
-                    "VERIFIED SEAL".to_owned()
+                    "CHECKS PASSED".to_owned()
                 };
                 widgets::verification_seal_stamp(ui, &seal_label, theme::GREEN, false, &hover);
             } else if accepted_without_checks {
@@ -1893,11 +1893,11 @@ impl App {
                     .map(|(_, _, h)| h.as_str())
                     .unwrap_or("Operator verdict: Accepted");
                 let hover = format!(
-                    "{base}\n0 receiving checks recorded for this edition — operator acceptance is distinct from a Verified Seal.\nClick to inspect Checks & reviews."
+                    "{base}\nNo receiving checks recorded for this edition.\nClick to inspect Checks & reviews."
                 );
                 if widgets::operator_accepted_stamp(
                     ui,
-                    "ACCEPTED · NO CHECKS",
+                    "ACCEPTED",
                     theme::BLUE,
                     true,
                     &hover,
@@ -1910,10 +1910,10 @@ impl App {
                 }
             } else if status_pill_button(
                 ui,
-                "No receiving checks",
+                "No checks recorded",
                 colors.muted,
                 false,
-                "No receiving verification run has been addressed to this edition yet.\nClick to inspect Checks & reviews.",
+                "No receiving checks recorded for this edition yet.\nClick to inspect Checks & reviews.",
             ) {
                 *jump = Some(Jump::Updates);
             }
@@ -1948,18 +1948,18 @@ impl App {
                     &label,
                     widgets::PEER_CONCERN_COLOR,
                     false,
-                    "Published verification records after issue flagging a concern.\nClick to inspect.",
+                    "Published review findings after issue flagging a concern.\nClick to inspect.",
                 ) {
                     *jump = Some(Jump::Updates);
                 }
             } else if updates_summary.supported > 0 {
-                let label = format!("✓ {} verified", updates_summary.supported);
+                let label = format!("✓ {} supported", updates_summary.supported);
                 if status_pill_button(
                     ui,
                     &label,
                     TEAL,
                     false,
-                    "Supported verification findings after issue.\nClick to inspect.",
+                    "Supported review findings after issue.\nClick to inspect.",
                 ) {
                     *jump = Some(Jump::Updates);
                 }
@@ -4264,7 +4264,7 @@ impl App {
                                         ui,
                                         "Operator",
                                         colors.muted,
-                                        "Human operator verification finding",
+                                        "Operator review finding",
                                     );
                                     ui.strong(operator);
                                 } else if !actor.is_empty() {

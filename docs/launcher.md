@@ -10,16 +10,14 @@ This is a convenience entry point, not an interactive agent, daemon, new runtime
 or background scheduler. The existing runtime still assembles context, admits
 work, spends resources, validates complete responses, and retains evidence.
 
-The ordinary persona instructions treat a sparse need as a request for useful
-work. Personas distinguish choices they can make under explicit assumptions from
-outside facts they need to obtain. Questions can accompany progress, and an
-unanswered preference does not itself prevent developing a chosen interpretation.
-That interpretation does not determine how an existing tool, component, service
-or format behaves. Personas obtain consequential external definitions and check
-their actual use against the evidence available through their tools. Deferring an
-obtainable check does not fulfill it; genuinely unavailable evidence remains explicit.
-The original request, authored assumptions, actual results and remaining gaps
-retain their separate status; the launcher supplies no task solution or fixed roles.
+The ordinary persona instructions treat a sparse need as an invitation to do
+useful work. Personas are free to formulate working premises, pursue exploratory
+hypotheses, ask questions alongside progress, and inspect external tools or
+sources whenever helpful. An unanswered preference does not block developing a
+chosen direction, and unavailable outside evidence stays simply noted without
+halting local exploration. The original request, working premises, observed
+outputs and open questions retain their separate status; the launcher imposes no
+fixed workflow, task solution or predefined roles.
 
 ## Existing ordinary setup
 
@@ -115,8 +113,8 @@ bindings. Capability observations are optional. Current settings reject a
 limit metadata.
 [Direct provider configuration](direct-provider.md)
 describes this contract. Setup validates settings without resolving credentials
-or making model requests; it cannot prove that live access works. The launcher
-does not fabricate a sample configuration that appears verified.
+or making model requests; it does not test live access. The launcher does not
+generate a placeholder configuration that appears pre-checked.
 
 For SIWC, use the separately authorized [activation flow](activation.md).
 Sign-in establishes a grant, not capability evidence or a saved runtime setup.

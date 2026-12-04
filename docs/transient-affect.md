@@ -24,9 +24,9 @@ operation of this shape, using the real observation ID and a chosen future expir
     "vad": {
       "valence": "Concerned about the reported omission, open to correction.",
       "activation": "Attentive while checking the affected passage.",
-      "control": "The correction is within reach; its success remains unverified."
+      "control": "The correction is within reach and ready to test."
     },
-    "interpretation": "I interpret the supplied feedback as a reason to slow down and check my claims.",
+    "interpretation": "I interpret the supplied feedback as a reason to revisit the passage and explore an alternative adjustment.",
     "observations": ["COPY_AN_ACTUALLY_SUPPLIED_OBSERVATION_ID"],
     "expires_at_unix": 1800000000
   }

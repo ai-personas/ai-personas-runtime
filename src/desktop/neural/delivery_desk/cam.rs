@@ -580,7 +580,7 @@ impl Overlay {
                 let _ = writeln!(out, "not plotted  {path}");
             }
         }
-        out + "Only recognized, selected Gerber/Excellon files are plotted. Local artwork inspection; no registration verdict, order, fabrication or physical receipt."
+        out + "Only recognized, selected Gerber/Excellon files are plotted for local artwork inspection."
     }
 
     fn fit(&mut self) {

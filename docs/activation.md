@@ -72,7 +72,7 @@ See the official [registration and sign-in flow](https://developers.openai.com/s
 
 ## Optional capability observations
 
-After selecting an account, `personas-provider --vault SELECTED configure --model MODEL --effort EFFORT` returns settings directly. It needs no catalogue read or capability check and performs no inference. The exact account, credential expiry and route are bound to the selected settings; missing capability evidence remains unverified.
+After selecting an account, `personas-provider --vault SELECTED configure --model MODEL --effort EFFORT` returns settings directly. It needs no catalogue read or capability check and performs no inference. The exact account, credential expiry and route are bound to the selected settings; omitted capability checks remain unchecked without restricting selection.
 
 The catalogue and exact Responses capability check remain optional. A check names an explicit model and effort and may omit catalogue evidence. A successful check validates its strict carrier schema (`decision_json` as a string), complete Decision value, exact echoed specimen, reported model/effort and usage. It has no application duration, byte or token quota. Only an actual successful check contributes proof; its digests remain attributed to its exact account and credential generation. Neither discovery nor a prior successful check guarantees a later provider outcome.
 
@@ -88,7 +88,7 @@ An exact replay of a migration ID returns its historical receipt without applyin
 
 ## Renewal and explicit runtime handoff
 
-Refresh is an explicit helper action, serialized for the selected credential record. A successful rotation replaces credentials, scopes and expiry together. An uncertain rotation must not be retried implicitly or treated as a verified usable session: status reports the fenced credential as unavailable even while its nominal expiry is in the future. Explicit reauthorization preserves the existing selected account and registration; a credential-free registration receipt never overrides that identity binding.
+Refresh is an explicit helper action, serialized for the selected credential record. A successful rotation replaces credentials, scopes and expiry together. An uncertain rotation is not retried automatically and leaves the credential fenced: status reports the fenced credential as unavailable even while its nominal expiry is in the future. Explicit reauthorization preserves the existing selected account and registration; a credential-free registration receipt never overrides that identity binding.
 
 `DirectSettings` retains an exact expiry as well as the account fingerprint. After renewal, update existing saved settings through the same explicit provider migration before handing off credentials. Generic `exec` remains unavailable and fails closed.
 

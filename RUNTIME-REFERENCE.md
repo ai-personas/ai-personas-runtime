@@ -50,12 +50,12 @@ or an intervening change warrants another check, including checks combined with
 an intended host action. These instructions supply no task-specific diagnosis.
 
 Operation objects use only the members of their declared kind; explanatory
-notes belong in `work.reason`. The schema also asks personas to judge actual
-output against the request, inspect the properties they claim, and account for
-contrary observations. A generated audit, a self-authored PASS label, file
-existence, or process success alone does not establish content correctness.
-These are reasoning instructions, not an automatic quality verdict or an
-additional execution gate.
+notes belong in `work.reason`. Personas evaluate their own outputs and recorded
+observations in light of the request, retaining the freedom to form working
+hypotheses, explore alternatives, and decide which inspections are informative.
+Recorded receipts, file creation, and process exit codes capture operational
+events rather than constituting an automatic quality verdict or an additional
+execution gate.
 
 Next-context choices carry useful source, data and definitions forward when a
 later tool result depends on them. `replace_from_input` replaces the entire
@@ -236,7 +236,7 @@ personas-provider --vault /absolute/private/personas-vault.json \
 
 Catalogue discovery is optional. It observes which models the selected account can list at that moment; it is not an application allowlist and does not prove future availability. An operator may choose an exact model slug absent from the catalogue.
 
-The optional plan/probe flow retains one exact host-authored echo request and its actual outcome. A successful probe supports only that account generation, model, effort, request shape, and observed response. It does not prove every future schema, task, payload size, persona behavior, or provider capability. Missing catalogue or probe evidence remains unverified, not forbidden.
+The optional plan/probe flow retains one exact host-authored echo request and its actual outcome. A successful probe supports only that account generation, model, effort, request shape, and observed response. It does not prove every future schema, task, payload size, persona behavior, or provider capability. Missing catalogue or probe evidence remains unchecked without restricting its selection.
 
 Probe and provider onboarding records have no application count, byte, token, or duration quota in this revision. Actual credential expiry, provider rate limits, context limits, network failure, malformed streams, and account behavior remain real external outcomes.
 
@@ -895,7 +895,7 @@ When something fails:
 - Preserve the exact failure, terminal evidence, and unknown usage.
 - Do not replay uncertain external effects.
 - Use the relevant inspection, acknowledgment, recovery, resume, migration, or closeout path.
-- Keep remaining duties and unsupported claims explicit.
+- Keep remaining duties and open exploratory hypotheses clearly labeled.
 
 When reporting a result:
 

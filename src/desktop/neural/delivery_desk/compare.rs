@@ -250,7 +250,7 @@ impl Window {
         let issue = &source.at_issue;
         let scope = match issue.scope {
             DeliveryScope::Partial => "Partial edition",
-            DeliveryScope::ClaimedComplete => "Author claims complete",
+            DeliveryScope::ClaimedComplete => "Complete",
         };
         ui.collapsing(format!("{scope} · Use & limits"), |ui| {
             ui.strong(format!("Issued by {}", app.label(&issue.issuer)));
@@ -457,7 +457,7 @@ impl Window {
                 theme::badge(ui, &format!("{} {label}", counts[kind as usize]), color);
             }
         });
-        ui.small("Uncompressed file contents by exact path; not a design review.");
+        ui.small("Comparing uncompressed file contents by exact path.");
         let toggled = ui
             .checkbox(&mut self.differences_only, "Differences only")
             .changed();

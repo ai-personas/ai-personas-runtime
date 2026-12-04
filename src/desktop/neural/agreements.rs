@@ -855,7 +855,7 @@ fn position_summary_text(counts: PositionCounts, participant_count: usize) -> St
     };
     if unsigned > 0 {
         base.push_str(&format!(
-            " · {unsigned} unsigned ({signed}/{denom} recorded; silence is not endorsement)"
+            " · {unsigned} pending ({signed}/{denom} responses recorded)"
         ));
     } else if denom > 0 {
         let pct = ((counts.endorse as f64 / denom as f64) * 100.0_f64).round() as u64;

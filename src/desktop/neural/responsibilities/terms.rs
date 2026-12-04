@@ -467,7 +467,7 @@ pub(super) fn show(
             }
             ui.label(
                 RichText::new(
-                    "An offered part is not a commitment. Neither establishes that work was done.",
+                    "Shows offered parts and recorded commitments for this participant.",
                 )
                 .small()
                 .color(palette.muted),

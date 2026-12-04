@@ -300,7 +300,7 @@ For quick direct messaging, focus a persona or work on the Stage and send straig
 
 When a persona later reads the complete message in a different activity, the receipt shows **Read in another activity** with a link to that decision. This can happen while the original task stays stopped. Reading a message does not mean its files were opened or its outside action completed.
 
-**Replies to this message** distinguishes the first receiving decision from a later decision that explicitly answered that message. Expand the reply to read it, copy its exact text under **As sent**, open the **Published reply**, or inspect the **Answering decision**. The receipt says whether the answering input contained the original message or only a verified reply address. A nearby summary, a reply to someone else or an unverified publication is not attached as the answer. [Follow the K4 clerk’s filing and ruling](../examples/ec1-energy-control/appeal/#follow-the-filing-in-studio).
+**Replies to this message** distinguishes the first receiving decision from a later decision that explicitly answered that message. Expand the reply to read it, copy its exact text under **As sent**, open the **Published reply**, or inspect the **Answering decision**. The receipt says whether the answering input contained the original message or only a verified reply address. A nearby summary, a reply to someone else or an unlinked publication is not attached as the answer. [Follow the K4 clerk’s filing and ruling](../examples/ec1-energy-control/appeal/#follow-the-filing-in-studio).
 
 For an attached packet, **Delivery status → Local command inputs → Inspect run** follows the exact bytes into the recipient’s recorded command after that message arrived. It shows the staged path, launch and exit. **Receiving decision** opens the choice that received the indicated range of that run’s standard output. These are separate from text or pixels of the attachment itself being supplied to the model. A file made available to a process is not by itself proof that the process opened or checked it.
 
@@ -400,7 +400,7 @@ For a historical copy, use **Packet changes at issue → Save issue record… �
 
 *Ravi's two actual request editions, exported from a disconnected copy. The current packet says to forward the no-order notice alone. The earlier files remain available for digital research.*
 
-From the CLI, `neural export-handoff REF DEST --format zip` saves an exact record. For a current request handoff add `--current-request-digest SHA256`, using the `reference.digest` of the request you inspected in `neural status`. The same option on `neural export-package` applies to attachments only. A local save does not send anything, file a report or grant permission to fabricate.
+From the CLI, `neural export-handoff REF DEST --format zip` saves an exact record. For a current request handoff add `--current-request-digest SHA256`, using the `reference.digest` of the request you inspected in `neural status`. The same option on `neural export-package` applies to attachments only. A local save does not send anything, file a report or authorize external production.
 
 #### Read a saved outside-step lookup
 
@@ -890,8 +890,8 @@ Feedback is displayed in its supplied pending-first, newest-receipt order.
 Receipt timestamps do not establish an interleaving with persona decisions, so
 these inputs are not inserted into the accepted-message timeline. The current
 task brief is not attributed to the user when its origin is absent from the
-inspection. A handled or declined disposition is a persona account, not verified
-compliance. Input dialogs retain their original task and question when the main
+inspection. A handled or declined disposition records the persona's own status
+account alongside the original feedback. Input dialogs retain their original task and question when the main
 workspace selection changes; **Cancel** discards the draft without dispatch.
 **Collaboration** shows a selectable connection map and directed communication
 paths with message counts. Select a count to read that exact direction of exchange.
@@ -916,7 +916,7 @@ Task links open conversations, responsibilities, files, and activity with the
 persona selected in the inspector. Profiles show semantic OCEAN and modeled VAD
 descriptions and searchable current characteristic fragments. **Include historical
 revisions** exposes earlier authored fragments with their provenance. Traits are
-not converted into fabricated numeric scores. File heads, retired sources,
+not converted into synthetic numeric scores. File heads, retired sources,
 recorded authors, and exact references from the current character are distinct.
 The references preserve ranges and representation; referencing part of a revision
 does not designate its entire body or prove later supply. An unavailable character
@@ -1174,7 +1174,7 @@ control remains available. Native drawing pages use a longest raster edge of
 | --- | --- | --- |
 | PDF | `pdfinfo` and `pdftoppm` (Poppler) | Selectable pages, rasterized on demand. No interactive forms or embedded program execution. |
 | DOC/DOCX/ODT/RTF, PPT/PPTX/ODP | `soffice` or `libreoffice`, plus Poppler | Document and slide pages. Layout depends on installed fonts. Workbook previews use the built-in sheet reader, not Office page conversion. |
-| KiCad `.kicad_pcb` | Pure-Rust **KiCad Vector Canvas** + **EDA Structure** + optional `kicad-cli` 9+ | Interactive pure-Rust vector rendering of copper tracks, pads, vias, silkscreen, Edge.Cuts, and triangulated zones (zero external tools required), plus pure-Rust S-expression board metadata/schedules and optional `kicad-cli` 9+ SVG export (`PATH`, `~/.local/opt/iris-kicad9-ppa/usr/bin/kicad-cli`, `~/.local/bin/kicad-cli`, or `/usr/bin/kicad-cli`). 3D component models, DRC, and fabrication validation are not included. |
+| KiCad `.kicad_pcb` | Pure-Rust **KiCad Vector Canvas** + **EDA Structure** + optional `kicad-cli` 9+ | Interactive pure-Rust vector rendering of copper tracks, pads, vias, silkscreen, Edge.Cuts, and triangulated zones (zero external tools required), plus pure-Rust S-expression board metadata/schedules and optional `kicad-cli` 9+ SVG export (`PATH`, `~/.local/opt/iris-kicad9-ppa/usr/bin/kicad-cli`, `~/.local/bin/kicad-cli`, or `/usr/bin/kicad-cli`). 3D component models, DRC, and manufacturing checks are not included. |
 | KiCad `.kicad_sch` | Pure-Rust **KiCad Vector Canvas** + **EDA Structure** + optional `kicad-cli` 9+ | Interactive pure-Rust vector rendering of schematic symbols, wires, junctions, and net labels (zero external tools required), plus pure-Rust S-expression schedules and optional `kicad-cli` 9+ SVG export. Only the selected source is staged for `kicad-cli`, so separate hierarchical sheets and linked assets may be unavailable. |
 | MP4/MOV/WebM/AVI/MKV/M4V | `ffprobe` and `ffmpeg` | Built-in `ffmpeg` 2×2 video contact-sheet adapter (`builtin.ffmpeg_contact_sheet`) in `ImageCanvas` plus eight on-demand timestamp frame samples. The playback control opens the original media in a player. |
 | WAV/MP3/OGG/FLAC/M4A/AAC | `ffmpeg` | Whole-file waveform. The playback control opens the original audio in a player. |

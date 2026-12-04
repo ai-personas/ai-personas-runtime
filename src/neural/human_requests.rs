@@ -30,7 +30,7 @@ pub struct Request {
     pub title: String,
     /// What you want the human to do.
     pub action: String,
-    /// What information or evidence you would like back, if any.
+    /// What information, files, or output you would like back, if any.
     pub return_requested: Option<String>,
     /// Exact asset revisions the human should take together, retaining their logical file paths.
     #[serde(default)]
@@ -136,7 +136,7 @@ impl SheetDelivery {
 pub fn declared_scope(scope: &str) -> &str {
     match scope {
         "partial" => "Partial",
-        "claimed_complete" => "Author claims complete",
+        "claimed_complete" => "Complete (author-declared)",
         other => other,
     }
 }
@@ -209,7 +209,7 @@ pub(super) fn create(db: &Connection, snapshot: &Snapshot, request: Request) -> 
 #[derive(Clone, Copy, Debug, clap::ValueEnum, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Response {
-    /// Send evidence without taking, releasing or closing the outside step.
+    /// Send a note or attached files without taking, releasing, or closing the request.
     Contribute,
     Take,
     Release,
@@ -343,7 +343,7 @@ pub(super) fn respond(
     }
     let (next, default_note) = match response {
         Response::Contribute if !note.trim().is_empty() || !files.captured().is_empty() => (state, ""),
-        Response::Contribute => return Err(failure("Write an observation or attach evidence to contribute")),
+        Response::Contribute => return Err(failure("Provide a note or attach at least one file to contribute")),
         Response::Take if state == "open" => ("in_progress", "I took this request."),
         Response::Release if state == "in_progress" => {
             ("open", "I returned this request to the inbox.")

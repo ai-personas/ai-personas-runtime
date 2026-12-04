@@ -690,7 +690,7 @@ impl App {
                     ui.add(
                         egui::Label::new(
                             RichText::new(
-                                "Pick up a saved studio, inspect verified deliveries, or start a new workspace.",
+                                "Pick up a saved studio, inspect deliveries, or start a new workspace.",
                             )
                             .size(13.0_f32)
                             .color(p.muted),

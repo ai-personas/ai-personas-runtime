@@ -123,7 +123,7 @@ the complete admitted response-only request and the retained uncertainty record.
 The commit rechecks the same invocation, empty terminal slot, unchanged accounting,
 and absence of a retained decision, adoption archive or action intent. Its fresh
 observation describes the missing response and unknown remote outcome; it is not
-a fabricated transport terminal or reconciliation. The original invocation stays
+a synthetic transport terminal or reconciliation. The original invocation stays
 Uncertain. Current continuation choices and controls remain unchanged, so only an
 existing eligible route can receive a fresh admission. This also runs at a settled
 foreground boundary after restart. Unknown effectful requests retain their holds.
@@ -328,7 +328,7 @@ nor requires another call just to inspect it.
 
 This metadata comes from the already retained host transport receipt and commits
 with the accepted candidate state. A failed plan leaves its original terminal
-evidence without a fabricated adoption observation. The named call's completed
+evidence without synthesizing an adoption observation. The named call's completed
 response does not prove that a proposed tool effect ran, that inspected source
 behavior executed, that its claims were correct or that a later call completed.
 Provider identity and token counts remain attributed provider reports; unknown
@@ -407,7 +407,7 @@ persona must select any needed facts or input images separately. The original
 input and complete provenance remain in the audit. Metadata explicitly lists
 `input_omitted_turns`; neither a retained input nor its images are claimed supplied.
 Native Anthropic Messages does not offer this scope; its full-turn choices remain
-available without a fabricated user message. An unknown transport offers no
+available without a synthetic user message. An unknown transport offers no
 output-only choice.
 
 Omitting the original input does not discard qualifications on its conclusions.

@@ -1038,6 +1038,13 @@ fn summarize_tool_result(body: &Value, outcome: &Value) -> String {
     }
 }
 
+fn format_status_token(raw: &str) -> String {
+    match raw {
+        "claimed_complete" => "complete".to_owned(),
+        other => other.replace('_', " "),
+    }
+}
+
 /// One readable line per event kind.
 fn summarize(event: &Value) -> String {
     let body = &event["body"];
@@ -1057,11 +1064,12 @@ fn summarize(event: &Value) -> String {
                 .or(rec["title"].as_str())
                 .filter(|t| !t.trim().is_empty())
                 .unwrap_or("");
-            let scope = body["scope"]
-                .as_str()
-                .or(rec["scope"].as_str())
-                .unwrap_or("")
-                .replace('_', " ");
+            let scope = format_status_token(
+                body["scope"]
+                    .as_str()
+                    .or(rec["scope"].as_str())
+                    .unwrap_or(""),
+            );
             if title_str.is_empty() {
                 format!("Delivery record · {scope}")
             } else {
@@ -1078,7 +1086,7 @@ fn summarize(event: &Value) -> String {
         }
         "outcome_changed" => format!(
             "Outcome {} · {}",
-            s(body, "state").replace('_', " "),
+            format_status_token(s(body, "state")),
             text(&["description"])
         ),
         "invitation" => format!("Invited · {}", text(&["contribution", "text"])),
@@ -1134,11 +1142,12 @@ fn full_text(event: &Value) -> String {
                 .or(rec["title"].as_str())
                 .filter(|t| !t.trim().is_empty())
                 .unwrap_or("");
-            let scope = body["scope"]
-                .as_str()
-                .or(rec["scope"].as_str())
-                .unwrap_or("")
-                .replace('_', " ");
+            let scope = format_status_token(
+                body["scope"]
+                    .as_str()
+                    .or(rec["scope"].as_str())
+                    .unwrap_or(""),
+            );
             let supported_use = body["supported_use"]
                 .as_str()
                 .or(rec["supported_use"].as_str())
@@ -1183,7 +1192,7 @@ fn full_text(event: &Value) -> String {
             parts.join("\n\n")
         }
         "outcome_changed" => {
-            let state = s(body, "state").replace('_', " ");
+            let state = format_status_token(s(body, "state"));
             let desc = text(&["description"]);
             if desc.is_empty() {
                 format!("Outcome {state}")

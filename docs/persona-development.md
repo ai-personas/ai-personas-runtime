@@ -21,8 +21,9 @@ all fields remain required as declared, and JSON member order changes no action
 semantics. An individual sufficiency judgment concerns the actual request or an
 accepted narrower commitment. Its guidance distinguishes essential work still
 possible, genuinely unavailable outside evidence, and any remaining unowned
-follow-through. Declared limitations alone do not establish completion. These
-remain persona judgments, without a host quality score or forced workflow.
+follow-through, letting personas state scope and open limitations alongside their
+progress. These remain persona judgments, without a host quality score or forced
+workflow.
 
 Every work judgment's schema also requires unique, nonempty evidence identifiers.
 An empty evidence list remains valid, and there is no item-count or text-size
@@ -404,7 +405,8 @@ The same view shows the exact accepted response's work judgment, characteristic
 and asset maintenance decisions, next-context intentions, and continuation. This
 makes a reasoned no-change decision visible alongside an authored change. Reasons,
 consequences and exact references remain attached to each judgment. Character-only
-adoption reports its fence; authored proposals must not be mistaken for effects.
+adoption reports its fence, keeping authored proposals distinct from executed
+effects.
 
 Operation dispositions come from the retained adoption report. **Applied locally**
 does not establish outside execution, delivery or quality. For a file write, the

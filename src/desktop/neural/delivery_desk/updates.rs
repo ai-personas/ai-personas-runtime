@@ -392,10 +392,10 @@ impl App {
                 } else {
                     lifecycle_pill(
                         ui,
-                        "UNCHECKED",
+                        "NO CHECKS",
                         colors.muted,
                         false,
-                        "No receiving checks recorded on this edition yet",
+                        "No checks recorded for this edition yet",
                     );
                 }
                 ui.weak("→");
@@ -477,9 +477,9 @@ impl App {
                 if counts.unavailable > 0 {
                     status_pill(
                         ui,
-                        &format!("! {} unverified", counts.unavailable),
+                        &format!("! {} unreadable", counts.unavailable),
                         theme::ACCENT,
-                        &format!("Records that could not be verified {scope_note}"),
+                        &format!("Records that could not be confirmed {scope_note}"),
                     );
                 }
                 if counts.total > loaded.summarized {
@@ -517,10 +517,10 @@ impl App {
             });
             ui.add_space(3.0_f32);
             ui.horizontal_wrapped(|ui| {
-                ui.weak("These records do not replace this edition or record acceptance.");
+                ui.weak("Supplemental notes recorded alongside this edition.");
                 save_handoff = ui
                     .small_button("Save with edition notes…")
-                    .on_hover_text("Take the full offline sheet with verified findings and later issuers’ terms, beside this edition’s original files.")
+                    .on_hover_text("Take the full offline sheet with recorded findings and later issuers' terms, beside this edition's original files.")
                     .clicked();
             });
             ui.add_space(5.0_f32);
@@ -897,9 +897,9 @@ impl App {
                                         "CHECKED · !",
                                         theme::ACCENT,
                                         true,
-                                        "This later record could not be verified",
+                                        "This later record could not be confirmed",
                                     );
-                                    ui.strong("A later record could not be verified");
+                                    ui.strong("A later record could not be confirmed");
                                     retry |= ui.small_button("Retry lookup").clicked();
                                 });
                                 ui.add_space(2.0_f32);

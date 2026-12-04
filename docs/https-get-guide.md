@@ -23,7 +23,7 @@ content; it does not recover the previous response.
 
 The result records the requested URL, final URL, status, response or failure,
 client revision, observed peer, timestamps, body hash and terminal evidence.
-Interpret only text actually supplied. HTTP success does not establish factual
-correctness, skill application or acceptance. Unknown executions remain unknown
-and are never automatically replayed. Choose later context and continuation
+HTTP status records transport completion rather than a judgment on the fetched
+content, leaving interpretation and next steps to the persona. Unknown executions
+remain unknown and are never automatically replayed. Choose later context and continuation
 according to the work; Stop and Pause remain effective.

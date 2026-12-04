@@ -952,7 +952,7 @@ impl App {
                         &[
                             (cache.outcomes_gap, theme::ACCENT, "Needs follow-through"),
                             (cache.outcomes_active, TEAL, "Active with participant"),
-                            (cache.outcomes_complete, PURPLE, "Claimed complete"),
+                            (cache.outcomes_complete, PURPLE, "Complete"),
                         ],
                         5.0_f32,
                     );
@@ -1658,7 +1658,7 @@ impl App {
                     ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
                     let (label, c) = match s(b, "scope") {
                         "partial" => ("Partial delivery", theme::ACCENT),
-                        "claimed_complete" => ("Author claims complete", TEAL),
+                        "claimed_complete" => ("Complete", TEAL),
                         _ => ("Delivered", TEAL),
                     };
                     widgets::micro_badge(
@@ -1701,10 +1701,10 @@ impl App {
                     } else if accepted_without_checks {
                         if widgets::operator_accepted_stamp(
                             ui,
-                            "ACCEPTED · NO CHECKS",
+                            "ACCEPTED",
                             theme::BLUE,
                             true,
-                            "Operator accepted this edition.\n0 receiving checks recorded — operator acceptance is distinct from verified receiving checks.\nClick to inspect delivery checks & reviews.",
+                            "Operator accepted this edition.\nNo receiving checks recorded.\nClick to inspect delivery checks & reviews.",
                         ) {
                             open_delivery = true;
                         }

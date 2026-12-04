@@ -20,17 +20,16 @@ that a model will describe its evidence correctly. `CONTROL.ordinary_recovery`
 describes recovery without restricted-mode eligibility or an application attempt
 allowance. It replaces the stale `repair_funding` guidance in new inputs.
 
-The guidance also distinguishes the actual request from a persona's provisional
-scope. A concept label or disclaimer does not establish sufficiency. Inspection,
-correction and integration needed for the existing request need no new user
-prompt. Personas judge useful completion, partial delivery, actual blockers and
-optional extensions themselves; the runtime prescribes no domain-specific checks.
-After a correction changes a premise, ordinary guidance asks personas to
-reconsider dependent parts and the combined result. Repairing the defects found
-so far does not establish coverage of the original request. A self-chosen reduced
-scope remains an assumption, and unavailable outside validation does not excuse
-useful work that the persona can still perform with its tools. These are judgment
-responsibilities, with no automatic quality verdict or mandatory review workflow.
+The guidance also distinguishes the original request from a persona's
+exploratory or provisional scope. Personas may define exploratory or partial
+scope, formulate working hypotheses, and iterate freely with their tools even
+when outside feedback or validation is unavailable. Inspection, refinement and
+integration for the existing request need no new user prompt. Personas judge
+useful completion, partial delivery, practical blockers and optional extensions
+themselves; the runtime prescribes no domain-specific checks. When an update
+changes a working premise, personas decide which dependent parts and combined
+results to revisit. These remain open judgment responsibilities, with no
+automatic quality verdict or mandatory review workflow.
 
 ## Implemented removal
 
@@ -563,8 +562,8 @@ Provider onboarding no longer restricts model selection to listed catalogue
 entries or effort selection to a fixed vocabulary. Catalogue visibility remains
 provider metadata, and the user can enter exact model and effort identifiers.
 Reported effort labels are retained without a local allowlist, while exact
-request/response matching still applies. Unsupported choices retain their actual
-provider outcome without substitution or fabricated capability evidence.
+request/response matching still applies. Provider-rejected choices retain their
+actual provider outcome without substitution or synthetic capability evidence.
 
 Provider preparation no longer requires catalogue or capability-proof digests,
 or membership of the requested effort in an evidenced set. Native SIWC settings
@@ -573,7 +572,7 @@ account's actual credential binding, without a catalogue request or inference.
 The dialogue offers optional discovery and checks; they are no longer setup
 prerequisites. Probe plans may omit a catalogue, and a later catalogue read does
 not invalidate an already retained exact plan. Renewal does not require fresh
-proof. Missing or historical proof stays unverified or historical, and native
+proof. Missing or historical proof remains unchecked or historical, and native
 inspection separately reports which optional observations are recorded.
 
 Additional identifier and record ceilings are removed: provider wire IDs,
@@ -758,9 +757,9 @@ These paths remove the resource and workflow gates described above. Their
 implementation does not by itself establish every requirement or beneficial
 persona development. Assess remaining functional gaps against the current
 requirements and actual source and behavior. Exact identity, accepted authorship,
-immutable references and truthful execution outcomes remain meaningful; they
-must not be replaced with invented success for lost data, malformed records or
-unknown execution.
+immutable references and recorded execution outcomes remain distinct; lost data,
+malformed records and unknown execution keep their actual status rather than
+being converted into synthetic success records.
 
 No compatibility obligation is imposed for this first release. Historical live
 records stay private and keep their actual meanings; source and documentation

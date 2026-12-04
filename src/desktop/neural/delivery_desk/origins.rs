@@ -179,7 +179,7 @@ impl Window {
             });
         }
         if report["unverified_earlier"].as_u64().unwrap_or(0) > 0 {
-            ui.weak("Some earlier delivery records could not be verified.");
+            ui.weak("Some earlier delivery records could not be confirmed.");
         }
         ui.add_space(8.);
         ui.horizontal_wrapped(|ui| {

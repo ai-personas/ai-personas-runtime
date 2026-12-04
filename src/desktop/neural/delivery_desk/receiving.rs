@@ -370,7 +370,7 @@ fn prior_file_checks(ui: &mut Ui, app: &App, package: &Package) -> Option<String
                 return;
             }
             ui.weak(if file.is_empty() { "These exact files were staged together. The earlier edition had its own instructions." }
-                else { "This file revision was staged. Other files and instructions may differ; staging does not prove the file was opened or tested." });
+                else { "This file revision was staged in an earlier run; accompanying files and instructions may differ." });
             let p = theme::palette(ui);
             let rows = report["items"].as_array().map(Vec::as_slice).unwrap_or_default();
             for (idx, row) in rows.iter().enumerate() {
@@ -484,7 +484,7 @@ impl App {
             });
             if events.is_empty() {
                 ui.add_space(2.0_f32);
-                ui.weak("No receiving run was addressed to this edition.");
+                ui.weak("No receiving checks recorded for this edition yet.");
             } else {
                 let max_page = events.len().saturating_sub(1) / CHECKS_PER_PAGE;
                 page = page.min(max_page);

@@ -24,7 +24,7 @@ const SECTIONS: &[Section] = &[
     Section {
         id: "formal_evidence",
         commands: &["assess", "judge"],
-        text: "judge.claims.<outcome>.evidence and assess.evidence use formal work IDs: CONTROL.model_evidence/human_evidence keys or an earlier record_model_evidence inner id, never observation/message or outer operation IDs. Every evidence ID in a met claim must support that outcome's exact selected artifact and current criterion. Evidence bound only to another artifact cannot support that claim, even when both documents were reviewed together.",
+        text: "judge.claims.<outcome>.evidence and assess.evidence use formal work IDs: CONTROL.model_evidence/human_evidence keys or an earlier record_model_evidence inner id, rather than observation/message or outer operation IDs. Every evidence ID in a met claim must support that outcome's exact selected artifact and current criterion. Evidence bound only to another artifact cannot support that claim, even when both documents were reviewed together.",
     },
     Section {
         id: "invitation",
@@ -39,7 +39,7 @@ const SECTIONS: &[Section] = &[
     Section {
         id: "model_evidence",
         commands: &["record_model_evidence"],
-        text: "record_model_evidence: attributed ModelJudgment of the exact current registered artifact/outcome, with reasons and limitations. Requires the exact current artifact source as either complete UTF-8 text or bytes_metadata, with current qualifications actually supplied now. The receipt records which view was supplied and sets body_was_supplied=false for byte metadata. A hash identifies bytes; it does not reveal contents, verify quality or establish that you inspected them. Base substantive judgments on the actual tool, image and other evidence available to you and state its limitations. Ordinary path/reference metadata, summaries, planned selections and same-response saves/reads do not satisfy this exact-view requirement. No human testimony, execution, measurement, outside fact, consent, independent approval or engineering assurance is established. Criterion and outside evidence/review requirements remain; attribution does not verify truth. Later operations cite its inner evidence id, not the outer effect id; no forward references. depends_on names local saves only. Retained evidence has no application record-count or byte quota.",
+        text: "record_model_evidence: records an attributed ModelJudgment for the exact current registered artifact/outcome, with reasons and limitations. Requires the exact current artifact source as either complete UTF-8 text or bytes_metadata, with current qualifications actually supplied now. The receipt records which view was supplied and sets body_was_supplied=false for byte metadata; a byte hash identifies the exact bytes separately from inspecting their decoded contents. Base substantive judgments on the actual tool, image and other material available to you and state their scope and limitations. Ordinary path/reference metadata, summaries, planned selections and same-response saves/reads do not satisfy this exact-view requirement. The record captures this persona's attributed judgment, distinct from human testimony, external measurements, consent or separate review requirements. Later operations cite its inner evidence id rather than the outer effect id, with no forward references. depends_on names local saves only. Retained evidence has no application record-count or byte quota.",
     },
     Section {
         id: "local_delivery",

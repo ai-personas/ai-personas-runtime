@@ -62,7 +62,7 @@ pub(super) fn record(
     check_references(db, &change.evidence)?;
     for reference in &change.artifacts {
         if !reference.starts_with("asset:") {
-            return Err(failure(format!("work.outcome.artifacts requires exact asset:id@revision references; {reference:?} is not an asset reference. Put object receipts in evidence. Use artifacts=[] when no asset was produced.")));
+            return Err(failure(format!("work.outcome.artifacts requires exact asset:id@revision references; {reference:?} is not an asset reference (put object references in evidence, or use artifacts=[] when there are no assets).")));
         }
         let asset = store::exact(db, reference).map_err(|error| {
             failure(format!(
@@ -100,7 +100,7 @@ pub(super) fn record(
         }
         if !change.remaining.is_empty() {
             return Err(failure(
-                "When withdrawing a superseded outcome, explain why in description/evidence and leave remaining empty",
+                "When withdrawing an outcome, leave remaining empty and note any details in description or evidence",
             ));
         }
         if let Some(offer) = crate::neural::handoff::offers(db, Some(&snapshot.work))?

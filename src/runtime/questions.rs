@@ -14,9 +14,9 @@ pub struct QuestionInput {
     pub affected_claims: Vec<String>,
     pub evidence_needed: String,
     /// Explain why this person's consent, private input or observation is needed.
-    /// None means peers may offer useful clarification; it never proves consent.
+    /// None means peers may offer useful clarification; human consent remains separately attributed.
     pub human_input_required: Option<String>,
-    /// An explicitly conditional interpretation, never a confirmed outside fact.
+    /// A working conditional interpretation, distinct from outside confirmation.
     pub provisional_interpretation: Option<String>,
 }
 
@@ -33,7 +33,7 @@ pub struct QuestionReplyInput {
     pub question_revision: String,
     pub text: String,
     /// Explain the attributed observation, option or inference supporting this reply.
-    /// This statement is not independently verified evidence or human consent.
+    /// Recorded as the replier's attributed rationale, distinct from external records or human consent.
     pub basis: String,
 }
 
@@ -232,7 +232,7 @@ fn append_view(
 fn projected_view(items: Vec<Value>) -> Value {
     if items.is_empty() { return Value::Null; }
     json!({"interface":"shared-questions-v1","items":items,
-        "rule":"Questions and replies remain retained after inbox acknowledgment. Full views are supplied for this work, outstanding owner review, unanswered questions addressed to you, and explicit reads. body_supplied=true identifies the question body; thread_complete separately reports whether every reply and conclusion is available. Missing entries remain explicit placeholders and prevent a current review revision. Other related threads supply metadata only: body_supplied=false is not the question's evidence, replies or conclusions. To read one, copy its read_command as work_command.inputs; the next input supplies the current full view, including any unavailability markers. This request lasts until supplied in an accepted decision, without selecting a permanent history. No read is needed when the full thread is already supplied. Copy question_work with the exact question and revision when answering or concluding from another work. Attribution identifies actual authoring work separately. Asking, answering and reading create no participation or continuation in another work. The original author assesses every reply's basis with conclude_question and an explicit account per reply. A cited source does not prove its body was supplied or read. A later reply creates a new outstanding author decision. Asking does not create a blocking dependency or wake. Choose useful independent progress, provisional interpretation, waiting or stopping yourself. Peer confidence, silence and assumptions cannot satisfy a human-only need. Conclusions are attributed interpretations, never mandate changes, verified facts, consent, releases or automatic permission. Keep affected claims conditional and reconsider them when new input conflicts."})
+        "rule":"Questions and replies remain retained after inbox acknowledgment. Full views are supplied for this work, outstanding owner review, unanswered questions addressed to you, and explicit reads. body_supplied=true identifies the question body; thread_complete separately reports whether every reply and conclusion is available. Missing entries remain explicit placeholders and prevent a current review revision. Other related threads supply metadata only: body_supplied=false supplies summary fields rather than the question's evidence, replies or conclusions. To read one, copy its read_command as work_command.inputs; the next input supplies the current full view, including any unavailability markers. This request lasts until supplied in an accepted decision, without selecting a permanent history. No read is needed when the full thread is already supplied. Copy question_work with the exact question and revision when answering or concluding from another work. Attribution identifies actual authoring work separately. Asking, answering and reading create no participation or continuation in another work. The original author assesses every reply's basis with conclude_question and an explicit account per reply. A source citation records the reference separately from whether its body was supplied or read. A later reply creates a new outstanding author decision. Asking does not create a blocking dependency or wake. Choose useful independent progress, provisional interpretation, waiting or stopping yourself. Human-only input or consent remains attributed to the named human rather than inferred from peer replies or silence. Conclusions are attributed interpretations by the question owner, distinct from mandate changes, external confirmation, consent, releases or formal permission. Keep affected claims conditional and revisit them when new input arrives."})
 }
 
 pub(crate) fn view(state: &State, work: &str, viewer: &str, a: &f::Admission,

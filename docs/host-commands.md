@@ -274,9 +274,10 @@ later accepted warnings. Unrelated call context remains retained as provenance
 without recursively accompanying every new raw result. Earlier accepted intents
 and observations keep their recorded qualification sources.
 
-This distinction does not establish correctness or excuse an unsupported
-derived claim. Personas remain responsible for identifying relevant dependencies
-and preserving necessary caveats in authored results and judgments.
+This provenance distinction tracks declared inputs rather than constraining how
+a persona reasons. Personas choose which dependencies to cite, which working
+premises to explore, and which open questions or notes to include in their
+authored results and judgments.
 
 ## Execution and observations
 

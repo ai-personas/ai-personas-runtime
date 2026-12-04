@@ -1420,7 +1420,7 @@ impl Inline {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(
-                                    "Checked against the issuing decision, the original file write and the retained bytes. Not a quality verdict or physical receipt.",
+                                    "Digest matched against the issuing decision, original file write, and retained bytes.",
                                 )
                                 .small()
                                 .color(p.muted),
@@ -3899,7 +3899,7 @@ fn fetch_provenance(
             .optional()?
             .ok_or_else(|| {
                 ai_personas::neural::failure(format!(
-                    "Cannot verify the source of issued file {reference}"
+                    "Could not confirm the source of issued file {reference}"
                 ))
             })?;
     if asset_rowid >= edition.rowid {
@@ -3945,7 +3945,7 @@ fn fetch_provenance(
             let p_body: Value = serde_json::from_slice(&p_raw)?;
             if p_body["blob"].as_str() != Some(blob.as_str()) {
                 return Err(ai_personas::neural::failure(format!(
-                    "Cannot verify the source of issued file {reference}"
+                    "Could not confirm the source of issued file {reference}"
                 )));
             }
             if !p_body["organized_by"]
@@ -3967,7 +3967,7 @@ fn fetch_provenance(
         }
         found.ok_or_else(|| {
             ai_personas::neural::failure(format!(
-                "Cannot verify the source of issued file {reference}"
+                "Could not confirm the source of issued file {reference}"
             ))
         })?
     } else {

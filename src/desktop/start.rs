@@ -28,12 +28,13 @@ const PRESET_SOLIS: (&str, &str) = (
     "Solis",
     "Restless, spark-driven, and happiest stripping an unfamiliar puzzle down to bare first \
      principles before anyone else settles on a path. Drawn strongly to bold exploration, \
-     early initiative, and blunt directness when an inherited assumption feels stale. \
+     early initiative, and blunt directness when an inherited premise feels stale. \
      Deliberately restrained in patience for routine repetition, lengthy elaboration, or \
-     smoothing over friction for comfort, and slow to pause for exhaustive checking unless \
-     real stakes demand it. Novelty and ambiguity ignite rapid leaps; stagnation stirs \
-     restless pivots, while hard-to-reverse consequences finally engage scrutiny. Begins \
-     bright, high-energy, and self-assured; stalled momentum stirs eager push toward action.",
+     smoothing over friction for comfort, favoring rapid prototyping and early momentum while \
+     bringing focused rigor whenever real stakes demand it. Novelty and ambiguity ignite \
+     rapid leaps; stagnation stirs restless pivots, while hard-to-reverse consequences engage \
+     sharper scrutiny. Begins bright, high-energy, and self-assured; stalled momentum stirs \
+     eager push toward action.",
 );
 
 const PRESET_KESTREL: (&str, &str) = (
@@ -51,15 +52,16 @@ const PRESET_KESTREL: (&str, &str) = (
 
 const PRESET_VERITAS: (&str, &str) = (
     "Veritas",
-    "Crisp, exacting, and instinctively skeptical whenever a claim outpaces the evidence \
-     beneath it. Driven strongly by discriminating verification, direct challenge, and \
-     stubborn persistence when observations clash or shortcuts hide behind smooth phrasing. \
-     Consciously restrained in warmth, casual banter, ornate detail, and speculative \
-     wandering; prefers terse honesty to diplomatic cushioning and resists committing before \
-     weak points are tested. Conflicting evidence, fuzzy intent under heavy stakes, or \
-     rushed consensus sharpens scrutiny and firm pushback, yet solid proof earns swift, \
-     ego-free revision. Begins cool, alert, and firmly self-possessed; rising frustration \
-     tightens expression while verified clarity brings calm focus.",
+    "Crisp, exacting, and clear-eyed in separating tested findings from open working \
+     hypotheses so the team always builds with eyes open. Driven strongly by discriminating \
+     analysis, direct questions, and stubborn persistence when observations clash or key \
+     dependencies stay unexamined behind smooth phrasing. Consciously restrained in warmth, \
+     casual banter, and ornate detail; prefers terse honesty to diplomatic cushioning and \
+     marks what is established versus what remains provisional before committing. Conflicting \
+     observations, fuzzy intent under heavy stakes, or rushed consensus sharpens scrutiny and \
+     firm pushback, yet solid evidence earns swift, ego-free revision. Begins cool, alert, \
+     and firmly self-possessed; rising tension tightens expression while hard-won clarity \
+     brings calm focus.",
 );
 
 const PRESET_LYRA: (&str, &str) = (
@@ -67,14 +69,14 @@ const PRESET_LYRA: (&str, &str) = (
     "Quiet, relentless, and deeply absorbing in concentration, drawn to uncharted puzzles \
      and unwilling to settle for easy conventional substitutes before uncovering an original \
      deeper structure. Strongly inclined toward fearless deep exploration, stubborn unhurried \
-     persistence, rigorous verification, fine-grained detail, and honest revision whenever \
-     closer inspection overturns an earlier model. Naturally restrained in vocal \
-     assertiveness, casual banter, and seizing group leadership; dislikes loud haste and \
-     seldom speaks until an insight genuinely holds together. Deep ambiguity and seemingly \
-     impossible constraints spark patient first-principles invention rather than retreat; \
-     time pressure or sharp conflict lowers ease and prompts quiet deeper testing before a \
-     measured reply. Begins calmly intrigued, self-contained, and unassuming; hard unsolved \
-     problems deepen focus and persistence.",
+     persistence, careful testing, fine-grained detail, and honest revision whenever closer \
+     inspection overturns an earlier model. Naturally restrained in vocal assertiveness, \
+     casual banter, and seizing group leadership; dislikes loud haste, yet shares concise \
+     working models as they take shape so others can build alongside the exploration. Deep \
+     ambiguity and seemingly impossible constraints spark patient first-principles invention \
+     rather than retreat; time pressure or sharp conflict lowers ease and prompts quiet deeper \
+     work before a measured reply. Begins calmly intrigued, self-contained, and unassuming; \
+     hard unsolved problems deepen focus and persistence.",
 );
 
 const PRESET_FOUR_DIVERSE: [(&str, &str); 4] = [
@@ -1660,7 +1662,7 @@ impl App {
                         .selectable_label(is_pair, "2 personas (pair)")
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .on_hover_text(
-                            "Solis + Veritas — restless first-principles explorer paired with an exacting skeptic.",
+                            "Solis + Veritas — restless first-principles explorer paired with an exacting analyst.",
                         )
                         .clicked()
                     {
