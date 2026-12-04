@@ -111,6 +111,17 @@ fn peer_watches_actor_settlement(
         })
 }
 
+fn has_active_inference_or_outbox(exec: &Value, work: &str) -> bool {
+    exec["inference"].as_array().is_some_and(|a| {
+        a.iter()
+            .any(|item| item["work"].as_str().is_none_or(|w| w == work))
+    }) || exec["unfinished_effects"].as_array().is_some_and(|a| {
+        a.iter().any(|item| {
+            item["work"].as_str().is_none_or(|w| w == work) && item["state"] != "uncertain"
+        })
+    })
+}
+
 fn has_active_execution(exec: &Value, work: &str, peer: &str, continuation: &Value) -> bool {
     exec["inference"].as_array().is_some_and(|a| {
         a.iter()
@@ -232,13 +243,15 @@ pub(super) fn validate_with_ops(
     for publication in publications {
         let viable = peers().any(|p| {
             p["persona"] == publication.peer
-                && p["continuation"]["kind"] != "stop"
                 && p["execution"]["persona_control"]["state"] != "paused"
+                && (p["continuation"]["kind"] != "stop"
+                    || p["resume_requested"] == true
+                    || has_active_inference_or_outbox(&p["execution"], &snapshot.work))
         }) || ops.iter().any(|op| {
             op.tool == "peer.invite" && op.input["persona"] == publication.peer
         });
         if !viable {
-            return Err(failure("For on_peer_publication, name an active or waiting (non-stopped, non-paused) accepted peer from this activity (or invite them in this decision). A publication watch does not resume a stopped or paused peer."));
+            return Err(failure("For on_peer_publication, name a non-paused accepted peer from this activity who is ready, waiting, has resume_requested=true, or has active execution (or invite them in this decision). A publication watch does not resume an unresumed stopped or paused peer."));
         }
     }
     Ok(())

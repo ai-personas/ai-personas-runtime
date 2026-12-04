@@ -8,6 +8,7 @@ use super::{
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 /// Human-readable representation of a persona's own sparse parameters so the
 /// persona can inspect and author named-axis revisions without computing raw
@@ -104,6 +105,53 @@ pub fn character_state_with_history(
     previous: Option<&Evaluation>,
     appraisal_age_decisions: Option<u64>,
 ) -> Result<Value> {
+    character_state_with_history_impl(
+        package,
+        contract,
+        current,
+        baseline,
+        contextual,
+        previous,
+        appraisal_age_decisions,
+        true,
+    )
+}
+
+/// Legacy v13 character state projection retained for exact byte-level
+/// verification of historical `REPLAY_PROJECTION` 12..=13 assessments and
+/// v12..=v13 decision snapshots.
+pub fn character_state_with_history_v13(
+    package: &ModelPackage,
+    contract: &FeatureContract,
+    current: &Evaluation,
+    baseline: &Evaluation,
+    contextual: bool,
+    previous: Option<&Evaluation>,
+    appraisal_age_decisions: Option<u64>,
+) -> Result<Value> {
+    character_state_with_history_impl(
+        package,
+        contract,
+        current,
+        baseline,
+        contextual,
+        previous,
+        appraisal_age_decisions,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn character_state_with_history_impl(
+    package: &ModelPackage,
+    contract: &FeatureContract,
+    current: &Evaluation,
+    baseline: &Evaluation,
+    contextual: bool,
+    previous: Option<&Evaluation>,
+    appraisal_age_decisions: Option<u64>,
+    v14: bool,
+) -> Result<Value> {
     let connections = package.appraisal_connections(contract)?;
 
     let mut strong_positive: Vec<(f64, &str)> = Vec::new();
@@ -145,22 +193,62 @@ pub fn character_state_with_history(
         all_desc.iter().map(|(v, _)| *v).sum::<f64>() / (all_desc.len() as f64)
     };
 
-    let dominant_poles: Vec<(f64, &str)> = all_desc
-        .iter()
-        .copied()
-        .filter(|(v, _)| *v >= 0.45 || (*v >= 0.20 && (*v - mean) >= 0.35))
-        .take(3)
-        .collect();
+    let dominant_poles: Vec<(f64, &str)> = if v14 {
+        let strong: Vec<(f64, &str)> = all_desc
+            .iter()
+            .copied()
+            .filter(|(v, _)| *v >= 0.45)
+            .take(6)
+            .collect();
+        if strong.len() >= 3 {
+            strong
+        } else {
+            all_desc
+                .iter()
+                .copied()
+                .filter(|(v, _)| *v >= 0.45 || (*v >= 0.20 && (*v - mean) >= 0.35))
+                .take(4)
+                .collect()
+        }
+    } else {
+        all_desc
+            .iter()
+            .copied()
+            .filter(|(v, _)| *v >= 0.45 || (*v >= 0.20 && (*v - mean) >= 0.35))
+            .take(3)
+            .collect()
+    };
     let dominant_set: BTreeSet<&str> = dominant_poles.iter().map(|(_, axis)| *axis).collect();
 
-    let restrained_poles: Vec<(f64, &str)> = all_asc
-        .iter()
-        .copied()
-        .filter(|(v, axis)| {
-            !dominant_set.contains(*axis) && (*v <= -0.20 || (mean - *v) >= 0.35)
-        })
-        .take(3)
-        .collect();
+    let restrained_poles: Vec<(f64, &str)> = if v14 {
+        let strong: Vec<(f64, &str)> = all_asc
+            .iter()
+            .copied()
+            .filter(|(v, axis)| !dominant_set.contains(*axis) && *v <= -0.45)
+            .take(6)
+            .collect();
+        if strong.len() >= 3 {
+            strong
+        } else {
+            all_asc
+                .iter()
+                .copied()
+                .filter(|(v, axis)| {
+                    !dominant_set.contains(*axis) && (*v <= -0.20 || (mean - *v) >= 0.35)
+                })
+                .take(4)
+                .collect()
+        }
+    } else {
+        all_asc
+            .iter()
+            .copied()
+            .filter(|(v, axis)| {
+                !dominant_set.contains(*axis) && (*v <= -0.20 || (mean - *v) >= 0.35)
+            })
+            .take(3)
+            .collect()
+    };
 
     let mut tensions: Vec<Value> = Vec::new();
     let max_pairs = 3.min(all_desc.len() / 2);
@@ -357,6 +445,9 @@ pub fn character_state_with_history(
             "strong_restraint": format_band(&strong_negative),
         },
     });
+    if v14 {
+        state["projection_version"] = json!(14);
+    }
     if !shifts.is_empty() {
         state["situational_shifts"] = Value::Array(shifts.into_iter().map(|(_, _, v)| v).collect());
     }
@@ -373,27 +464,19 @@ pub fn character_state_with_history(
     Ok(state)
 }
 
-/// Compact character recency cue derived from a projected `character_state`
-/// object, intended for placement at the tail of `snapshot.data`.
-pub fn recency_cue(state: &Value) -> Value {
-    let format_poles = |key: &str, limit: usize| -> Vec<String> {
-        state[key]
-            .as_array()
+fn standard_output_meanings() -> &'static BTreeMap<String, String> {
+    static MEANINGS: OnceLock<BTreeMap<String, String>> = OnceLock::new();
+    MEANINGS.get_or_init(|| {
+        FeatureContract::standard()
+            .outputs
             .into_iter()
-            .flatten()
-            .take(limit)
-            .filter_map(|item| {
-                let axis = item["axis"].as_str()?;
-                let val = item["value"].as_f64().filter(|v| v.is_finite())?;
-                Some(format!("{axis} {}", fmt_signed2(val)))
-            })
+            .map(|a| (a.id, a.meaning))
             .collect()
-    };
+    })
+}
 
-    let dominant_poles = format_poles("dominant_poles", 3);
-    let restrained_poles = format_poles("restrained_poles", 3);
-
-    let top_tension = state["profile_tensions"]
+fn format_top_tension(state: &Value) -> Value {
+    state["profile_tensions"]
         .as_array()
         .and_then(|arr| arr.first())
         .and_then(|t| {
@@ -413,7 +496,193 @@ pub fn recency_cue(state: &Value) -> Value {
             };
             Some(json!(text))
         })
-        .unwrap_or(Value::Null);
+        .unwrap_or(Value::Null)
+}
+
+fn format_modeled_affect_summary(state: &Value) -> Value {
+    state["modeled_affect"]
+        .as_object()
+        .filter(|m| !m.is_empty())
+        .map(|m| {
+            let mut compact = serde_json::Map::new();
+            for key in ["valence", "arousal", "dominance"] {
+                if let Some(entry) = m.get(key) {
+                    if let Some(val) = entry["value"].as_f64().filter(|v| v.is_finite()) {
+                        let formatted = match entry.get("network_coupled").and_then(Value::as_bool)
+                        {
+                            Some(true) => format!("{} (coupled)", fmt_signed2(val)),
+                            Some(false) => format!("{} (uncoupled)", fmt_signed2(val)),
+                            None => fmt_signed2(val),
+                        };
+                        compact.insert(key.into(), json!(formatted));
+                    }
+                }
+            }
+            if compact.is_empty() {
+                Value::Null
+            } else {
+                Value::Object(compact)
+            }
+        })
+        .unwrap_or(Value::Null)
+}
+
+fn build_continuation_pull(state: &Value) -> Value {
+    const FORWARD_AXES: [&str; 5] = [
+        "persistence",
+        "exploration",
+        "initiative",
+        "challenge",
+        "verification",
+    ];
+    let Some(inclinations) = state.get("inclinations").and_then(Value::as_object) else {
+        return Value::Null;
+    };
+    let mut values = serde_json::Map::new();
+    let mut active: Vec<(f64, &str)> = Vec::new();
+    let mut restrained: Vec<(f64, &str)> = Vec::new();
+    for axis in FORWARD_AXES {
+        if let Some(raw) = inclinations
+            .get(axis)
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+        {
+            let v = round3(raw);
+            values.insert(axis.into(), json!(v));
+            if v >= 0.35 {
+                active.push((v, axis));
+            } else if v <= -0.20 {
+                restrained.push((v, axis));
+            }
+        }
+    }
+    if values.is_empty() {
+        return Value::Null;
+    }
+    active.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    restrained.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    let active_forward_drives: Vec<String> = active
+        .into_iter()
+        .map(|(v, axis)| format!("{axis} {}", fmt_signed2(v)))
+        .collect();
+    let restrained_forward_drives: Vec<String> = restrained
+        .into_iter()
+        .map(|(v, axis)| format!("{axis} {}", fmt_signed2(v)))
+        .collect();
+    json!({
+        "values": Value::Object(values),
+        "active_forward_drives": active_forward_drives,
+        "restrained_forward_drives": restrained_forward_drives,
+    })
+}
+
+/// Compact v14 character recency cue derived from a projected `character_state`
+/// object, intended for placement at the tail of `snapshot.data`.
+pub fn recency_cue(state: &Value) -> Value {
+    let meanings = standard_output_meanings();
+    let format_poles = |key: &str, limit: usize| -> Vec<Value> {
+        state[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(limit)
+            .filter_map(|item| {
+                let axis = item["axis"].as_str()?;
+                let val = item["value"].as_f64().filter(|v| v.is_finite())?;
+                let mut entry = json!({
+                    "axis": axis,
+                    "value": round3(val),
+                });
+                if let Some(meaning) = meanings.get(axis) {
+                    entry["meaning"] = json!(meaning);
+                }
+                Some(entry)
+            })
+            .collect()
+    };
+
+    let dominant_poles = format_poles("dominant_poles", 6);
+    let restrained_poles = format_poles("restrained_poles", 6);
+    let top_tension = format_top_tension(state);
+    let continuation_pull = build_continuation_pull(state);
+
+    let mut recent_or_situational_shifts: Vec<String> = Vec::new();
+    let mut shifted_axes: BTreeSet<&str> = BTreeSet::new();
+    let mut push_shifts = |key: &str, rev_key: &str, tag: &str, only_major_baseline_reversal: bool| {
+        if let Some(arr) = state[key].as_array() {
+            for s in arr {
+                if recent_or_situational_shifts.len() >= 4 {
+                    break;
+                }
+                let (Some(axis), Some(cur), Some(delta)) = (
+                    s["axis"].as_str(),
+                    s["current"].as_f64().filter(|v| v.is_finite()),
+                    s["delta"].as_f64().filter(|v| v.is_finite()),
+                ) else {
+                    continue;
+                };
+                if only_major_baseline_reversal {
+                    let Some(base) = s["baseline"].as_f64().filter(|v| v.is_finite()) else {
+                        continue;
+                    };
+                    if !((base * cur) < 0.0 && round3(cur - base).abs() >= 0.25) {
+                        continue;
+                    }
+                }
+                if !shifted_axes.insert(axis) {
+                    continue;
+                }
+                let rev = if s[rev_key] == true { ", reversed" } else { "" };
+                recent_or_situational_shifts.push(format!(
+                    "{axis} {} ({} vs {tag}{rev})",
+                    fmt_signed2(cur),
+                    fmt_signed2(delta)
+                ));
+            }
+        }
+    };
+    push_shifts("situational_shifts", "reversed_from_baseline", "base", true);
+    push_shifts("recent_shifts", "reversed_from_previous", "prev", false);
+    push_shifts("situational_shifts", "reversed_from_baseline", "base", false);
+
+    let modeled_affect_summary = format_modeled_affect_summary(state);
+
+    json!({
+        "basis": state.get("basis").cloned().unwrap_or(Value::Null),
+        "dominant_poles": dominant_poles,
+        "restrained_poles": restrained_poles,
+        "continuation_pull": continuation_pull,
+        "top_tension": top_tension,
+        "recent_or_situational_shifts": recent_or_situational_shifts,
+        "modeled_affect_summary": modeled_affect_summary,
+        "appraisal_age_decisions": state
+            .get("appraisal_age_decisions")
+            .cloned()
+            .unwrap_or(Value::Null),
+    })
+}
+
+/// Legacy v13 compact character recency cue retained for exact verification of
+/// historical `REPLAY_PROJECTION` 12..=13 assessments and v12..=v13 decision
+/// snapshots.
+pub fn recency_cue_v13(state: &Value) -> Value {
+    let format_poles = |key: &str, limit: usize| -> Vec<String> {
+        state[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(limit)
+            .filter_map(|item| {
+                let axis = item["axis"].as_str()?;
+                let val = item["value"].as_f64().filter(|v| v.is_finite())?;
+                Some(format!("{axis} {}", fmt_signed2(val)))
+            })
+            .collect()
+    };
+
+    let dominant_poles = format_poles("dominant_poles", 3);
+    let restrained_poles = format_poles("restrained_poles", 3);
+    let top_tension = format_top_tension(state);
 
     let mut recent_or_situational_shifts: Vec<String> = Vec::new();
     let mut shifted_axes: BTreeSet<&str> = BTreeSet::new();
@@ -445,31 +714,7 @@ pub fn recency_cue(state: &Value) -> Value {
     push_shifts("recent_shifts", "reversed_from_previous", "prev");
     push_shifts("situational_shifts", "reversed_from_baseline", "base");
 
-    let modeled_affect_summary = state["modeled_affect"]
-        .as_object()
-        .filter(|m| !m.is_empty())
-        .map(|m| {
-            let mut compact = serde_json::Map::new();
-            for key in ["valence", "arousal", "dominance"] {
-                if let Some(entry) = m.get(key) {
-                    if let Some(val) = entry["value"].as_f64().filter(|v| v.is_finite()) {
-                        let formatted = match entry.get("network_coupled").and_then(Value::as_bool)
-                        {
-                            Some(true) => format!("{} (coupled)", fmt_signed2(val)),
-                            Some(false) => format!("{} (uncoupled)", fmt_signed2(val)),
-                            None => fmt_signed2(val),
-                        };
-                        compact.insert(key.into(), json!(formatted));
-                    }
-                }
-            }
-            if compact.is_empty() {
-                Value::Null
-            } else {
-                Value::Object(compact)
-            }
-        })
-        .unwrap_or(Value::Null);
+    let modeled_affect_summary = format_modeled_affect_summary(state);
 
     json!({
         "basis": state.get("basis").cloned().unwrap_or(Value::Null),

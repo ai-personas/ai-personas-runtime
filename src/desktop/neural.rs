@@ -750,6 +750,73 @@ impl App {
         self.spawn_follow(ctx, None);
     }
 
+    pub(super) fn runner_observed(&self) -> bool {
+        matches!(
+            self.runner_observation,
+            ai_personas::neural::live::RunnerObservation::Observed { .. }
+        )
+    }
+
+    pub(super) fn paused_controls_for_target(
+        &self,
+        work: &str,
+        persona: Option<&str>,
+    ) -> Vec<String> {
+        let mut scopes = Vec::new();
+        for control in self.records("controls") {
+            if control["state"] == "running" {
+                continue;
+            }
+            let scope = s(control, "scope");
+            let matches = matches!(scope, "global" | "admission")
+                || (!work.is_empty() && scope.strip_prefix("work:") == Some(work))
+                || persona.is_some_and(|p| !p.is_empty() && scope.strip_prefix("persona:") == Some(p));
+            if matches && !scopes.iter().any(|existing| existing == scope) {
+                scopes.push(scope.to_owned());
+            }
+        }
+        scopes
+    }
+
+    fn paused_scopes_from_result(&self, v: &Value) -> Vec<String> {
+        let mut scopes = Vec::new();
+        let mut push_paused = |control: &Value| {
+            if control["state"] == "running" {
+                return;
+            }
+            let scope = s(control, "scope");
+            if !scope.is_empty() && !scopes.iter().any(|existing| existing == scope) {
+                scopes.push(scope.to_owned());
+            }
+        };
+        if let Some(controls) = v["scheduling_controls"].as_array() {
+            for c in controls {
+                push_paused(c);
+            }
+            return scopes;
+        }
+        if let Some(requests) = v["decision_requests"].as_array() {
+            for req in requests {
+                if let Some(controls) = req["scheduling_controls"].as_array() {
+                    for c in controls {
+                        push_paused(c);
+                    }
+                }
+            }
+            return scopes;
+        }
+        let just_enabled = (v["state"] == "running").then(|| s(v, "scope"));
+        let work = s(v, "work");
+        for scope in self.paused_controls_for_target(work, v["resumed"].as_str()) {
+            if just_enabled != Some(scope.as_str())
+                && !scopes.iter().any(|existing| existing == &scope)
+            {
+                scopes.push(scope);
+            }
+        }
+        scopes
+    }
+
     fn start_follow(&mut self, ctx: &egui::Context, work: Option<String>) {
         if !self.can_start_run() { return; }
         self.spawn_follow(ctx, work);
@@ -1262,12 +1329,72 @@ impl App {
                                     self.open_resource(ctx, target.into());
                                 }
                             }
-                            let invited = result
+                            let succeeded = result.is_ok();
+                            let is_resume = result.as_ref().is_ok_and(|v| {
+                                v["decision_requests"].is_array() || v["resumed"].is_string()
+                            });
+                            let paused_scopes = result
                                 .as_ref()
-                                .is_ok_and(|v| v["work"].is_string() && v["invited"].is_array());
+                                .map(|v| self.paused_scopes_from_result(v))
+                                .unwrap_or_default();
+                            let global_paused = paused_scopes
+                                .iter()
+                                .any(|scope| matches!(scope.as_str(), "global" | "admission"));
                             self.command_finished(result);
-                            if start_workspace && invited && !self.closing {
-                                self.start_follow(ctx, None);
+                            if succeeded && !self.closing {
+                                let notice_before = self.notice.clone();
+                                if start_workspace {
+                                    if global_paused {
+                                        let hold = paused_scopes.join(", ");
+                                        self.notice = if notice_before.is_empty() {
+                                            format!(
+                                                "Scheduling is paused ({hold}), so the workspace runner was not started. Click Resume in the top bar to lift the hold."
+                                            )
+                                        } else {
+                                            format!(
+                                                "{notice_before} - scheduling is paused ({hold}), so the runner was not started. Click Resume in the top bar to lift the hold."
+                                            )
+                                        };
+                                    } else if !self.running && !self.runner_observed() {
+                                        self.spawn_follow(ctx, None);
+                                        if !paused_scopes.is_empty() {
+                                            let hold = paused_scopes.join(", ");
+                                            self.notice = if notice_before.is_empty() {
+                                                format!(
+                                                    "Workspace runner started, but scheduling is paused ({hold})."
+                                                )
+                                            } else {
+                                                format!(
+                                                    "{notice_before} - workspace runner started, but scheduling is paused ({hold})."
+                                                )
+                                            };
+                                        } else if !notice_before.is_empty() {
+                                            self.notice = format!(
+                                                "{notice_before} - workspace runner started."
+                                            );
+                                        } else {
+                                            self.notice = "Workspace runner started.".into();
+                                        }
+                                    } else if is_resume && !paused_scopes.is_empty() {
+                                        let hold = paused_scopes.join(", ");
+                                        self.notice = if notice_before.is_empty() {
+                                            format!("Scheduling is paused ({hold}).")
+                                        } else {
+                                            format!(
+                                                "{notice_before} - scheduling is paused ({hold})."
+                                            )
+                                        };
+                                    }
+                                } else if is_resume && !paused_scopes.is_empty() {
+                                    let hold = paused_scopes.join(", ");
+                                    self.notice = if notice_before.is_empty() {
+                                        format!("Scheduling is paused ({hold}).")
+                                    } else {
+                                        format!(
+                                            "{notice_before} - scheduling is paused ({hold})."
+                                        )
+                                    };
+                                }
                             }
                         }
                         Update::RunDone(result) => {
@@ -1322,7 +1449,15 @@ impl App {
                     let verdict = if accepted { "Edition accepted" } else { "Changes requested" };
                     format!("{verdict} against brief {}", brief.rsplit_once('@').map_or(brief, |(_, n)| n))
                 } else if let Some(requests) = v["decision_requests"].as_array() {
+                    if let Some(work) = v["work"].as_str().filter(|w| !w.is_empty()) {
+                        self.select_activity(work);
+                    }
                     format!("Requested new decisions from {}", counted(requests.len() as u64, "persona", "personas"))
+                } else if let Some(resumed) = v["resumed"].as_str() {
+                    if let Some(work) = v["work"].as_str().filter(|w| !w.is_empty()) {
+                        self.select_activity(work);
+                    }
+                    format!("Requested a new decision from {}", self.label(resumed))
                 } else if v["configuration"].is_string() {
                     format!("Saved reasoning settings · {} at {} effort", s(&v["selected"],"model"), s(&v["selected"],"effort"))
                 } else if v["workspace_connection"] == "codex_oauth" {
@@ -1348,6 +1483,8 @@ impl App {
                     format!("Amendment saved · brief {}", brief_terms::revision(brief))
                 } else if let Some(state) = v["state"].as_str() {
                     format!("Scheduling {state}")
+                } else if v["event"].is_i64() && v["stopped_participation_resumed"].is_boolean() {
+                    "Message sent".into()
                 } else {
                     "Workspace updated".into()
                 };

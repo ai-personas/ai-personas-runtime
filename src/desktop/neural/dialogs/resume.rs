@@ -1,7 +1,6 @@
 //! Inspect the chosen wait or stop separately from sending a message, requesting
 //! a decision, or starting a listener. A link never falls back to another member.
 use super::*;
-use ai_personas::neural::live::RunnerObservation;
 
 pub(in crate::desktop::neural) enum RecipientState {
     Review(Choice),
@@ -215,6 +214,7 @@ pub(in crate::desktop::neural) struct Form {
     title: String,
     targets: Vec<Target>,
     selected: usize,
+    pub start_runner_now: bool,
 }
 
 pub(super) struct BodyState {
@@ -223,22 +223,87 @@ pub(super) struct BodyState {
     pub shortcut_submit: bool,
 }
 
+fn targets_for_work(app: &App, work: &str) -> Vec<Target> {
+    app.records("participation")
+        .iter()
+        .filter(|r| r["body"]["work"] == work)
+        .filter_map(|r| Some(Target::new(app, r, Choice::read(r)?)))
+        .collect()
+}
+
+fn resolve_resume_work(app: &App) -> (String, Vec<Target>) {
+    let mut open_ids: Vec<String> = app
+        .home_index
+        .activities
+        .iter()
+        .filter(|a| a.phase == "open")
+        .map(|a| a.id.clone())
+        .collect();
+    if open_ids.is_empty() {
+        for record in app.records("work") {
+            let body = &record["body"];
+            if body["phase"] == "open" {
+                let id = s(body, "id");
+                if !id.is_empty() {
+                    open_ids.push(id.to_owned());
+                }
+            }
+        }
+    }
+    let is_open = |id: &str| !id.is_empty() && open_ids.iter().any(|w| w == id);
+    if is_open(&app.work) && !app.persona.is_empty() {
+        let targets = targets_for_work(app, &app.work);
+        if targets.iter().any(|t| t.choice.person == app.persona) {
+            return (app.work.clone(), targets);
+        }
+    }
+    if let Some(scoped) = app.stage.scope_work.as_deref().filter(|w| is_open(w)) {
+        let targets = targets_for_work(app, scoped);
+        if !targets.is_empty() {
+            return (scoped.to_owned(), targets);
+        }
+    }
+    if is_open(&app.work) {
+        let targets = targets_for_work(app, &app.work);
+        if !targets.is_empty() {
+            return (app.work.clone(), targets);
+        }
+    }
+    if !app.persona.is_empty() {
+        for id in &open_ids {
+            let targets = targets_for_work(app, id);
+            if targets.iter().any(|t| t.choice.person == app.persona) {
+                return (id.clone(), targets);
+            }
+        }
+    }
+    for id in &open_ids {
+        let targets = targets_for_work(app, id);
+        if !targets.is_empty() {
+            return (id.clone(), targets);
+        }
+    }
+    let targets = targets_for_work(app, &app.work);
+    (app.work.clone(), targets)
+}
+
 impl Form {
     pub(super) fn new(app: &App) -> Self {
-        let targets: Vec<_> = app
-            .records("participation")
-            .iter()
-            .filter(|r| r["body"]["work"] == app.work)
-            .filter_map(|r| Some(Target::new(app, r, Choice::read(r)?)))
-            .collect();
+        let (work, targets) = resolve_resume_work(app);
         let selected = targets
             .iter()
             .position(|t| t.choice.person == app.persona)
             .unwrap_or(0);
+        let title = if work.is_empty() {
+            app.task_title().into()
+        } else {
+            app.work_name(&work)
+        };
         Self {
-            title: app.task_title().into(),
+            title,
             targets,
             selected,
+            start_runner_now: true,
         }
     }
 
@@ -248,6 +313,7 @@ impl Form {
             title: app.work_name(&choice.work),
             targets: vec![Target::new(app, record, choice)],
             selected: 0,
+            start_runner_now: true,
         })
     }
 
@@ -434,31 +500,60 @@ impl Form {
 
         ui.add_space(8.0_f32);
         ui.strong("Request another decision");
-        ui.label(
-            RichText::new(
-                "The participant chooses what follows. This request does not send a message, change the brief or start a runner.",
-            )
-            .size(theme::SMALL_TEXT)
-            .color(p.muted),
-        );
-        if !app.running && matches!(app.runner_observation, RunnerObservation::Unobserved) {
-            ui.label(
+        ui.add(
+            egui::Label::new(
                 RichText::new(
-                    "No runner observed. Use Run activity separately when you want eligible work to run.",
+                    "The participant chooses what follows. This request does not send a message or change the brief.",
                 )
                 .size(theme::SMALL_TEXT)
                 .color(p.muted),
-            );
-        }
+            )
+            .wrap(),
+        );
         ui.add_space(4.0_f32);
         let can_submit_before = current && !deciding && !target.draft.trim().is_empty();
         let shortcut_submit = consume_submit_shortcut(ui, app, can_submit_before);
         multiline(
             ui,
             &mut target.draft,
-            "Your reason for requesting another decision…",
+            "Your reason for requesting another decision...",
         );
+        let target_work = target.choice.work.clone();
+        let target_person = target.choice.person.clone();
         let can_submit = current && !deciding && !target.draft.trim().is_empty();
+        ui.add_space(6.0_f32);
+        ui.checkbox(
+            &mut self.start_runner_now,
+            "Start workspace runner right away",
+        );
+        ui.add_space(3.0_f32);
+        let paused_scopes = app.paused_controls_for_target(&target_work, Some(&target_person));
+        if !paused_scopes.is_empty() {
+            modal_notice(
+                ui,
+                theme::ACCENT,
+                &format!(
+                    "Scheduling is currently paused ({}). Use Resume in the top bar to lift the hold.",
+                    paused_scopes.join(", ")
+                ),
+            );
+            ui.add_space(3.0_f32);
+        }
+        let runner_hint = if app.running || app.runner_observed() {
+            "A workspace runner is already active and can process eligible work immediately."
+        } else if self.start_runner_now {
+            "The workspace runner will start automatically after confirming."
+        } else {
+            "No runner observed. Use Run in the top bar separately when you want eligible work to run."
+        };
+        ui.add(
+            egui::Label::new(
+                RichText::new(runner_hint)
+                    .size(theme::SMALL_TEXT)
+                    .color(p.muted),
+            )
+            .wrap(),
+        );
         BodyState {
             has_target: true,
             can_submit,

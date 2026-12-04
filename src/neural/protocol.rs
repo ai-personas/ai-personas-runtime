@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 /// Explicit brief articulation of how your active numerical character_state and
 /// active_character_cue steer discretionary choices in this decision, authored
-/// BEFORE reply and operations.
+/// BEFORE work, operations, reply, and continuation.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CharacterStance {
@@ -21,9 +21,10 @@ pub struct CharacterStance {
     #[serde(default)]
     #[schemars(extend("items" = {"type": "string", "minLength": 1}))]
     pub restrained_axes: Vec<String>,
-    /// One concise, concrete sentence naming how those drives and restraints shape this turn's
-    /// discretionary actions, priorities, or communication (never boilerplate or a verbatim copy
-    /// of work.reason).
+    /// One concise, concrete sentence naming how your active leading drives and restrained axes
+    /// shape both this turn's concrete actions/operations AND your continuation (`ready` vs
+    /// `wait` vs `stop`), not merely reply tone (never boilerplate or a verbatim copy of
+    /// work.reason).
     #[schemars(length(min = 1))]
     pub discretionary_effect: String,
 }
@@ -38,11 +39,12 @@ pub struct DecisionV4 {
     pub version: u32,
     /// Copy the current snapshot's top-level invocation, never an older event id.
     pub invocation: String,
-    pub work: WorkJudgment,
     /// Required for every active-character decision (null during initialization): state your
-    /// leading drives, restrained axes, and concrete discretionary effect BEFORE operations and reply.
+    /// leading drives, restrained axes, and concrete discretionary effect BEFORE work,
+    /// operations, reply, and continuation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_stance: Option<CharacterStance>,
+    pub work: WorkJudgment,
     /// Optional ONLY when decision_continuity.work_choice_on_wait is present (omit or set null
     /// otherwise): your disposition of independent work. Neither an appraisal nor a wake condition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -64,13 +66,15 @@ pub struct DecisionV4 {
     pub asset_maintenance: Maintenance,
     pub next_model: NextModel,
     pub next_context: ContextChoice,
-    pub continuation: Continuation,
     /// Message for the requester. In a persona-originated activity it returns to that persona.
+    /// Setting `null` is completely valid when taking investigative, analytical, or collaborative
+    /// operations without sending a redundant user message.
     pub reply: Option<String>,
     /// Optional exact received exchange from the requester or local human. Choose its reply_targets address, inbox event or a previously selected exact read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
     pub operations: Vec<Operation>,
+    pub continuation: Continuation,
 }
 
 /// An initial character has no earlier experience or active appraisal. Once
@@ -99,8 +103,19 @@ pub(super) fn decision_schema(active: bool, _work_choice_available: bool) -> sup
         let required = schema["required"]
             .as_array_mut()
             .ok_or_else(|| super::failure("Decision schema is missing its required fields"))?;
-        required.push(json!("character_stance"));
-        required.push(json!("considered_experience"));
+        if let Some(work_pos) = required.iter().position(|item| item.as_str() == Some("work")) {
+            required.insert(work_pos, json!("character_stance"));
+        } else {
+            required.push(json!("character_stance"));
+        }
+        if let Some(asset_pos) = required
+            .iter()
+            .position(|item| item.as_str() == Some("asset_maintenance"))
+        {
+            required.insert(asset_pos, json!("considered_experience"));
+        } else {
+            required.push(json!("considered_experience"));
+        }
         let (stance_ref, stance_ptr) = if schema
             .get("$defs")
             .and_then(|defs| defs.get("CharacterStance"))
@@ -112,7 +127,7 @@ pub(super) fn decision_schema(active: bool, _work_choice_available: bool) -> sup
         };
         schema["properties"]["character_stance"] = json!({
             "$ref": stance_ref,
-            "description": "Required for every active-character decision: state leading drives, restrained axes, and concrete discretionary effect before operations and reply."
+            "description": "Required for every active-character decision: state leading drives, restrained axes, and concrete discretionary effect before work, operations, reply, and continuation."
         });
         if let Some(stance_def) = schema
             .pointer_mut(stance_ptr)
@@ -209,7 +224,7 @@ pub enum IndependentWork {
     Pursue { action: String },
     /// A specific avenue you see but choose not to pursue now. This is not a claim that it is blocked or exhausted.
     Defer { action: String, reason: String },
-    /// No useful independent step identified right now. Explain concretely why waiting or stopping fits better than another independent step, without fabricating filler tasks.
+    /// No useful independent step identified right now. Explain concretely why waiting or stopping fits better than starting another exploratory, analytical, or constructive step right now.
     NoneIdentified { reason: String },
 }
 
@@ -431,6 +446,9 @@ impl PublicationKind {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Continuation {
+    /// Continue autonomously when purposeful exploration, invention, experimentation,
+    /// verification, refinement, or peer coordination remains (especially when `original_need`
+    /// is unresolved and your character drives pull further effort).
     Ready {
         purpose: String,
     },
@@ -452,6 +470,9 @@ pub enum Continuation {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         on_peer_publication: Vec<PeerPublication>,
     },
+    /// Conclude participation only when your character and judgment genuinely determine no
+    /// further worthwhile work should be taken right now — never as an automatic post-reply
+    /// sign-off while `original_need` remains open and feasible avenues remain.
     Stop {
         reason: String,
     },

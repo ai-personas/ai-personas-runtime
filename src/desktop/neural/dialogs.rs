@@ -242,7 +242,7 @@ impl Dialog {
                     persona_color(name.trim())
                 },
                 default_w: 530.0_f32,
-                default_h: 540.0_f32,
+                default_h: 580.0_f32,
             },
             Self::ActivityState { reopen, .. } => ModalChrome {
                 window_id: "studio-activity-state",
@@ -918,6 +918,80 @@ impl App {
                                 });
                             });
                             ui.add_space(6.0_f32);
+                            let matched_preset = crate::desktop::start::preset_for_profile(seed);
+                            ui.horizontal_wrapped(|ui| {
+                                let p = theme::palette(ui);
+                                let dark = ui.visuals().dark_mode;
+                                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 5.0_f32);
+                                ui.label(
+                                    RichText::new("Start from archetype:")
+                                        .size(12.0_f32)
+                                        .strong()
+                                        .color(p.muted),
+                                );
+                                for preset in crate::desktop::start::ARCHETYPE_PRESETS {
+                                    let selected =
+                                        matched_preset.is_some_and(|m| m.name == preset.name);
+                                    let hue = persona_color(preset.name);
+                                    let fill = p.field.lerp_to_gamma(
+                                        hue,
+                                        if dark {
+                                            if selected { 0.24_f32 } else { 0.08_f32 }
+                                        } else if selected {
+                                            0.16_f32
+                                        } else {
+                                            0.05_f32
+                                        },
+                                    );
+                                    let ink = p.ink_on(hue, fill);
+                                    let stroke = p.border.lerp_to_gamma(
+                                        hue,
+                                        if selected { 0.65_f32 } else { 0.28_f32 },
+                                    );
+                                    let label = if selected {
+                                        format!("✓ {}", preset.name)
+                                    } else {
+                                        preset.name.to_owned()
+                                    };
+                                    let btn = egui::Button::new(
+                                        RichText::new(&label)
+                                            .size(12.0_f32)
+                                            .strong()
+                                            .color(if selected { p.text } else { ink }),
+                                    )
+                                    .fill(fill)
+                                    .stroke(Stroke::new(
+                                        if selected { 1.25_f32 } else { 0.9_f32 },
+                                        stroke,
+                                    ))
+                                    .corner_radius(12);
+                                    if ui
+                                        .add(btn)
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(format!(
+                                            "{} ({}) — {}",
+                                            preset.name, preset.archetype, preset.traits
+                                        ))
+                                        .clicked()
+                                    {
+                                        *name = preset.name.to_owned();
+                                        *seed = preset.profile.to_owned();
+                                    }
+                                }
+                            });
+                            if let Some(preset) = crate::desktop::start::preset_for_profile(seed) {
+                                let p = theme::palette(ui);
+                                ui.add_space(2.0_f32);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} · {}",
+                                        preset.archetype, preset.traits
+                                    ))
+                                    .size(11.5_f32)
+                                    .color(p.muted),
+                                );
+                            }
+                            ui.add_space(6.0_f32);
                             let name_label = ui.strong("Persona name");
                             ui.add(
                                 egui::TextEdit::singleline(name)
@@ -1407,8 +1481,14 @@ impl App {
                             });
                         }
                         Dialog::Amendment(form) => command = Some(form.build_command()),
-                        Dialog::Resume(form) => command = form.build_command(),
-                        Dialog::ResumeAll(form) => command = form.build_command(),
+                        Dialog::Resume(form) => {
+                            start_workspace = form.start_runner_now;
+                            command = form.build_command();
+                        }
+                        Dialog::ResumeAll(form) => {
+                            start_workspace = form.start_runner_now;
+                            command = form.build_command();
+                        }
                         Dialog::Review(_)
                         | Dialog::Agreement(_)
                         | Dialog::Settings(_)

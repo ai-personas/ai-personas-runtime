@@ -138,8 +138,12 @@ pub(crate) enum Action {
     Enable(String),
     /// Review waiting/stopped personas and request fresh decisions.
     ResumeAll,
+    /// Review waiting/stopped personas for a specific work.
+    ResumeWork(String),
     /// Open single-persona resume dialog for the current selection.
     ResumePersona,
+    /// Open single-persona resume dialog for a specific work and persona.
+    ResumePersonaIn { work: String, persona: String },
     NewBrief,
     /// Amend the active work's current brief.
     AmendBrief,
@@ -736,18 +740,24 @@ impl App {
 
                         // Unified Ensemble Pulse Pill driven solely from `model.pulse`.
                         let pulse = &model.pulse;
-                        let (mark_kind, pulse_text, pulse_tone, live_pulse) = if pulse.live > 0 {
+                        let (mark_kind, pulse_text, pulse_tone, live_pulse) = if pulse.paused > 0 {
+                            let text = if pulse.live > 0 {
+                                format!("Paused · {} settling", pulse.live)
+                            } else {
+                                format!("{} paused", pulse.paused)
+                            };
+                            (PulseMark::Paused, text, CORAL, false)
+                        } else if pulse.live > 0 {
                             let text = if pulse.waiting > 0 {
                                 format!("{} working · {} waiting", pulse.live, pulse.waiting)
                             } else {
                                 format!("{} working", pulse.live)
                             };
                             (PulseMark::Solid, text, TEAL, true)
-                        } else if pulse.paused > 0 {
-                            (PulseMark::Paused, format!("{} paused", pulse.paused), CORAL, false)
-                        } else if pulse.runner || self.running {
-                            let text = if pulse.finishing { "Finishing…" } else { "Running" };
-                            (PulseMark::Solid, text.to_owned(), TEAL, false)
+                        } else if pulse.finishing && (pulse.runner || self.running) {
+                            (PulseMark::Solid, "Finishing…".to_owned(), TEAL, false)
+                        } else if pulse.ready > 0 && (pulse.runner || self.running) {
+                            (PulseMark::Solid, "Starting…".to_owned(), TEAL, false)
                         } else if pulse.ready > 0 {
                             let text = if pulse.waiting > 0 {
                                 format!("{} ready · {} waiting", pulse.ready, pulse.waiting)
@@ -755,13 +765,15 @@ impl App {
                                 format!("{} ready", pulse.ready)
                             };
                             (PulseMark::Solid, text, theme::GREEN, false)
-                        } else if pulse.waiting > 0 {
-                            (
-                                PulseMark::Half,
-                                format!("Quiescent · {} waiting", pulse.waiting),
-                                p.amber,
-                                false,
-                            )
+                        } else if pulse.waiting > 0 || pulse.stopped > 0 {
+                            let text = match (pulse.waiting, pulse.stopped) {
+                                (w, s) if w > 0 && s > 0 => {
+                                    format!("Idle · {w} waiting · {s} stopped")
+                                }
+                                (w, _) if w > 0 => format!("Idle · {w} waiting"),
+                                (_, s) => format!("Idle · {s} stopped"),
+                            };
+                            (PulseMark::Half, text, p.amber, false)
                         } else {
                             let n = model.personas.len();
                             let noun = if n == 1 { "persona" } else { "personas" };
@@ -809,22 +821,14 @@ impl App {
 
                         // ONE smart primary transport button next to the pulse pill.
                         let has_open_work = model.works.iter().any(|w| w.is_open());
-                        if pulse.runner || self.running {
-                            let label = if pulse.finishing { "Finishing…" } else { "Pause" };
-                            let btn = transport_button(label, if pulse.finishing { p.muted } else { CORAL }, p, dark);
-                            if ui
-                                .add_enabled(!self.busy && !pulse.finishing, btn)
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text("Pause scheduling. Calls already in flight settle.")
-                                .clicked()
-                            {
-                                actions.push(Action::Pause);
-                            }
-                        } else if pulse.paused > 0 {
+                        if pulse.paused > 0 {
                             let scope = model
                                 .needs
                                 .iter()
-                                .find(|n| n.kind == model::NeedKind::Paused)
+                                .find(|n| n.kind == model::NeedKind::Paused && n.reference == "global")
+                                .or_else(|| {
+                                    model.needs.iter().find(|n| n.kind == model::NeedKind::Paused)
+                                })
                                 .map(|n| n.reference.clone())
                                 .unwrap_or_else(|| "global".to_owned());
                             let btn = transport_button("Resume", CORAL, p, dark);
@@ -835,6 +839,24 @@ impl App {
                                 .clicked()
                             {
                                 actions.push(Action::Enable(scope));
+                            }
+                        } else if (pulse.runner || self.running)
+                            && (pulse.live > 0 || pulse.ready > 0)
+                        {
+                            let label = if pulse.finishing { "Finishing…" } else { "Pause" };
+                            let btn = transport_button(
+                                label,
+                                if pulse.finishing { p.muted } else { CORAL },
+                                p,
+                                dark,
+                            );
+                            if ui
+                                .add_enabled(!self.busy && !pulse.finishing, btn)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Pause scheduling. Calls already in flight settle.")
+                                .clicked()
+                            {
+                                actions.push(Action::Pause);
                             }
                         } else if pulse.ready > 0 && has_open_work && self.can_start_run() {
                             let btn = transport_button("Run", TEAL, p, dark);
@@ -1291,8 +1313,58 @@ impl App {
                         state: "running".into(),
                     },
                 ),
-                Action::ResumeAll => self.review_resume_all(),
+                Action::ResumeAll => {
+                    if let Some(wid) = self.stage.scope_work.clone() {
+                        if self.work != wid {
+                            self.select_activity(&wid);
+                        }
+                    } else {
+                        let work_has_resumable = |wid: &str| {
+                            self.stage.model.work(wid).is_some_and(|w| {
+                                w.is_open()
+                                    && w.members.iter().any(|m| {
+                                        self.stage.model.persona(m).is_some_and(|p| {
+                                            matches!(
+                                                p.state,
+                                                model::NowState::Waiting
+                                                    | model::NowState::Stopped
+                                            )
+                                        })
+                                    })
+                            })
+                        };
+                        if !work_has_resumable(&self.work) {
+                            let fallback = self
+                                .stage
+                                .model
+                                .works
+                                .iter()
+                                .find(|w| work_has_resumable(&w.id))
+                                .or_else(|| self.stage.model.works.iter().find(|w| w.is_open()))
+                                .map(|w| w.id.clone());
+                            if let Some(wid) = fallback {
+                                self.select_activity(&wid);
+                            }
+                        }
+                    }
+                    self.review_resume_all();
+                }
+                Action::ResumeWork(work) => {
+                    if !work.is_empty() && self.work != work {
+                        self.select_activity(&work);
+                    }
+                    self.review_resume_all();
+                }
                 Action::ResumePersona => self.dialog = Some(self.resume_dialog()),
+                Action::ResumePersonaIn { work, persona } => {
+                    if !work.is_empty() && self.work != work {
+                        self.select_activity(&work);
+                    }
+                    if !persona.is_empty() {
+                        self.persona = persona;
+                    }
+                    self.dialog = Some(self.resume_dialog());
+                }
                 Action::NewBrief => self.dialog = Some(Dialog::activity(false)),
                 Action::AmendBrief => self.amend_brief(),
                 Action::NewConversation => self.dialog = Some(Dialog::activity(true)),
@@ -1444,7 +1516,12 @@ impl App {
                         self.notice = "Sending reply…".into();
                     }
                 }
-                Action::SetScope(scope) => self.stage.scope_work = scope,
+                Action::SetScope(scope) => {
+                    if let Some(ref wid) = scope {
+                        self.select_activity(wid);
+                    }
+                    self.stage.scope_work = scope;
+                }
                 Action::FilterDeliveriesReview => {
                     self.stage.canvas.delivery_filter = canvas::DeliveryFilter::Unreviewed;
                 }

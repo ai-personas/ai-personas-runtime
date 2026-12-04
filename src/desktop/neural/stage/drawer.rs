@@ -1228,6 +1228,83 @@ fn entry_row(ui: &mut Ui, view: &View, entry: &Entry, focus: &mut Focus, p: them
     }
 }
 
+/// Compact amber notice shown below an inline composer when the addressed
+/// persona(s) are currently `Stopped`, paired with a direct `Wake / Resume…` action.
+fn paint_stopped_recipient_notice(
+    ui: &mut Ui,
+    message: &str,
+    button_tip: &str,
+    enabled: bool,
+    on_wake: impl FnOnce() -> Action,
+    actions: &mut Actions,
+) {
+    let p = theme::palette(ui);
+    let dark = palette_is_dark(p);
+    let fill = p
+        .canvas
+        .lerp_to_gamma(p.amber, if dark { 0.085_f32 } else { 0.055_f32 });
+    let border = dual_border(p, dark, p.amber).gamma_multiply(0.75_f32);
+    let ink = p.ink_on(p.amber, fill);
+    ui.add_space(6.0_f32);
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(0.8_f32, border))
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            let avail_w = ui.available_width();
+            ui.set_width(avail_w);
+            let btn_galley = egui::WidgetText::from(
+                RichText::new("Wake / Resume…").size(11.5_f32).strong(),
+            )
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::TextStyle::Button,
+            );
+            let btn_w = (btn_galley.size().x + ui.spacing().button_padding.x * 2.0_f32 + 4.0_f32)
+                .ceil();
+            let gap = 8.0_f32;
+            if avail_w >= btn_w + gap + 150.0_f32 {
+                let text_w = (avail_w - btn_w - gap).max(120.0_f32);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    ui.allocate_ui_with_layout(
+                        vec2(text_w, 0.0_f32),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(text_w);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(message).size(11.0_f32).color(ink),
+                                )
+                                .wrap(),
+                            );
+                        },
+                    );
+                    if compact_action_button(ui, "Wake / Resume…", p.amber, enabled)
+                        .on_hover_text(button_tip)
+                        .clicked()
+                    {
+                        actions.push(on_wake());
+                    }
+                });
+            } else {
+                ui.add(
+                    egui::Label::new(RichText::new(message).size(11.0_f32).color(ink)).wrap(),
+                );
+                ui.add_space(4.0_f32);
+                if compact_action_button(ui, "Wake / Resume…", p.amber, enabled)
+                    .on_hover_text(button_tip)
+                    .clicked()
+                {
+                    actions.push(on_wake());
+                }
+            }
+        });
+}
+
 /// Shared inline team / room composer with recipient pills and Cmd/Ctrl+Enter send.
 fn room_composer(
     ui: &mut Ui,
@@ -1320,6 +1397,62 @@ fn room_composer(
                 text,
             });
             state.msg_draft.clear();
+        }
+
+        if state.msg_target == "*" {
+            let stopped: Vec<&str> = work_node
+                .members
+                .iter()
+                .map(String::as_str)
+                .filter(|m| {
+                    view.model
+                        .persona(m)
+                        .is_some_and(|pr| pr.state == NowState::Stopped)
+                })
+                .collect();
+            if !stopped.is_empty() {
+                let message = if stopped.len() == 1 {
+                    format!(
+                        "{} is stopped · messages alone won't wake a stopped persona",
+                        view.model.label(stopped[0])
+                    )
+                } else {
+                    format!(
+                        "{} stopped · messages alone don't wake stopped personas",
+                        stopped.len()
+                    )
+                };
+                paint_stopped_recipient_notice(
+                    ui,
+                    &message,
+                    "Review waiting or stopped personas and request fresh decisions",
+                    !view.busy,
+                    || Action::ResumeWork(work_node.id.clone()),
+                    actions,
+                );
+            }
+        } else if view
+            .model
+            .persona(&state.msg_target)
+            .is_some_and(|pr| pr.state == NowState::Stopped)
+        {
+            let recipient_label = view.model.label(&state.msg_target);
+            let message = format!(
+                "{recipient_label} is stopped · messages alone won't wake a stopped persona"
+            );
+            let tip = format!("Review stop and request a fresh decision from {recipient_label}");
+            let target = state.msg_target.clone();
+            paint_stopped_recipient_notice(
+                ui,
+                &message,
+                &tip,
+                !view.busy,
+                || Action::ResumePersonaIn {
+                    work: work_node.id.clone(),
+                    persona: target,
+                },
+                actions,
+            );
         }
     });
 }
@@ -2962,6 +3095,27 @@ fn persona(
                     text,
                 });
                 state.msg_draft.clear();
+            }
+            if person.state == NowState::Stopped {
+                let message = format!(
+                    "{} is stopped · messages alone won't wake a stopped persona",
+                    person.label
+                );
+                let tip = format!(
+                    "Review stop and request a fresh decision from {}",
+                    person.label
+                );
+                paint_stopped_recipient_notice(
+                    ui,
+                    &message,
+                    &tip,
+                    !view.busy,
+                    || Action::ResumePersonaIn {
+                        work: work_id.to_owned(),
+                        persona: id.to_owned(),
+                    },
+                    actions,
+                );
             }
         });
     }

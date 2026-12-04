@@ -293,6 +293,9 @@ pub(super) fn ownership(
         let continuation = member
             .as_ref()
             .and_then(|r| r.body["continuation"]["kind"].as_str());
+        let pending_resume = member
+            .as_ref()
+            .is_some_and(|r| !r.body["pending_resume"].is_null());
         let state = if b["state"] == "withdrawn" {
             "withdrawn"
         } else if !unfinished(b) {
@@ -302,13 +305,15 @@ pub(super) fn ownership(
                 || r.body["declined"] == true
                 || r.body["departure"].is_string()
                 || r.body["closed_by_activity"].is_string()
-        }) || continuation == Some("stop")
+        }) || (continuation == Some("stop") && !pending_resume)
         {
             "follow_through_gap"
+        } else if continuation == Some("ready")
+            || (pending_resume && matches!(continuation, Some("wait" | "stop")))
+        {
+            "ready_owner"
         } else if continuation == Some("wait") {
             "waiting_owner"
-        } else if continuation == Some("ready") {
-            "ready_owner"
         } else {
             "follow_through_gap"
         };

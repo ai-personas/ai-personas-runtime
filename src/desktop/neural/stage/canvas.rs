@@ -1011,27 +1011,69 @@ fn paint_micro_header(
         }
     }
 
+    // Compact "+ Persona" action pill right-aligned inside column 1's header.
+    let (add_galley, add_pill_w) = shape_header_pill(ui, "+ Persona");
+    let col1_label_max = if layout.col1.width() >= add_pill_w + 56.0_f32 {
+        if let Some(res) = paint_header_pill_galley(
+            ui,
+            layout.col1.right(),
+            cy,
+            add_galley,
+            p.accent,
+            "Create a new persona",
+            "stage-add-persona",
+            p,
+            dark,
+        ) {
+            if res.clicked {
+                actions.push(Action::NewPersona);
+            }
+            (res.rect.left() - layout.col1.left() - 6.0_f32).max(40.0_f32)
+        } else {
+            (layout.col1.width() - 8.0_f32).max(40.0_f32)
+        }
+    } else {
+        (layout.col1.width() - 8.0_f32).max(40.0_f32)
+    };
+
     let painter = ui.painter().with_clip_rect(layout.header);
     let col3_avail = (right_x - layout.col3.left() - 6.0_f32).max(28.0_f32);
     let col3_label_max = col3_avail.min((layout.col3.width() - 4.0_f32).max(28.0_f32));
-    let left_eyebrows = [
-        (layout.col1.left(), (layout.col1.width() - 8.0_f32).max(40.0_f32), "01 PERSONAS · DOING NOW"),
-        (layout.col2.left(), (layout.col2.width() - 8.0_f32).max(40.0_f32), "02 WORK & OUTCOMES"),
-    ];
-    for (x, max_w, text) in left_eyebrows {
-        let rich = RichText::new(text)
+    let col1_full_galley = WidgetText::from(
+        RichText::new("01 PERSONAS · DOING NOW")
             .font(eyebrow_font.clone())
             .color(p.muted)
-            .extra_letter_spacing(1.2_f32);
-        let galley = WidgetText::from(rich).into_galley(
-            ui,
-            Some(TextWrapMode::Truncate),
-            max_w,
-            TextStyle::Small,
-        );
-        let gh = galley.size().y;
-        painter.galley(pos2(x, cy - gh * 0.5_f32), galley, p.muted);
-    }
+            .extra_letter_spacing(1.2_f32),
+    )
+    .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+    let col1_galley = if col1_label_max >= col1_full_galley.size().x.ceil() + 1.0_f32 {
+        col1_full_galley
+    } else {
+        WidgetText::from(
+            RichText::new("01 PERSONAS")
+                .font(eyebrow_font.clone())
+                .color(p.muted)
+                .extra_letter_spacing(1.2_f32),
+        )
+        .into_galley(ui, Some(TextWrapMode::Truncate), col1_label_max, TextStyle::Small)
+    };
+    let gh1 = col1_galley.size().y;
+    painter.galley(pos2(layout.col1.left(), cy - gh1 * 0.5_f32), col1_galley, p.muted);
+
+    let col2_galley = WidgetText::from(
+        RichText::new("02 WORK & OUTCOMES")
+            .font(eyebrow_font.clone())
+            .color(p.muted)
+            .extra_letter_spacing(1.2_f32),
+    )
+    .into_galley(
+        ui,
+        Some(TextWrapMode::Truncate),
+        (layout.col2.width() - 8.0_f32).max(40.0_f32),
+        TextStyle::Small,
+    );
+    let gh2 = col2_galley.size().y;
+    painter.galley(pos2(layout.col2.left(), cy - gh2 * 0.5_f32), col2_galley, p.muted);
     let col3_galley = if col3_label_max >= col3_full_w {
         col3_full_galley
     } else {

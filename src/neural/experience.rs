@@ -157,7 +157,7 @@ pub(super) fn metadata(db: &Connection, actor: Option<&str>, reference: &str) ->
 fn reply_recipient<'a>(exchange: &'a Experience, actor: &str) -> Option<&'a str> {
     let addressed = exchange.target == actor;
     match exchange.kind.as_str() {
-        "user_message" | "user_acceptance" | "requirements_amended" if addressed || exchange.target == "*" => Some("user"),
+        "user_message" | "user_acceptance" | "requirements_amended" | "explicit_resume" if addressed || exchange.target == "*" => Some("user"),
         "invitation" if addressed && exchange.invocation.is_none() => Some("user"),
         "message" if (addressed || exchange.target == "*") && exchange.actor != actor && exchange.invocation.is_some() => Some(&exchange.actor),
         "request_reply" | "request_delivery" | "requester_message" | "requester_review" | "request_joined" | "request_declined" | "request_left"
@@ -175,7 +175,7 @@ pub(super) fn reply_targets(db: &Connection, actor: &str, work: &str) -> Result<
 
 pub(super) fn reply_targets_since(db: &Connection, actor: &str, work: &str, after:i64) -> Result<Vec<Value>> {
     let sql = format!("{EVENTS} WHERE {VISIBLE} AND e.work=?2 AND e.seq>?3 AND e.kind IN
-        ('user_message','user_acceptance','requirements_amended','invitation','message','contribution_proposal','request_reply','request_delivery','requester_message','requester_review','request_joined','request_declined','request_left') ORDER BY e.seq DESC");
+        ('user_message','user_acceptance','requirements_amended','explicit_resume','invitation','message','contribution_proposal','request_reply','request_delivery','requester_message','requester_review','request_joined','request_declined','request_left') ORDER BY e.seq DESC");
     let mut statement = db.prepare(&sql)?;
     let mut seen = BTreeSet::new();
     let mut targets = Vec::new();
@@ -209,28 +209,55 @@ pub(super) fn reply_targets_since(db: &Connection, actor: &str, work: &str, afte
 /// material keeps its single exact envelope; no attachment bodies are read.
 pub(super) fn operator_turn(db: &Connection, reader: &str, work: &str, latest: &str) -> Result<Vec<Value>> {
     let last = locate(db, Some(reader), latest)?;
-    if last.work != work || last.kind != "user_message" || last.invocation.is_some()
-        || !(last.target == reader || last.target == "*") { return Ok(vec![]); }
+    if last.work != work
+        || !matches!(last.kind.as_str(), "user_message" | "explicit_resume")
+        || last.invocation.is_some()
+        || !(last.target == reader || last.target == "*")
+    {
+        return Ok(vec![]);
+    }
     let envelope = |e: &Experience| -> Result<Value> {
         let mut record = e.metadata();
         record["body"] = store::object(db, &e.digest)?;
         Ok(record)
     };
-    let plain = |v: &Value| v["body"]["text"].is_string() && v["body"].as_object().is_some_and(|b|
-        b.keys().all(|k| matches!(k.as_str(), "text" | "attachments")));
+    let plain = |v: &Value| {
+        if v["kind"] == "explicit_resume" {
+            v["body"]["reason"].is_string()
+        } else {
+            v["body"]["text"].is_string()
+                && v["body"]
+                    .as_object()
+                    .is_some_and(|b| b.keys().all(|k| matches!(k.as_str(), "text" | "attachments")))
+        }
+    };
     let mut turn = vec![envelope(&last)?];
-    if last.target != reader || !plain(&turn[0]) { return Ok(turn); }
-    let seq = last.id.strip_prefix("event-").ok_or_else(|| failure("Missing operator message event"))?.parse::<i64>()?;
+    if last.target != reader || !plain(&turn[0]) {
+        return Ok(turn);
+    }
+    let seq = last
+        .id
+        .strip_prefix("event-")
+        .ok_or_else(|| failure("Missing operator message event"))?
+        .parse::<i64>()?;
     let sql = format!("{EVENTS} WHERE e.work=?1 AND e.seq<?2 AND (
-        (e.target IN (?3,'*') AND e.kind IN ('user_message','user_acceptance','requirements_amended','activity_dissolved','invitation'))
+        (e.target IN (?3,'*') AND e.kind IN ('user_message','explicit_resume','user_acceptance','requirements_amended','activity_dissolved','invitation'))
         OR (e.actor=?3 AND e.target='user' AND e.kind IN ('message','reply') AND e.invocation IS NOT NULL)) ORDER BY e.seq DESC");
     let mut q = db.prepare_cached(&sql)?;
-    let mut prior = q.query(params![work,seq,reader])?;
+    let mut prior = q.query(params![work, seq, reader])?;
     while let Some(row) = prior.next()? {
         let e = Experience::row(row)?;
-        if e.target != reader || e.actor != last.actor || e.kind != "user_message" || e.invocation.is_some() { break; }
+        if e.target != reader
+            || e.actor != last.actor
+            || !matches!(e.kind.as_str(), "user_message" | "explicit_resume")
+            || e.invocation.is_some()
+        {
+            break;
+        }
         let record = envelope(&e)?;
-        if !plain(&record) { break; }
+        if !plain(&record) {
+            break;
+        }
         turn.push(record);
     }
     turn.reverse();

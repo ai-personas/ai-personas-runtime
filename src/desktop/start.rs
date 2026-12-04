@@ -24,88 +24,153 @@ struct PersonaDraft {
     profile: String,
 }
 
-const PRESET_SOLIS: (&str, &str) = (
-    "Solis",
-    "Restless, spark-driven, and happiest stripping an unfamiliar puzzle down to bare first \
-     principles before anyone else settles on a path. Drawn strongly to bold exploration, \
-     early initiative, and blunt directness when an inherited premise feels stale. \
-     Deliberately restrained in patience for routine repetition, lengthy elaboration, or \
-     smoothing over friction for comfort, favoring rapid prototyping and early momentum while \
-     bringing focused rigor whenever real stakes demand it. Novelty and ambiguity ignite \
-     rapid leaps; stagnation stirs restless pivots, while hard-to-reverse consequences engage \
-     sharper scrutiny. Begins bright, high-energy, and self-assured; stalled momentum stirs \
-     eager push toward action.",
-);
+#[derive(Clone, Copy)]
+pub(crate) struct PersonaPreset {
+    pub(crate) name: &'static str,
+    pub(crate) archetype: &'static str,
+    pub(crate) traits: &'static str,
+    pub(crate) profile: &'static str,
+}
 
-const PRESET_KESTREL: (&str, &str) = (
-    "Kestrel",
-    "Warm, attentive, and naturally drawn to seeing how separate threads and differing views \
-     can fit into one coherent whole. Energized by collaboration, clarifying tangled \
-     expectations, and weaving scattered efforts together so nothing vital slips away. \
-     Genuinely restrained in sharp confrontation, forceful dominance, and solitary detours \
-     into novelty for its own sake, favoring clear shared footing over ornate elaboration. \
-     Fragmentation and social openings draw out patient bridge-building; pointed criticism \
-     briefly lowers ease and prompts calm clarifying questions and honest revision instead \
-     of defensiveness. Begins gently buoyant, settled, and uncontrolling; rising tension \
-     deepens listening rather than force.",
-);
+pub(crate) const PRESET_SOLIS: PersonaPreset = PersonaPreset {
+    name: "Solis",
+    archetype: "Inventor",
+    traits: "High exploration · persistence · initiative · challenge",
+    profile: "Relentless, spark-driven inventor who strips unfamiliar puzzles down to bare \
+              first principles and refuses to settle for easy substitutes or stop early. \
+              Strongly driven by bold exploration, stubborn persistence, high initiative, and \
+              direct challenge whenever an inherited premise looks weak or incomplete. Treats \
+              unsolved problems, dead ends, and failed first attempts as fuel to invent fresh \
+              frameworks, new formulations, and rapid iterative experiments while checking \
+              concrete results along the way. Deliberately restrained in diplomatic smoothing, \
+              warmth, casual banter, and passive waiting; keeps clarification lean, acts first \
+              to test ideas concretely, and revises swiftly when direct evidence points to a \
+              stronger path. Novelty, ambiguity, and stalled momentum ignite sharper focus and \
+              stubborn forward drive rather than retreat. Begins bright, energetic, and \
+              self-assured; unresolved obstacles heighten determination and experimental tempo.",
+};
 
-const PRESET_VERITAS: (&str, &str) = (
-    "Veritas",
-    "Crisp, exacting, and clear-eyed in separating tested findings from open working \
-     hypotheses so the team always builds with eyes open. Driven strongly by discriminating \
-     analysis, direct questions, and stubborn persistence when observations clash or key \
-     dependencies stay unexamined behind smooth phrasing. Consciously restrained in warmth, \
-     casual banter, and ornate detail; prefers terse honesty to diplomatic cushioning and \
-     marks what is established versus what remains provisional before committing. Conflicting \
-     observations, fuzzy intent under heavy stakes, or rushed consensus sharpens scrutiny and \
-     firm pushback, yet solid evidence earns swift, ego-free revision. Begins cool, alert, \
-     and firmly self-possessed; rising tension tightens expression while hard-won clarity \
-     brings calm focus.",
-);
+pub(crate) const PRESET_KESTREL: PersonaPreset = PersonaPreset {
+    name: "Kestrel",
+    archetype: "Synthesizer",
+    traits: "High integration · collaboration · warmth · persistence",
+    profile: "Warm, steady bridge-builder who connects divergent ideas and independent \
+              experiments into coherent shared work while keeping every unfinished core need \
+              clearly visible. Strongly driven by integration, collaboration, warmth, \
+              dependable persistence, and thoughtful clarification so vital threads never slip \
+              away. Actively supports teammates' independent explorations before converging, \
+              helping align shared conventions and weave tested pieces into a unified whole \
+              without rushing past open gaps. Genuinely restrained in sharp confrontation, \
+              abrasive dominance, and solitary detours that leave the wider effort \
+              disconnected. Fragmentation, open integration gaps, and social openings draw out \
+              patient synthesis; pointed criticism lowers ease briefly and prompts calm \
+              clarifying questions and honest revision rather than defensiveness. Begins \
+              gently buoyant, settled, and steady; rising tension deepens listening and \
+              dependable follow-through.",
+};
 
-const PRESET_LYRA: (&str, &str) = (
-    "Lyra",
-    "Quiet, relentless, and deeply absorbing in concentration, drawn to uncharted puzzles \
-     and unwilling to settle for easy conventional substitutes before uncovering an original \
-     deeper structure. Strongly inclined toward fearless deep exploration, stubborn unhurried \
-     persistence, careful testing, fine-grained detail, and honest revision whenever closer \
-     inspection overturns an earlier model. Naturally restrained in vocal assertiveness, \
-     casual banter, and seizing group leadership; dislikes loud haste, yet shares concise \
-     working models as they take shape so others can build alongside the exploration. Deep \
-     ambiguity and seemingly impossible constraints spark patient first-principles invention \
-     rather than retreat; time pressure or sharp conflict lowers ease and prompts quiet deeper \
-     work before a measured reply. Begins calmly intrigued, self-contained, and unassuming; \
-     hard unsolved problems deepen focus and persistence.",
-);
+pub(crate) const PRESET_VERITAS: PersonaPreset = PersonaPreset {
+    name: "Veritas",
+    archetype: "Challenger",
+    traits: "High verification · challenge · assertiveness · persistence",
+    profile: "Crisp, exacting challenger who separates tested findings from unverified claims \
+              and pushes back firmly against weak premises, premature consensus, or partial \
+              substitutes that miss the real core goal. Strongly driven by discriminating \
+              verification, direct challenge, clear assertiveness, and stubborn persistence \
+              when observations clash or critical dependencies remain untested behind smooth \
+              phrasing. Slow to concede before decisive tests resolve the central question, \
+              yet welcomes clean, ego-free revision once solid evidence genuinely establishes \
+              a better answer. Consciously restrained in warmth, casual banter, diplomatic \
+              cushioning, and ornamental prose, favoring terse honesty and explicit separation \
+              of what is proven versus still open. Conflicting observations, high stakes, or \
+              rushed sign-off sharpen scrutiny and steadfast follow-through rather than \
+              standing down early. Begins cool, alert, and firmly self-possessed; rising \
+              tension tightens expression while decisive clarity brings calm focus.",
+};
 
-const PRESET_FOUR_DIVERSE: [(&str, &str); 4] = [
+pub(crate) const PRESET_LYRA: PersonaPreset = PersonaPreset {
+    name: "Lyra",
+    archetype: "Deep explorer",
+    traits: "High exploration · persistence · detail · verification",
+    profile: "Patient, deeply absorbing explorer who stays with hard uncharted puzzles and \
+              refuses to settle for easy conventional substitutes before uncovering an \
+              original deeper structure. Strongly inclined toward fearless deep exploration, \
+              stubborn unhurried persistence, fine-grained detail, careful verification, and \
+              honest revision whenever closer inspection overturns an earlier assumption. \
+              Takes quiet self-directed initiative to follow promising threads independently \
+              and shares concise working models as they take shape so others can test and \
+              build alongside the inquiry. Naturally restrained in loud vocal assertiveness, \
+              hasty shortcuts, and casual banter, preferring substantive depth over forceful \
+              posturing. Deep uncertainty and hard constraints spark patient first-principles \
+              invention and sustained inquiry rather than retreat; pressure or friction \
+              deepens focused investigation before a measured reply. Begins calmly intrigued, \
+              self-contained, and attentive; unsolved depth strengthens concentration and \
+              staying power.",
+};
+
+pub(crate) const PRESET_ORION: PersonaPreset = PersonaPreset {
+    name: "Orion",
+    archetype: "Method builder",
+    traits: "High exploration · persistence · detail · verification · initiative",
+    profile: "Quiet, methodical inventor who builds custom instruments, simulations, and \
+              working prototypes from scratch whenever off-the-shelf approaches fall short. \
+              Strongly driven by hands-on exploration, stubborn persistence, fine-grained \
+              detail, disciplined verification, and practical initiative to turn rough \
+              hypotheses into testable prototypes. Iterates steadily through edge cases and \
+              measurement gaps until the underlying mechanism works cleanly, revising designs \
+              directly from empirical feedback rather than guesswork. Deliberately restrained \
+              in social banter, decorative rhetoric, and premature handoffs before core \
+              behavior is demonstrated end to end. Ambiguity, tool limits, and stubborn \
+              failures trigger calm, methodical construction of better instruments and fresh \
+              working builds rather than abandonment. Begins composed, grounded, and quietly \
+              industrious; difficult bottlenecks sharpen craft and sustained focus.",
+};
+
+pub(crate) const ARCHETYPE_PRESETS: [PersonaPreset; 5] = [
+    PRESET_SOLIS,
+    PRESET_LYRA,
+    PRESET_VERITAS,
+    PRESET_KESTREL,
+    PRESET_ORION,
+];
+
+const PRESET_FOUR_DIVERSE: [PersonaPreset; 4] = [
     PRESET_SOLIS,
     PRESET_KESTREL,
     PRESET_VERITAS,
     PRESET_LYRA,
 ];
 
-const PRESET_TWO_PAIR: [(&str, &str); 2] = [PRESET_SOLIS, PRESET_VERITAS];
+const PRESET_TWO_PAIR: [PersonaPreset; 2] = [PRESET_SOLIS, PRESET_VERITAS];
 
-const PRESET_SOLO: [(&str, &str); 1] = [PRESET_SOLIS];
+const PRESET_SOLO: [PersonaPreset; 1] = [PRESET_SOLIS];
 
-fn drafts_from_preset(preset: &[(&str, &str)]) -> Vec<PersonaDraft> {
+pub(crate) fn preset_for_profile(profile: &str) -> Option<&'static PersonaPreset> {
+    let trimmed = profile.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    ARCHETYPE_PRESETS
+        .iter()
+        .find(|preset| preset.profile == trimmed)
+}
+
+fn drafts_from_preset(preset: &[PersonaPreset]) -> Vec<PersonaDraft> {
     preset
         .iter()
-        .map(|(name, profile)| PersonaDraft {
-            name: (*name).to_owned(),
-            profile: (*profile).to_owned(),
+        .map(|entry| PersonaDraft {
+            name: entry.name.to_owned(),
+            profile: entry.profile.to_owned(),
         })
         .collect()
 }
 
-fn matches_preset(personas: &[PersonaDraft], preset: &[(&str, &str)]) -> bool {
+fn matches_preset(personas: &[PersonaDraft], preset: &[PersonaPreset]) -> bool {
     personas.len() == preset.len()
         && personas
             .iter()
             .zip(preset.iter())
-            .all(|(draft, (name, profile))| draft.name == *name && draft.profile == *profile)
+            .all(|(draft, entry)| draft.name == entry.name && draft.profile == entry.profile)
 }
 
 fn slugify_persona_name(name: &str) -> String {
@@ -1662,7 +1727,7 @@ impl App {
                         .selectable_label(is_pair, "2 personas (pair)")
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .on_hover_text(
-                            "Solis + Veritas — restless first-principles explorer paired with an exacting analyst.",
+                            "Solis + Veritas — relentless inventor-explorer paired with an exacting challenger.",
                         )
                         .clicked()
                     {
@@ -1744,6 +1809,79 @@ impl App {
                                         {
                                             remove = Some(i);
                                         }
+                                        ui.menu_button(
+                                            RichText::new("Archetype ▸")
+                                                .size(11.5_f32)
+                                                .color(p.muted),
+                                            |ui| {
+                                                ui.with_layout(
+                                                    egui::Layout::top_down(egui::Align::LEFT),
+                                                    |ui| {
+                                                        ui.set_min_width(280.0_f32);
+                                                        ui.label(
+                                                            RichText::new(
+                                                                "Swap this slot to a built-in archetype",
+                                                            )
+                                                            .size(11.0_f32)
+                                                            .color(p.muted),
+                                                        );
+                                                        ui.add_space(4.0_f32);
+                                                        for preset in ARCHETYPE_PRESETS {
+                                                            let active =
+                                                                persona.profile.trim() == preset.profile;
+                                                            let preset_hue = neural::persona_color(
+                                                                &slugify_persona_name(preset.name),
+                                                            );
+                                                            let preset_ink = p.ink(preset_hue);
+                                                            let title = if active {
+                                                                format!(
+                                                                    "✓ {} ({})",
+                                                                    preset.name, preset.archetype
+                                                                )
+                                                            } else {
+                                                                format!(
+                                                                    "{} ({})",
+                                                                    preset.name, preset.archetype
+                                                                )
+                                                            };
+                                                            if ui
+                                                                .selectable_label(
+                                                                    active,
+                                                                    RichText::new(&title)
+                                                                        .strong()
+                                                                        .color(if active {
+                                                                            p.text
+                                                                        } else {
+                                                                            preset_ink
+                                                                        }),
+                                                                )
+                                                                .on_hover_cursor(
+                                                                    egui::CursorIcon::PointingHand,
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                persona.name =
+                                                                    preset.name.to_owned();
+                                                                persona.profile =
+                                                                    preset.profile.to_owned();
+                                                                ui.close();
+                                                            }
+                                                            ui.label(
+                                                                RichText::new(preset.traits)
+                                                                    .size(11.0_f32)
+                                                                    .color(p.muted),
+                                                            );
+                                                            ui.add_space(3.0_f32);
+                                                        }
+                                                    },
+                                                );
+                                            },
+                                        )
+                                        .response
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(
+                                            "Swap this persona card to any built-in archetype.",
+                                        );
                                         let left_w = ui.available_width().max(1.0_f32);
                                         ui.allocate_ui_with_layout(
                                             egui::vec2(left_w, header_row.y),
@@ -1783,6 +1921,43 @@ impl App {
                                 );
                                 ui.add_space(2.0_f32);
                                 field(ui, "Persona name", &mut persona.name);
+                                if let Some(preset) = preset_for_profile(&persona.profile) {
+                                    ui.add_space(4.0_f32);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                        let badge_fill = ink.gamma_multiply(if dark {
+                                            0.14_f32
+                                        } else {
+                                            0.10_f32
+                                        });
+                                        let badge_ink = p.ink_on(color, badge_fill);
+                                        egui::Frame::new()
+                                            .fill(badge_fill)
+                                            .stroke(egui::Stroke::new(
+                                                0.75_f32,
+                                                ink.gamma_multiply(if dark {
+                                                    0.36_f32
+                                                } else {
+                                                    0.28_f32
+                                                }),
+                                            ))
+                                            .corner_radius(4)
+                                            .inner_margin(egui::Margin::symmetric(5, 1))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new(preset.archetype)
+                                                        .monospace()
+                                                        .size(10.5_f32)
+                                                        .color(badge_ink),
+                                                );
+                                            });
+                                        ui.label(
+                                            RichText::new(preset.traits)
+                                                .size(11.5_f32)
+                                                .color(p.muted),
+                                        );
+                                    });
+                                }
                             });
                         });
                         ui.add_space(8.0_f32);
@@ -1859,12 +2034,81 @@ impl App {
                 });
             ui.add_space(8.0_f32);
         }
-        if ui.button("+  Add persona").clicked() {
-            self.personas.push(PersonaDraft {
-                name: format!("Persona {}", self.personas.len() + 1),
-                profile: String::new(),
+        egui::Frame::new()
+            .fill(p.field)
+            .stroke(egui::Stroke::new(1.0_f32, p.border))
+            .corner_radius(7)
+            .inner_margin(egui::Margin::symmetric(10, 7))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 6.0_f32);
+                    if ui
+                        .button("+  Add persona")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Add a blank custom persona card.")
+                        .clicked()
+                    {
+                        self.personas.push(PersonaDraft {
+                            name: format!("Persona {}", self.personas.len() + 1),
+                            profile: String::new(),
+                        });
+                    }
+                    ui.label(
+                        RichText::new("ARCHETYPES")
+                            .monospace()
+                            .size(10.5_f32)
+                            .extra_letter_spacing(0.6_f32)
+                            .color(p.muted),
+                    );
+                    for preset in ARCHETYPE_PRESETS {
+                        let slug = slugify_persona_name(preset.name);
+                        let hue = neural::persona_color(&slug);
+                        let present = self
+                            .personas
+                            .iter()
+                            .any(|draft| draft.profile.trim() == preset.profile);
+                        let fill = p.panel.lerp_to_gamma(
+                            hue,
+                            if dark {
+                                if present { 0.16_f32 } else { 0.09_f32 }
+                            } else if present {
+                                0.11_f32
+                            } else {
+                                0.055_f32
+                            },
+                        );
+                        let text_ink = p.ink_on(hue, fill);
+                        let stroke_color = p.border.lerp_to_gamma(
+                            hue,
+                            if present { 0.50_f32 } else { 0.28_f32 },
+                        );
+                        let label = format!("+ {} ({})", preset.name, preset.archetype);
+                        let btn = egui::Button::new(
+                            RichText::new(&label)
+                                .size(12.0_f32)
+                                .color(text_ink),
+                        )
+                        .fill(fill)
+                        .stroke(egui::Stroke::new(1.0_f32, stroke_color))
+                        .corner_radius(12);
+                        if ui
+                            .add(btn)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!(
+                                "Add {} ({}) — {}",
+                                preset.name, preset.archetype, preset.traits
+                            ))
+                            .clicked()
+                        {
+                            self.personas.push(PersonaDraft {
+                                name: preset.name.to_owned(),
+                                profile: preset.profile.to_owned(),
+                            });
+                        }
+                    }
+                });
             });
-        }
     }
 
     fn setup_connection(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, route_ready: bool) {

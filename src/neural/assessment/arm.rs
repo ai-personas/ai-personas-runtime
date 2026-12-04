@@ -92,13 +92,27 @@ impl Numerics {
             baseline_eval.clone()
         };
         let (character_state, active_character_cue) = if projection >= 12 {
-            let mut state = crate::persona_model::projection::character_state(
-                p,
-                contract,
-                &evaluation,
-                &baseline_eval,
-                contextual,
-            )
+            let mut state = if projection >= 14 {
+                crate::persona_model::projection::character_state_with_history(
+                    p,
+                    contract,
+                    &evaluation,
+                    &baseline_eval,
+                    contextual,
+                    None,
+                    None,
+                )
+            } else {
+                crate::persona_model::projection::character_state_with_history_v13(
+                    p,
+                    contract,
+                    &evaluation,
+                    &baseline_eval,
+                    contextual,
+                    None,
+                    None,
+                )
+            }
             .map_err(failure)?;
             // A retrospective reappraisal's prose interpretation belongs to the
             // authorizing probe, never to the isolated counterfactual arms.
@@ -114,7 +128,11 @@ impl Numerics {
                     }
                 }
             }
-            let cue = crate::persona_model::projection::recency_cue(&state);
+            let cue = if projection >= 14 {
+                crate::persona_model::projection::recency_cue(&state)
+            } else {
+                crate::persona_model::projection::recency_cue_v13(&state)
+            };
             (Some(state), Some(cue))
         } else if projection == 11 {
             let state = crate::persona_model::projection::character_state_v11(

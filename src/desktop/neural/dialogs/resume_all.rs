@@ -1,7 +1,89 @@
 use super::*;
-use ai_personas::neural::{
-    live::RunnerObservation, membership::ResumePlan, protocol::Continuation,
-};
+use ai_personas::neural::{membership::ResumePlan, protocol::Continuation};
+
+struct OpenWorkOption {
+    id: String,
+    title: String,
+    resumable: usize,
+}
+
+fn resumable_count(app: &App, work: &str) -> usize {
+    app.records("participation")
+        .iter()
+        .filter(|r| {
+            let body = &r["body"];
+            if body["work"] != work
+                || body["declined"] != false
+                || !body["departure"].is_null()
+                || !body["closed_by_activity"].is_null()
+                || !body["pending_resume"].is_null()
+            {
+                return false;
+            }
+            if !matches!(body["continuation"]["kind"].as_str(), Some("wait" | "stop")) {
+                return false;
+            }
+            let persona = s(body, "persona");
+            !persona.is_empty()
+                && !app
+                    .snapshot
+                    .active
+                    .iter()
+                    .any(|call| call["actor"] == persona && call["work"] == work)
+        })
+        .count()
+}
+
+fn open_work_options(app: &App) -> Vec<OpenWorkOption> {
+    let mut options: Vec<OpenWorkOption> = app
+        .home_index
+        .activities
+        .iter()
+        .filter(|a| a.phase == "open")
+        .map(|a| OpenWorkOption {
+            id: a.id.clone(),
+            title: a.title.clone(),
+            resumable: resumable_count(app, &a.id),
+        })
+        .collect();
+    if options.is_empty() {
+        for record in app.records("work") {
+            let body = &record["body"];
+            if body["phase"] == "open" {
+                let id = s(body, "id");
+                if !id.is_empty() {
+                    options.push(OpenWorkOption {
+                        id: id.to_owned(),
+                        title: activity_title(body).to_owned(),
+                        resumable: resumable_count(app, id),
+                    });
+                }
+            }
+        }
+    }
+    options
+}
+
+fn resolve_initial_work(app: &App) -> String {
+    let options = open_work_options(app);
+    let is_open = |id: &str| !id.is_empty() && options.iter().any(|w| w.id == id);
+    if let Some(scoped) = app.stage.scope_work.as_deref().filter(|w| is_open(w)) {
+        return scoped.to_owned();
+    }
+    if is_open(&app.work) && resumable_count(app, &app.work) > 0 {
+        return app.work.clone();
+    }
+    if let Some(resumable) = options.iter().find(|w| w.resumable > 0) {
+        return resumable.id.clone();
+    }
+    if is_open(&app.work) {
+        return app.work.clone();
+    }
+    options
+        .first()
+        .map(|w| w.id.clone())
+        .unwrap_or_else(|| app.work.clone())
+}
 
 struct LoadedMember {
     persona: String,
@@ -91,6 +173,7 @@ pub(in crate::desktop::neural) struct Form {
     needs_inspect: bool,
     rx: Option<std::sync::mpsc::Receiver<(u64, Result<LoadedPlan, String>)>>,
     reason: String,
+    pub start_runner_now: bool,
 }
 
 pub(super) struct BodyState {
@@ -101,19 +184,37 @@ pub(super) struct BodyState {
 
 impl Form {
     pub(super) fn open(app: &App) -> Self {
-        let title = app.work_name(&app.work);
+        let work = resolve_initial_work(app);
+        let title = if work.is_empty() {
+            String::new()
+        } else {
+            app.work_name(&work)
+        };
         let short_title = excerpt(&title, 120);
+        let needs_inspect = !work.is_empty();
         Self {
             root: app.root.clone(),
-            work: app.work.clone(),
+            work,
             title,
             short_title,
             plan: PlanState::Loading,
             generation: 1,
-            needs_inspect: true,
+            needs_inspect,
             rx: None,
-            reason: "Operator selected Resume all.".into(),
+            reason: String::new(),
+            start_runner_now: true,
         }
+    }
+
+    fn switch_work(&mut self, ctx: &egui::Context, app: &mut App, work: String) {
+        self.work = work;
+        self.title = app.work_name(&self.work);
+        self.short_title = excerpt(&self.title, 120);
+        self.generation = self.generation.wrapping_add(1);
+        self.plan = PlanState::Loading;
+        self.needs_inspect = false;
+        app.error = None;
+        self.start_inspect(ctx);
     }
 
     fn start_inspect(&mut self, ctx: &egui::Context) {
@@ -158,32 +259,36 @@ impl Form {
 
     pub(super) fn show_body(&mut self, ui: &mut Ui, app: &mut App) -> BodyState {
         let p = theme::palette(ui);
-        if app.work != self.work {
-            ui.add(
-                egui::Label::new(RichText::new(&self.short_title).strong()).wrap(),
-            )
-            .on_hover_text(&self.title);
+        let open_works = open_work_options(app);
+        if open_works.is_empty() {
             ui.add_space(6.0_f32);
-            modal_notice(
-                ui,
-                theme::ACCENT,
-                "The selected activity changed. Close this form and review the intended activity.",
-            );
+            modal_plate(ui, None, |ui| {
+                ui.label("No open activities are available to resume.");
+            });
             return BodyState {
                 confirm_label: None,
                 can_submit: false,
                 shortcut_submit: false,
             };
         }
-        self.poll_plan(ui.ctx());
+        let current_is_open = open_works.iter().any(|w| w.id == self.work);
+        if current_is_open {
+            self.poll_plan(ui.ctx());
+        }
         let loading = self.rx.is_some();
+        let show_selector = open_works.len() > 1 || !current_is_open;
         let mut refresh_clicked = false;
+        let mut next_work: Option<String> = None;
+        if show_selector {
+            ui.label(design::caption("Open activity", p.muted));
+            ui.add_space(2.0_f32);
+        }
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .add_enabled(
-                        !loading,
-                        egui::Button::new(if loading { "Checking…" } else { "Refresh list" })
+                        current_is_open && !loading,
+                        egui::Button::new(if loading { "Checking..." } else { "Refresh list" })
                             .small(),
                     )
                     .clicked()
@@ -191,19 +296,73 @@ impl Form {
                     refresh_clicked = true;
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&self.short_title)
-                                .strong()
-                                .color(p.text),
+                    if show_selector {
+                        let combo_w = (ui.available_width() - 6.0_f32).clamp(160.0_f32, 360.0_f32);
+                        let selected_label = if current_is_open {
+                            excerpt(&self.short_title, 44)
+                        } else {
+                            "Choose an open activity...".to_owned()
+                        };
+                        egui::ComboBox::from_id_salt("resume-all-work")
+                            .width(combo_w)
+                            .selected_text(selected_label)
+                            .show_ui(ui, |ui| {
+                                let pal = theme::palette(ui);
+                                for opt in &open_works {
+                                    let selected = opt.id == self.work;
+                                    let opt_label = excerpt(&opt.title, 46);
+                                    let text = if selected {
+                                        RichText::new(opt_label).strong().color(pal.text)
+                                    } else if opt.resumable > 0 {
+                                        RichText::new(opt_label).color(pal.text)
+                                    } else {
+                                        RichText::new(opt_label).color(pal.muted)
+                                    };
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                        let resp = ui.selectable_label(selected, text);
+                                        if opt.resumable > 0 {
+                                            modal_pill(
+                                                ui,
+                                                &format!("{} to wake", opt.resumable),
+                                                pal.amber,
+                                            );
+                                        }
+                                        if resp.on_hover_text(&opt.title).clicked() {
+                                            next_work = Some(opt.id.clone());
+                                        }
+                                    });
+                                }
+                            });
+                    } else {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&self.short_title)
+                                    .strong()
+                                    .color(p.text),
+                            )
+                            .truncate(),
                         )
-                        .truncate(),
-                    )
-                    .on_hover_text(&self.title);
+                        .on_hover_text(&self.title);
+                    }
                 });
             });
         });
-        if refresh_clicked {
+        if let Some(work) = next_work.filter(|w| w != &self.work) {
+            self.switch_work(ui.ctx(), app, work);
+        } else if !current_is_open {
+            ui.add_space(6.0_f32);
+            modal_notice(
+                ui,
+                theme::ACCENT,
+                "This activity is no longer open. Choose an open activity above to review its participants.",
+            );
+            return BodyState {
+                confirm_label: None,
+                can_submit: false,
+                shortcut_submit: false,
+            };
+        } else if refresh_clicked {
             self.generation = self.generation.wrapping_add(1);
             self.plan = PlanState::Loading;
             app.error = None;
@@ -218,7 +377,7 @@ impl Form {
                         ui.spacing_mut().item_spacing.x = 8.0_f32;
                         ui.spinner();
                         ui.label(
-                            RichText::new("Checking waiting and stopped participants…")
+                            RichText::new("Checking waiting and stopped participants...")
                                 .size(theme::SMALL_TEXT)
                                 .color(pal.muted),
                         );
@@ -276,7 +435,7 @@ impl Form {
             ui.add_space(3.0_f32);
             ui.label(
                 RichText::new(
-                    "Each person listed will be asked for one decision. They can continue, wait or stop again.",
+                    "Each persona listed will be woken for a fresh decision and can continue, wait, or stop again.",
                 )
                 .size(11.5_f32)
                 .color(pal.muted),
@@ -334,36 +493,53 @@ impl Form {
         });
         let confirm = plan.confirm_label.clone();
         ui.add_space(8.0_f32);
-        ui.strong("Reason for the requests");
-        let can_submit_before = !self.reason.trim().is_empty();
-        let shortcut_submit = consume_submit_shortcut(ui, app, can_submit_before);
+        let dir_label = ui.strong("Direction or follow-up for waking personas");
+        let shortcut_submit = consume_submit_shortcut(ui, app, true);
         ui.add(
             egui::TextEdit::multiline(&mut self.reason)
-                .hint_text("Reason for requesting decisions…")
+                .hint_text(
+                    "Ask a question, redirect the approach, or push for deeper exploration...",
+                )
                 .desired_rows(3)
                 .desired_width(f32::INFINITY),
+        )
+        .labelled_by(dir_label.id);
+        ui.add_space(6.0_f32);
+        ui.checkbox(
+            &mut self.start_runner_now,
+            "Start workspace runner right away",
         );
         ui.add_space(3.0_f32);
-        ui.label(
-            RichText::new(
-                "Scheduling holds stay in effect. An active runner can start eligible calls immediately.",
-            )
-            .size(theme::SMALL_TEXT)
-            .color(p.muted),
-        );
-        if !app.running && matches!(app.runner_observation, RunnerObservation::Unobserved) {
-            ui.label(
-                RichText::new(
-                    "No runner observed. Use Run activity after confirming to process the requests.",
-                )
-                .size(theme::SMALL_TEXT)
-                .color(p.muted),
+        let paused_scopes = app.paused_controls_for_target(&self.work, None);
+        if !paused_scopes.is_empty() {
+            modal_notice(
+                ui,
+                theme::ACCENT,
+                &format!(
+                    "Scheduling is currently paused ({}). Use Resume in the top bar to lift the hold.",
+                    paused_scopes.join(", ")
+                ),
             );
+            ui.add_space(3.0_f32);
         }
-        let can_submit = !self.reason.trim().is_empty();
+        let runner_hint = if app.running || app.runner_observed() {
+            "A workspace runner is already active and will process eligible requests immediately."
+        } else if self.start_runner_now {
+            "The workspace runner will start automatically after confirming."
+        } else {
+            "Use Run in the top bar after confirming to process the requests."
+        };
+        ui.add(
+            egui::Label::new(
+                RichText::new(runner_hint)
+                    .size(theme::SMALL_TEXT)
+                    .color(p.muted),
+            )
+            .wrap(),
+        );
         BodyState {
             confirm_label: Some(confirm),
-            can_submit,
+            can_submit: true,
             shortcut_submit,
         }
     }
@@ -375,9 +551,15 @@ impl Form {
         if plan.members.is_empty() {
             return None;
         }
+        let trimmed = self.reason.trim();
+        let reason = if trimmed.is_empty() {
+            "Operator resumed the team to continue work.".to_owned()
+        } else {
+            trimmed.to_owned()
+        };
         Some(Command::ResumeAll {
             work: self.work.clone(),
-            reason: self.reason.clone(),
+            reason,
             expected: plan.fingerprint.clone(),
         })
     }

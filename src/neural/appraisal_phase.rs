@@ -29,15 +29,20 @@ Return one complete JSON object conforming strictly to appraisal_schema (includi
 - Set kind="appraise" to score the situational inputs and modeled affect (valence, arousal, dominance) grounded in the observations below.
 - Set kind="baseline" (with features=[] and reconsideration=null) ONLY if you genuinely want all situational inputs treated as unknown ([0.0, 0.0]).
 Rules:
-1. Appraise candidly from the events, observations, ideas, opportunities, peer messages, feedback, and stakes below, filtered through YOUR OWN baseline temperament (your_baseline_character)—not as a generic observer. Your modeled affect (valence, arousal, dominance) should reflect how THIS moment genuinely lands for YOU right now.
+1. Appraise candidly from the events, observations, ideas, opportunities, peer messages, feedback, and stakes below, through YOUR OWN character's lens and sensitivities (your_baseline_character and your_signed_model_weights)—not as a generic or consensus observer. Different personas legitimately attend to different aspects of the same situation (for example, an exploratory, persistent character notices live unknowns and viable new avenues where a cautious verifier attends first to settled local bounds or risks). Your modeled affect (valence, arousal, dominance) should reflect how THIS moment genuinely lands for YOU right now.
 2. Score ONLY the 18 situational and emotional INPUT axes listed in input_axes (uncertainty, ambiguity, novelty, evidence_conflict, consequence, reversibility, urgency, peer_relevance, obligation_gap, feasible_work, progress, repetition, integration_gap, social_opportunity, criticism, valence, arousal, dominance). NEVER score the 12 trait/inclination output names listed in output_inclination_axes_do_not_score (exploration, verification, clarification, collaboration, challenge, revision, integration, persistence, initiative, warmth, assertiveness, detail) and NEVER back-solve or fudge input scores to target a desired output inclination—report your genuine perception and let your own numerical network (h = ReLU(Uv + c); y = tanh(b + Wv + Vh)) compute your inclinations.
-3. Calibrate magnitudes to THIS IMMEDIATE DECISION using the full bipolar [-1.0, +1.0] scale (consult bipolar_calibration_guide in the interface definitions):
-   - Score how strongly each condition bears on the CHOICE RIGHT IN FRONT OF YOU, rather than repeating static whole-project background stakes near +0.9..+1.0 on every routine step. When routine checks, drafts, or reversible workspace edits proceed inside a larger high-stakes mandate, score the immediate step's consequence, obligation_gap, integration_gap, and feasible_work in the realistic moderate range (+0.20..+0.55), reserving +0.65..+1.00 for acute decision-local turning points (e.g., issuing a final delivery, resolving a direct cross-source contradiction, committing to a bold new direction, or taking a hard-to-reverse commitment). Keeping routine pressures in ±0.20..±0.55 preserves active ReLU gating and responsive tanh slopes (1 - y^2) in your character network.
-   - Use NEGATIVE values (-0.20..-0.90) whenever observations ground low, calm, resolved, absent, or opposite conditions—for example: clear/specific requirements -> negative ambiguity; familiar routine step -> negative novelty; easily undone local workspace check -> negative consequence and positive reversibility; no deadline pressure -> negative urgency; steady forward progress -> negative repetition; compatible evidence without pushback -> negative evidence_conflict and negative criticism.
+3. Calibrate magnitudes across BOTH THIS IMMEDIATE DECISION AND its actual standing against original_need (consult need_standing, work.original_need, and bipolar_calibration_guide in the interface definitions) using the full bipolar [-1.0, +1.0] scale:
+   - Score how strongly each condition bears on the CHOICE RIGHT IN FRONT OF YOU in light of whether original_need is actually satisfied—neither repeating static whole-project boilerplate near +0.9..+1.0 on routine mechanical steps NOR mistaking a locally verified partial, diagnostic, or preliminary artifact for a solved original_need. When routine checks, drafts, or reversible workspace edits proceed inside ongoing work, score local consequence and integration_gap in the realistic moderate range (+0.20..+0.55), reserving +0.65..+1.00 for acute turning points (e.g., issuing a final delivery, stopping/closing on an unmet need, resolving a direct cross-source contradiction, committing to a bold new direction, or taking a hard-to-reverse commitment). Keeping routine pressures in ±0.20..±0.55 preserves active ReLU gating and responsive tanh slopes (1 - y^2) in your character network.
+   - Do NOT collapse into settled closure scores when original_need itself remains genuinely unresolved, uncharted, or reopened by the user:
+     * Keep uncertainty and novelty POSITIVE (+0.20..+0.80) whenever unexplored theoretical, analytical, experimental, or design frontiers remain toward original_need; reserve deeply negative uncertainty (-0.80..-0.30) and negative novelty (-0.80..-0.30) for genuinely resolved core goals or truly routine mechanical steps where no open discovery remains.
+     * Score progress on actual advancement toward satisfying original_need—not merely packaging a partial substitute or answering a status check.
+     * Treat a live gap between a delivered/partial result and an unmet original_need—or user pushback questioning whether the result meets the need—as real evidence_conflict (+0.20..+0.70), NOT settled -0.80 agreement merely because local packaging reviews passed.
+     * Reserve positive repetition (+0.20..+0.95) for re-running the exact same unchanged step or status churn without new insight; purposeful multi-pass exploration trying genuinely distinct hypotheses, formulations, tools, or approaches after earlier setbacks is negative/low repetition (-0.60..-0.10), NOT repetition.
+   - Use NEGATIVE values (-0.20..-0.90) whenever observations genuinely ground low, calm, resolved, absent, or opposite conditions—for example: clear/specific requirements -> negative ambiguity; genuinely resolved core goal or routine mechanical step with no open discovery -> negative uncertainty and negative novelty; easily undone local workspace check -> negative consequence and positive reversibility; no deadline pressure -> negative urgency; fresh step or purposeful distinct approach -> negative repetition; truly aligned evidence satisfying the active question without pushback -> negative evidence_conflict and negative criticism.
    - Omit an input axis ONLY when current observations give you no basis to judge it (unknown -> [0.0, 0.0]), NEVER merely because the condition is calm, low, or negative; use near-zero (-0.15..+0.15) when observations genuinely ground a mixed or neutral state.
 4. Score completely FRESH from the current observations below. If previously_scored_axes is present, it lists only which input axis names were previously considered (without prior values) so you can re-evaluate whether they changed or resolved—NEVER anchor on prior appraisal numbers or assume earlier states persist.
-5. Prioritize the input axes connected in your_model_sensitivities plus valence, arousal, and dominance whenever observations genuinely ground them.
-6. Grounding & handle hygiene: each item in features requires {"axis", "value", "evidence", "interpretation"} where axis is an exact ID from input_axes, value is a finite number in [-1.0, 1.0], interpretation is a concise reason grounded in what happened, and evidence is a nonempty list of exact colon-delimited handle strings copied verbatim ONLY from available_evidence_handles. Prefer concise IMMUTABLE observation/mandate handles ('experience:event-<seq>@1', 'experience:call-<id>@1', 'work:work-<id>@<rev>') whenever an observed event or brief grounds the score, citing mutable 'outcome:...@<rev>' or 'asset:...@<rev>' handles only for facts visible solely on those records (concurrent peer edits bump outcome/asset revisions and immediately stale appraisals pinned to old revisions). NEVER invent handles, NEVER cite handles absent from available_evidence_handles, NEVER write JSON dot/bracket paths (e.g. 'recent_observations[0].body'), and NEVER write bare JSON keys (e.g. 'recent_observations', 'work', 'open_outcomes', 'participation').
+5. Prioritize the input axes connected in your_model_sensitivities and your_signed_model_weights plus valence, arousal, and dominance whenever observations genuinely ground them.
+6. Grounding & handle hygiene: each item in features requires {"axis", "value", "evidence", "interpretation"} where axis is an exact ID from input_axes, value is a finite number in [-1.0, 1.0], interpretation is a concise reason grounded in what happened, and evidence is a nonempty list of exact colon-delimited handle strings copied verbatim ONLY from available_evidence_handles. Prefer concise IMMUTABLE observation/mandate handles ('experience:event-<seq>@1', 'experience:call-<id>@1', 'work:work-<id>@<rev>') whenever an observed event or brief grounds the score, citing mutable 'outcome:...@<rev>' or 'asset:...@<rev>' handles only for facts visible solely on those records (concurrent peer edits bump outcome/asset revisions and immediately stale appraisals pinned to old revisions). NEVER invent handles, NEVER cite handles absent from available_evidence_handles, NEVER write JSON dot/bracket paths (e.g. 'recent_observations[0].body'), and NEVER write bare JSON keys (e.g. 'recent_observations', 'work', 'need_standing', 'open_outcomes', 'participation').
 7. Always include the top-level "reconsideration" key: set it to null (required when kind="baseline", and normal when default event-driven refresh suffices), or to {"condition": "...", "at_unix": <int|null>, "event_kind": <string|null>} with all three keys present (at_unix null unless strictly > now_unix; event_kind null unless naming an exact incoming event kind).
 8. Do not choose actions, run tools, or draft replies here—only appraise what is happening right now."#;
 
@@ -48,29 +53,30 @@ fn bipolar_calibration_guide() -> Value {
             "equations": "h = ReLU(U*v + c); y = tanh(b + W*v + V*h)",
             "sensitivity_note": "Away from a ReLU threshold, dy_o/dv_j = (1 - y_o^2) * (W[o,2j] + sum_u V[o,u]*1(h_u>0)*U[u,2j]). Routine scores in [-0.75, +0.55] keep ReLU interaction gates selective and avoid saturating |y| >= 0.90 where (1 - y^2) <= 0.19."
         },
+        "need_standing_principle": "Evaluate BOTH the immediate choice AND its actual standing against original_need (consult need_standing and work.original_need). Completing a partial, diagnostic, or preliminary artifact—or passing local reviews on a narrowed side-slice—does NOT mean original_need is solved, settled, or milestone-complete.",
         "magnitude_bands": [
-            {"range": "[-1.00, -0.60]", "meaning": "Clearly absent, opposite, resolved, or calm for this immediate decision."},
+            {"range": "[-1.00, -0.60]", "meaning": "Clearly absent, opposite, genuinely resolved, or calm for both this decision and its standing against original_need."},
             {"range": "[-0.55, -0.20]", "meaning": "Mildly low, routine, or subdued pressure on this step."},
             {"range": "[-0.15, +0.15]", "meaning": "Known mixed, balanced, or near-neutral condition (do not confuse with omitting a genuinely unknown axis)."},
-            {"range": "[+0.20, +0.55]", "meaning": "Realistic moderate active pressure, open step gap, opportunity, or felt affect on this decision."},
-            {"range": "[+0.60, +1.00]", "meaning": "Acute, high-intensity condition bearing directly on this immediate choice (not static background project scope)."}
+            {"range": "[+0.20, +0.55]", "meaning": "Realistic moderate active pressure, open need/step gap, live frontier, opportunity, or felt affect on this decision."},
+            {"range": "[+0.60, +1.00]", "meaning": "Acute, high-intensity condition or major unresolved/reopened core frontier bearing directly on this choice (not static background boilerplate)."}
         ],
-        "decision_local_axis_anchors": {
-            "uncertainty": "[-0.8..-0.3] inputs or premises for this step are settled or established; [+0.2..+0.5] open question, hypothesis, or design unknown under active exploration; [+0.6..+0.9] major open unknown directly shaping this choice.",
-            "ambiguity": "[-0.8..-0.3] requirements and interface terms for this step are explicit; [+0.2..+0.5] partial specification leaving design latitude; [+0.6..+0.9] underspecified or conflicting user intent requiring clarification.",
-            "novelty": "[-0.8..-0.3] familiar workflow or established pattern; [+0.2..+0.5] fresh design angle or newly encountered constraint; [+0.6..+0.9] genuinely unfamiliar territory.",
-            "evidence_conflict": "[-0.8..-0.3] observations, analyses, and peer viewpoints align; [+0.2..+0.5] moderate tension between sources, models, or working assumptions; [+0.6..+0.95] direct contradiction between observations, results, or competing claims.",
-            "consequence": "[-0.7..-0.2] local, exploratory, or easily revised draft/check; [+0.2..+0.55] substantive component choice within ongoing work; [+0.65..+0.95] immediate final delivery, external commitment, or irreversible decision.",
-            "reversibility": "[-0.9..-0.4] hard to undo once sent or committed externally; [+0.2..+0.55] moderately revisable with rework cost; [+0.6..+0.9] cleanly reversible local file, script, or draft iteration.",
-            "urgency": "[-0.8..-0.3] no explicit time deadline on this step; [+0.2..+0.5] peer or workflow waiting on timely handoff; [+0.6..+0.95] explicit imminent deadline or time-bounded wake.",
-            "peer_relevance": "[-0.7..-0.2] self-contained solo step; [+0.2..+0.55] peer context or coordination moderately helpful; [+0.6..+0.95] direct peer dependency, review handoff, or division of labor right now.",
-            "obligation_gap": "[-0.8..-0.3] your owned commitments are satisfied; [+0.2..+0.55] normal in-progress work remaining on your slice; [+0.65..+0.95] newly accepted unstarted mandate or acute unmet commitment at a milestone boundary.",
-            "feasible_work": "[-0.8..-0.2] blocked on external input with little independent action available; [+0.2..+0.55] clear bounded next step available; [+0.6..+0.9] rich set of high-leverage actions immediately executable.",
-            "progress": "[-0.8..-0.2] setback, failed run, or stalled output; [+0.15..+0.55] steady incremental advance or generative momentum; [+0.6..+0.9] major breakthrough, milestone, or coherent convergence achieved.",
-            "repetition": "[-0.8..-0.3] fresh step advancing beyond prior turns; [+0.2..+0.5] second pass on a stubborn issue; [+0.6..+0.95] repeated retries or status churn without new insight or progress.",
-            "integration_gap": "[-0.8..-0.3] pieces are unified and cross-checked; [+0.2..+0.55] normal parallel component development prior to merge; [+0.65..+0.95] concrete cross-part interface mismatch or imminent package assembly gap.",
+        "situational_axis_anchors": {
+            "uncertainty": "[-0.8..-0.3] core goal is genuinely resolved or this is a truly routine mechanical step with no open discovery remaining; [+0.2..+0.5] open question, hypothesis, or unexplored theoretical/analytical/experimental/design frontier remaining toward original_need; [+0.6..+0.9] major unresolved or reopened core unknown directly shaping this choice (do NOT score deeply negative merely because a partial, diagnostic, or preliminary artifact passed local checks while original_need remains unsolved).",
+            "ambiguity": "[-0.8..-0.3] requirements, acceptance criteria, and scope for this step and original_need are explicit; [+0.2..+0.5] partial specification or open interpretation leaving substantive design/method latitude; [+0.6..+0.9] underspecified, shifting, or conflicting user intent requiring clarification.",
+            "novelty": "[-0.8..-0.3] genuinely resolved core goal or truly routine mechanical step with no open discovery remaining; [+0.2..+0.5] fresh analytical, experimental, or design angle, or unexplored frontier remaining on an unsolved original_need; [+0.6..+0.9] genuinely unfamiliar, uncharted, or reopened problem territory.",
+            "evidence_conflict": "[-0.8..-0.3] observations, analyses, peer viewpoints, and standing against original_need genuinely align without pushback; [+0.2..+0.5] live gap between a delivered/partial artifact and an unmet original_need, user pushback questioning whether the result meets the need, or tension between sources/models/assumptions; [+0.6..+0.95] direct contradiction between observations, results, competing claims, or user rejection of sufficiency (do NOT score -0.8 aligned merely because local packaging reviews passed on a partial substitute).",
+            "consequence": "[-0.7..-0.2] local, exploratory, or easily revised draft/check; [+0.2..+0.55] substantive component, analytical, or method choice within ongoing work; [+0.65..+0.95] immediate final delivery, stopping/closing on an unmet need, external commitment, or irreversible decision.",
+            "reversibility": "[-0.9..-0.4] hard to undo once sent or committed externally; [+0.2..+0.55] moderately revisable with rework cost; [+0.6..+0.9] cleanly reversible local file, experiment, script, or draft iteration.",
+            "urgency": "[-0.8..-0.3] no explicit time deadline on this step; [+0.2..+0.5] peer, user follow-up, or workflow waiting on timely handoff; [+0.6..+0.95] explicit imminent deadline or time-bounded wake.",
+            "peer_relevance": "[-0.7..-0.2] self-contained solo step; [+0.2..+0.55] peer context, critique, or coordination moderately helpful; [+0.6..+0.95] direct peer dependency, review handoff, or division of labor right now.",
+            "obligation_gap": "[-0.8..-0.3] both your owned commitments and the underlying original_need are genuinely satisfied; [+0.2..+0.55] active in-progress work remaining on your slice or toward original_need; [+0.65..+0.95] newly accepted unstarted mandate, reopened need, or acute unmet core commitment (do NOT score negative merely because a narrowed side-outcome was closed while original_need remains unmet).",
+            "feasible_work": "[-0.8..-0.2] genuinely blocked on external input with no independent avenues available; [+0.2..+0.55] clear bounded next step or testable hypothesis available; [+0.6..+0.9] rich set of high-leverage analytical, experimental, or constructive actions immediately executable.",
+            "progress": "[-0.8..-0.2] setback, failed run, stalled output, or no substantive advance toward original_need; [+0.15..+0.55] genuine incremental advance or learning toward satisfying original_need; [+0.6..+0.9] major breakthrough, solved core milestone, or coherent convergence actually satisfying original_need (do NOT score high progress merely for packaging a partial/diagnostic substitute or answering a status check).",
+            "repetition": "[-0.8..-0.3] fresh step advancing beyond prior turns; [-0.6..-0.1] purposeful multi-pass exploration trying genuinely distinct hypotheses, formulations, tools, or approaches after earlier setbacks (NOT repetition); [+0.2..+0.5] re-running a largely unchanged step without a new angle; [+0.6..+0.95] repeated identical retries or status churn without new insight or progress.",
+            "integration_gap": "[-0.8..-0.3] pieces are unified and cross-checked against original_need; [+0.2..+0.55] normal parallel component development prior to merge; [+0.65..+0.95] concrete cross-part interface mismatch or imminent package assembly gap.",
             "social_opportunity": "[-0.7..-0.2] quiet solo execution turn; [+0.2..+0.55] constructive peer sync or acknowledgment opening; [+0.6..+0.9] direct message, invitation, or collaborative alignment moment.",
-            "criticism": "[-0.8..-0.3] no pushback or peer review supported your work; [+0.2..+0.5] constructive caveat or refinement suggestion; [+0.6..+0.95] direct critique, dissent, or rejected check targeting your claim/artifact.",
+            "criticism": "[-0.8..-0.3] no pushback and reviews supported your work as meeting the need; [+0.2..+0.5] constructive caveat, user question on sufficiency, or refinement suggestion; [+0.6..+0.95] direct critique, dissent, user pushback, or rejected check targeting your claim/artifact.",
             "valence": "[-0.8..-0.2] felt strain, setback, or dissatisfaction with current state; [-0.15..+0.15] even-keeled neutral affect; [+0.2..+0.7] genuine satisfaction, curiosity, or excitement from discovery, clarity, progress, or constructive rapport.",
             "arousal": "[-0.7..-0.2] calm, low-activation steady pace; [+0.15..+0.45] alert focused engagement; [+0.5..+0.85] heightened activation under conflict, failure, or urgent turning point.",
             "dominance": "[-0.7..-0.2] constrained, blocked, or uncertain footing; [+0.15..+0.45] steady agency over your current tools and direction; [+0.5..+0.85] strong creative or analytical command of the problem space and clear agency to act."
@@ -1301,22 +1307,39 @@ fn already_attempted(
 }
 
 fn appraisal_provider_settings(base: &provider::DirectSettings) -> provider::DirectSettings {
-    let use_low = matches!(
+    let eligible_mode = matches!(
         base.mode,
         provider::AccessMode::ChatgptOAuth
             | provider::AccessMode::SiwcOAuth
             | provider::AccessMode::PlatformApiKey
-    ) && matches!(
-        base.effort.as_str(),
-        "medium" | "high" | "xhigh" | "max" | "ultra"
-    )
-        && (base.evidence.efforts.is_empty() || base.evidence.efforts.contains("low"));
-    if use_low {
-        base.selection(&base.model, "low")
-            .unwrap_or_else(|_| base.clone())
-    } else {
-        base.clone()
+    );
+    if !eligible_mode {
+        return base.clone();
     }
+    if matches!(base.effort.as_str(), "high" | "xhigh" | "max" | "ultra") {
+        let target_effort =
+            if base.evidence.efforts.is_empty() || base.evidence.efforts.contains("medium") {
+                Some("medium")
+            } else if base.evidence.efforts.contains("low") {
+                Some("low")
+            } else {
+                None
+            };
+        if let Some(effort) = target_effort {
+            return base
+                .selection(&base.model, effort)
+                .unwrap_or_else(|_| base.clone());
+        }
+    }
+    base.clone()
+}
+
+fn has_nonempty_remaining(body: &Value) -> bool {
+    body["remaining"].as_array().is_some_and(|items| {
+        items
+            .iter()
+            .any(|v| v.as_str().map_or(!v.is_null(), |s| !s.trim().is_empty()))
+    })
 }
 
 /// Deterministic wire ordering for the user appraisal payload: place stable
@@ -1328,8 +1351,10 @@ fn payload_order(payload: &Value) -> Result<Vec<String>> {
         "identity",
         "your_baseline_character",
         "your_model_sensitivities",
+        "your_signed_model_weights",
     ];
     const LAST: &[&str] = &[
+        "need_standing",
         "open_outcomes",
         "participation",
         "recent_prior_observations",
@@ -1597,14 +1622,36 @@ fn prepare(
             return Ok(None);
         }
 
-        let open_outcomes: Vec<Value> = store::in_work(db, "outcome", work_id)?
-            .into_iter()
+        let all_outcomes = store::in_work(db, "outcome", work_id)?;
+        let is_active_open = |r: &store::Record| {
+            !matches!(
+                r.body["state"].as_str(),
+                Some("claimed_complete" | "withdrawn")
+            )
+        };
+        let is_complete_with_remaining = |r: &store::Record| {
+            r.body["state"].as_str() == Some("claimed_complete")
+                && has_nonempty_remaining(&r.body)
+        };
+        let active_open_outcomes_count = all_outcomes.iter().filter(|r| is_active_open(r)).count();
+        let claimed_complete_outcomes_count = all_outcomes
+            .iter()
+            .filter(|r| r.body["state"].as_str() == Some("claimed_complete"))
+            .count();
+        let outcomes_with_remaining_count = all_outcomes
+            .iter()
             .filter(|r| {
-                !matches!(
-                    r.body["state"].as_str(),
-                    Some("claimed_complete" | "withdrawn")
-                )
+                r.body["state"].as_str() != Some("withdrawn") && has_nonempty_remaining(&r.body)
             })
+            .count();
+        let claimed_complete_with_remaining_count = all_outcomes
+            .iter()
+            .filter(|r| is_complete_with_remaining(r))
+            .count();
+        let open_outcomes: Vec<Value> = all_outcomes
+            .iter()
+            .filter(|r| is_active_open(r))
+            .chain(all_outcomes.iter().filter(|r| is_complete_with_remaining(r)))
             .take(8)
             .map(|r| {
                 json!({
@@ -1668,8 +1715,92 @@ fn prepare(
         let your_baseline_character =
             projection::character_state(&package, &contract, &baseline_eval, &baseline_eval, false)
                 .map_err(failure)?;
+        let your_signed_model_weights =
+            projection::readable_weights(&package, &contract).map_err(failure)?;
         let recent_activity = recent_execution_stats(db, work_id, actor, part.turn)?;
         let commitment = context::commitment(db, work_id, actor)?;
+
+        let work_deliveries = store::in_work(db, "delivery", work_id)?;
+        let delivery_reviews = if work_deliveries.is_empty() {
+            BTreeMap::new()
+        } else {
+            store::delivery_reviews(db)?
+        };
+        let mut claimed_complete_deliveries = 0usize;
+        let mut partial_deliveries = 0usize;
+        let mut deliveries_with_remaining = 0usize;
+        let mut accepted_claimed_complete_deliveries = 0usize;
+        let mut rejected_deliveries = 0usize;
+        for d in &work_deliveries {
+            let scope = d.body["scope"].as_str();
+            let handle = d.reference.handle();
+            let review = delivery_reviews.get(&handle);
+            if scope == Some("claimed_complete") {
+                claimed_complete_deliveries += 1;
+                if review.is_some_and(|rv| rv["accepted"] == true) {
+                    accepted_claimed_complete_deliveries += 1;
+                }
+            } else if scope == Some("partial") {
+                partial_deliveries += 1;
+            }
+            if has_nonempty_remaining(&d.body) {
+                deliveries_with_remaining += 1;
+            }
+            if review.is_some_and(|rv| rv["accepted"] == false) {
+                rejected_deliveries += 1;
+            }
+        }
+        let latest_delivery_seq: Option<i64> = db.query_row(
+            "SELECT MAX(seq) FROM events WHERE work = ?1 AND kind = 'delivery'",
+            params![work_id],
+            |r| r.get(0),
+        )?;
+        let latest_operator_turn_seq: Option<i64> = db.query_row(
+            "SELECT MAX(e.seq) FROM events e
+             JOIN objects eo ON eo.digest = e.digest
+             WHERE e.work = ?1
+               AND e.invocation IS NULL
+               AND (
+                 e.kind IN ('user_message', 'explicit_resume', 'requirements_amended')
+                 OR (e.kind = 'user_acceptance' AND json_extract(CAST(eo.bytes AS TEXT), '$.decision.accepted') = 0)
+               )
+               AND (e.target = ?2 OR (e.target = '*' AND EXISTS(
+                 SELECT 1 FROM events j
+                 WHERE j.work = e.work AND j.target = ?2 AND j.kind = 'invitation' AND j.seq <= e.seq
+               )))",
+            params![work_id, actor],
+            |r| r.get(0),
+        )?;
+        let post_delivery_user_turn_active = match (latest_delivery_seq, latest_operator_turn_seq)
+        {
+            (Some(del_seq), Some(op_seq)) => op_seq > del_seq,
+            _ => false,
+        };
+        let need_standing = json!({
+            "brief": work_rec.reference.handle(),
+            "original_need_excerpt": truncate_utf8(
+                work_rec.body["original_need"].as_str().unwrap_or(""),
+                400,
+            ),
+            "amendments_count": work_rec.body["amendments"].as_array().map_or(0, Vec::len),
+            "deliveries": {
+                "claimed_complete": claimed_complete_deliveries,
+                "partial": partial_deliveries,
+                "with_remaining": deliveries_with_remaining,
+                "operator_accepted_complete": accepted_claimed_complete_deliveries,
+                "operator_rejected": rejected_deliveries,
+            },
+            "outcomes": {
+                "total": all_outcomes.len(),
+                "open": active_open_outcomes_count,
+                "claimed_complete": claimed_complete_outcomes_count,
+                "with_remaining": outcomes_with_remaining_count,
+                "claimed_complete_with_remaining": claimed_complete_with_remaining_count,
+            },
+            "pending_resume_active": part.pending_resume.is_some(),
+            "post_delivery_user_turn_active": post_delivery_user_turn_active,
+            "note": "Check whether original_need itself is actually satisfied—not merely whether a narrowed side-outcome or partial/diagnostic delivery passed local checks.",
+        });
 
         let recent_observations: Vec<Value> = events
             .iter()
@@ -1691,20 +1822,88 @@ fn prepare(
             Vec::new()
         };
 
-        let mut earlier_operator = Vec::new();
+        let mut earlier_operator_by_seq: BTreeMap<i64, Value> = BTreeMap::new();
         for target in super::experience::reply_targets(db, actor, work_id)? {
-            if target["kind"] == "user_message" {
+            if matches!(
+                target["kind"].as_str(),
+                Some("user_message" | "explicit_resume")
+            ) {
                 if let Some(r) = target["experience"].as_str() {
                     for rec in super::experience::operator_turn(db, actor, work_id, r)? {
-                        earlier_operator.push(json!({
-                            "reference": rec["reference"],
-                            "actor": rec["actor"],
-                            "text": truncate_utf8(rec["body"]["text"].as_str().unwrap_or(""), 1200),
-                        }));
+                        let seq = rec["reference"]
+                            .as_str()
+                            .and_then(|s| s.strip_prefix("experience:event-"))
+                            .and_then(|rest| rest.strip_suffix("@1"))
+                            .and_then(|num| num.parse::<i64>().ok())
+                            .unwrap_or(0);
+                        let text = rec["body"]["text"]
+                            .as_str()
+                            .or_else(|| rec["body"]["reason"].as_str())
+                            .unwrap_or("");
+                        if text.trim().is_empty() {
+                            continue;
+                        }
+                        earlier_operator_by_seq.insert(
+                            seq,
+                            json!({
+                                "reference": rec["reference"],
+                                "kind": rec["kind"],
+                                "actor": rec["actor"],
+                                "text": truncate_utf8(text, 1200),
+                            }),
+                        );
                     }
                 }
             }
         }
+        {
+            let mut op_stmt = db.prepare(
+                "SELECT e.seq, e.kind, e.actor, e.digest
+                 FROM events e
+                 WHERE e.work = ?1
+                   AND e.kind IN ('user_message', 'explicit_resume')
+                   AND e.invocation IS NULL
+                   AND (e.target = ?2 OR (e.target = '*' AND EXISTS(
+                     SELECT 1 FROM events j
+                     WHERE j.work = e.work AND j.target = ?2 AND j.kind = 'invitation' AND j.seq <= e.seq
+                   )))
+                 ORDER BY e.seq DESC
+                 LIMIT 6",
+            )?;
+            let op_rows = op_stmt
+                .query_map(params![work_id, actor], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            for (seq, kind, op_actor, digest) in op_rows {
+                if earlier_operator_by_seq.contains_key(&seq) {
+                    continue;
+                }
+                let body: Value = store::object(db, &digest)?;
+                let text = body["text"]
+                    .as_str()
+                    .or_else(|| body["reason"].as_str())
+                    .unwrap_or("");
+                if text.trim().is_empty() {
+                    continue;
+                }
+                earlier_operator_by_seq.insert(
+                    seq,
+                    json!({
+                        "reference": format!("experience:event-{seq}@1"),
+                        "kind": kind,
+                        "actor": op_actor,
+                        "text": truncate_utf8(text, 1200),
+                    }),
+                );
+            }
+        }
+        let earlier_operator: Vec<Value> = earlier_operator_by_seq.into_values().collect();
 
         // Surface only previously scored input axis names (never prior values or prior prose
         // reasons that could quote numbers) so re-appraisals stay fresh and unanchored.
@@ -1742,6 +1941,7 @@ fn prepare(
         let mut supplied_refs = BTreeSet::new();
         supplied_refs.insert(work_rec.reference.handle());
         collect_verified_refs(db, &work_view, &mut supplied_refs);
+        collect_verified_refs(db, &need_standing, &mut supplied_refs);
         for obs in &recent_observations {
             collect_verified_refs(db, obs, &mut supplied_refs);
         }
@@ -1782,8 +1982,10 @@ fn prepare(
             },
             "your_baseline_character": your_baseline_character,
             "your_model_sensitivities": sensitivities,
+            "your_signed_model_weights": your_signed_model_weights,
             "available_evidence_handles": available_handles,
             "work": work_view,
+            "need_standing": need_standing,
             "participation": {
                 "accepted": part.accepted,
                 "commitment": commitment,

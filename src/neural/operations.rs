@@ -768,6 +768,8 @@ fn internal(
                 ("calm_clear_routine", &[("ambiguity", -0.7), ("uncertainty", -0.7), ("urgency", -0.6), ("reversibility", 0.7), ("progress", 0.6), ("valence", 0.3), ("arousal", -0.4), ("dominance", 0.4)]),
                 ("moderate_novel_obligation", &[("novelty", 0.45), ("obligation_gap", 0.45), ("urgency", 0.4), ("ambiguity", 0.35), ("uncertainty", 0.35), ("consequence", 0.4), ("reversibility", -0.25), ("feasible_work", 0.45), ("integration_gap", 0.4), ("peer_relevance", 0.35), ("social_opportunity", 0.25), ("progress", 0.15), ("repetition", -0.5), ("evidence_conflict", -0.4), ("criticism", -0.5), ("valence", 0.2), ("arousal", 0.3), ("dominance", 0.2)]),
                 ("moderate_friction_and_strain", &[("uncertainty", 0.35), ("ambiguity", 0.4), ("novelty", -0.3), ("evidence_conflict", 0.4), ("consequence", 0.4), ("reversibility", -0.3), ("urgency", 0.35), ("peer_relevance", 0.35), ("obligation_gap", 0.4), ("feasible_work", 0.35), ("progress", -0.35), ("repetition", 0.4), ("integration_gap", 0.35), ("social_opportunity", -0.25), ("criticism", 0.35), ("valence", -0.35), ("arousal", 0.35), ("dominance", -0.35)]),
+                ("uncharted_frontier", &[("novelty", 0.80), ("uncertainty", 0.75), ("ambiguity", 0.55), ("feasible_work", 0.75), ("obligation_gap", 0.55), ("repetition", -0.50), ("valence", 0.45), ("arousal", 0.45), ("dominance", 0.55)]),
+                ("unsolved_after_partial_setback", &[("uncertainty", 0.55), ("novelty", 0.40), ("feasible_work", 0.60), ("obligation_gap", 0.65), ("progress", -0.35), ("repetition", 0.35), ("evidence_conflict", 0.45), ("dominance", 0.30)]),
             ];
             let mut diagnostic_probes = serde_json::Map::new();
             let mut max_saturated_axes = 0usize;
@@ -837,6 +839,31 @@ fn internal(
                 .map(|p| p.column)
                 .collect::<BTreeSet<_>>()
                 .len();
+            let dead_hidden_units: Vec<usize> = (0..package.hidden_units)
+                .filter(|idx| !fired_hidden.contains(idx))
+                .collect();
+            let responsive_output_rows: BTreeSet<usize> = package
+                .parameters
+                .iter()
+                .filter_map(|p| match p.tensor {
+                    crate::persona_model::Tensor::Direct if p.value != 0.0 => Some(p.row),
+                    crate::persona_model::Tensor::Output
+                        if p.value != 0.0
+                            && hidden_with_inputs.contains(&p.column)
+                            && fired_hidden.contains(&p.column) =>
+                    {
+                        Some(p.row)
+                    }
+                    _ => None,
+                })
+                .collect();
+            let unresponsive_output_axes: Vec<&str> = contract
+                .outputs
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| !responsive_output_rows.contains(idx))
+                .map(|(_, axis)| axis.id.as_str())
+                .collect();
             let base_sat = baseline.outputs.values().filter(|o| o.value.abs() >= 0.90).count();
             let baseline_spread = if baseline.outputs.is_empty() {
                 0.0
@@ -854,6 +881,8 @@ fn internal(
                 "hidden_units": package.hidden_units,
                 "active_hidden_units": active_hidden_units,
                 "hidden_units_fired_in_probes": fired_hidden.len(),
+                "dead_hidden_units": dead_hidden_units,
+                "unresponsive_output_axes": unresponsive_output_axes,
                 "parameter_count": package.parameters.len(),
                 "positive_biases": pos_biases,
                 "negative_biases": neg_biases,
@@ -1807,6 +1836,66 @@ fn validate_character_stance(
                         }
                     }
                 }
+                if snapshot.development_version >= 20 {
+                    let mut strong_drives: Vec<(&str, f64)> = values
+                        .iter()
+                        .filter(|(_, &val)| val >= 0.65)
+                        .map(|(&axis, &val)| (axis, val))
+                        .collect();
+                    strong_drives.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+                    if !strong_drives.is_empty()
+                        && !strong_drives.iter().any(|(axis, _)| leading.contains(axis))
+                    {
+                        let top_list = strong_drives
+                            .iter()
+                            .take(MAX_LEADING_DRIVES)
+                            .map(|(axis, val)| format!("{axis} ({val:+.2})"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return Err(failure(format!(
+                            "character_stance.leading_drives omits all of your strongest active drives in character_state ({top_list}); include at least one active drive >= +0.65 in leading_drives"
+                        )));
+                    }
+                    if let Continuation::Stop { reason } = &decision.continuation {
+                        if decision.operations.is_empty()
+                            && !matches!(decision.work.status, Judgment::SharedSufficient)
+                        {
+                            const FORWARD_THRESHOLDS: [(&str, f64); 3] = [
+                                ("persistence", 0.60),
+                                ("exploration", 0.55),
+                                ("initiative", 0.60),
+                            ];
+                            let mut active_forward: Vec<(&str, f64)> = FORWARD_THRESHOLDS
+                                .iter()
+                                .filter_map(|&(axis, threshold)| {
+                                    values
+                                        .get(axis)
+                                        .copied()
+                                        .filter(|&val| val >= threshold)
+                                        .map(|val| (axis, val))
+                                })
+                                .collect();
+                            active_forward
+                                .sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+                            if !active_forward.is_empty() {
+                                let acknowledged_forward = active_forward
+                                    .iter()
+                                    .any(|(axis, _)| leading.contains(axis));
+                                let reason_too_short = reason.trim().chars().count() < 40;
+                                if !acknowledged_forward || reason_too_short {
+                                    let drive_list = active_forward
+                                        .iter()
+                                        .map(|(axis, val)| format!("{axis} ({val:+.2})"))
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    return Err(failure(format!(
+                                        "Your active character_state strongly pulls toward continuing/exploring via {drive_list}, yet this decision chooses stop with no operations while work.status is not shared_sufficient. Either continue autonomously with continuation.kind=\"ready\" (or a constructive operation), or—if stopping genuinely fits best—acknowledge at least one of those active forward drives in character_stance.leading_drives and explicitly explain in character_stance.discretionary_effect and continuation.reason (>= 40 characters) why stopping overrides that pull."
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1876,17 +1965,107 @@ fn validate_wait_can_end(
     }
     let unfinished_outcomes = store::in_work(db, "outcome", &snapshot.work)?
         .iter()
-        .any(|o| !matches!(o.body["state"].as_str(), Some("claimed_complete" | "withdrawn")));
-    let has_claimed_complete_delivery: bool = db.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM heads h JOIN objects o ON h.digest = o.digest
-            WHERE h.kind = 'delivery'
-              AND json_extract(CAST(o.bytes AS TEXT), '$.work') = ?1
-              AND json_extract(CAST(o.bytes AS TEXT), '$.scope') = 'claimed_complete'
-        )",
-        [&snapshot.work],
-        |r| r.get(0),
-    )?;
+        .any(|o| {
+            let state = o.body["state"].as_str();
+            let state_unfinished = !matches!(state, Some("claimed_complete" | "withdrawn"));
+            let has_remaining = snapshot.development_version >= 20
+                && state == Some("claimed_complete")
+                && o.body["remaining"].as_array().is_some_and(|items| {
+                    items
+                        .iter()
+                        .any(|item| item.as_str().map_or(true, |s| !s.trim().is_empty()))
+                });
+            state_unfinished || has_remaining
+        });
+    let has_claimed_complete_delivery: bool = if snapshot.development_version >= 20 {
+        let current_work_handle = store::required(db, "work", &snapshot.work)?
+            .reference
+            .handle();
+        let deliveries: Vec<store::Record> = store::list(db, "delivery")?
+            .into_iter()
+            .filter(|r| {
+                r.body["work"].as_str() == Some(snapshot.work.as_str())
+                    && r.body["scope"].as_str() == Some("claimed_complete")
+            })
+            .collect();
+        if deliveries.is_empty() {
+            false
+        } else {
+            let mandates = store::delivery_mandates(db, Some(&snapshot.work))?;
+            let rejected_deliveries: BTreeSet<String> = store::list(db, "acceptance")?
+                .into_iter()
+                .filter(|a| a.body["accepted"].as_bool() == Some(false))
+                .filter_map(|a| a.body["delivery"].as_str().map(str::to_owned))
+                .collect();
+            let mut valid = false;
+            for delivery in deliveries {
+                let handle = delivery.reference.handle();
+                let mandate_matches = match delivery.body["mandate"].as_str() {
+                    Some(m) => m == current_work_handle,
+                    None => {
+                        mandates
+                            .get(&handle)
+                            .and_then(|m| m["delivered_under"].as_str())
+                            == Some(current_work_handle.as_str())
+                    }
+                };
+                if !mandate_matches || rejected_deliveries.contains(&handle) {
+                    continue;
+                }
+                let delivery_seq: Option<i64> = db.query_row(
+                    "SELECT MAX(e.seq) FROM events e JOIN objects o ON o.digest = e.digest
+                     WHERE e.work = ?1 AND e.kind = 'delivery'
+                       AND json_extract(CAST(o.bytes AS TEXT), '$.reference') = ?2",
+                    params![snapshot.work, handle],
+                    |r| r.get(0),
+                )?;
+                let followup_after_delivery: bool = if let Some(seq) = delivery_seq {
+                    db.query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM events
+                            WHERE work = ?1
+                              AND seq > ?2
+                              AND kind IN ('explicit_resume', 'user_message')
+                        )",
+                        params![snapshot.work, seq],
+                        |r| r.get(0),
+                    )?
+                } else {
+                    let delivery_created: i64 = db.query_row(
+                        "SELECT created FROM versions WHERE kind = 'delivery' AND id = ?1 AND revision = ?2",
+                        params![delivery.reference.id, delivery.reference.revision],
+                        |r| r.get(0),
+                    )?;
+                    db.query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM events
+                            WHERE work = ?1
+                              AND created > ?2
+                              AND kind IN ('explicit_resume', 'user_message')
+                        )",
+                        params![snapshot.work, delivery_created],
+                        |r| r.get(0),
+                    )?
+                };
+                if !followup_after_delivery {
+                    valid = true;
+                    break;
+                }
+            }
+            valid
+        }
+    } else {
+        db.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM heads h JOIN objects o ON h.digest = o.digest
+                WHERE h.kind = 'delivery'
+                  AND json_extract(CAST(o.bytes AS TEXT), '$.work') = ?1
+                  AND json_extract(CAST(o.bytes AS TEXT), '$.scope') = 'claimed_complete'
+            )",
+            [&snapshot.work],
+            |r| r.get(0),
+        )?
+    };
     if !unfinished_outcomes && has_claimed_complete_delivery {
         return Ok(());
     }
@@ -1955,7 +2134,7 @@ fn validate_wait_can_end(
         return Ok(());
     }
     Err(failure(
-        "No other participant is active and work remains unfinished; a wait without wake_at_unix has no scheduled wakeup and would leave the activity idle until external input arrives. Continue with ready, wait with an explicit wake_at_unix, wake an active or waiting peer, or stop with a status reason.",
+        "No other participant is active and work remains unfinished; an untimed wait without a waking operation has no scheduled wakeup and would leave the activity idle until external input arrives. Prefer continuing with ready to advance the remaining work, setting an explicit wake_at_unix for a timed wait, or waking a peer with a message/operation; only choose stop if your character and judgment genuinely conclude that no further participation is warranted.",
     ))
 }
 
@@ -2000,6 +2179,27 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
         if store::required(db,"work",&snapshot.work)?.reference.handle()!=snapshot.data["work"]["reference"].as_str().unwrap_or(""){
             return Err(failure("requirements changed during this decision; reconsider the amended need"));
         }
+        if snapshot.development_version >= 20
+            && snapshot.model.is_some()
+            && matches!(decision.continuation, Continuation::Stop { .. })
+        {
+            let concurrent_operator_event: bool = db.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM events
+                    WHERE work = ?1
+                      AND seq > ?2
+                      AND (target = ?3 OR target = '*')
+                      AND kind IN ('user_message', 'requirements_amended', 'user_acceptance', 'explicit_resume')
+                )",
+                params![snapshot.work, snapshot.cursor, snapshot.actor],
+                |r| r.get(0),
+            )?;
+            if concurrent_operator_event {
+                return Err(failure(
+                    "A new operator event arrived while you were deciding to stop; observe it before stopping",
+                ));
+            }
+        }
         let p=store::required(db,"persona",&snapshot.actor)?;
         let part_record=store::required(db,"participation",&format!("{}/{}",snapshot.work,snapshot.actor))?;
         let mut persona:Persona=decode(&p.body)?;let mut part:Participation=decode(&part_record.body)?;
@@ -2021,6 +2221,16 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
         super::work_choice::validate(db, snapshot, decision)?;
         match &decision.continuation {Continuation::Ready{purpose} if purpose.trim().is_empty()=>return Err(failure("ready needs a purpose")),Continuation::Wait{reason,..}|Continuation::Stop{reason} if reason.trim().is_empty()=>return Err(failure("waiting/stopping needs a reason")),_=>{}}
         if let Continuation::Wait{wake_at_unix,on_events,on_peer_settled,on_peer_publication,..}=&decision.continuation {
+            if snapshot.development_version >= 20 {
+                if let Some(t) = *wake_at_unix {
+                    let current_unix = now();
+                    if t > current_unix.saturating_add(86400 * 365 * 5) {
+                        return Err(failure(format!(
+                            "wait.wake_at_unix ({t}) is more than 5 years in the future (current Unix time is {current_unix}); supply a Unix timestamp in seconds, not milliseconds"
+                        )));
+                    }
+                }
+            }
             super::peer_wait::validate_with_ops(snapshot, on_peer_settled, on_peer_publication, &decision.operations)?;
             if on_events.iter().any(|kind|kind.trim().is_empty()) {return Err(failure("Use nonblank event kinds for wait.on_events"));}
             validate_wait_can_end(db, snapshot, decision, *wake_at_unix, on_events)?;
@@ -2165,7 +2375,9 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
             Continuation::Wait { on_events, .. } => super::human_requests::bind_waits(db, snapshot, on_events, &aliases, &part.peer_request_cursors)?,
             _ => BTreeMap::new(),
         };
-        part.pending_resume=None;
+        if snapshot.model.is_some() {
+            part.pending_resume = None;
+        }
         if snapshot.model.is_none() && persona.model.is_some() {
             part.context.clear();
             part.tools.clear();

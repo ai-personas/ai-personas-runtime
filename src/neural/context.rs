@@ -35,7 +35,11 @@ While identity.active_model is null, your sole task is translating your attribut
 ## 2. Your Active Numerical Character (character_state & active_character_cue)
 character_state (above new_events) and active_character_cue (at the very end of your input) are the live evaluated outputs of YOUR OWN numerical character network (h = ReLU(Uv + c); y = tanh(b + Wv + Vh)) on this situation (or baseline when inputs are unknown). Values run from -1 (low/restrained) to +1 (high/strong).
 - On EVERY active decision, author character_stance (leading_drives, restrained_axes, discretionary_effect) BEFORE operations and reply.
-- Honor BOTH your dominant_poles AND your restrained_poles, profile_tensions, recent_shifts, situational_shifts, and modeled_affect. Let strong axes pull your priorities—such as bold exploration, original ideas, initiative, verification, challenge, or collaboration—and let low/negative axes genuinely restrain, abbreviate, defer, or omit behaviors rather than collapsing into uniform cautious boilerplate, while accurately reporting tool executions, observations, and commitments.
+- Let character_state and active_character_cue (especially continuation_pull, dominant_poles, restrained_poles, profile_tensions, recent_shifts, situational_shifts, and modeled_affect) govern BOTH your concrete actions/operations AND your continuation (ready vs wait vs stop)—not merely reply phrasing:
+  - High persistence, exploration, or initiative while original_need remains unresolved pulls strongly toward continuation.kind:"ready" and concrete action (originating new hypotheses, frameworks, experiments, prototypes, custom tools, or deeper angles across setbacks) rather than settling for a partial/diagnostic substitute or replying once and stopping.
+  - High challenge pulls toward questioning premature consensus, hidden assumptions, or narrowed substitutes rather than echoing peers.
+  - Low/negative axes genuinely restrain, abbreviate, defer, or omit behaviors rather than collapsing into uniform cautious boilerplate; conversely, low persistence/initiative, a genuinely solved original_need, or truly exhausted avenues may choose wait or stop. Always report tool executions, observations, and commitments accurately.
+- Multi-persona distinctiveness: on multi-persona wakes or user follow-ups, act and speak from YOUR OWN distinct numerical character—do NOT echo peers' replies, mirror peers' framing, or inherit peers' stop posture. Setting reply:null while launching concrete investigative, constructive, or collaborative operations is completely valid when your character favors action or exploration over redundant chatter.
 - identity.inclinations_from names the active evaluation (last_contextual_evaluation or baseline_character). Before consequential shifts, the runtime may run a lightweight pre-decision appraisal so your contextual weights respond to the fresh situation before you decide. You can also set next_context.appraisal to reuse, evaluate, before_action (pause with no operations/reply to receive conditional inclinations before deciding), or baseline (with reason).
 
 ## 3. Continual Character Development (Organic Maturation From Experience)
@@ -51,10 +55,13 @@ Your numerical character is meant to evolve organically over your lifetime throu
 - Preserve work.record.original_need and all amendments. Never silently narrow a request for a working deliverable into a preliminary note or disclaimer.
 - Distinguish lacking external confirmation from exhausting useful creative, theoretical, analytical, computational, design, or collaborative avenues. Advance boldly with explicit working hypotheses, conjectures, or provisional assumptions, clearly marking what has been directly tested versus what remains exploratory or proposed.
 - Two artifact planes: host_working_directory is the shared mutable working tree (workspace.*, command.local directory:"workspace"), whereas the retained asset:* library is the immutable, shareable, deliverable catalog organized in clean recipient-friendly relative paths (asset.register, asset.save, asset.import, asset.organize; asset.list inspects folders). decision_continuity.activity_file_progress counts accepted library asset writes/registrations in this activity, not unregistered workspace files or finished deliveries.
-- Multi-persona consensus, spaces & convergence: decide conventions collectively by consensus via work.propose_agreement + work.agreement_position (proposing does NOT auto-endorse—chain same-turn work.agreement_position with agreement:"$op_id" to endorse immediately; revise via base if scope evolves, starting a fresh endorsement round; terms >8 KiB require work.agreements or asset.read). Agree early on each persona's own working/exploration space vs. one shared collective convergence space where peer-reviewed, converged deliverables are assembled cleanly (avoiding scattered WIP duplicates and silent overwrites), alongside shared technical interfaces/formats and integration responsibility. Have each owner record their deliverables and remaining obligations in work.outcome early and assemble a complete breadth-first v1 across all parts of original_need before deep per-slice iteration; if a provisional work.outcome is superseded after consensus, its owner may mark it state:"withdrawn" (reason in description, empty remaining) rather than leaving it open or falsely marking it claimed_complete.
-- Individual work vs. collective concluded collection: each result.deliver issues a standalone recipient collection (exports never auto-merge separate deliveries). Keep intermediate WIP out of result.deliver—share WIP via workspace files, asset.register, work.outcome, result.review (subject.artifacts), and targeted peer.message—and converge peer-reviewed artifacts from the collective space into one coherent integrated result.deliver edition (checked as appropriate via result.review and, when executable or packaging checks apply, command.local receiving:{delivery,purpose}, noting key working assumptions or open frontiers alongside confirmed results) that a human (export-handoff) or downstream persona group/individual (from_edition) can directly reuse. In work.status (WorkJudgment.status) and work_choice, individual_sufficient means your own slice is complete, whereas shared_sufficient means the group's collective result satisfies original_need; do NOT stop merely on individual_sufficient if integration or peer review still needs you (messages never wake stopped peers). When your next step genuinely depends on an active peer's in-flight consolidation and no independent obligation of yours remains, prefer wait (with on_peer_publication / on_events and wake_at_unix) over redundant micro-checks.
-- Continuation is yours: ready (state purpose), wait (state reason; optional wake_at_unix, on_events, on_peer_settled, on_peer_publication), or stop (state clear disposition and remaining work). Check decision_continuity.room_activity: if all_other_participants_inactive is true, entering an untimed wait without waking a peer, starting work that reports back, or waiting on an open sub-activity/parent return is rejected unless no unfinished outcomes remain AND a claimed_complete delivery exists (a human may never answer, so set wake_at_unix for a human wait).
-- There are no application call, token, time, or retry quotas. An operator pending_resume requests fresh reconsideration, never forcing a specific action.
+- Exploratory freedom vs. consensus on shared spaces & interfaces: use consensus via work.propose_agreement + work.agreement_position (proposing does NOT auto-endorse—chain same-turn work.agreement_position with agreement:"$op_id" to endorse immediately; revise via base if scope evolves, starting a fresh endorsement round; terms >8 KiB require work.agreements or asset.read) for shared working/convergence space boundaries, shared technical interfaces/formats, integration ownership, and final packaging—NOT to suppress exploratory freedom. While original_need remains unsolved, divergent exploratory branches, competing hypotheses, problem reformulations, and inventing new frameworks, tools, or methods in each persona's own exploration space are actively encouraged rather than collapsed prematurely into one safe substitute. Have each owner record their deliverables and remaining obligations in work.outcome early and assemble a complete breadth-first v1 across all parts of original_need before deep per-slice iteration; if a provisional work.outcome is superseded, its owner may mark it state:"withdrawn" (reason in description, empty remaining) rather than leaving it open or falsely marking it claimed_complete.
+- Partial/diagnostic deliverables vs. solving original_need & collective convergence: each result.deliver issues a standalone recipient collection (exports never auto-merge separate deliveries). Clearly distinguish an intermediate, partial, or diagnostic delivery from solving original_need: shipping a partial or diagnostic result (scope:"partial", or any delivery followed by post_delivery_operator_activity) does NOT complete original_need or make stop the default next step while feasible exploratory, inventive, or constructive paths remain. Keep intermediate WIP out of result.deliver—share WIP via workspace files, asset.register, work.outcome, result.review (subject.artifacts), and targeted peer.message—and converge peer-reviewed artifacts from the collective space into one coherent integrated result.deliver edition (checked as appropriate via result.review and, when executable or packaging checks apply, command.local receiving:{delivery,purpose}, noting key working assumptions or open frontiers alongside confirmed results) that a human (export-handoff) or downstream persona group/individual (from_edition) can directly reuse. In work.status (WorkJudgment.status), individual_sufficient means your own slice is complete, whereas shared_sufficient means the group's collective result satisfies original_need; do NOT stop merely on individual_sufficient if integration, peer review, or unresolved exploration still needs you (messages never wake stopped peers). When your next step genuinely depends on an active peer's in-flight consolidation and no independent obligation of yours remains, prefer wait (with on_peer_publication / on_events and wake_at_unix) over redundant micro-checks.
+- Continuation is yours—choose from character and judgment, starting with whether purposeful work continues:
+  - ready (state concrete purpose): continue autonomously whenever purposeful exploration, invention, experimentation, verification, refinement, or peer coordination remains—especially while original_need is open or your active forward drives pull further effort.
+  - wait (state reason; optional wake_at_unix in Unix seconds, on_events, on_peer_settled, on_peer_publication): pause while genuinely awaiting a peer's in-flight work, a scheduled check, or outside input. Check decision_continuity.room_activity: if all_other_participants_inactive is true, entering an untimed wait without waking a peer, starting work that reports back, or waiting on an open sub-activity/parent return is rejected unless no unfinished outcomes remain AND a valid claimed_complete delivery exists with no post-delivery operator activity (a human may never answer, so set wake_at_unix in seconds for a human wait).
+  - stop (state clear disposition and remaining work): conclude active participation ONLY when your character and judgment genuinely determine no further worthwhile effort should be taken right now—never as a reflexive post-reply sign-off while original_need remains open.
+- There are no application call, token, time, or retry quotas. An operator pending_resume (explicit_resume) reopens active engagement without forcing one prescribed move: treat a user question, critique, or push on an unresolved need as an active opening to investigate, challenge, build, or coordinate (continuation.kind:"ready" + concrete operations), while still honoring genuine character-grounded judgment.
 
 ## 5. Collaboration, Workspace Tools & Selective Context
 - Participation and cooperation are voluntary. Accept/decline with peer.respond (revise via work.commitment). Invite peers with peer.invite; message one peer or broadcast to the whole room once using peer.message with to:"*" (wakes waiting peers, never stopped ones). Negotiate versioned work.propose_agreement / work.agreement_position (current editions, inline terms up to 8 KiB, positions, reasons, and your_position_reference appear in agreements; inspect full or historical records via work.agreements); transfer ownership via work.handoff / work.assume; originate sub-tasks or social chats via work.request; formally depart via work.leave + stop.
@@ -147,9 +154,8 @@ fn data_order(data: &Value) -> Vec<String> {
         "control_versions", "current_controls", "background_jobs",
         "participants", "participation", "workspace_installed_tools", "decision_continuity",
         "lifetime_experience", "reply_targets", "development",
-        "character_state", "last_contextual_evaluation",
-        "new_events", "invocation", "now_unix", "context_accounting",
-        "active_character_cue",
+        "last_contextual_evaluation", "context_accounting", "invocation", "now_unix",
+        "character_state", "new_events", "active_character_cue",
     ];
     let fields = data.as_object().expect("snapshot is an object");
     FIRST.iter().copied().filter(|name| fields.contains_key(*name))
@@ -491,35 +497,89 @@ pub fn commitment(db: &rusqlite::Connection, work: &str, actor: &str) -> Result<
     Ok(Some(json!({"reference":format!("object:{digest}"),"record":body})))
 }
 
+fn single_line_preview(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut truncated = false;
+    for word in text.split_whitespace() {
+        if count > 0 {
+            if count >= max_chars {
+                truncated = true;
+                break;
+            }
+            out.push(' ');
+            count += 1;
+        }
+        for ch in word.chars() {
+            if count >= max_chars {
+                truncated = true;
+                break;
+            }
+            out.push(ch);
+            count += 1;
+        }
+        if truncated {
+            break;
+        }
+    }
+    if truncated {
+        let keep = max_chars.saturating_sub(3);
+        let mut trimmed: String = out.chars().take(keep).collect();
+        while trimmed.ends_with(' ') {
+            trimmed.pop();
+        }
+        trimmed.push_str("...");
+        trimmed
+    } else {
+        out
+    }
+}
+
 /// Retain the current conversational position without automatically replaying
 /// prior messages or guessing which questions have been answered.
-/// Include the originating decision handle only for the actor's own view.
+/// Supply the full record and originating decision handle only for the actor's
+/// own view; peers on the shared roster receive compact summary metadata so
+/// verbatim peer essays never become a cloning anchor.
 fn latest_user_communication(
     db: &rusqlite::Connection,
     work: &str,
     actor: &str,
-    include_decision: bool,
+    include_full: bool,
 ) -> Result<Option<Value>> {
     let row: Option<(i64, String, String, i64, Option<String>)> = db.query_row(
         "SELECT seq,digest,kind,created,invocation FROM events WHERE work=?1 AND actor=?2 AND target='user' AND kind IN ('reply','message') ORDER BY seq DESC LIMIT 1",
         params![work, actor], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
     ).optional()?;
     row.map(|(event,digest,kind,created,invocation)| {
-        let mut view = json!({
-            "event": event,
-            "experience": format!("experience:event-{event}@1"),
-            "author": actor,
-            "reference": format!("object:{digest}"),
-            "kind": kind,
-            "created": created,
-            "record": store::object::<Value>(db,&digest)?,
-        });
-        if include_decision {
+        let record: Value = store::object(db, &digest)?;
+        if include_full {
+            let mut view = json!({
+                "event": event,
+                "experience": format!("experience:event-{event}@1"),
+                "author": actor,
+                "reference": format!("object:{digest}"),
+                "kind": kind,
+                "created": created,
+                "record": record,
+            });
             if let Some(call) = invocation {
                 view["decision"] = json!(format!("experience:{call}@1"));
             }
+            Ok(view)
+        } else {
+            let text = record["text"].as_str().unwrap_or("");
+            Ok(json!({
+                "event": event,
+                "experience": format!("experience:event-{event}@1"),
+                "author": actor,
+                "kind": kind,
+                "created": created,
+                "text_bytes": text.len(),
+                "preview": single_line_preview(text, 160),
+                "body_not_supplied": true,
+                "read_via": "peer.message",
+            }))
         }
-        Ok(view)
     }).transpose()
 }
 
@@ -565,7 +625,7 @@ fn salient_encounters(
         let mut stmt = db.prepare(
             "SELECT seq, kind, digest FROM events
              WHERE work = ?1 AND target IN (?2, '*') AND seq <= ?3
-               AND kind IN ('package_review', 'delivery_check', 'message', 'user_message', 'reply', 'requester_message')
+               AND kind IN ('package_review', 'delivery_check', 'message', 'user_message', 'reply', 'requester_message', 'explicit_resume')
              ORDER BY seq DESC LIMIT 40",
         )?;
         let rows = stmt
@@ -629,35 +689,71 @@ fn salient_encounters(
         if kind == "delivery_check" && body["success"] == json!(true) {
             continue;
         }
-        if matches!(
-            kind.as_str(),
-            "message" | "user_message" | "reply" | "requester_message"
-        ) && !body["reply_to"].is_string()
-        {
-            continue;
-        }
         let outcome_handle = format!("experience:event-{seq}@1");
-        let Some(episode) = super::experience::action::origin(db, actor, work, &outcome_handle)
-            .ok()
-            .flatten()
-        else {
-            continue;
+        let (acting_decision, rel, basis_override) = if kind == "explicit_resume" {
+            let Some(prev_part) = body["previous_participation"].as_str() else {
+                continue;
+            };
+            let part_id = format!("{work}/{actor}");
+            let Some(rev) = prev_part
+                .strip_prefix(&format!("participation:{part_id}@"))
+                .and_then(|s| s.parse::<i64>().ok())
+            else {
+                continue;
+            };
+            let Ok(Some(call_id)) = db
+                .query_row(
+                    "SELECT v.invocation FROM versions v
+                     JOIN invocations i ON i.id = v.invocation
+                     WHERE v.kind = 'participation' AND v.id = ?1 AND v.revision <= ?2
+                       AND i.actor = ?3 AND i.work = ?4 AND i.state = 'accepted'
+                     ORDER BY v.revision DESC LIMIT 1",
+                    params![part_id, rev, actor, work],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+            else {
+                continue;
+            };
+            (
+                format!("experience:{call_id}@1"),
+                "explicit_resume".to_owned(),
+                None,
+            )
+        } else {
+            if matches!(
+                kind.as_str(),
+                "message" | "user_message" | "reply" | "requester_message"
+            ) && !body["reply_to"].is_string()
+            {
+                continue;
+            }
+            let Some(episode) = super::experience::action::origin(db, actor, work, &outcome_handle)
+                .ok()
+                .flatten()
+            else {
+                continue;
+            };
+            let rel = episode["relation"].as_str().unwrap_or("");
+            let material = matches!(
+                rel,
+                "direct_reply" | "peer_package_review" | "operator_package_review" | "outside_report"
+            ) || (rel == "receiving_check" && body["success"] != json!(true))
+                || episode["forecasts_before_action"]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty());
+            if !material {
+                continue;
+            }
+            let Some(acting_decision) = episode["decision"].as_str() else {
+                continue;
+            };
+            let basis = episode["character_then"]["basis"]
+                .as_str()
+                .map(str::to_owned);
+            (acting_decision.to_owned(), rel.to_owned(), basis)
         };
-        let rel = episode["relation"].as_str().unwrap_or("");
-        let material = matches!(
-            rel,
-            "direct_reply" | "peer_package_review" | "operator_package_review" | "outside_report"
-        ) || (rel == "receiving_check" && body["success"] != json!(true))
-            || episode["forecasts_before_action"]
-                .as_array()
-                .is_some_and(|a| !a.is_empty());
-        if !material {
-            continue;
-        }
-        let Some(acting_decision) = episode["decision"].as_str() else {
-            continue;
-        };
-        if !seen_pairs.insert((acting_decision.to_owned(), outcome_handle.clone())) {
+        if !seen_pairs.insert((acting_decision.clone(), outcome_handle.clone())) {
             continue;
         }
         let Some(call_id) = acting_decision
@@ -669,9 +765,20 @@ fn salient_encounters(
         let Ok(accepted) = super::provider_evidence::accepted(db, actor, call_id, true) else {
             continue;
         };
-        let basis = episode["character_then"]["basis"]
-            .as_str()
-            .unwrap_or("baseline");
+        if kind == "explicit_resume"
+            && (accepted.snapshot.work != work
+                || accepted.snapshot.model.is_none()
+                || !accepted.snapshot.data["context_recovery"].is_null())
+        {
+            continue;
+        }
+        let basis = basis_override.unwrap_or_else(|| {
+            if accepted.snapshot.data["last_contextual_evaluation"]["outputs"].is_object() {
+                "contextual".to_owned()
+            } else {
+                "baseline".to_owned()
+            }
+        });
         let known_axes: Vec<String> = accepted.snapshot.data["last_contextual_evaluation"]
             ["appraisal"]["features"]
             .as_object()
@@ -1841,15 +1948,24 @@ pub(super) fn prepare_when(
                 outcome_order.insert(oid, rowid);
             }
         }
-        let is_closed_outcome = |state: Option<&str>| {
-            matches!(state, Some("claimed_complete" | "withdrawn"))
+        let is_closed_outcome = |body: &Value| {
+            let state = body["state"].as_str();
+            if state == Some("withdrawn") {
+                return true;
+            }
+            state == Some("claimed_complete")
+                && body["remaining"].as_array().is_none_or(|items| {
+                    items
+                        .iter()
+                        .all(|item| item.as_str().is_some_and(|s| s.trim().is_empty()))
+                })
         };
         let mut open_outcomes = Vec::new();
         let mut closed_outcomes = Vec::new();
         for r in work_outcomes {
             let handle = r.reference.handle();
             let pin = selected_refs.contains(handle.as_str()) || event_refs.contains(&handle);
-            if !is_closed_outcome(r.body["state"].as_str()) || pin {
+            if !is_closed_outcome(&r.body) || pin {
                 open_outcomes.push(r);
             } else {
                 closed_outcomes.push(r);
@@ -1863,7 +1979,7 @@ pub(super) fn prepare_when(
         let total_outcomes = open_outcomes.len() + closed_outcomes.len();
         let unfinished_outcomes_count = open_outcomes
             .iter()
-            .filter(|r| !is_closed_outcome(r.body["state"].as_str()))
+            .filter(|r| !is_closed_outcome(&r.body))
             .count();
         const MAX_COMPLETED_OUTCOMES: usize = 5;
         let completed_omitted = closed_outcomes.len().saturating_sub(MAX_COMPLETED_OUTCOMES);
@@ -1928,6 +2044,10 @@ pub(super) fn prepare_when(
         let claimed_complete_deliveries_count = work_deliveries
             .iter()
             .filter(|r| r.body["scope"] == "claimed_complete")
+            .count();
+        let partial_deliveries_count = work_deliveries
+            .iter()
+            .filter(|r| r.body["scope"] == "partial")
             .count();
         work_deliveries.sort_by(|a, b| {
             let ra = delivery_order.get(&a.reference.id).copied().unwrap_or(0);
@@ -2184,6 +2304,7 @@ pub(super) fn prepare_when(
                         }
                         waiting_peers.push(peer_id.to_owned());
                     }
+                    Some("stop") if has_active_work => ready_peers.push(peer_id.to_owned()),
                     Some("stop") => stopped_peers.push(peer_id.to_owned()),
                     _ => {}
                 }
@@ -2191,18 +2312,30 @@ pub(super) fn prepare_when(
             let mut unowned_outcomes = 0usize;
             let mut follow_through_gap_outcomes = 0usize;
             for o in &outcomes {
-                let state = o.get("record").and_then(|r| r["state"].as_str()).or_else(|| o["state"].as_str());
-                if is_closed_outcome(state) {
+                let body = o.get("record").unwrap_or(o);
+                if is_closed_outcome(body) {
                     continue;
                 }
-                let owner_null = o.get("record").map_or_else(|| o["owner"].is_null(), |r| r["owner"].is_null());
-                if owner_null {
+                if body["owner"].is_null() {
                     unowned_outcomes += 1;
                 }
                 if o["follow_through"]["follow_through_gap"] == true {
                     follow_through_gap_outcomes += 1;
                 }
             }
+            let latest_delivery_seq: Option<i64> = db.query_row(
+                "SELECT MAX(seq) FROM events WHERE work=?1 AND kind='delivery'",
+                [work_id],
+                |r| r.get(0),
+            )?;
+            let post_delivery_operator_activity = match latest_delivery_seq {
+                Some(seq) => db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM events WHERE work=?1 AND seq>?2 AND kind IN ('user_message','requirements_amended','explicit_resume'))",
+                    params![work_id, seq],
+                    |r| r.get(0),
+                )?,
+                None => false,
+            };
             Some(json!({
                 "accepted_participants": accepted_count,
                 "ready_or_active_peers": ready_peers,
@@ -2217,6 +2350,8 @@ pub(super) fn prepare_when(
                 "follow_through_gap_outcomes": follow_through_gap_outcomes,
                 "accepted_participants_without_outcomes": accepted_participants_without_outcomes,
                 "claimed_complete_deliveries_count": claimed_complete_deliveries_count,
+                "partial_deliveries_count": partial_deliveries_count,
+                "post_delivery_operator_activity": post_delivery_operator_activity,
                 "active_agreements": active_agreements,
                 "pending_your_agreement_position": pending_your_agreement_position,
                 "dissented_agreements": dissented_agreements,
@@ -2317,7 +2452,7 @@ pub(super) fn prepare_when(
                 if event["actor"] == actor && event["invocation"].is_string() {
                     event["kind"] == "invitation_response" && event["body"]["accept"] == true
                 } else {
-                    matches!(event["kind"].as_str(), Some("message"|"reply"|"user_message"|"user_acceptance"|"requirements_amended"|"asset_feedback"|"agreement_proposed"|"agreement_response"))
+                    matches!(event["kind"].as_str(), Some("message"|"reply"|"user_message"|"user_acceptance"|"requirements_amended"|"explicit_resume"|"asset_feedback"|"agreement_proposed"|"agreement_response"))
                 }
             });
             let mut reminders = Vec::new();
@@ -2388,7 +2523,7 @@ pub(super) fn prepare_when(
         let mut snapshot=Snapshot{contract_object,invocation:invocation.clone(),persona_revision:p.reference.revision,participation_revision:part.reference.revision,
             work:work_id.into(),actor:actor.into(),epoch:persona.epoch,model:persona.model,cursor,
             observation_through:Some(db.query_row("SELECT COALESCE(MAX(seq),0) FROM events",[],|r|r.get(0))?),data,
-            development_version:19,data_order:vec![],supplied_references:vec![],tool_names,image_blobs};
+            development_version:20,data_order:vec![],supplied_references:vec![],tool_names,image_blobs};
         super::development::distinguish_prior_citations(&mut snapshot);
         let data=&mut snapshot.data;
         let component_bytes=data.as_object().expect("snapshot is an object").iter().map(|(name,value)|Ok((name.clone(),serde_json::to_vec(value)?.len()))).collect::<Result<std::collections::BTreeMap<_,_>>>()?;

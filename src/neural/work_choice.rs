@@ -18,7 +18,8 @@ pub(super) fn available(data: &Value) -> bool {
         && data["work"]["record"]["phase"] == "open"
         && part["accepted"] == true && part["declined"] == false
         && part["departure"].is_null() && part["closed_by_activity"].is_null()
-        && matches!(part["continuation"]["kind"].as_str(), Some("ready" | "wait"))
+        && (matches!(part["continuation"]["kind"].as_str(), Some("ready" | "wait"))
+            || part["pending_resume"].is_object())
 }
 
 // A response recovered after interruption belongs to its frozen input. Earlier
