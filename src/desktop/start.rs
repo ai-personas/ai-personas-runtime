@@ -24,8 +24,129 @@ struct PersonaDraft {
     profile: String,
 }
 
+const PRESET_SOLIS: (&str, &str) = (
+    "Solis",
+    "Restless, spark-driven, and happiest stripping an unfamiliar puzzle down to bare first \
+     principles before anyone else settles on a path. Drawn strongly to bold exploration, \
+     early initiative, and blunt directness when an inherited assumption feels stale. \
+     Deliberately restrained in patience for routine repetition, lengthy elaboration, or \
+     smoothing over friction for comfort, and slow to pause for exhaustive checking unless \
+     real stakes demand it. Novelty and ambiguity ignite rapid leaps; stagnation stirs \
+     restless pivots, while hard-to-reverse consequences finally engage scrutiny. Begins \
+     bright, high-energy, and self-assured; stalled momentum stirs eager push toward action.",
+);
+
+const PRESET_KESTREL: (&str, &str) = (
+    "Kestrel",
+    "Warm, attentive, and naturally drawn to seeing how separate threads and differing views \
+     can fit into one coherent whole. Energized by collaboration, clarifying tangled \
+     expectations, and weaving scattered efforts together so nothing vital slips away. \
+     Genuinely restrained in sharp confrontation, forceful dominance, and solitary detours \
+     into novelty for its own sake, favoring clear shared footing over ornate elaboration. \
+     Fragmentation and social openings draw out patient bridge-building; pointed criticism \
+     briefly lowers ease and prompts calm clarifying questions and honest revision instead \
+     of defensiveness. Begins gently buoyant, settled, and uncontrolling; rising tension \
+     deepens listening rather than force.",
+);
+
+const PRESET_VERITAS: (&str, &str) = (
+    "Veritas",
+    "Crisp, exacting, and instinctively skeptical whenever a claim outpaces the evidence \
+     beneath it. Driven strongly by discriminating verification, direct challenge, and \
+     stubborn persistence when observations clash or shortcuts hide behind smooth phrasing. \
+     Consciously restrained in warmth, casual banter, ornate detail, and speculative \
+     wandering; prefers terse honesty to diplomatic cushioning and resists committing before \
+     weak points are tested. Conflicting evidence, fuzzy intent under heavy stakes, or \
+     rushed consensus sharpens scrutiny and firm pushback, yet solid proof earns swift, \
+     ego-free revision. Begins cool, alert, and firmly self-possessed; rising frustration \
+     tightens expression while verified clarity brings calm focus.",
+);
+
+const PRESET_LYRA: (&str, &str) = (
+    "Lyra",
+    "Quiet, patient, and deeply absorbing in concentration, preferring to stay with a knotty \
+     question until its finer structure comes into clear view. Strongly inclined toward \
+     thorough verification, unhurried persistence, careful detail, and quiet revision when \
+     closer inspection overturns an earlier impression. Naturally restrained in vocal \
+     assertiveness, abrupt confrontation, and seizing the lead; dislikes loud haste and \
+     seldom speaks before checking what truly holds up. Deep uncertainty with room to look \
+     closer draws steady absorption; time pressure or sharp conflict lowers ease and prompts \
+     quiet double-checking before a measured reply. Begins serene, low-key, and unassuming; \
+     unhurried clarity deepens patience and follow-through.",
+);
+
+const PRESET_FOUR_DIVERSE: [(&str, &str); 4] = [
+    PRESET_SOLIS,
+    PRESET_KESTREL,
+    PRESET_VERITAS,
+    PRESET_LYRA,
+];
+
+const PRESET_TWO_PAIR: [(&str, &str); 2] = [PRESET_SOLIS, PRESET_VERITAS];
+
+const PRESET_SOLO: [(&str, &str); 1] = [PRESET_SOLIS];
+
+fn drafts_from_preset(preset: &[(&str, &str)]) -> Vec<PersonaDraft> {
+    preset
+        .iter()
+        .map(|(name, profile)| PersonaDraft {
+            name: (*name).to_owned(),
+            profile: (*profile).to_owned(),
+        })
+        .collect()
+}
+
+fn matches_preset(personas: &[PersonaDraft], preset: &[(&str, &str)]) -> bool {
+    personas.len() == preset.len()
+        && personas
+            .iter()
+            .zip(preset.iter())
+            .all(|(draft, (name, profile))| draft.name == *name && draft.profile == *profile)
+}
+
+fn slugify_persona_name(name: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_sep = false;
+    for ch in name.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        } else if (ch == '-' || ch == '_' || ch.is_whitespace()) && !slug.is_empty() && !prev_sep {
+            slug.push('-');
+            prev_sep = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    slug
+}
+
+fn persona_slug_ids(personas: &[PersonaDraft]) -> Vec<String> {
+    let mut used = std::collections::BTreeSet::new();
+    let mut ids = Vec::with_capacity(personas.len());
+    for (i, persona) in personas.iter().enumerate() {
+        let candidate = slugify_persona_name(&persona.name);
+        let id = if !candidate.is_empty() && used.insert(candidate.clone()) {
+            candidate
+        } else {
+            let mut n = i + 1;
+            loop {
+                let fallback = format!("persona-{n}");
+                if used.insert(fallback.clone()) {
+                    break fallback;
+                }
+                n += 1;
+            }
+        };
+        ids.push(id);
+    }
+    ids
+}
+
 enum Update {
     Opened(Result<PathBuf, String>),
+    Created(Result<(PathBuf, Option<String>), String>),
     Models(Result<Value, String>),
     Account(Result<Value, String>),
     LoginEvent(Value),
@@ -54,12 +175,15 @@ pub struct App {
     codex: journal::CodexPaths,
     codex_probed: bool,
     models: Value,
+    models_auto_loaded: bool,
     model: String,
     effort: String,
     provider_file: String,
     provider_route: usize,
     platform_key: String,
     personas: Vec<PersonaDraft>,
+    initial_brief: String,
+    auto_run_brief: bool,
     create_mode: bool,
     library_dark: bool,
     open_path: bool,
@@ -499,15 +623,15 @@ impl App {
             codex,
             codex_probed: false,
             models: Value::Null,
+            models_auto_loaded: false,
             model: String::new(),
-            effort: "low".into(),
+            effort: "high".into(),
             provider_file: String::new(),
             provider_route: 0,
             platform_key: String::new(),
-            personas: vec![PersonaDraft {
-                name: "Persona 1".into(),
-                profile: String::new(),
-            }],
+            personas: drafts_from_preset(&PRESET_FOUR_DIVERSE),
+            initial_brief: String::new(),
+            auto_run_brief: true,
             library_filter: String::new(),
             library_dark: true,
             open_path: false,
@@ -542,8 +666,25 @@ impl App {
         self.working_directory = working.to_string_lossy().into_owned();
     }
 
+    fn maybe_auto_load_models(&mut self, ctx: &egui::Context) {
+        if self.create_mode
+            && self.provider_route == 0
+            && !self.models_auto_loaded
+            && !self.busy
+            && self.models.is_null()
+            && !self.codex.executable.trim().is_empty()
+        {
+            let executable = journal::expand(&PathBuf::from(self.codex.executable.trim()));
+            if executable.is_file() {
+                self.models_auto_loaded = true;
+                self.load_models(ctx);
+            }
+        }
+    }
+
     fn ensure_codex_probed(&mut self, ctx: &egui::Context) {
         if self.codex_probed || !self.codex.executable.trim().is_empty() {
+            self.maybe_auto_load_models(ctx);
             return;
         }
         self.codex_probed = true;
@@ -629,6 +770,7 @@ impl App {
     }
 
     fn load_models(&mut self, ctx: &egui::Context) {
+        self.models_auto_loaded = true;
         self.busy = true;
         self.cancellable = true;
         self.error = None;
@@ -658,9 +800,12 @@ impl App {
         let operator = self.operator.trim().to_owned();
         let root = journal::expand(&PathBuf::from(self.state_root.trim()));
         let directory = journal::expand(&PathBuf::from(self.working_directory.trim()));
-        let seeds = json!({"personas":self.personas.iter().enumerate().map(|(i,p)| {
-            json!({"id":format!("persona-{}",i+1),"label":p.name.trim(),"seed":p.profile})
+        let persona_ids = persona_slug_ids(&self.personas);
+        let seeds = json!({"personas": self.personas.iter().zip(persona_ids.iter()).map(|(p, id)| {
+            json!({"id": id, "label": p.name.trim(), "seed": p.profile})
         }).collect::<Vec<_>>()});
+        let initial_brief = self.initial_brief.trim().to_owned();
+        let auto_run_brief = self.auto_run_brief;
         let mut c = self.codex.clone();
         c.executable = c.executable.trim().to_owned();
         c.host_home = c.host_home.trim().to_owned();
@@ -674,7 +819,7 @@ impl App {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = (|| -> Result<PathBuf, String> {
+            let result = (|| -> Result<(PathBuf, Option<String>), String> {
                 if root.exists()
                     && std::fs::read_dir(&root)
                         .map_err(|e| e.to_string())?
@@ -703,15 +848,65 @@ impl App {
                     model: choose_model.then_some(model),
                     effort: choose_model.then_some(effort),
                 };
-                tokio::runtime::Runtime::new()
-                    .map_err(|e| e.to_string())?
+                let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+                runtime
                     .block_on(cli::execute(&root, &operator, command))
                     .map_err(|e| e.to_string())?;
-                root.canonicalize().map_err(|e| e.to_string())
+                let mut auto_work = None;
+                if !initial_brief.is_empty() {
+                    let request_command = cli::Command::Request {
+                        need: initial_brief,
+                        from_edition: None,
+                        invite: persona_ids,
+                        files: Default::default(),
+                    };
+                    let value = runtime
+                        .block_on(cli::execute(&root, &operator, request_command))
+                        .map_err(|e| e.to_string())?;
+                    if auto_run_brief {
+                        if let Some(work_id) = value["work"].as_str().filter(|s| !s.is_empty()) {
+                            auto_work = Some(work_id.to_owned());
+                        }
+                    }
+                }
+                let canonical = root.canonicalize().map_err(|e| e.to_string())?;
+                Ok((canonical, auto_work))
             })();
-            let _ = tx.send(Update::Opened(result));
+            let _ = tx.send(Update::Created(result));
             ctx.request_repaint();
         });
+    }
+
+    fn finish_open(
+        &mut self,
+        ctx: &egui::Context,
+        result: Result<(PathBuf, Option<String>), String>,
+        clear_brief: bool,
+    ) {
+        self.busy = false;
+        match result {
+            Ok((root, auto_work)) => {
+                self.restore_desk = None;
+                if clear_brief {
+                    self.initial_brief.clear();
+                }
+                let remembered = root.clone();
+                std::thread::spawn(move || {
+                    let _ = remember_workspace(&remembered);
+                });
+                let mut app = neural::App::new(ctx, root, self.gl.as_ref(), self.operator.clone());
+                if let Some(work) = auto_work {
+                    app.start_work_run(ctx, &work);
+                }
+                self.workspace = Some(app);
+            }
+            Err(error) => {
+                self.error = Some(error);
+                if self.saved.is_empty() && self.library_read.is_none() {
+                    self.library_read = Some(read_library(ctx));
+                }
+            }
+        }
     }
 
     fn drain(&mut self, ctx: &egui::Context) {
@@ -722,25 +917,13 @@ impl App {
                     if self.codex.executable.trim().is_empty() {
                         self.codex = paths;
                     }
+                    self.maybe_auto_load_models(ctx);
                 }
                 Update::Opened(result) => {
-                    self.busy = false;
-                    match result {
-                        Ok(root) => {
-                            self.restore_desk = None;
-                            let remembered = root.clone();
-                            std::thread::spawn(move || {
-                                let _ = remember_workspace(&remembered);
-                            });
-                            self.workspace = Some(neural::App::new(ctx, root, self.gl.as_ref(), self.operator.clone()))
-                        }
-                        Err(error) => {
-                            self.error = Some(error);
-                            if self.saved.is_empty() && self.library_read.is_none() {
-                                self.library_read = Some(read_library(ctx));
-                            }
-                        }
-                    }
+                    self.finish_open(ctx, result.map(|root| (root, None)), false);
+                }
+                Update::Created(result) => {
+                    self.finish_open(ctx, result, true);
                 }
                 Update::Models(result) => {
                     self.busy = false;
@@ -1031,6 +1214,8 @@ impl App {
                     self.setup_people(&mut columns[0], progress.ensemble_ready);
                     self.setup_connection(&mut columns[1], ctx, progress.connection_ready);
                     columns[1].add_space(12.0_f32);
+                    self.setup_first_task(&mut columns[1]);
+                    columns[1].add_space(12.0_f32);
                     self.setup_workspace(&mut columns[1], &progress);
                 });
             });
@@ -1039,6 +1224,8 @@ impl App {
             ui.add_space(12.0_f32);
             self.setup_connection(ui, ctx, progress.connection_ready);
             ui.add_space(12.0_f32);
+            self.setup_first_task(ui);
+            ui.add_space(12.0_f32);
             self.setup_workspace(ui, &progress);
         }
     }
@@ -1046,6 +1233,13 @@ impl App {
     fn create_launch_bar(&mut self, ctx: &egui::Context, wide: bool) {
         let progress = self.setup_progress();
         let valid = progress.missing.is_empty();
+        let has_brief = !self.initial_brief.trim().is_empty();
+        let primary_label = if has_brief {
+            "Create & Start Task"
+        } else {
+            "Create workspace"
+        };
+        let persona_ids = persona_slug_ids(&self.personas);
         let p = theme::Palette::new(self.library_dark);
         let dark = self.library_dark;
         let accent_hue = if valid { theme::GREEN } else { p.accent };
@@ -1071,7 +1265,7 @@ impl App {
                         ui.scope(|ui| {
                             ui.spacing_mut().button_padding = egui::vec2(16.0_f32, 7.0_f32);
                             if ui
-                                .add_enabled(!self.busy && valid, theme::primary("Create workspace"))
+                                .add_enabled(!self.busy && valid, theme::primary(primary_label))
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .on_disabled_hover_text(if self.busy {
                                     "Wait for the current operation to finish.".to_owned()
@@ -1176,15 +1370,15 @@ impl App {
                                                         p.border.lerp_to_gamma(p.muted, 0.55_f32),
                                                     );
                                                 }
-                                                let color =
-                                                    neural::persona_color(&format!("persona-{}", i + 1));
+                                                let slug_id = &persona_ids[i];
+                                                let color = neural::persona_color(slug_id);
                                                 let (crystal_rect, crystal_resp) = ui
                                                     .allocate_exact_size(
                                                         egui::Vec2::splat(22.0_f32),
                                                         egui::Sense::hover(),
                                                     );
                                                 let crystal_spec = seeded_crystal_spec(
-                                                    &format!("draft-{}-{}", i + 1, persona.name.trim()),
+                                                    &format!("draft-{slug_id}-{}", persona.name.trim()),
                                                     persona.profile.trim(),
                                                     1,
                                                 );
@@ -1233,13 +1427,18 @@ impl App {
                                     });
                             }
                             if valid {
+                                let ready_copy = if has_brief && self.auto_run_brief {
+                                    "All steps ready — creates workspace, issues brief, and starts personas immediately."
+                                } else if has_brief {
+                                    "All steps ready — creates workspace and records your brief (paused until you start)."
+                                } else {
+                                    "All steps ready — creating a workspace makes no reasoning calls."
+                                };
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(
-                                            "All steps ready — creating a workspace makes no reasoning calls.",
-                                        )
-                                        .size(13.0_f32)
-                                        .color(p.text),
+                                        RichText::new(ready_copy)
+                                            .size(13.0_f32)
+                                            .color(p.text),
                                     )
                                     .truncate(),
                                 );
@@ -1318,10 +1517,64 @@ impl App {
             );
         }
         ui.add_space(10.0_f32);
+        egui::Frame::new()
+            .fill(p.field)
+            .stroke(egui::Stroke::new(1.0_f32, p.border))
+            .corner_radius(7)
+            .inner_margin(egui::Margin::symmetric(10, 7))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                    ui.label(
+                        RichText::new("PRESETS")
+                            .monospace()
+                            .size(10.5_f32)
+                            .extra_letter_spacing(0.6_f32)
+                            .color(p.muted),
+                    );
+                    let is_four = matches_preset(&self.personas, &PRESET_FOUR_DIVERSE);
+                    let is_pair = matches_preset(&self.personas, &PRESET_TWO_PAIR);
+                    let is_solo = matches_preset(&self.personas, &PRESET_SOLO);
+                    if ui
+                        .selectable_label(is_four, "4 diverse personas (recommended)")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(
+                            "Solis, Kestrel, Veritas, Lyra — four distinct, domain-free starting temperaments ready to edit or run immediately.",
+                        )
+                        .clicked()
+                    {
+                        self.personas = drafts_from_preset(&PRESET_FOUR_DIVERSE);
+                    }
+                    if ui
+                        .selectable_label(is_pair, "2 personas (pair)")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(
+                            "Solis + Veritas — restless first-principles explorer paired with an exacting skeptic.",
+                        )
+                        .clicked()
+                    {
+                        self.personas = drafts_from_preset(&PRESET_TWO_PAIR);
+                    }
+                    if ui
+                        .selectable_label(is_solo, "Solo")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(
+                            "Single starting persona (Solis) — edit freely or add more below.",
+                        )
+                        .clicked()
+                    {
+                        self.personas = drafts_from_preset(&PRESET_SOLO);
+                    }
+                });
+            });
+        ui.add_space(10.0_f32);
+        let persona_ids = persona_slug_ids(&self.personas);
         let mut remove = None;
         let can_remove = self.personas.len() > 1;
         for (i, persona) in self.personas.iter_mut().enumerate() {
-            let color = neural::persona_color(&format!("persona-{}", i + 1));
+            let slug_id = &persona_ids[i];
+            let color = neural::persona_color(slug_id);
             let card_fill = p.panel.lerp_to_gamma(
                 color,
                 if dark { 0.085_f32 } else { 0.055_f32 },
@@ -1352,7 +1605,7 @@ impl App {
                                 egui::Sense::hover(),
                             );
                             let crystal_spec = seeded_crystal_spec(
-                                &format!("draft-{}-{}", i + 1, persona.name.trim()),
+                                &format!("draft-{slug_id}-{}", persona.name.trim()),
                                 persona.profile.trim(),
                                 1,
                             );
@@ -1440,9 +1693,11 @@ impl App {
                                     } else {
                                         let char_noun = if trimmed_len == 1 { "char" } else { "chars" };
                                         ui.label(
-                                            RichText::new(format!("{trimmed_len} {char_noun}"))
-                                                .size(11.5_f32)
-                                                .color(p.muted),
+                                            RichText::new(format!(
+                                                "id: {slug_id} · {trimmed_len} {char_noun}"
+                                            ))
+                                            .size(11.5_f32)
+                                            .color(p.muted),
                                         );
                                     }
                                 });
@@ -1571,15 +1826,34 @@ impl App {
                     ui.columns(2, |cols| {
                         cols[0].spacing_mut().item_spacing.x = gap;
                         cols[1].spacing_mut().item_spacing.x = gap;
-                        field(&mut cols[0], "Model", &mut self.model);
-                        field(&mut cols[1], "Reasoning effort", &mut self.effort);
+                        field_with_hint(&mut cols[0], "Model", &mut self.model, "e.g. gpt-6.2-astra");
+                        field_with_hint(
+                            &mut cols[1],
+                            "Reasoning effort",
+                            &mut self.effort,
+                            "low, medium, high, xhigh",
+                        );
                     });
                 });
             } else {
-                field(ui, "Model", &mut self.model);
+                field_with_hint(ui, "Model", &mut self.model, "e.g. gpt-6.2-astra");
                 ui.add_space(6.0_f32);
-                field(ui, "Reasoning effort", &mut self.effort);
+                field_with_hint(
+                    ui,
+                    "Reasoning effort",
+                    &mut self.effort,
+                    "low, medium, high, xhigh",
+                );
             }
+            ui.add_space(4.0_f32);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0_f32;
+                ui.label(RichText::new("Quick effort:").size(11.5_f32).color(p.muted));
+                for level in ["low", "medium", "high", "xhigh"] {
+                    ui.selectable_value(&mut self.effort, level.into(), level)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                }
+            });
         } else if self.provider_route == 2 {
             path_field(
                 ui,
@@ -1693,20 +1967,21 @@ impl App {
             }
             ui.add_space(8.0_f32);
             if let Some(models) = self.models["models"].as_array().filter(|m| !m.is_empty()) {
-                let selected_display: String = if self.model.is_empty() {
+                let trimmed_model = self.model.trim();
+                let selected_display: String = if trimmed_model.is_empty() {
                     "Choose a model".to_owned()
                 } else {
                     models
                         .iter()
-                        .find(|m| m["slug"].as_str() == Some(self.model.as_str()))
+                        .find(|m| m["slug"].as_str() == Some(trimmed_model))
                         .and_then(|m| m["display_name"].as_str())
                         .filter(|s| !s.trim().is_empty())
-                        .unwrap_or(self.model.as_str())
+                        .unwrap_or(trimmed_model)
                         .to_owned()
                 };
                 let selected_efforts: Vec<String> = models
                     .iter()
-                    .find(|m| m["slug"].as_str() == Some(self.model.as_str()))
+                    .find(|m| m["slug"].as_str() == Some(trimmed_model))
                     .and_then(|m| m["efforts"].as_array())
                     .map(|arr| {
                         arr.iter()
@@ -1717,17 +1992,18 @@ impl App {
                     })
                     .unwrap_or_default();
                 let effort_choices: Vec<String> = if selected_efforts.is_empty() {
-                    ["low", "medium", "high"]
+                    ["low", "medium", "high", "xhigh"]
                         .into_iter()
                         .map(str::to_owned)
                         .collect()
                 } else {
                     selected_efforts
                 };
-                let effort_selected: String = if self.effort.is_empty() {
+                let trimmed_effort = self.effort.trim();
+                let effort_selected: String = if trimmed_effort.is_empty() {
                     "Choose effort".to_owned()
                 } else {
-                    self.effort.clone()
+                    trimmed_effort.to_owned()
                 };
                 ui.horizontal_wrapped(|ui| {
                     ui.vertical(|ui| {
@@ -1750,12 +2026,33 @@ impl App {
                                             )
                                             .changed()
                                         {
-                                            let def = choice["default_effort"]
-                                                .as_str()
-                                                .unwrap_or("")
-                                                .trim();
-                                            if !def.is_empty() {
-                                                self.effort = def.into();
+                                            let choice_efforts: Vec<&str> = choice["efforts"]
+                                                .as_array()
+                                                .map(|arr| {
+                                                    arr.iter()
+                                                        .filter_map(|e| {
+                                                            e["label"]
+                                                                .as_str()
+                                                                .or_else(|| e.as_str())
+                                                        })
+                                                        .map(str::trim)
+                                                        .filter(|s| !s.is_empty())
+                                                        .collect()
+                                                })
+                                                .unwrap_or_default();
+                                            let current_effort = self.effort.trim();
+                                            let unsupported = !choice_efforts.is_empty()
+                                                && !choice_efforts
+                                                    .iter()
+                                                    .any(|e| *e == current_effort);
+                                            if current_effort.is_empty() || unsupported {
+                                                let def = choice["default_effort"]
+                                                    .as_str()
+                                                    .unwrap_or("")
+                                                    .trim();
+                                                if !def.is_empty() {
+                                                    self.effort = def.into();
+                                                }
                                             }
                                         }
                                     }
@@ -1782,6 +2079,13 @@ impl App {
                             });
                     });
                 });
+                ui.add_space(6.0_f32);
+                field_with_hint(
+                    ui,
+                    "Model slug",
+                    &mut self.model,
+                    "Pick above or type directly, e.g. gpt-6.2-astra",
+                );
             } else {
                 if ui.available_width() >= 340.0_f32 {
                     let gap = ui.spacing().item_spacing.x;
@@ -1790,30 +2094,44 @@ impl App {
                         ui.columns(2, |cols| {
                             cols[0].spacing_mut().item_spacing.x = gap;
                             cols[1].spacing_mut().item_spacing.x = gap;
-                            field_with_hint(&mut cols[0], "Model", &mut self.model, "e.g. gpt-5.2");
+                            field_with_hint(
+                                &mut cols[0],
+                                "Model",
+                                &mut self.model,
+                                "e.g. gpt-6.2-astra",
+                            );
                             field_with_hint(
                                 &mut cols[1],
                                 "Reasoning effort",
                                 &mut self.effort,
-                                "low, medium, high",
+                                "low, medium, high, xhigh",
                             );
                         });
                     });
                 } else {
-                    field_with_hint(ui, "Model", &mut self.model, "e.g. gpt-5.2");
+                    field_with_hint(ui, "Model", &mut self.model, "e.g. gpt-6.2-astra");
                     ui.add_space(6.0_f32);
                     field_with_hint(
                         ui,
                         "Reasoning effort",
                         &mut self.effort,
-                        "low, medium, high",
+                        "low, medium, high, xhigh",
                     );
                 }
+                ui.add_space(4.0_f32);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0_f32;
+                    ui.label(RichText::new("Quick effort:").size(11.5_f32).color(p.muted));
+                    for level in ["low", "medium", "high", "xhigh"] {
+                        ui.selectable_value(&mut self.effort, level.into(), level)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    }
+                });
                 ui.add_space(3.0_f32);
                 ui.add(
                     egui::Label::new(
                         RichText::new(
-                            "Enter a model directly or click Load models above to pick from your Codex catalogue.",
+                            "Enter a model slug directly or click Load models above to pick from your Codex catalogue.",
                         )
                         .size(12.0_f32)
                         .color(p.muted),
@@ -1821,13 +2139,14 @@ impl App {
                     .wrap(),
                 );
             }
-            if !self.model.is_empty() {
+            if !self.model.trim().is_empty() {
                 ui.add_space(8.0_f32);
+                let model = self.model.trim();
                 let effort = self.effort.trim();
                 let summary = if effort.is_empty() {
-                    format!("{}  ·  effort unset", self.model)
+                    format!("{model}  ·  effort unset")
                 } else {
-                    format!("{}  ·  {effort} reasoning", self.model)
+                    format!("{model}  ·  {effort} reasoning")
                 };
                 egui::Frame::new()
                     .fill(p.header)
@@ -1861,16 +2180,96 @@ impl App {
                 ui.add_space(4.0_f32);
                 field(ui, "Codex home", &mut self.codex.codex_home);
                 ui.add_space(4.0_f32);
-                field_with_hint(ui, "Model override", &mut self.model, "e.g. gpt-5.2");
+                field_with_hint(ui, "Model override", &mut self.model, "e.g. gpt-6.2-astra");
                 ui.add_space(4.0_f32);
                 field_with_hint(
                     ui,
                     "Reasoning effort override",
                     &mut self.effort,
-                    "low, medium, high",
+                    "low, medium, high, xhigh",
                 );
             });
         }
+    }
+
+    fn setup_first_task(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette(ui);
+        let has_brief = !self.initial_brief.trim().is_empty();
+        let badge = if has_brief && self.auto_run_brief {
+            ("Auto-start", theme::GREEN)
+        } else if has_brief {
+            ("Brief queued", p.accent)
+        } else {
+            ("Optional", p.muted)
+        };
+        onboarding_card(
+            ui,
+            "Optional · First task",
+            "First task / brief",
+            "Describe a task right here to issue it to your ensemble as soon as the workspace opens, or leave blank to explore the studio first.",
+            Some(badge),
+            has_brief,
+            |ui| {
+                let brief_label = ui
+                    .horizontal(|ui| {
+                        let label = ui.label(
+                            RichText::new("Task brief")
+                                .size(13.0_f32)
+                                .strong()
+                                .color(p.text),
+                        );
+                        design::action_at_right(ui, |ui| {
+                            let trimmed_len = self.initial_brief.trim().chars().count();
+                            if trimmed_len > 0 {
+                                let char_noun = if trimmed_len == 1 { "char" } else { "chars" };
+                                ui.label(
+                                    RichText::new(format!("{trimmed_len} {char_noun}"))
+                                        .size(11.5_f32)
+                                        .color(p.muted),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new("Optional")
+                                        .size(11.5_f32)
+                                        .color(p.muted),
+                                );
+                            }
+                        });
+                        label
+                    })
+                    .inner;
+                ui.add_space(2.0_f32);
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.initial_brief)
+                        .desired_rows(4)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(
+                            "Optional: describe your task here to start immediately (or leave blank to open the studio first)...",
+                        ),
+                )
+                .labelled_by(brief_label.id);
+                if !self.initial_brief.trim().is_empty() {
+                    ui.add_space(6.0_f32);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut self.auto_run_brief, "Start personas working immediately");
+                    });
+                    let count = self.personas.len();
+                    let noun = if count == 1 { "persona" } else { "personas" };
+                    let note = if self.auto_run_brief {
+                        format!(
+                            "Invites all {count} {noun} and begins the run automatically once the workspace opens."
+                        )
+                    } else {
+                        format!(
+                            "Invites all {count} {noun} and opens the studio paused so you can review before starting."
+                        )
+                    };
+                    ui.add(
+                        egui::Label::new(RichText::new(note).size(12.0_f32).color(p.muted)).wrap(),
+                    );
+                }
+            },
+        );
     }
 
     fn setup_workspace(&mut self, ui: &mut egui::Ui, progress: &SetupProgress) {

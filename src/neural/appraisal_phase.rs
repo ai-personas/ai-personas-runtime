@@ -1183,7 +1183,55 @@ fn collect_verified_refs(db: &Connection, value: &Value, refs: &mut BTreeSet<Str
     }
 }
 
-fn already_attempted(db: &Connection, work: &str, actor: &str, state_key: &str) -> Result<bool> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PriorAttempt {
+    None,
+    RetryWithBaseEffort,
+    Suppress,
+}
+
+fn is_non_retryable_client_http_status(status: u64) -> bool {
+    (400..500).contains(&status) && status != 408 && status != 429
+}
+
+fn is_effort_downgrade_rejection(err: &super::Error) -> bool {
+    match err.downcast_ref::<provider::ProviderError>() {
+        Some(provider::ProviderError::Attempt {
+            failure: kind,
+            receipt,
+        }) => {
+            let client_4xx = receipt
+                .http_status
+                .is_some_and(|status| is_non_retryable_client_http_status(u64::from(status)));
+            let stream_invalid_request =
+                receipt.stream_error_diagnostic.as_ref().is_some_and(|d| {
+                    d.unsupported_parameter == Some("reasoning")
+                        || (d.error_type == Some("invalid_request_error")
+                            && matches!(
+                                d.error_code,
+                                Some(
+                                    "unsupported_parameter"
+                                        | "unknown_parameter"
+                                        | "invalid_value"
+                                )
+                            ))
+                });
+            matches!(kind, provider::Failure::ReportedEffortMismatch)
+                || client_4xx
+                || stream_invalid_request
+        }
+        _ => false,
+    }
+}
+
+fn already_attempted(
+    db: &Connection,
+    work: &str,
+    actor: &str,
+    state_key: &str,
+    base: &provider::DirectSettings,
+    downgraded: &provider::DirectSettings,
+) -> Result<PriorAttempt> {
     let non_failed_exists: bool = db.query_row(
         "SELECT EXISTS(
             SELECT 1 FROM invocations i JOIN objects o ON o.digest = i.snapshot
@@ -1196,7 +1244,7 @@ fn already_attempted(db: &Connection, work: &str, actor: &str, state_key: &str) 
         |r| r.get(0),
     )?;
     if non_failed_exists {
-        return Ok(true);
+        return Ok(PriorAttempt::Suppress);
     }
     let mut stmt = db.prepare(
         "SELECT i.receipt FROM invocations i JOIN objects o ON o.digest = i.snapshot
@@ -1209,18 +1257,47 @@ fn already_attempted(db: &Connection, work: &str, actor: &str, state_key: &str) 
         .query_map(params![work, actor, state_key], |r| r.get::<_, Option<String>>(0))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     if failed_receipts.len() >= 2 {
-        return Ok(true);
+        return Ok(PriorAttempt::Suppress);
     }
     if let Some(Some(rdig)) = failed_receipts.first() {
         if let Ok(rec) = store::object::<Value>(db, rdig) {
+            let from_downgraded = downgraded.effort != base.effort
+                && downgraded.configuration_sha256().ok().is_some_and(|sha| {
+                    rec["audit"]["configuration_sha256"].as_str() == Some(sha.as_str())
+                });
             if let Some(status) = rec["http_status"].as_u64() {
-                if (400..500).contains(&status) && status != 408 && status != 429 {
-                    return Ok(true);
+                if is_non_retryable_client_http_status(status) {
+                    return Ok(if from_downgraded {
+                        PriorAttempt::RetryWithBaseEffort
+                    } else {
+                        PriorAttempt::Suppress
+                    });
+                }
+            }
+            if from_downgraded {
+                let effort_mismatch = rec["reported_effort"]
+                    .as_str()
+                    .is_some_and(|reported| reported != downgraded.effort.as_str());
+                let stream_invalid_request =
+                    rec["stream_error_diagnostic"]["unsupported_parameter"].as_str()
+                        == Some("reasoning")
+                        || (rec["stream_error_diagnostic"]["error_type"].as_str()
+                            == Some("invalid_request_error")
+                            && matches!(
+                                rec["stream_error_diagnostic"]["error_code"].as_str(),
+                                Some(
+                                    "unsupported_parameter"
+                                        | "unknown_parameter"
+                                        | "invalid_value"
+                                )
+                            ));
+                if effort_mismatch || stream_invalid_request {
+                    return Ok(PriorAttempt::RetryWithBaseEffort);
                 }
             }
         }
     }
-    Ok(false)
+    Ok(PriorAttempt::None)
 }
 
 fn appraisal_provider_settings(base: &provider::DirectSettings) -> provider::DirectSettings {
@@ -1315,8 +1392,11 @@ fn render_payload(payload: &Value, order: &[String]) -> Result<String> {
 
 struct PreparedAppraisal {
     call_id: String,
+    snap_digest: String,
     settings: provider::DirectSettings,
-    request: provider::ProviderRequest,
+    fallback_settings: Option<provider::DirectSettings>,
+    prompt: String,
+    reusable_prefix_bytes: Option<usize>,
     persona_rev: i64,
     part_rev: i64,
     work_handle: String,
@@ -1325,11 +1405,25 @@ struct PreparedAppraisal {
     supplied_refs: BTreeSet<String>,
 }
 
+impl PreparedAppraisal {
+    fn request(&self) -> provider::ProviderRequest {
+        provider::ProviderRequest {
+            prompt: self.prompt.clone(),
+            reusable_prefix_bytes: self.reusable_prefix_bytes,
+            input_history: None,
+            images: vec![],
+            output_schema: provider::json_object_schema(),
+            invocation_id: self.call_id.clone(),
+        }
+    }
+}
+
 fn prepare(
     store: &mut Store,
     work_id: &str,
     actor: &str,
     session: Option<&str>,
+    force_base_effort: bool,
 ) -> Result<Option<PreparedAppraisal>> {
     store.transaction(|db| {
         if crate::process_control::signal().is_some()
@@ -1550,7 +1644,16 @@ fn prepare(
             expired_self_key,
             outcomes_key
         );
-        if already_attempted(db, work_id, actor, &state_key)? {
+        let downgraded = appraisal_provider_settings(&persona.provider);
+        let prior = already_attempted(
+            db,
+            work_id,
+            actor,
+            &state_key,
+            &persona.provider,
+            &downgraded,
+        )?;
+        if prior == PriorAttempt::Suppress {
             return Ok(None);
         }
 
@@ -1712,7 +1815,14 @@ fn prepare(
         );
         let data_order = payload_order(&payload)?;
         let prompt = format!("{prefix}{}", render_payload(&payload, &data_order)?);
-        let settings = appraisal_provider_settings(&persona.provider);
+        let (settings, fallback_settings) = if force_base_effort
+            || prior == PriorAttempt::RetryWithBaseEffort
+            || downgraded.effort == persona.provider.effort
+        {
+            (persona.provider.clone(), None)
+        } else {
+            (downgraded, Some(persona.provider.clone()))
+        };
 
         let snapshot_obj = json!({
             "purpose": "pre_decision_appraisal",
@@ -1737,16 +1847,12 @@ fn prepare(
         )?;
 
         Ok(Some(PreparedAppraisal {
-            call_id: call_id.clone(),
+            call_id,
+            snap_digest,
             settings,
-            request: provider::ProviderRequest {
-                prompt,
-                reusable_prefix_bytes: Some(prefix.len()),
-                input_history: None,
-                images: vec![],
-                output_schema: provider::json_object_schema(),
-                invocation_id: call_id,
-            },
+            fallback_settings,
+            prompt,
+            reusable_prefix_bytes: Some(prefix.len()),
             persona_rev: p_rec.reference.revision,
             part_rev: part_rec.reference.revision,
             work_handle: work_rec.reference.handle(),
@@ -1808,17 +1914,20 @@ pub(super) async fn maybe_appraise(
     actor: &str,
     session: Option<&str>,
 ) -> Result<()> {
+    let mut force_base_effort = false;
     for _attempt in 0..2 {
         let mut store = Store::open(root)?;
-        let Some(prepared) = prepare(&mut store, work_id, actor, session)? else {
+        let Some(mut prepared) =
+            prepare(&mut store, work_id, actor, session, force_base_effort)?
+        else {
             return Ok(());
         };
         let output = match runner::invoke(
             root,
             work_id,
             actor,
-            prepared.settings,
-            prepared.request,
+            prepared.settings.clone(),
+            prepared.request(),
             true,
         )
         .await
@@ -1832,7 +1941,71 @@ pub(super) async fn maybe_appraise(
                     )?;
                     Ok(())
                 });
-                return Err(err);
+                let Some(fallback_settings) = prepared
+                    .fallback_settings
+                    .take()
+                    .filter(|_| is_effort_downgrade_rejection(&err))
+                else {
+                    return Err(err);
+                };
+                force_base_effort = true;
+                eprintln!(
+                    "{}",
+                    json!({
+                        "event": "pre_decision_appraisal_effort_fallback",
+                        "actor": actor,
+                        "work": work_id,
+                        "failed_invocation": prepared.call_id,
+                        "from_effort": prepared.settings.effort,
+                        "to_effort": fallback_settings.effort,
+                        "reason": err.to_string(),
+                    })
+                );
+                let retry_call_id = id("appr")?;
+                store.transaction(|db| {
+                    let admission_paused: bool = db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM controls WHERE scope='admission' AND state!='running')",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    if crate::process_control::signal().is_some()
+                        || super::live::finish_requested(db, session)?
+                        || store::stopped(db, work_id, actor)?.is_some()
+                        || admission_paused
+                    {
+                        return Err(failure(
+                            "control stopped before pre-decision appraisal effort fallback",
+                        ));
+                    }
+                    db.execute(
+                        "INSERT INTO invocations VALUES(?1,?2,?3,'probe_prepared',?4,NULL,NULL,?5,?5)",
+                        params![retry_call_id, work_id, actor, prepared.snap_digest, now()],
+                    )?;
+                    Ok(())
+                })?;
+                prepared.call_id = retry_call_id;
+                match runner::invoke(
+                    root,
+                    work_id,
+                    actor,
+                    fallback_settings,
+                    prepared.request(),
+                    true,
+                )
+                .await
+                {
+                    Ok(out) => out,
+                    Err(retry_err) => {
+                        let _ = store.transaction(|db| {
+                            db.execute(
+                                "UPDATE invocations SET state=CASE state WHEN 'probe_prepared' THEN 'abandoned_preparation' ELSE state END, updated=?2 WHERE id=?1",
+                                params![prepared.call_id, now()],
+                            )?;
+                            Ok(())
+                        });
+                        return Err(retry_err);
+                    }
+                }
             }
         };
 

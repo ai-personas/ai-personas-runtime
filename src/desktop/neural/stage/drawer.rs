@@ -7,8 +7,8 @@ use super::{
     canvas::StageDeltaView,
     chip, clock,
     model::{
-        clip, DeliveryArtifact, DeliveryNode, Entry, EntryKind, NeedKind, Node, NowState,
-        PersonaNow, StageModel, WorkNode,
+        clip, AgreementSummary, DeliveryArtifact, DeliveryNode, Entry, EntryKind, NeedKind, Node,
+        NowState, OutcomeNode, PersonaNow, StageModel, WorkNode,
     },
     state_color,
     stream::{self, StreamMonitorState},
@@ -23,7 +23,7 @@ use crate::desktop::{
     delta::{
         service::{DeltaService, Priority},
         ui::{paint_delta_inspector, paint_delta_mini_thumb, DeltaInspectorState},
-        DeltaResult, FileRevision, FileRevisionLedger,
+        DeltaResult, FileRevision, FileRevisionLedger, RevisionSource,
     },
     flow::{
         CommandRunSummary, FlowDetail, FlowRelay, FlowRelayKind, NextTurnReaction,
@@ -202,7 +202,7 @@ pub(crate) fn show(
                             actions,
                         ),
                         Focus::Work(id) => work(ui, view, state, &id, focus, actions),
-                        Focus::Outcome(r) => outcome(ui, view, state, &r, focus),
+                        Focus::Outcome(r) => outcome(ui, view, state, ledger, &r, focus),
                         Focus::Delivery(r) => delivery(
                             ui,
                             view,
@@ -646,6 +646,59 @@ fn delta_pill_button(
     } else {
         resp
     }
+}
+
+fn revision_source_tag(rev: &FileRevision, p: theme::Palette) -> (&'static str, Color32) {
+    match &rev.source {
+        RevisionSource::Workspace { .. } => ("Shared", p.amber),
+        RevisionSource::Asset { .. } => ("Asset", TEAL),
+    }
+}
+
+fn revision_source_description(rev: &FileRevision) -> &'static str {
+    match &rev.source {
+        RevisionSource::Workspace { .. } => "Shared workspace edit",
+        RevisionSource::Asset { .. } => "Retained asset",
+    }
+}
+
+fn micro_source_tag(ui: &mut Ui, label: &str, tone: Color32) {
+    let p = theme::palette(ui);
+    let dark = palette_is_dark(p);
+    let fill = dual_wash(p, dark, tone);
+    let border = dual_border(p, dark, tone);
+    let ink = p.ink_on(tone, fill);
+    let rich = RichText::new(label)
+        .monospace()
+        .size(8.8_f32)
+        .strong()
+        .color(ink);
+    let galley = egui::WidgetText::from(rich).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::FontSelection::Default,
+    );
+    let size = vec2(
+        (galley.size().x + 7.0_f32).ceil(),
+        (galley.size().y + 2.0_f32).ceil(),
+    );
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().rect(
+        rect,
+        3,
+        fill,
+        Stroke::new(0.7_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        pos2(
+            rect.left() + 3.5_f32,
+            rect.center().y - galley.size().y * 0.5_f32,
+        ),
+        galley,
+        ink,
+    );
 }
 
 fn delta_rev_headline(rev: &FileRevision, delta: Option<&DeltaResult>) -> String {
@@ -1239,6 +1292,282 @@ fn room_composer(
     });
 }
 
+fn paint_agreement_consensus_bar(
+    ui: &mut Ui,
+    ag: &AgreementSummary,
+    tip: &str,
+    p: theme::Palette,
+    dark: bool,
+) {
+    let width = ui.available_width().max(48.0_f32);
+    let height = 6.0_f32;
+    let (bar, resp) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let radius = 3u8;
+    let painter = ui.painter();
+    painter.rect(
+        bar,
+        radius,
+        p.plinth,
+        Stroke::new(0.75_f32, p.border),
+        egui::StrokeKind::Inside,
+    );
+
+    let inner = bar.shrink(1.0_f32);
+    let signed = ag
+        .endorsed
+        .saturating_add(ag.dissented)
+        .saturating_add(ag.withdrew);
+    let denom = ag.participants.max(signed);
+    let unsigned = denom.saturating_sub(signed);
+
+    if denom > 0 && inner.width() > 2.0_f32 && inner.height() > 1.0_f32 {
+        let mut segments = [(0usize, Color32::TRANSPARENT); 3];
+        let mut seg_len = 0usize;
+        for (count, col) in [
+            (ag.endorsed, p.ink(theme::GREEN)),
+            (ag.dissented, p.ink(CORAL)),
+            (ag.withdrew, p.muted.gamma_multiply(0.70_f32)),
+        ] {
+            if count > 0 {
+                segments[seg_len] = (count, col);
+                seg_len += 1;
+            }
+        }
+        let gap = if seg_len > 1 && inner.width() > 36.0_f32 {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
+        let usable = (inner.width() - gap * (seg_len.saturating_sub(1) as f32)).max(0.0_f32);
+        let seg_r = radius.saturating_sub(1).max(1);
+        let mut x = inner.left();
+        for (idx, &(count, col)) in segments[..seg_len].iter().enumerate() {
+            let is_last_filled = idx + 1 == seg_len && unsigned == 0;
+            let seg_w = if is_last_filled {
+                (inner.right() - x).max(0.0_f32)
+            } else {
+                (usable * (count as f32 / denom as f32)).max(2.0_f32)
+            };
+            if x < inner.right() && seg_w > 0.0_f32 {
+                let x_end = (x + seg_w).min(inner.right());
+                let seg_rect = egui::Rect::from_min_max(
+                    pos2(x, inner.top()),
+                    pos2(x_end, inner.bottom()),
+                );
+                let corners = egui::CornerRadius {
+                    nw: if idx == 0 { seg_r } else { 1 },
+                    sw: if idx == 0 { seg_r } else { 1 },
+                    ne: if is_last_filled { seg_r } else { 1 },
+                    se: if is_last_filled { seg_r } else { 1 },
+                };
+                painter.rect_filled(seg_rect, corners, col);
+            }
+            x += seg_w + gap;
+        }
+        if unsigned > 0 && x < inner.right() - 2.0_f32 {
+            let hatch_col = p
+                .hairline
+                .gamma_multiply(if dark { 0.95_f32 } else { 0.85_f32 });
+            let mut hx = x + 3.0_f32;
+            let dy = inner.height();
+            while hx < inner.right() - 1.0_f32 {
+                let x0 = hx.min(inner.right() - 0.8_f32);
+                let x1 = (hx - dy * 0.65_f32).max(x + 0.8_f32);
+                painter.line_segment(
+                    [
+                        pos2(x0, inner.top() + 0.4_f32),
+                        pos2(x1, inner.bottom() - 0.4_f32),
+                    ],
+                    Stroke::new(0.65_f32, hatch_col),
+                );
+                hx += 5.0_f32;
+            }
+        }
+        if denom > 1 && denom <= 12 {
+            let tick_col = if dark {
+                p.canvas.gamma_multiply(0.65_f32)
+            } else {
+                p.text.gamma_multiply(0.22_f32)
+            };
+            for seat in 1..denom {
+                let tx = inner.left() + inner.width() * (seat as f32 / denom as f32);
+                painter.line_segment(
+                    [pos2(tx, inner.top()), pos2(tx, inner.bottom())],
+                    Stroke::new(0.75_f32, tick_col),
+                );
+            }
+        }
+    }
+
+    resp.on_hover_text(tip);
+}
+
+fn paint_team_agreements_section(
+    ui: &mut Ui,
+    view: &View,
+    works: &[&WorkNode],
+    max_visible: usize,
+    actions: &mut Actions,
+) {
+    let items: Vec<(&WorkNode, &AgreementSummary)> = works
+        .iter()
+        .flat_map(|&w| w.agreements.iter().map(move |ag| (w, ag)))
+        .collect();
+    if items.is_empty() {
+        return;
+    }
+
+    let p = theme::palette(ui);
+    let dark = palette_is_dark(p);
+    let total = items.len();
+    let multi_work = works.len() > 1;
+    let dissented_agreements = items.iter().filter(|(_, ag)| ag.dissented > 0).count();
+    let consensus_agreements = items
+        .iter()
+        .filter(|(_, ag)| {
+            ag.participants > 0 && ag.endorsed >= ag.participants && ag.dissented == 0
+        })
+        .count();
+
+    let meta = if dissented_agreements > 0 {
+        format!("{total} · ! {dissented_agreements} dissent")
+    } else if consensus_agreements == total {
+        format!("✓ {total} consensus")
+    } else {
+        format!("{consensus_agreements}/{total} consensus")
+    };
+    section_with_meta(ui, "Team agreements", Some(&meta));
+
+    let card_tone = if dissented_agreements > 0 {
+        Some(CORAL)
+    } else if consensus_agreements == total {
+        Some(theme::GREEN)
+    } else {
+        None
+    };
+
+    editorial_card(ui, card_tone, |ui| {
+        let shown_count = total.min(max_visible);
+        for (idx, &(w, ag)) in items.iter().take(shown_count).enumerate() {
+            if idx > 0 {
+                hairline_divider(ui);
+            }
+            let signed = ag
+                .endorsed
+                .saturating_add(ag.dissented)
+                .saturating_add(ag.withdrew);
+            let denom = ag.participants.max(signed);
+            let unsigned = denom.saturating_sub(signed);
+            let ratio_denom = if ag.participants > 0 {
+                ag.participants
+            } else {
+                denom
+            };
+            let has_consensus =
+                ag.participants > 0 && ag.endorsed >= ag.participants && ag.dissented == 0;
+            let title = non_empty(&ag.title)
+                .map(|t| clip(t, 64))
+                .unwrap_or_else(|| clip(&ag.reference, 40));
+
+            let mut tip = String::new();
+            if let Some(full_title) = non_empty(&ag.title) {
+                tip.push_str(full_title);
+            } else {
+                tip.push_str(&ag.reference);
+            }
+            if multi_work && !w.title.trim().is_empty() {
+                tip.push_str(&format!("\nWork: {}", w.title.trim()));
+            }
+            if let Some(author) = non_empty(&ag.author) {
+                tip.push_str(&format!("\nBy {}", view.model.label(author)));
+            }
+            if let Some(scope) = non_empty(&ag.scope) {
+                tip.push_str(&format!(" · {}", humanize_token(scope)));
+            }
+            tip.push_str(&format!(
+                "\n{} endorsed · {} dissented · {} withdrew · {} unsigned (of {} seats)",
+                ag.endorsed, ag.dissented, ag.withdrew, unsigned, denom
+            ));
+            if !ag.current_brief {
+                tip.push_str("\nRecorded under an earlier brief edition");
+            }
+
+            if multi_work && !w.title.trim().is_empty() {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(clip(&w.title, 38))
+                            .monospace()
+                            .size(9.5_f32)
+                            .color(p.muted),
+                    )
+                    .truncate(),
+                );
+            }
+
+            ui.add(
+                egui::Label::new(RichText::new(&title).size(12.0_f32).strong().color(p.text))
+                    .wrap(),
+            )
+            .on_hover_text(&tip);
+
+            ui.add_space(3.0_f32);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(5.0_f32, 3.0_f32);
+                let ratio_col = if ag.dissented > 0 {
+                    p.ink(CORAL)
+                } else if has_consensus {
+                    p.ink(theme::GREEN)
+                } else {
+                    p.muted
+                };
+                ui.label(
+                    RichText::new(format!("{}/{ratio_denom}", ag.endorsed))
+                        .monospace()
+                        .size(10.5_f32)
+                        .strong()
+                        .color(ratio_col),
+                )
+                .on_hover_text(&tip);
+
+                if ag.dissented > 0 {
+                    status_pill(ui, &format!("! {} dissent", ag.dissented), CORAL, false);
+                } else if has_consensus {
+                    status_pill(ui, "✓ consensus", theme::GREEN, false);
+                }
+                if ag.withdrew > 0 {
+                    mono_badge(ui, &format!("{} withdrew", ag.withdrew), p.muted);
+                }
+                if !ag.current_brief {
+                    mono_badge(ui, "prior brief", p.amber);
+                }
+            });
+
+            ui.add_space(4.0_f32);
+            paint_agreement_consensus_bar(ui, ag, &tip, p, dark);
+        }
+
+        hairline_divider(ui);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0_f32, 3.0_f32);
+            if compact_action_button(ui, "Agreement book ↗", p.accent, true)
+                .on_hover_text("Open Agreement book to inspect terms and positions")
+                .clicked()
+            {
+                actions.push(Action::OpenTool(Tool::Agreements));
+            }
+            if total > shown_count {
+                let rem = total - shown_count;
+                ui.label(
+                    RichText::new(format!("+{rem} more"))
+                        .monospace()
+                        .size(10.0_f32)
+                        .color(p.muted),
+                );
+            }
+        });
+    });
+}
+
 // ---------------------------------------------------------------------------
 // 1. Focus::None — Holistic Ensemble Overview
 // ---------------------------------------------------------------------------
@@ -1710,6 +2039,24 @@ fn overview(
         });
     }
 
+    // Team Agreements (active scoped work or open works with active agreements)
+    let agreement_works: Vec<&WorkNode> = if view.scope_work.is_some() {
+        scoped_works
+            .iter()
+            .copied()
+            .filter(|w| !w.agreements.is_empty())
+            .collect()
+    } else {
+        open_works
+            .iter()
+            .copied()
+            .filter(|w| !w.agreements.is_empty())
+            .collect()
+    };
+    if !agreement_works.is_empty() {
+        paint_team_agreements_section(ui, view, &agreement_works, 5, actions);
+    }
+
     // Direct Inline "Message the Team" Composer
     let primary_open_work = view
         .scope_work
@@ -1834,6 +2181,7 @@ fn paint_overview_latest_deltas(
         let author_hue = view.color(&rev.persona_id);
         let author_name = view.model.label(&rev.persona_id);
         let rev_badge = rev.rev_badge();
+        let (source_tag, source_tone) = revision_source_tag(rev, p);
         let headline = delta_rev_headline(rev, delta.as_deref());
         let is_selected = delta_view.expanded && delta_view.selected_rev_id == Some(rev.id);
 
@@ -1888,6 +2236,7 @@ fn paint_overview_latest_deltas(
                                         .size(9.5_f32)
                                         .color(p.muted),
                                 );
+                                micro_source_tag(ui, source_tag, source_tone);
                             },
                             |ui| {
                                 if rev.created > 0 {
@@ -1922,8 +2271,9 @@ fn paint_overview_latest_deltas(
         });
 
         let tip = format!(
-            "{} ({rev_badge})\nBy {author_name}\n{headline}\nClick to inspect on Stage Canvas",
-            rev.current.path
+            "{} ({rev_badge} · {})\nBy {author_name}\n{headline}\nClick to inspect on Stage Canvas",
+            rev.current.path,
+            revision_source_description(rev)
         );
         if resp.on_hover_text(tip).clicked() {
             delta_view.open_revision(rev.id, Some(rev.persona_id.clone()), true);
@@ -4316,6 +4666,8 @@ fn paint_persona_visual_deltas(
                     )
                     .truncate(),
                 );
+                let (sel_src_tag, sel_src_tone) = revision_source_tag(selected_rev, p);
+                micro_source_tag(ui, sel_src_tag, sel_src_tone);
             },
             |ui| {
                 let expand_lbl = if narrow_hdr {
@@ -4497,28 +4849,71 @@ fn paint_persona_visual_deltas(
                     let inner_left = card_rect.left() + 5.0_f32;
                     let inner_w = 94.0_f32;
 
-                    // Top step #k · rev_badge
+                    // Top step #k · rev_badge + compact source tag ("Shared" / "Asset")
+                    let (src_tag, src_tone) = revision_source_tag(rev, p);
+                    let src_fill = dual_wash(p, dark, src_tone);
+                    let src_border = dual_border(p, dark, src_tone);
+                    let src_ink = p.ink_on(src_tone, src_fill);
+                    let src_galley = egui::WidgetText::from(
+                        RichText::new(src_tag)
+                            .monospace()
+                            .size(8.0_f32)
+                            .strong()
+                            .color(src_ink),
+                    )
+                    .into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Extend),
+                        inner_w,
+                        egui::FontSelection::Default,
+                    );
+                    let src_w = (src_galley.size().x + 6.0_f32).ceil();
+                    let src_h = (src_galley.size().y + 2.0_f32).ceil();
+                    let src_rect = egui::Rect::from_min_size(
+                        pos2(inner_left + inner_w - src_w, card_rect.top() + 3.0_f32),
+                        vec2(src_w, src_h),
+                    );
+                    painter.rect(
+                        src_rect,
+                        egui::CornerRadius::same(3),
+                        src_fill,
+                        Stroke::new(0.65_f32, src_border),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.galley(
+                        pos2(
+                            src_rect.left() + 3.0_f32,
+                            src_rect.center().y - src_galley.size().y * 0.5_f32,
+                        ),
+                        src_galley,
+                        src_ink,
+                    );
+
                     let top_text = format!("#{step} · {}", rev.rev_badge());
                     let top_col = if is_selected {
                         p.ink_on(hue, card_fill)
                     } else {
                         p.muted
                     };
+                    let top_max_w = (inner_w - src_w - 3.0_f32).max(20.0_f32);
                     let top_galley = egui::WidgetText::from(
                         RichText::new(top_text)
                             .monospace()
-                            .size(9.0_f32)
+                            .size(8.8_f32)
                             .strong()
                             .color(top_col),
                     )
                     .into_galley(
                         ui,
                         Some(egui::TextWrapMode::Truncate),
-                        inner_w,
+                        top_max_w,
                         egui::FontSelection::Default,
                     );
                     painter.galley(
-                        pos2(inner_left, card_rect.top() + 3.5_f32),
+                        pos2(
+                            inner_left,
+                            src_rect.center().y - top_galley.size().y * 0.5_f32,
+                        ),
                         top_galley,
                         top_col,
                     );
@@ -4563,8 +4958,9 @@ fn paint_persona_visual_deltas(
 
                     let tip_headline = delta_rev_headline(rev, thumb_delta.as_deref());
                     let tip = format!(
-                        "Step #{step}/{total_revs} · {}\n{}\n{tip_headline}",
+                        "Step #{step}/{total_revs} · {} · {}\n{}\n{tip_headline}",
                         rev.rev_badge(),
+                        revision_source_description(rev),
                         rev.current.path
                     );
                     if resp.on_hover_text(tip).clicked() {
@@ -5336,6 +5732,11 @@ fn work(
         room_composer(ui, view, state, &work_key, w, actions);
     }
 
+    // Team Agreements
+    if !w.agreements.is_empty() {
+        paint_team_agreements_section(ui, view, &[w], 8, actions);
+    }
+
     // Outcomes ({complete}/{total})
     section_with_meta(
         ui,
@@ -5479,7 +5880,207 @@ fn work(
 // 4. Focus::Outcome(ref) — Outcome Detail
 // ---------------------------------------------------------------------------
 
-fn outcome(ui: &mut Ui, view: &View, state: &mut State, reference: &str, focus: &mut Focus) {
+#[derive(Default)]
+struct OutcomeArtifactSignals<'a> {
+    exact_refs: BTreeSet<&'a str>,
+    asset_stems: BTreeSet<&'a str>,
+    norm_paths: BTreeSet<&'a str>,
+    linked_deliveries: BTreeSet<&'a str>,
+}
+
+impl<'a> OutcomeArtifactSignals<'a> {
+    fn record_ref(&mut self, fref: &'a str) {
+        if let Some(clean) = non_empty(fref) {
+            self.exact_refs.insert(clean);
+            if let Some(stem) = asset_ref_stem(clean) {
+                self.asset_stems.insert(stem);
+            }
+        }
+    }
+
+    fn record_path(&mut self, fpath: &'a str) {
+        if let Some(clean) = norm_artifact_path(fpath) {
+            self.norm_paths.insert(clean);
+        }
+    }
+
+    fn record_rev(&mut self, rev: &'a FileRevision) {
+        self.record_ref(&rev.current.reference);
+        self.record_path(&rev.current.path);
+        for dref in &rev.delivery_refs {
+            if let Some(dr) = non_empty(dref) {
+                self.linked_deliveries.insert(dr);
+            }
+        }
+    }
+}
+
+fn asset_ref_stem(reference: &str) -> Option<&str> {
+    let trimmed = reference.trim();
+    if !trimmed.starts_with("asset:") {
+        return None;
+    }
+    Some(trimmed.rsplit_once('@').map_or(trimmed, |(stem, _)| stem))
+}
+
+fn norm_artifact_path(path: &str) -> Option<&str> {
+    let trimmed = path.trim().trim_start_matches("./").trim_start_matches('/');
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn outcome_link_matches(link: &Node, o: &OutcomeNode) -> bool {
+    match link {
+        Node::Outcome(lr) => {
+            lr == &o.reference
+                || (!o.id.is_empty()
+                    && lr
+                        .strip_prefix("outcome:")
+                        .and_then(|rest| rest.strip_prefix(o.id.as_str()))
+                        .is_some_and(|rest| rest.starts_with('@') || rest.is_empty()))
+        }
+        _ => false,
+    }
+}
+
+fn collect_outcome_artifact_signals<'a>(
+    model: &'a StageModel,
+    ledger: &'a FileRevisionLedger,
+    o: &OutcomeNode,
+    owner: &str,
+) -> OutcomeArtifactSignals<'a> {
+    let mut signals = OutcomeArtifactSignals::default();
+
+    for key in [o.reference.as_str(), o.id.as_str()] {
+        if key.is_empty() {
+            continue;
+        }
+        if let Some(seqs) = model.recent_by_outcome.get(key) {
+            for &seq in seqs {
+                if let Some(entry) = model.entry(seq) {
+                    for link in &entry.links {
+                        if let Node::Delivery(dref) = link {
+                            if let Some(dr) = non_empty(dref) {
+                                signals.linked_deliveries.insert(dr);
+                            }
+                        }
+                    }
+                    if let Some(fref) = entry.file_reference.as_deref() {
+                        signals.record_ref(fref);
+                    }
+                    if let Some(fpath) = entry.file_path.as_deref() {
+                        signals.record_path(fpath);
+                    }
+                }
+            }
+        }
+    }
+
+    for &idx in ledger.work_revision_indices(&o.work) {
+        if let Some(rev) = ledger.revisions.get(idx) {
+            if rev.persona_id == owner || rev.content_author == owner {
+                signals.record_rev(rev);
+            }
+        }
+    }
+    if let Some(idxs) = ledger.by_persona.get(owner) {
+        for &idx in idxs {
+            if let Some(rev) = ledger.revisions.get(idx) {
+                if rev.work_id.is_empty() {
+                    signals.record_rev(rev);
+                }
+            }
+        }
+    }
+    if let Some(seqs) = model.recent_by_persona.get(owner) {
+        for &seq in seqs {
+            if let Some(entry) = model.entry(seq) {
+                if entry.work == o.work && entry.actor == owner {
+                    if let Some(fref) = entry.file_reference.as_deref() {
+                        signals.record_ref(fref);
+                    }
+                    if let Some(fpath) = entry.file_path.as_deref() {
+                        signals.record_path(fpath);
+                    }
+                }
+            }
+        }
+    }
+
+    signals
+}
+
+fn delivery_contains_outcome_artifact(
+    d: &DeliveryNode,
+    o: &OutcomeNode,
+    signals: &OutcomeArtifactSignals<'_>,
+    ledger: &FileRevisionLedger,
+    model: &StageModel,
+    owner: &str,
+) -> bool {
+    if signals.linked_deliveries.contains(d.reference.as_str()) {
+        return true;
+    }
+    if let Some(seqs) = model.recent_by_delivery.get(&d.reference) {
+        if seqs.iter().filter_map(|&seq| model.entry(seq)).any(|e| {
+            e.links.iter().any(|l| outcome_link_matches(l, o))
+                || (!o.reference.is_empty() && e.summary.contains(o.reference.as_str()))
+        }) {
+            return true;
+        }
+    }
+    if let Some(idxs) = ledger.by_delivery_ref.get(&d.reference) {
+        if idxs.iter().filter_map(|&idx| ledger.revisions.get(idx)).any(|rev| {
+            (rev.work_id.is_empty() || rev.work_id == o.work)
+                && (rev.persona_id == owner || rev.content_author == owner)
+        }) {
+            return true;
+        }
+    }
+    for art in &d.artifacts {
+        if let Some(aref) = non_empty(&art.reference) {
+            if signals.exact_refs.contains(aref) {
+                return true;
+            }
+            if let Some(stem) = asset_ref_stem(aref) {
+                if signals.asset_stems.contains(stem) {
+                    return true;
+                }
+                if !o.description.is_empty() && o.description.contains(stem) {
+                    return true;
+                }
+            }
+            if !o.description.is_empty() && o.description.contains(aref) {
+                return true;
+            }
+            if let Some(&idx) = ledger.by_asset_handle.get(aref) {
+                if ledger.revisions.get(idx).is_some_and(|rev| {
+                    (rev.work_id.is_empty() || rev.work_id == o.work)
+                        && (rev.persona_id == owner || rev.content_author == owner)
+                }) {
+                    return true;
+                }
+            }
+        }
+        if let Some(apath) = norm_artifact_path(&art.path) {
+            if signals.norm_paths.contains(apath) {
+                return true;
+            }
+            if apath.len() >= 5 && !o.description.is_empty() && o.description.contains(apath) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn outcome(
+    ui: &mut Ui,
+    view: &View,
+    state: &mut State,
+    ledger: &FileRevisionLedger,
+    reference: &str,
+    focus: &mut Focus,
+) {
     let model = view.model;
     let Some(o) = model.outcome(reference) else {
         heading(ui, "Outcome", None, None, reference, focus, true);
@@ -5566,15 +6167,22 @@ fn outcome(ui: &mut Ui, view: &View, state: &mut State, reference: &str, focus: 
         });
     }
 
-    // Linked deliveries owned by this persona on this work
+    // Linked deliveries on this work: owned by this persona OR collective
+    // multi-persona deliveries that include this outcome's / owner's artifacts.
+    let artifact_signals = owner.map(|ow| collect_outcome_artifact_signals(model, ledger, o, ow));
     let linked_deliveries: Vec<&DeliveryNode> = model
         .deliveries
         .iter()
         .filter(|d| {
             d.work == o.work
-                && match owner {
-                    Some(ow) => d.owner == ow,
-                    None => true,
+                && match (owner, artifact_signals.as_ref()) {
+                    (Some(ow), Some(signals)) => {
+                        d.owner == ow
+                            || delivery_contains_outcome_artifact(
+                                d, o, signals, ledger, model, ow,
+                            )
+                    }
+                    _ => true,
                 }
         })
         .collect();
@@ -5752,7 +6360,7 @@ fn delivery(
         state.return_open = false;
     }
 
-    let card_tone = if d.checks_failed > 0 && d.accepted != Some(true) {
+    let card_tone = if (d.checks_failed > 0 || d.peer_concern > 0) && d.accepted != Some(true) {
         CORAL
     } else {
         verdict_tone
@@ -5774,6 +6382,45 @@ fn delivery(
                 }
             }
         });
+
+        // Peer review summary strip (visible inline without opening Delivery Desk)
+        if d.peer_supported > 0 || d.peer_concern > 0 || d.peer_inconclusive > 0 {
+            ui.add_space(6.0_f32);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(5.0_f32, 4.0_f32);
+                ui.label(
+                    RichText::new("PEER REVIEWS")
+                        .monospace()
+                        .size(9.5_f32)
+                        .color(p.muted)
+                        .extra_letter_spacing(1.1_f32),
+                );
+                if d.peer_supported > 0 {
+                    status_pill(
+                        ui,
+                        &format!("✓ {} supported", d.peer_supported),
+                        theme::GREEN,
+                        false,
+                    );
+                }
+                if d.peer_concern > 0 {
+                    status_pill(
+                        ui,
+                        &format!("! {}", count_label(d.peer_concern, "concern", "concerns")),
+                        CORAL,
+                        false,
+                    );
+                }
+                if d.peer_inconclusive > 0 {
+                    status_pill(
+                        ui,
+                        &format!("? {} inconclusive", d.peer_inconclusive),
+                        p.amber,
+                        false,
+                    );
+                }
+            });
+        }
 
         // Expandable individual checks_list
         if !d.checks_list.is_empty() {

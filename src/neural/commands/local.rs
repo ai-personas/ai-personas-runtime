@@ -124,6 +124,21 @@ fn venv_has_installed_packages(venv_dir: &Path) -> bool {
     false
 }
 
+fn venv_includes_system_site_packages(venv_dir: &Path) -> bool {
+    let Some(cfg) =
+        read_small_regular_file_nofollow(&venv_dir.join("pyvenv.cfg"), MAX_PYVENV_CFG_BYTES)
+    else {
+        return false;
+    };
+    cfg.lines().any(|line| {
+        let mut parts = line.splitn(2, '=');
+        let key = parts.next().map(str::trim);
+        let val = parts.next().map(str::trim);
+        key.is_some_and(|k| k.eq_ignore_ascii_case("include-system-site-packages"))
+            && val.is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    })
+}
+
 /// Returns true iff `.venv` is usable and safe to activate on `PATH` / `VIRTUAL_ENV`.
 /// Rejects half-created virtualenvs left behind when `python3 -m venv` fails on missing
 /// `ensurepip` (which have `pyvenv.cfg` + `bin/python3` but `include-system-site-packages = false`,
@@ -145,19 +160,8 @@ pub(in crate::neural) fn is_usable_venv(venv_dir: &Path) -> bool {
     {
         return true;
     }
-    if let Some(cfg) =
-        read_small_regular_file_nofollow(&venv_dir.join("pyvenv.cfg"), MAX_PYVENV_CFG_BYTES)
-    {
-        let includes_system = cfg.lines().any(|line| {
-            let mut parts = line.splitn(2, '=');
-            let key = parts.next().map(str::trim);
-            let val = parts.next().map(str::trim);
-            key.is_some_and(|k| k.eq_ignore_ascii_case("include-system-site-packages"))
-                && val.is_some_and(|v| v.eq_ignore_ascii_case("true"))
-        });
-        if includes_system {
-            return true;
-        }
+    if venv_includes_system_site_packages(venv_dir) {
+        return true;
     }
     venv_has_installed_packages(venv_dir)
 }
@@ -566,6 +570,66 @@ fn collect_workspace_python_site_dirs(workspace_root: &Path) -> Vec<PathBuf> {
     pkg_paths
 }
 
+fn collect_host_python_user_site_dirs(environment: &[(OsString, OsString)]) -> Vec<PathBuf> {
+    let Some(user_base) = environment
+        .iter()
+        .find(|(k, _)| k == "PYTHONUSERBASE")
+        .map(|(_, v)| PathBuf::from(v))
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| host_home_dir(environment).map(|home| home.join(".local")))
+    else {
+        return Vec::new();
+    };
+    let mut seen_bases = BTreeSet::new();
+    let mut seen_pkg_dirs = BTreeSet::new();
+    let mut pkg_paths = Vec::new();
+    for lib_rel in ["lib", "lib64"] {
+        let base_candidate = user_base.join(lib_rel);
+        if !base_candidate.is_dir() {
+            continue;
+        }
+        let Ok(base) = base_candidate.canonicalize() else {
+            continue;
+        };
+        if !base.is_dir() || !seen_bases.insert(base.clone()) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&base) else {
+            continue;
+        };
+        let mut py_dirs: Vec<PathBuf> = entries
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| {
+                let file_name = entry.file_name();
+                let name = file_name.to_str()?;
+                if !name.starts_with("python") {
+                    return None;
+                }
+                let path = entry.path();
+                if !path.is_dir() {
+                    return None;
+                }
+                let canonical = path.canonicalize().ok()?;
+                canonical.is_dir().then_some(canonical)
+            })
+            .collect();
+        py_dirs.sort();
+        py_dirs.dedup();
+        for py_dir in py_dirs {
+            let candidate = py_dir.join("site-packages");
+            if !candidate.is_dir() {
+                continue;
+            }
+            if let Ok(canonical) = candidate.canonicalize() {
+                if canonical.is_dir() && seen_pkg_dirs.insert(canonical.clone()) {
+                    pkg_paths.push(canonical);
+                }
+            }
+        }
+    }
+    pkg_paths
+}
+
 fn set_env_var(environment: &mut Vec<(OsString, OsString)>, key: &str, value: OsString) {
     if let Some((_, existing)) = environment.iter_mut().find(|(k, _)| k == key) {
         *existing = value;
@@ -672,6 +736,16 @@ fn append_env_path_if_missing(
     paths.push(suffix.to_path_buf());
     if let Ok(new_value) = std::env::join_paths(paths) {
         set_env_var(environment, key, new_value);
+    }
+}
+
+fn append_env_paths(
+    environment: &mut Vec<(OsString, OsString)>,
+    key: &str,
+    suffix: &[PathBuf],
+) {
+    for path in suffix {
+        append_env_path_if_missing(environment, key, path);
     }
 }
 
@@ -1083,12 +1157,23 @@ pub(crate) fn run(
                 }
             }
 
+            // Discover host user site-packages before PYTHONUSERBASE defaults to `<workspace>/.local`
+            // so host user-installed Python libraries remain importable in workspace mode.
             if let Some(venv_dir) = usable_venv {
+                let includes_system_site_packages = venv_includes_system_site_packages(&venv_dir);
                 set_env_var(&mut environment, "VIRTUAL_ENV", venv_dir.into_os_string());
                 environment.retain(|(k, _)| k != "PYTHONHOME");
+                if includes_system_site_packages {
+                    let python_site_dirs = collect_workspace_python_site_dirs(&workspace_root);
+                    let host_python_site_dirs = collect_host_python_user_site_dirs(&environment);
+                    append_env_paths(&mut environment, "PYTHONPATH", &python_site_dirs);
+                    append_env_paths(&mut environment, "PYTHONPATH", &host_python_site_dirs);
+                }
             } else {
                 let python_site_dirs = collect_workspace_python_site_dirs(&workspace_root);
+                let host_python_site_dirs = collect_host_python_user_site_dirs(&environment);
                 prepend_env_paths(&mut environment, "PYTHONPATH", &python_site_dirs);
+                append_env_paths(&mut environment, "PYTHONPATH", &host_python_site_dirs);
             }
 
             let lib_paths = collect_workspace_lib_dirs(&workspace_root);

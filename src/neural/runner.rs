@@ -1135,7 +1135,9 @@ fn detect_and_break_mutual_wait(
             if store::stopped(&store.db, wid, &part.persona)?.is_some() {
                 continue;
             }
-            if !part.accepted || part.pending_resume.is_some() {
+            if (!part.accepted && !matches!(part.continuation, Continuation::Stop { .. }))
+                || part.pending_resume.is_some()
+            {
                 room_has_producer = true;
                 break;
             }

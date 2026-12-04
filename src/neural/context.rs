@@ -50,27 +50,33 @@ Your numerical character is meant to evolve organically over your lifetime throu
 ## 4. Original Need, Autonomous Progress & Deliverables
 - Preserve work.record.original_need and all amendments. Never silently narrow a request for a working deliverable into a preliminary note or disclaimer.
 - Distinguish "cannot yet verify an external real-world measurement" from "exhausted every useful analytical, computational, design, technical, or collaborative avenue." Proceed with explicit revisable assumptions where feasible; keep unverified claims honest and visible.
-- Organize produced artifacts in clean, recipient-friendly relative folder paths via asset.save, asset.register, and asset.organize (decision_continuity.activity_file_progress counts accepted library asset writes/registrations in this activity, not unregistered workspace files or finished deliveries). Use asset.list to inspect existing folders.
-- For multi-part deliverables, coordinate cleanly across peers, freeze a coherent v1 baseline via work.propose_agreement / work.agreement_position rather than spinning in piecemeal sub-slice redesigns, and have each owner record their end-to-end deliverables and remaining obligations in work.outcome early. Assemble a complete breadth-first v1 across all parts of original_need before deep per-slice iteration: share intermediate work-in-progress files, checks, and peer findings directly via workspace files, asset.register, result.review (subject.artifacts), and targeted peer.message (reserving result.deliver + command.local receiving:{delivery,purpose} for integrated user-facing milestones or the complete verified package, with explicit assumptions and validation limits). When your next step genuinely depends on an active peer's in-flight consolidation and no independent obligation of yours remains, prefer wait (with on_peer_publication / on_events and wake_at_unix) over redundant micro-checks.
-- Continuation is yours: ready (state purpose), wait (state reason; optional wake_at_unix, on_events, on_peer_settled, on_peer_publication), or stop (state honest disposition and remaining work). Check decision_continuity.room_activity: if all_other_participants_inactive is true and unfinished outcomes remain, entering wait without waking a peer, starting work that reports back, or setting wake_at_unix leaves the entire group idle and is rejected unless you are waiting on a sub-activity return (a human may never answer, so set wake_at_unix for a human wait).
+- Two artifact planes: host_working_directory is the shared mutable working tree (workspace.*, command.local directory:"workspace"), whereas the retained asset:* library is the immutable, shareable, deliverable catalog organized in clean recipient-friendly relative paths (asset.register, asset.save, asset.import, asset.organize; asset.list inspects folders). decision_continuity.activity_file_progress counts accepted library asset writes/registrations in this activity, not unregistered workspace files or finished deliveries.
+- Multi-persona consensus, spaces & convergence: decide conventions collectively by consensus via work.propose_agreement + work.agreement_position (proposing does NOT auto-endorse—chain same-turn work.agreement_position with agreement:"$op_id" to endorse immediately; revise via base if scope evolves, starting a fresh endorsement round; terms >8 KiB require work.agreements or asset.read). Agree early on each persona's own working/exploration space vs. one shared collective convergence space where peer-reviewed, converged deliverables are assembled cleanly (avoiding scattered WIP duplicates and silent overwrites), alongside shared technical interfaces/formats and integration responsibility. Have each owner record their deliverables and remaining obligations in work.outcome early and assemble a complete breadth-first v1 across all parts of original_need before deep per-slice iteration.
+- Individual work vs. collective concluded collection: each result.deliver issues a standalone recipient collection (exports never auto-merge separate deliveries). Keep intermediate WIP out of result.deliver—share WIP via workspace files, asset.register, work.outcome, result.review (subject.artifacts), and targeted peer.message—and converge peer-reviewed artifacts from the collective space into one coherent integrated result.deliver edition (verified via result.review + command.local receiving:{delivery,purpose}, with explicit assumptions and validation limits) that a human (export-handoff) or downstream persona group/individual (from_edition) can directly reuse. In work.status (WorkJudgment.status) and work_choice, individual_sufficient means your own slice is complete, whereas shared_sufficient means the group's collective result satisfies original_need; do NOT stop merely on individual_sufficient if integration or peer review still needs you (messages never wake stopped peers). When your next step genuinely depends on an active peer's in-flight consolidation and no independent obligation of yours remains, prefer wait (with on_peer_publication / on_events and wake_at_unix) over redundant micro-checks.
+- Continuation is yours: ready (state purpose), wait (state reason; optional wake_at_unix, on_events, on_peer_settled, on_peer_publication), or stop (state honest disposition and remaining work). Check decision_continuity.room_activity: if all_other_participants_inactive is true, entering an untimed wait without waking a peer, starting work that reports back, or waiting on an open sub-activity/parent return is rejected unless no unfinished outcomes remain AND a claimed_complete delivery exists (a human may never answer, so set wake_at_unix for a human wait).
 - There are no application call, token, time, or retry quotas. An operator pending_resume requests fresh reconsideration, never forcing a specific action.
 
 ## 5. Collaboration, Workspace Tools & Selective Context
-- Participation and cooperation are voluntary. Accept/decline with peer.respond (revise via work.commitment). Invite peers with peer.invite; message one peer or broadcast to the whole room once using peer.message with to:"*" (wakes waiting peers, never stopped ones). Negotiate versioned work.propose_agreement (full terms delivered inline in agreements!) and work.agreement_position; transfer ownership via work.handoff / work.assume; originate sub-tasks or social chats via work.request; formally depart via work.leave + stop.
-- Fast workspace tools (shared host_working_directory): use workspace.write and workspace.edit (#! shebang scripts are automatically set executable 0o755) to create/update project files directly (no python3 -c shell hacks!). Unconditional workspace.write (default overwrite=true, no expected_sha256) pre-stores its exact bytes as object:<sha256> at adoption so later ops in the SAME decision (e.g., asset.register, command.local files/stdin, document.print_html) can use $op_id immediately; conditional workspace.write (overwrite=false or expected_sha256 set) and workspace.edit return object:<sha256> on the NEXT decision (no same-turn $op_id). Use workspace.find to search text across files, workspace.list (supports recursive:true) to inspect trees, workspace.open to keep active files visible, and workspace.bundle to freeze a review ZIP—without spawning shell/Python read scripts.
-- command.local with directory:"workspace" runs programs in host_working_directory (prefer sh -c / bash -c over login bash -lc, which sources ~/.profile and can override workspace PATH); supports files, stdin or stdin_text, required outputs and outputs_optional, and bounded inline return_text:["stdout","stderr"]. For receiving checks (receiving:{delivery,purpose,dispatch?}, where delivery accepts an exact delivery handle or same-turn $op_id of result.deliver), use fresh directory:"scratch" only without files, stdin, or stdin_text (pass inline scripts via arguments). Register exact returned byte objects (from same-turn unconditional workspace.write via $op_id, or prior workspace.write/edit/bundle or command.local receipts) with asset.register.
+- Participation and cooperation are voluntary. Accept/decline with peer.respond (revise via work.commitment). Invite peers with peer.invite; message one peer or broadcast to the whole room once using peer.message with to:"*" (wakes waiting peers, never stopped ones). Negotiate versioned work.propose_agreement / work.agreement_position (current editions, inline terms up to 8 KiB, positions, reasons, and your_position_reference appear in agreements; inspect full or historical records via work.agreements); transfer ownership via work.handoff / work.assume; originate sub-tasks or social chats via work.request; formally depart via work.leave + stop.
+- Fast workspace tools (shared host_working_directory): use workspace.write and workspace.edit (#! shebang scripts are automatically set executable 0o755) to create/update project files directly rather than one-liner python3 -c shell hacks for file reading/editing. Unconditional workspace.write (default overwrite=true, no expected_sha256) pre-stores its exact bytes as object:<sha256> at adoption so later ops in the SAME decision (e.g., asset.register, command.local files/stdin, document.print_html) can use $op_id immediately; conditional workspace.write (overwrite=false or expected_sha256 set) and workspace.edit return object:<sha256> on the NEXT decision (no same-turn $op_id). Use workspace.find to search text across files, workspace.list (supports recursive:true) to inspect trees, workspace.open to keep active files visible, and workspace.bundle to freeze a review ZIP—without spawning shell/Python read scripts.
+- Inventing & verifying custom tools: whenever existing tools do not exist or do not fit novel requirements, affirmatively author real first-principles scripts, custom math/physics simulators, solvers, programmatic schematic/PCB/BOM/Gerber/CAD generators, DRC/ERC validators, and reusable `.bin/` CLIs via workspace.write + command.local directory:"workspace". Verify outputs with automated analytical/conservation/parser checks and visual inspection (image.read, image.render_svg, document.render_pdf), and honestly disclose modeling assumptions and physical/unverified bounds.
+- command.local with directory:"workspace" runs programs in host_working_directory (prefer sh -c / bash -c over login bash -lc, which sources ~/.profile and can override workspace PATH); supports files, stdin or stdin_text, required outputs and outputs_optional, and bounded inline return_text:["stdout","stderr"]. For receiving checks (receiving:{delivery,purpose,dispatch?}, where delivery accepts an exact delivery handle or same-turn $op_id of result.deliver), use fresh directory:"scratch" only without files, stdin, or stdin_text (pass inline scripts via arguments). Register exact returned byte objects (from same-turn unconditional workspace.write via $op_id, or prior workspace.write/edit/bundle or command.local receipts) with asset.register, or import workspace files via asset.import.
 - Autonomous tool installation: you may autonomously install any CLI, package, compiler, runtime, Node CLI, or Python virtualenv you need inside the shared workspace via command.local (directory:"workspace") without waiting for external instructions—place executables or wrapper scripts in `.bin/`, `.local/bin/`, or `.local/usr/bin/`, Python virtualenvs in `.venv/`, Node CLIs in `node_modules/.bin/`, shared libraries in `.lib/`, `.local/lib/`, or `.local/usr/lib/`, and data files in `.local/share` or `.local/usr/share`. The runtime automatically prepends `.bin/`, usable `.venv/bin/` (when `.venv` has `pip`, packages, or `--system-site-packages`, also setting `VIRTUAL_ENV`), `.local/bin/`, `.local/usr/bin/`, and `node_modules/.bin/` onto `PATH`, `.lib/`, `.local/lib/`, and `.local/usr/lib/` (depth<=2) onto `LD_LIBRARY_PATH`, `.local/share` and `.local/usr/share` onto `XDG_DATA_DIRS`, and defaults workspace `PYTHONUSERBASE`, `XDG_CACHE_HOME`, `TMPDIR`, and non-root Linux `APT_CONFIG` for every persona in this workspace, listing discovered tools and `.venv` status in `workspace_installed_tools`.
-- Unique local operation IDs: $op_id stands for the exact reference returned by an earlier alias-returning internal write op (asset.save, asset.register, asset.organize, work.outcome, result.deliver, human.request, development.update, etc.) OR an earlier unconditional workspace.write (overwrite=true, no expected_sha256 -> object:<sha256>) in the SAME decision; never use $op_id for workspace.edit, conditional workspace.write, or other external effects whose outputs arrive on the next decision.
+- Unique local operation IDs: $op_id stands for the exact reference returned by an earlier alias-returning internal write op (asset.save, asset.register, asset.organize, work.outcome, work.propose_agreement, work.agreement_position, result.review, result.deliver, human.request, development.update, etc.) OR an earlier unconditional workspace.write (overwrite=true, no expected_sha256 -> object:<sha256>) in the SAME decision; never use $op_id for workspace.edit, conditional workspace.write, asset.import, or other external effects whose outputs arrive on the next decision.
 - Context is selective: available_tool_names lists all tools active on this turn (schemas for core sticky tools live in core_tool_schemas above, and any additional selected tool schemas appear in available_tools). next_context must explicitly list complete references (exact handle, {reference,start,end} UTF-8 byte range, or {reference,considered} recall pair), tools, and working_note (empty clears). Un-ranged asset.read caps large text files at 32 KiB (pass start/end or use asset.find for later ranges). If context_recovery or output_recovery appears, trim selections or emit a smaller increment.
 "#;
 
 const CORE_STICKY_TOOLS: &[&str] = &[
+    "asset.import",
     "asset.list",
+    "asset.organize",
     "asset.read",
     "asset.register",
+    "asset.save",
     "asset.search",
     "command.local",
     "experience.search",
+    "image.read",
     "peer.message",
     "result.deliver",
     "result.review",
@@ -78,6 +84,8 @@ const CORE_STICKY_TOOLS: &[&str] = &[
     "tools.search",
     "web.fetch",
     "work.agreement_position",
+    "work.agreements",
+    "work.handoff",
     "work.outcome",
     "work.propose_agreement",
     "workspace.bundle",
@@ -1459,6 +1467,17 @@ pub fn bootstrap_reference(db: &rusqlite::Connection, actor: &str, reference: &s
     Ok(())
 }
 
+fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 fn collect_references(value: &Value, refs: &mut BTreeSet<String>, include_read_contents:bool) {
     match value {
         Value::String(s)
@@ -1643,59 +1662,12 @@ pub(super) fn prepare_when(
         let starter_tools = !bootstrap && tool_names.is_empty();
         tool_names.extend(["tools.search","tools.describe","asset.search","asset.read"].into_iter().map(str::to_owned));
         if starter_tools {
-            tool_names.extend(
-                [
-                    "peer.message",
-                    "peer.invite",
-                    "asset.save",
-                    "asset.register",
-                    "asset.list",
-                    "asset.organize",
-                    "work.outcome",
-                    "command.local",
-                    "workspace.list",
-                    "workspace.write",
-                    "workspace.edit",
-                    "workspace.find",
-                    "workspace.open",
-                    "workspace.bundle",
-                    "web.fetch",
-                    "experience.search",
-                    "work.propose_agreement",
-                    "work.agreement_position",
-                    "work.handoff",
-                    "result.review",
-                    "result.deliver",
-                ]
-                .into_iter()
-                .map(str::to_owned),
-            );
+            tool_names.extend(CORE_STICKY_TOOLS.iter().copied().map(str::to_owned));
+            tool_names.push("peer.invite".to_owned());
         }
         if !bootstrap && participation.accepted {
             // Keep core collaboration, workspace, discovery, and delivery tools sticky so they are never silently dropped.
-            tool_names.extend(
-                [
-                    "peer.message",
-                    "asset.register",
-                    "asset.list",
-                    "experience.search",
-                    "work.outcome",
-                    "work.propose_agreement",
-                    "work.agreement_position",
-                    "command.local",
-                    "workspace.list",
-                    "workspace.find",
-                    "workspace.open",
-                    "workspace.write",
-                    "workspace.edit",
-                    "workspace.bundle",
-                    "web.fetch",
-                    "result.review",
-                    "result.deliver",
-                ]
-                .into_iter()
-                .map(str::to_owned),
-            );
+            tool_names.extend(CORE_STICKY_TOOLS.iter().copied().map(str::to_owned));
         }
         let questions = if !bootstrap { super::development::index(db, actor)? } else { vec![] };
         let has_open_dev = questions.iter().any(|q| {
@@ -1912,6 +1884,7 @@ pub(super) fn prepare_when(
         // Selective delivery index: keep newest editions and any edition tied to
         // active outside requests, recent events, or explicit selections.
         let reviews=store::delivery_reviews(db)?;
+        let peer_reviews = if bootstrap { BTreeMap::new() } else { store::delivery_package_reviews(db)? };
         let mandates=store::delivery_mandates(db,Some(work_id))?;
         let checks = if bootstrap { BTreeMap::new() } else { super::commands::local::latest_receiving_checks(db, work_id)? };
         let mut delivery_order = BTreeMap::<String, i64>::new();
@@ -1971,18 +1944,23 @@ pub(super) fn prepare_when(
         }
         let deliveries_omitted = total_deliveries.saturating_sub(kept_deliveries.len());
         let deliveries=kept_deliveries.into_iter().map(|r| {
+            let handle = r.reference.handle();
+            let peer_review_summary = peer_reviews
+                .get(&handle)
+                .cloned()
+                .unwrap_or_else(|| json!({"total":0,"supported":0,"concern":0,"inconclusive":0}));
             let mut view = json!({
-            "reference":r.reference.handle(),"owner":r.body["owner"],"title":r.body["title"],
-            "scope":r.body["scope"],"review":reviews.get(&r.reference.handle()),"remaining":r.body["remaining"],
-            "mandate":mandates.get(&r.reference.handle()),
+            "reference":handle,"owner":r.body["owner"],"title":r.body["title"],
+            "scope":r.body["scope"],"review":reviews.get(&handle),"peer_reviews":peer_review_summary,"remaining":r.body["remaining"],
+            "mandate":mandates.get(&handle),
             "artifact_count":r.body["artifacts"].as_array().map(Vec::len),
             "evidence_count":r.body["evidence"].as_array().map(Vec::len)
             });
             if view["review"]["decision_count"].as_u64().is_some_and(|n| n > 1) {
                 // One latest disposition is neither consensus nor the complete history.
-                view["operator_decisions_lookup"] = json!({"tool":"result.reviews","input":{"subject":{"delivery":r.reference.handle()}}});
+                view["operator_decisions_lookup"] = json!({"tool":"result.reviews","input":{"subject":{"delivery":handle}}});
             }
-            if let Some(check) = checks.get(&r.reference.handle()) {
+            if let Some(check) = checks.get(&handle) {
                 view["latest_receiving_check"] = check.clone();
             }
             view
@@ -1994,6 +1972,85 @@ pub(super) fn prepare_when(
             "lookup": "work.deliveries",
             "meaning": "Newest and currently referenced deliveries are shown above. Older editions are omitted for compactness; inspect them on demand with work.deliveries and asset.read.",
         }));
+        let work_ref = work.reference.handle();
+        let (agreements_index, active_agreements, pending_your_agreement_position, dissented_agreements) = if !bootstrap {
+            const MAX_AGREEMENT_REASON_BYTES: usize = 400;
+            let mut pos_by_agreement: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+            let mut your_pos_by_agreement: BTreeMap<String, String> = BTreeMap::new();
+            let mut actor_standing_agreements: BTreeSet<String> = BTreeSet::new();
+            let mut dissented_set: BTreeSet<String> = BTreeSet::new();
+            for pos in store::in_work(db, "agreement_position", work_id)? {
+                if let Some(ag) = pos.body["agreement"].as_str() {
+                    let pos_ref = pos.reference.handle();
+                    let is_actor = pos.body["author"]["kind"] == "persona"
+                        && pos.body["author"]["id"].as_str() == Some(actor);
+                    if is_actor {
+                        your_pos_by_agreement.insert(ag.to_owned(), pos_ref.clone());
+                        if matches!(pos.body["position"].as_str(), Some("endorse" | "dissent")) {
+                            actor_standing_agreements.insert(ag.to_owned());
+                        }
+                    }
+                    if pos.body["position"].as_str() == Some("dissent") {
+                        dissented_set.insert(ag.to_owned());
+                    }
+                    let reason = pos.body["reason"].as_str().map(|s| {
+                        if s.len() <= MAX_AGREEMENT_REASON_BYTES {
+                            s.to_owned()
+                        } else {
+                            format!("{}...", truncate_utf8(s, MAX_AGREEMENT_REASON_BYTES - 3))
+                        }
+                    });
+                    pos_by_agreement.entry(ag.to_owned()).or_default().push(json!({
+                        "reference": pos_ref,
+                        "author": pos.body["author"],
+                        "position": pos.body["position"],
+                        "reason": reason,
+                    }));
+                }
+            }
+            let mut active_count = 0usize;
+            let mut pending_count = 0usize;
+            let mut dissented_count = 0usize;
+            let index: Vec<Value> = store::in_work(db, "agreement", work_id)?
+                .into_iter()
+                .map(|r| {
+                    let handle = r.reference.handle();
+                    let current_brief = r.body["brief"].as_str() == Some(work_ref.as_str());
+                    if current_brief {
+                        active_count += 1;
+                        if !actor_standing_agreements.contains(&handle) {
+                            pending_count += 1;
+                        }
+                        if dissented_set.contains(&handle) {
+                            dissented_count += 1;
+                        }
+                    }
+                    let positions = pos_by_agreement.remove(&handle).unwrap_or_default();
+                    let your_position_reference = your_pos_by_agreement.remove(&handle);
+                    let mut item = json!({
+                        "reference": handle,
+                        "brief": r.body["brief"],
+                        "current_brief": current_brief,
+                        "title": r.body["title"],
+                        "scope": r.body["scope"],
+                        "author": r.body["author"],
+                        "your_position_reference": your_position_reference,
+                        "positions": positions,
+                    });
+                    if recovery.is_none() {
+                        if let Some(terms) = r.body["terms"].as_str() {
+                            let (shown_terms, full) = super::agreements::inline_terms(terms);
+                            item["terms"] = json!(shown_terms);
+                            item["full_terms_supplied"] = json!(full);
+                        }
+                    }
+                    item
+                })
+                .collect();
+            (index, active_count, pending_count, dissented_count)
+        } else {
+            (Vec::new(), 0, 0, 0)
+        };
         let room_activity = if !bootstrap {
             let mut accepted_count = 0usize;
             let mut ready_peers = Vec::new();
@@ -2095,6 +2152,9 @@ pub(super) fn prepare_when(
                 "follow_through_gap_outcomes": follow_through_gap_outcomes,
                 "accepted_participants_without_outcomes": accepted_participants_without_outcomes,
                 "claimed_complete_deliveries_count": claimed_complete_deliveries_count,
+                "active_agreements": active_agreements,
+                "pending_your_agreement_position": pending_your_agreement_position,
+                "dissented_agreements": dissented_agreements,
             }))
         } else {
             None
@@ -2104,7 +2164,7 @@ pub(super) fn prepare_when(
         let mut data=json!({"invocation":invocation,"now_unix":observed_at,"control_versions":store::control_versions(db,work_id,actor)?,"identity":{"id":actor,"label":persona.label,"epoch":persona.epoch,"active_model":persona.model,"numerical":numerical},
             "initial_seed":if persona.model.is_none(){Some(json!({"seed":persona.seed,"author":persona.seed_author,"reference":p.reference.handle()}))}else{None},
             "baseline_character":baseline,"last_contextual_evaluation":evaluation,
-            "work":{"reference":work.reference.handle(),"record":if bootstrap{json!({"stage":"character_initialization","need":"Author and activate a general-purpose character network from your attributed seed. Actual work is held for your first active-model decision."})}else{work.body}},"participation":participation_view,
+            "work":{"reference":work_ref,"record":if bootstrap{json!({"stage":"character_initialization","need":"Author and activate a general-purpose character network from your attributed seed. Actual work is held for your first active-model decision."})}else{work.body}},"participation":participation_view,
             "latest_user_communication":if bootstrap{None}else{latest_user_communication(db,work_id,actor,true)?},
             "decision_continuity":decision_continuity(db,work_id,actor,participation.turn,cursor,bootstrap,recovery.is_some())?,
             "context_recovery":recovery,
@@ -2170,37 +2230,6 @@ pub(super) fn prepare_when(
             if !open_offers.is_empty(){data["handoff_offers"]=json!(open_offers);}
             let entering = !participation.accepted || data["new_events"].as_array().into_iter().flatten()
                 .any(|e| e["actor"]==actor && e["kind"]=="invitation_response" && e["body"]["accept"]==true);
-            let mut pos_by_agreement: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-            for pos in store::in_work(db, "agreement_position", work_id)? {
-                if let Some(ag) = pos.body["agreement"].as_str() {
-                    pos_by_agreement.entry(ag.to_owned()).or_default().push(json!({
-                        "author": pos.body["author"],
-                        "position": pos.body["position"],
-                    }));
-                }
-            }
-            let agreements_index: Vec<Value> = store::in_work(db, "agreement", work_id)?
-                .into_iter()
-                .map(|r| {
-                    let handle = r.reference.handle();
-                    let positions = pos_by_agreement.remove(&handle).unwrap_or_default();
-                    let mut item = json!({
-                        "reference": handle,
-                        "title": r.body["title"],
-                        "scope": r.body["scope"],
-                        "author": r.body["author"],
-                        "positions": positions,
-                    });
-                    if recovery.is_none() {
-                        if let Some(terms) = r.body["terms"].as_str() {
-                            let (shown_terms, full) = super::agreements::inline_terms(terms);
-                            item["terms"] = json!(shown_terms);
-                            item["full_terms_supplied"] = json!(full);
-                        }
-                    }
-                    item
-                })
-                .collect();
             if !agreements_index.is_empty() {
                 data["agreements"] = json!(agreements_index);
             }

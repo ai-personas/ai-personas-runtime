@@ -629,6 +629,9 @@ impl App {
             self.dialog_scroll_identity = None;
             return;
         };
+        if let Dialog::Activity { roster, .. } = &mut draft {
+            roster.ensure_initialized(self);
+        }
         let scroll_identity = draft.scroll_identity();
         let fresh = self.dialog_scroll_identity != Some(scroll_identity);
         self.dialog_scroll_identity = Some(scroll_identity);

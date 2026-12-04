@@ -213,13 +213,20 @@ pub enum IndependentWork {
     NoneIdentified { reason: String },
 }
 
+/// Your attributed assessment of progress against the current brief; does not
+/// by itself deliver, accept, or close the activity.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Judgment {
+    /// Active work is underway and substantial steps remain to satisfy the brief.
     Ongoing,
+    /// Essential progress cannot proceed without an unavailable prerequisite, external input, or resolved blocker.
     Blocked,
+    /// Meaningful partial progress exists, but essential parts of your committed scope or the brief remain incomplete.
     Partial,
+    /// Your own committed part is complete and verified, while team integration or peers' parts may still remain.
     IndividualSufficient,
+    /// The collective work and converged delivery satisfy the brief as a whole, not merely your own slice.
     SharedSufficient,
 }
 

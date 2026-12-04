@@ -9,13 +9,13 @@ use super::{
     model::{clip, DeliveryNode, Node, NowState, OutcomeNode, PersonaNow, WorkNode},
     state_color,
     stream::{self, StreamMonitorState},
-    Action, Actions, Focus, View,
+    Action, Actions, Focus, Tool, View,
 };
 use crate::desktop::{
     delta::{
         service::{DeltaService, Priority},
         ui::{self as delta_ui, DeltaInspectorState},
-        ChangeKind, DeltaResult, FileRevision, FileRevisionLedger,
+        ChangeKind, DeltaResult, FileRevision, FileRevisionLedger, RevisionSource,
     },
     design,
     flow::{CommandRunSummary, HottestHandoff, RelayTarget},
@@ -33,6 +33,7 @@ use std::{
 };
 
 const CORAL_ISSUE: Color32 = Color32::from_rgb(237, 133, 130);
+const INDIGO_CONSENSUS: Color32 = Color32::from_rgb(142, 152, 232);
 const HEADER_H: f32 = 22.0_f32;
 const DELTA_HEADER_H: f32 = 24.0_f32;
 const HEADER_GAP: f32 = 8.0_f32;
@@ -3360,6 +3361,7 @@ fn paint_works_column<'a>(
                     hovered_node,
                     time,
                     focus,
+                    actions,
                     next_hovered,
                     p,
                     dark,
@@ -3400,6 +3402,7 @@ fn paint_work_card(
     hovered_node: Option<&Node>,
     time: f64,
     focus: &mut Focus,
+    actions: &mut Actions,
     next_hovered: &mut Option<Node>,
     p: theme::Palette,
     dark: bool,
@@ -3470,13 +3473,14 @@ fn paint_work_card(
                 ui.set_min_width(inner_w);
                 ui.spacing_mut().item_spacing.y = 6.0_f32;
 
-                // Clickable top zone: status pill + counts + wrapped Work title
+                // Clickable top zone: status pill + optional consensus pill + counts + wrapped Work title
+                let mut agree_pill_rect: Option<Rect> = None;
                 let header_resp = ui
                     .vertical(|ui| {
                         ui.set_width(inner_w);
                         ui.spacing_mut().item_spacing.y = 6.0_f32;
 
-                        // Row 1: LIVE / OPEN / DISSOLVED mono pill + right counts
+                        // Row 1: LIVE / OPEN / DISSOLVED mono pill + consensus pill + right counts
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0_f32;
                             let (phase_label, phase_tone) = if work_live {
@@ -3488,9 +3492,18 @@ fn paint_work_card(
                             };
                             paint_work_phase_pill(ui, phase_label, phase_tone, work_live, time, p, dark);
 
+                            if !work.agreements.is_empty() {
+                                agree_pill_rect = Some(paint_work_agreements_pill(ui, work, p, dark));
+                            }
+
                             let members_n = work.members.len();
                             let deliveries_n = work.deliveries.len();
-                            let counts_text = if inner_w >= 265.0_f32 {
+                            let wide_threshold = if work.agreements.is_empty() {
+                                265.0_f32
+                            } else {
+                                360.0_f32
+                            };
+                            let counts_text = if inner_w >= wide_threshold {
                                 let p_word = if members_n == 1 { "persona" } else { "personas" };
                                 let d_word = if deliveries_n == 1 { "delivery" } else { "deliveries" };
                                 format!("{members_n} {p_word} · {deliveries_n} {d_word}")
@@ -3532,15 +3545,38 @@ fn paint_work_card(
                     .interact(Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand);
 
-                let header_resp = if !work.need.trim().is_empty() {
+                let pointer_on_agree = agree_pill_rect.is_some_and(|r| ui.rect_contains_pointer(r));
+                let header_resp = if !pointer_on_agree && !work.need.trim().is_empty() {
                     header_resp.on_hover_text(clip(&work.need, 360))
                 } else {
                     header_resp
                 };
-                if header_resp.hovered() {
+                let mut agree_acted = false;
+                let mut agree_hovered = false;
+                if let Some(pill_rect) = agree_pill_rect {
+                    let aresp = ui
+                        .interact(
+                            pill_rect,
+                            ui.id().with(("work-agreements-pill", &work.id)),
+                            Sense::click(),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    let aresp = if aresp.hovered() {
+                        agree_hovered = true;
+                        aresp.on_hover_text(format_work_agreements_tooltip(work))
+                    } else {
+                        aresp
+                    };
+                    if aresp.clicked() {
+                        *focus = Focus::Work(work.id.clone());
+                        actions.push(Action::OpenTool(Tool::Agreements));
+                        agree_acted = true;
+                    }
+                }
+                if header_resp.hovered() || agree_hovered {
                     work_hovered = true;
                 }
-                if header_resp.clicked() {
+                if !agree_acted && header_resp.clicked() {
                     work_clicked = true;
                 }
 
@@ -3745,6 +3781,116 @@ fn paint_work_phase_pill(
         galley,
         ink,
     );
+}
+
+fn paint_work_agreements_pill(
+    ui: &mut Ui,
+    work: &WorkNode,
+    p: theme::Palette,
+    dark: bool,
+) -> Rect {
+    let has_current = work.agreements.iter().any(|a| a.current_brief);
+    let mut count = 0usize;
+    let mut any_dissent = false;
+    let mut all_endorsed = true;
+    let mut total_endorsed = 0usize;
+    let mut total_participants = 0usize;
+    for a in &work.agreements {
+        if has_current && !a.current_brief {
+            continue;
+        }
+        count += 1;
+        if a.dissented > 0 {
+            any_dissent = true;
+        }
+        if !(a.participants > 0 && a.endorsed >= a.participants) {
+            all_endorsed = false;
+        }
+        total_endorsed += a.endorsed;
+        total_participants += a.participants;
+    }
+
+    let (label, tone) = if any_dissent {
+        ("! dissent".to_owned(), CORAL_ISSUE)
+    } else if count > 0 && all_endorsed {
+        (format!("✓ {count} agreed"), theme::GREEN)
+    } else if total_participants > 0 {
+        (
+            format!("{count} agree · {total_endorsed}/{total_participants}"),
+            INDIGO_CONSENSUS,
+        )
+    } else if total_endorsed > 0 {
+        (format!("{count} agree · {total_endorsed}"), INDIGO_CONSENSUS)
+    } else {
+        (format!("{count} agree"), INDIGO_CONSENSUS)
+    };
+
+    let galley = WidgetText::from(RichText::new(label).monospace().size(9.5_f32).strong())
+        .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+    let sz = galley.size();
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(sz.x + 12.0_f32, (sz.y + 4.0_f32).max(17.0_f32)),
+        Sense::hover(),
+    );
+    let hovered = ui.rect_contains_pointer(rect);
+    let base_fill = widgets::dual_wash(p, dark, tone);
+    let fill = if hovered {
+        base_fill.lerp_to_gamma(tone, if dark { 0.14_f32 } else { 0.08_f32 })
+    } else {
+        base_fill
+    };
+    let ink = p.ink_on(tone, fill);
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(9), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(9),
+        Stroke::new(
+            if hovered { 1.0_f32 } else { 0.8_f32 },
+            ink.gamma_multiply(if hovered { 0.72_f32 } else { 0.42_f32 }),
+        ),
+        StrokeKind::Inside,
+    );
+    painter.galley(
+        pos2(rect.center().x - sz.x * 0.5_f32, rect.center().y - sz.y * 0.5_f32),
+        galley,
+        ink,
+    );
+    rect
+}
+
+fn format_work_agreements_tooltip(work: &WorkNode) -> String {
+    let total = work.agreements.len();
+    let noun = if total == 1 { "agreement" } else { "agreements" };
+    let mut lines = Vec::with_capacity(total.min(6) + 2);
+    lines.push(format!("{total} {noun}"));
+    for a in work.agreements.iter().take(6) {
+        let title = if a.title.trim().is_empty() {
+            a.reference.as_str()
+        } else {
+            a.title.as_str()
+        };
+        let mut counts = if a.participants > 0 {
+            format!("{}/{} endorsed", a.endorsed, a.participants)
+        } else {
+            format!("{} endorsed", a.endorsed)
+        };
+        if a.dissented > 0 {
+            counts.push_str(&format!(" · {} dissented", a.dissented));
+        }
+        if a.withdrew > 0 {
+            counts.push_str(&format!(" · {} withdrew", a.withdrew));
+        }
+        if !a.current_brief {
+            counts.push_str(" · prior brief");
+        }
+        lines.push(format!("· {}: {counts}", clip(title, 54)));
+    }
+    if total > 6 {
+        lines.push(format!("+{} more", total - 6));
+    }
+    lines.push("Click to open Work → Agreements".to_owned());
+    lines.join("\n")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4549,9 +4695,10 @@ fn paint_delivery_card(
         );
         let inner_w = inner_rect.width().max(56.0_f32);
 
-        // Row 1: Owner dot + owner name · check/scope badge | right review stamp / time
+        // Row 1: Owner dot + owner name · check/scope & peer review badges | right review stamp / time
         let header_rect = Rect::from_min_size(inner_rect.min, vec2(inner_w, metrics.header_h));
-        paint_delivery_header(ui, view, d, header_rect, owner_col, fill, p, dark);
+        let peer_pill_rect =
+            paint_delivery_header(ui, view, d, header_rect, owner_col, fill, p, dark);
 
         // Optional right-pinned 72×60px visual thumbnail well when width >= 215px & revision matches
         let matched_rev = if inner_w >= 215.0_f32 {
@@ -4657,10 +4804,31 @@ fn paint_delivery_card(
             thumb_hit = Some((thumb_rect, rev.id, rev, delta));
         }
 
-        // Register parent card FIRST, then thumbnail AFTER so thumbnail hit-tests cleanly on top
+        // Register parent card FIRST, then child widgets AFTER so child pills/thumbnails hit-test cleanly on top
         let resp = ui
             .interact(rect, ui.id().with(("del-card", &d.reference)), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
+
+        let mut peer_clicked = false;
+        let mut peer_hovered = false;
+        if let Some(pill_rect) = peer_pill_rect {
+            let presp = ui
+                .interact(
+                    pill_rect,
+                    ui.id().with(("del-card-peer", &d.reference)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let presp = if presp.hovered() {
+                peer_hovered = true;
+                presp.on_hover_text(format_delivery_peer_tooltip(d))
+            } else {
+                presp
+            };
+            if presp.clicked() {
+                peer_clicked = true;
+            }
+        }
 
         let mut thumb_acted = false;
         let mut thumb_hovered = false;
@@ -4698,10 +4866,10 @@ fn paint_delivery_card(
             }
         }
 
-        if resp.hovered() || thumb_hovered {
+        if resp.hovered() || thumb_hovered || peer_hovered {
             *next_hovered = Some(Node::Delivery(d.reference.clone()));
         }
-        if !thumb_acted && resp.clicked() {
+        if !thumb_acted && (resp.clicked() || peer_clicked) {
             if selected {
                 *focus = Focus::None;
             } else {
@@ -4723,10 +4891,10 @@ fn paint_delivery_header(
     card_fill: Color32,
     p: theme::Palette,
     dark: bool,
-) {
+) -> Option<Rect> {
     let header_clip = header_rect.intersect(ui.clip_rect());
     if !header_clip.is_positive() {
-        return;
+        return None;
     }
     let inner_w = header_rect.width();
     let cy = header_rect.center().y;
@@ -4763,6 +4931,27 @@ fn paint_delivery_header(
         (None, p.muted)
     };
 
+    let has_peer_review = d.peer_supported > 0 || d.peer_concern > 0 || d.peer_inconclusive > 0;
+    let peer_prepared = has_peer_review.then(|| {
+        let (txt, tone) = if d.peer_concern > 0 {
+            (format!("! {} peer", d.peer_concern), p.amber)
+        } else if d.peer_supported > 0 {
+            (format!("✓ {} peer", d.peer_supported), TEAL)
+        } else {
+            (format!("? {} peer", d.peer_inconclusive), p.muted)
+        };
+        let fill = if tone == p.muted {
+            p.field
+        } else {
+            widgets::dual_wash(p, dark, tone)
+        };
+        let ink = p.ink_on(tone, fill);
+        let galley = WidgetText::from(RichText::new(txt).monospace().size(9.5_f32).color(ink))
+            .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+        let pill_w = galley.size().x + 11.0_f32;
+        (galley, pill_w, fill, ink, tone)
+    });
+
     let stamp_galley = stamp_text.as_deref().map(|txt| {
         let rt = if stamp_strong {
             RichText::new(txt).size(10.5_f32).strong().color(stamp_col)
@@ -4786,9 +4975,27 @@ fn paint_delivery_header(
         (galley, pill_w, fill, ink)
     });
     let badge_w = badge_prepared.as_ref().map_or(0.0_f32, |(_, pw, _, _)| pw + 5.0_f32);
-    let show_badge = badge_prepared.is_some() && inner_w - stamp_w - badge_w - 17.0_f32 >= 32.0_f32;
+    let peer_w = peer_prepared.as_ref().map_or(0.0_f32, |(_, pw, _, _, _)| pw + 5.0_f32);
+
+    let (show_badge, show_peer) = match (badge_prepared.is_some(), peer_prepared.is_some()) {
+        (true, true) => {
+            if inner_w - stamp_w - badge_w - peer_w - 17.0_f32 >= 36.0_f32 {
+                (true, true)
+            } else if badge_tone == p.muted && inner_w - stamp_w - peer_w - 17.0_f32 >= 32.0_f32 {
+                (false, true)
+            } else if inner_w - stamp_w - badge_w - 17.0_f32 >= 32.0_f32 {
+                (true, false)
+            } else {
+                (false, inner_w - stamp_w - peer_w - 17.0_f32 >= 32.0_f32)
+            }
+        }
+        (true, false) => (inner_w - stamp_w - badge_w - 17.0_f32 >= 32.0_f32, false),
+        (false, true) => (false, inner_w - stamp_w - peer_w - 17.0_f32 >= 32.0_f32),
+        (false, false) => (false, false),
+    };
     let used_badge_w = if show_badge { badge_w } else { 0.0_f32 };
-    let owner_max_w = (inner_w - stamp_w - used_badge_w - 17.0_f32).max(28.0_f32);
+    let used_peer_w = if show_peer { peer_w } else { 0.0_f32 };
+    let owner_max_w = (inner_w - stamp_w - used_badge_w - used_peer_w - 17.0_f32).max(28.0_f32);
 
     let painter = ui.painter().with_clip_rect(header_clip);
     let mut x = header_rect.left();
@@ -4804,7 +5011,7 @@ fn paint_delivery_header(
 
     if show_badge {
         if let Some((galley, pill_w, fill, ink)) = badge_prepared {
-            let max_right = header_rect.right() - stamp_w;
+            let max_right = header_rect.right() - stamp_w - used_peer_w;
             if x + pill_w <= max_right + 1.0_f32 {
                 let bsz = galley.size();
                 let pill_h = (bsz.y + 4.0_f32).clamp(17.0_f32, header_rect.height() - 2.0_f32);
@@ -4828,6 +5035,39 @@ fn paint_delivery_header(
                     galley,
                     ink,
                 );
+                x += pill_w + 5.0_f32;
+            }
+        }
+    }
+
+    let mut peer_pill_rect = None;
+    if show_peer {
+        if let Some((galley, pill_w, fill, ink, tone)) = peer_prepared {
+            let max_right = header_rect.right() - stamp_w;
+            if x + pill_w <= max_right + 1.0_f32 {
+                let psz = galley.size();
+                let pill_h = (psz.y + 4.0_f32).clamp(17.0_f32, header_rect.height() - 2.0_f32);
+                let pill_rect =
+                    Rect::from_min_size(pos2(x, cy - pill_h * 0.5_f32), vec2(pill_w, pill_h));
+                painter.rect_filled(pill_rect, CornerRadius::same(9), fill);
+                painter.rect_stroke(
+                    pill_rect,
+                    CornerRadius::same(9),
+                    Stroke::new(
+                        0.75_f32,
+                        ink.gamma_multiply(if tone == p.muted { 0.25_f32 } else { 0.36_f32 }),
+                    ),
+                    StrokeKind::Inside,
+                );
+                painter.galley(
+                    pos2(
+                        pill_rect.center().x - psz.x * 0.5_f32,
+                        pill_rect.center().y - psz.y * 0.5_f32,
+                    ),
+                    galley,
+                    ink,
+                );
+                peer_pill_rect = Some(pill_rect.intersect(header_clip)).filter(|r| r.is_positive());
             }
         }
     }
@@ -4836,6 +5076,17 @@ fn paint_delivery_header(
         let sz = galley.size();
         painter.galley(pos2(header_rect.right() - sz.x, cy - sz.y * 0.5_f32), galley, stamp_col);
     }
+
+    peer_pill_rect
+}
+
+fn format_delivery_peer_tooltip(d: &DeliveryNode) -> String {
+    let total = d.peer_supported + d.peer_concern + d.peer_inconclusive;
+    let noun = if total == 1 { "peer review" } else { "peer reviews" };
+    format!(
+        "{total} {noun}\n{} supported · {} concern · {} inconclusive",
+        d.peer_supported, d.peer_concern, d.peer_inconclusive,
+    )
 }
 
 fn paint_delivery_artifacts_row(
@@ -6624,13 +6875,22 @@ fn paint_delta_surface(
         .show(ui, |ui| {
             ui.set_width(inner_w);
             ui.set_min_height(inner_h);
+            let prov_h = 20.0_f32;
+            paint_delta_revision_source_strip(ui, view, selected_rev, inner_w, prov_h, p, dark);
+            let rule_y = ui.cursor().min.y - 3.0_f32;
+            ui.painter().hline(
+                ui.cursor().left()..=ui.cursor().left() + inner_w,
+                rule_y,
+                Stroke::new(0.6_f32, p.hairline.gamma_multiply(0.85_f32)),
+            );
+            let inspector_h = (inner_h - prov_h - 6.0_f32).max(120.0_f32);
             delta_ui::paint_delta_inspector(
                 ui,
                 selected_rev,
                 delta.as_deref(),
                 delta_service,
                 &mut delta_view.inspector,
-                inner_h,
+                inspector_h,
                 false,
                 p,
                 dark,
@@ -6646,6 +6906,199 @@ fn paint_delta_surface(
             Stroke::new(1.0_f32, p.specular),
         );
     }
+}
+
+fn revision_source_badge(
+    source: &RevisionSource,
+    p: theme::Palette,
+) -> (&'static str, &'static str, Color32) {
+    match source {
+        RevisionSource::Workspace { .. } => ("WORKSPACE", "Shared", TEAL),
+        RevisionSource::Asset { .. } => ("ASSET", "Asset", p.purple),
+    }
+}
+
+fn format_revision_source_tooltip(source: &RevisionSource) -> String {
+    match source {
+        RevisionSource::Workspace {
+            tool,
+            path_rev,
+            replacements,
+        } => {
+            let mut tip = String::from("Shared workspace file change");
+            if !tool.is_empty() {
+                tip.push_str(&format!("\nTool: {tool} · edit #{path_rev}"));
+            } else {
+                tip.push_str(&format!("\nWorkspace edit #{path_rev}"));
+            }
+            if let Some(n) = replacements.filter(|&n| n > 0) {
+                let noun = if n == 1 { "replacement" } else { "replacements" };
+                tip.push_str(&format!(" · {n} {noun}"));
+            }
+            tip
+        }
+        RevisionSource::Asset {
+            asset_id,
+            revision,
+            tool,
+        } => {
+            let mut tip = format!("Published library asset\nAsset: {asset_id}@{revision}");
+            if !tool.is_empty() {
+                tip.push_str(&format!(" · {tool}"));
+            }
+            tip
+        }
+    }
+}
+
+fn paint_delta_inline_pill(
+    ui: &mut Ui,
+    label: &str,
+    tone: Color32,
+    muted_style: bool,
+    p: theme::Palette,
+    dark: bool,
+) -> egui::Response {
+    let fill = if muted_style {
+        p.field
+    } else {
+        widgets::dual_wash(p, dark, tone)
+    };
+    let ink = p.ink_on(tone, fill);
+    let mut rt = RichText::new(label).monospace().size(9.0_f32).color(ink);
+    if !muted_style {
+        rt = rt.strong().extra_letter_spacing(0.4_f32);
+    }
+    let galley = WidgetText::from(rt)
+        .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+    let sz = galley.size();
+    let (rect, resp) = ui.allocate_exact_size(
+        vec2(sz.x + 10.0_f32, (sz.y + 3.0_f32).clamp(15.0_f32, 18.0_f32)),
+        Sense::hover(),
+    );
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(4), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(
+            0.75_f32,
+            ink.gamma_multiply(if muted_style { 0.28_f32 } else { 0.42_f32 }),
+        ),
+        StrokeKind::Inside,
+    );
+    painter.galley(
+        pos2(rect.center().x - sz.x * 0.5_f32, rect.center().y - sz.y * 0.5_f32),
+        galley,
+        ink,
+    );
+    resp
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_delta_revision_source_strip(
+    ui: &mut Ui,
+    view: &View,
+    rev: &FileRevision,
+    width: f32,
+    height: f32,
+    p: theme::Palette,
+    dark: bool,
+) {
+    let who = if rev.persona_id.is_empty() {
+        "Workspace"
+    } else {
+        view.model.label(&rev.persona_id)
+    };
+    let person_col = if rev.persona_id.is_empty() {
+        TEAL
+    } else {
+        view.color(&rev.persona_id)
+    };
+    let person_ink = p.ink_on(person_col, p.panel);
+    let rev_badge = rev.rev_badge();
+    let (source_label, _, source_tone) = revision_source_badge(&rev.source, p);
+    let tool_name = match &rev.source {
+        RevisionSource::Workspace { tool, .. } | RevisionSource::Asset { tool, .. } => {
+            tool.as_str()
+        }
+    };
+    let time_txt = clock(rev.created);
+    let who_cap = if width < 360.0_f32 { 14 } else { 24 };
+
+    ui.allocate_ui_with_layout(
+        vec2(width, height),
+        egui::Layout::top_down(Align::Min),
+        |ui| {
+            ui.set_width(width);
+            egui::Sides::new()
+                .height(height)
+                .spacing(8.0_f32)
+                .shrink_left()
+                .show(
+                    ui,
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0_f32;
+                        let (dot_r, _) =
+                            ui.allocate_exact_size(vec2(7.0_f32, height), Sense::hover());
+                        ui.painter()
+                            .circle_filled(dot_r.center(), 3.0_f32, person_ink);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(clip(who, who_cap))
+                                    .size(11.0_f32)
+                                    .strong()
+                                    .color(person_ink),
+                            )
+                            .truncate()
+                            .selectable(false),
+                        );
+                        let _ = paint_delta_inline_pill(ui, &rev_badge, p.muted, true, p, dark);
+                        let src_resp =
+                            paint_delta_inline_pill(ui, source_label, source_tone, false, p, dark);
+                        if src_resp.hovered() {
+                            src_resp.on_hover_text(format_revision_source_tooltip(&rev.source));
+                        }
+                    },
+                    |ui| {
+                        // Right-to-left: rightmost widget first
+                        ui.spacing_mut().item_spacing.x = 5.0_f32;
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&time_txt)
+                                    .monospace()
+                                    .size(9.5_f32)
+                                    .color(p.muted),
+                            )
+                            .extend()
+                            .selectable(false),
+                        );
+                        if !tool_name.is_empty() && width >= 420.0_f32 {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("·")
+                                        .monospace()
+                                        .size(9.5_f32)
+                                        .color(p.muted),
+                                )
+                                .extend()
+                                .selectable(false),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(tool_name)
+                                        .monospace()
+                                        .size(9.5_f32)
+                                        .color(p.muted),
+                                )
+                                .extend()
+                                .selectable(false),
+                            );
+                        }
+                    },
+                );
+        },
+    );
 }
 
 #[derive(Clone)]
@@ -7335,8 +7788,47 @@ fn paint_delta_filmstrip(
                             dark,
                         );
 
-                        // Row 3 (bottom 15px): persona dot + truncated filename
+                        // Row 3 (bottom 15px): persona dot + truncated filename + Shared/Asset source pill
                         let row3_cy = card_rect.bottom() - 9.5_f32;
+                        let (_, src_short, src_tone) = revision_source_badge(&rev.source, p);
+                        let src_fill = widgets::dual_wash(p, dark, src_tone);
+                        let src_ink = p.ink_on(src_tone, src_fill);
+                        let src_g = WidgetText::from(
+                            RichText::new(src_short)
+                                .monospace()
+                                .size(8.0_f32)
+                                .strong()
+                                .color(src_ink),
+                        )
+                        .into_galley(
+                            ui,
+                            Some(TextWrapMode::Extend),
+                            f32::INFINITY,
+                            TextStyle::Small,
+                        );
+                        let src_sz = src_g.size();
+                        let src_w = src_sz.x + 7.0_f32;
+                        let src_h = (src_sz.y + 2.5_f32).clamp(12.0_f32, 14.0_f32);
+                        let src_rect = Rect::from_min_size(
+                            pos2(card_rect.right() - 6.0_f32 - src_w, row3_cy - src_h * 0.5_f32),
+                            vec2(src_w, src_h),
+                        );
+                        painter.rect_filled(src_rect, CornerRadius::same(3), src_fill);
+                        painter.rect_stroke(
+                            src_rect,
+                            CornerRadius::same(3),
+                            Stroke::new(0.65_f32, src_ink.gamma_multiply(0.38_f32)),
+                            StrokeKind::Inside,
+                        );
+                        painter.galley(
+                            pos2(
+                                src_rect.center().x - src_sz.x * 0.5_f32,
+                                src_rect.center().y - src_sz.y * 0.5_f32,
+                            ),
+                            src_g,
+                            src_ink,
+                        );
+
                         let dot_col = p.ink_on(person_col, card_fill);
                         painter.circle_filled(
                             pos2(card_rect.left() + 8.5_f32, row3_cy),
@@ -7344,7 +7836,7 @@ fn paint_delta_filmstrip(
                             dot_col,
                         );
                         let name_x = card_rect.left() + 14.0_f32;
-                        let name_max_w = (card_rect.right() - 6.0_f32 - name_x).max(24.0_f32);
+                        let name_max_w = (src_rect.left() - 4.0_f32 - name_x).max(24.0_f32);
                         let name_rt = if is_selected {
                             RichText::new(rev.short_name())
                                 .size(10.0_f32)
@@ -7392,9 +7884,13 @@ fn paint_delta_filmstrip(
                         } else {
                             view.model.label(&rev.persona_id)
                         };
+                        let source_desc = match &rev.source {
+                            RevisionSource::Workspace { .. } => "Workspace",
+                            RevisionSource::Asset { .. } => "Asset",
+                        };
                         let headline = revision_headline(rev, delta.as_deref());
                         let tip = format!(
-                            "#{} {} ({})\nBy {who} · {time_txt}\n{headline}",
+                            "#{} {} ({} · {source_desc})\nBy {who} · {time_txt}\n{headline}",
                             i.saturating_add(1),
                             rev.current.path,
                             rev.rev_badge(),

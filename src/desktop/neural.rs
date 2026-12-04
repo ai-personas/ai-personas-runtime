@@ -725,8 +725,37 @@ impl App {
         if !self.work.is_empty() { self.start_follow(ctx, Some(self.work.clone())); }
     }
 
+    pub(crate) fn start_work_run(&mut self, ctx: &egui::Context, work: &str) {
+        let work = work.trim();
+        if work.is_empty() || self.closing {
+            return;
+        }
+        self.select_activity(work);
+        self.focus = Focus::Work(work.to_owned());
+        self.live_board.show_activity(work);
+        if self.running
+            || self.following.is_some()
+            || matches!(
+                self.runner_observation,
+                ai_personas::neural::live::RunnerObservation::Observed { .. }
+            )
+        {
+            self.error = Some("Another runner is already active in this workspace.".into());
+            return;
+        }
+        if self.busy {
+            self.error = Some("Finish the current workspace action before starting a run.".into());
+            return;
+        }
+        self.spawn_follow(ctx, Some(work.to_owned()));
+    }
+
     fn start_follow(&mut self, ctx: &egui::Context, work: Option<String>) {
         if !self.can_start_run() { return; }
+        self.spawn_follow(ctx, work);
+    }
+
+    fn spawn_follow(&mut self, ctx: &egui::Context, work: Option<String>) {
         let finish=Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (root,tx,ctx)=(self.root.clone(),self.tx.clone(),ctx.clone());
         self.running=true;

@@ -22,6 +22,7 @@ use std::{
 const TEAL: Color32 = Color32::from_rgb(103, 198, 185);
 const PURPLE: Color32 = Color32::from_rgb(172, 150, 221);
 const CORAL: Color32 = Color32::from_rgb(237, 133, 130);
+const INDIGO: Color32 = Color32::from_rgb(0x63, 0x66, 0xF1);
 const ROW_HEIGHT: f32 = 21.0_f32;
 const ROW_SPACING: f32 = 1.0_f32;
 const MAX_ROWS: usize = 2000;
@@ -36,15 +37,17 @@ enum KindFilter {
     Deliveries,
     Tools,
     Outcomes,
+    Agreements,
 }
 
 impl KindFilter {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::All,
         Self::Dialogue,
         Self::Deliveries,
         Self::Tools,
         Self::Outcomes,
+        Self::Agreements,
     ];
 
     fn label(self) -> &'static str {
@@ -54,6 +57,7 @@ impl KindFilter {
             Self::Deliveries => "Deliveries",
             Self::Tools => "Tools",
             Self::Outcomes => "Outcomes",
+            Self::Agreements => "Agreements",
         }
     }
 
@@ -64,6 +68,7 @@ impl KindFilter {
             Self::Deliveries => TEAL,
             Self::Tools => PURPLE,
             Self::Outcomes => theme::GREEN,
+            Self::Agreements => INDIGO,
         }
     }
 
@@ -74,6 +79,7 @@ impl KindFilter {
             Self::Deliveries => matches!(group, EntryKind::Delivery),
             Self::Tools => matches!(group, EntryKind::Tool),
             Self::Outcomes => matches!(group, EntryKind::Outcome),
+            Self::Agreements => matches!(group, EntryKind::Agreement),
         }
     }
 }
@@ -507,7 +513,7 @@ fn show_expanded_body(
     let mut toggle_quiet = false;
 
     let hdr_w = ui.available_width();
-    if hdr_w < 760.0_f32 {
+    if hdr_w < 840.0_f32 {
         let ultra_compact = hdr_w < 580.0_f32;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(4.0_f32, 4.0_f32);
@@ -1851,6 +1857,7 @@ fn kind_pill(e: &Entry, p: theme::Palette) -> (&'static str, Color32) {
         EntryKind::Delivery => ("delivery", TEAL),
         EntryKind::Tool => ("tool", PURPLE),
         EntryKind::Outcome => ("outcome", theme::GREEN),
+        EntryKind::Agreement => ("agree", INDIGO),
         EntryKind::System => ("sys", p.muted),
     }
 }

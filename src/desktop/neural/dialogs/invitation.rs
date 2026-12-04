@@ -19,6 +19,7 @@ fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
 #[derive(Default)]
 pub(in crate::desktop::neural) struct Roster {
     pub(super) selected: BTreeSet<String>,
+    initialized: bool,
     query: String,
     query_lower: String,
     matched: Vec<usize>,
@@ -29,6 +30,24 @@ pub(in crate::desktop::neural) struct Roster {
 }
 
 impl Roster {
+    pub(super) fn select_all_from(&mut self, app: &App) {
+        for record in app.records("personas") {
+            let id = s(&record["body"], "id");
+            if !id.is_empty() {
+                self.selected.insert(id.to_owned());
+            }
+        }
+    }
+
+    pub(super) fn ensure_initialized(&mut self, app: &App) {
+        if !self.initialized && !app.snapshot.status.is_null() {
+            if self.selected.is_empty() {
+                self.select_all_from(app);
+            }
+            self.initialized = true;
+        }
+    }
+
     fn show(&mut self, ui: &mut Ui, app: &App) {
         let p = theme::palette(ui);
         let dark = ui.visuals().dark_mode;

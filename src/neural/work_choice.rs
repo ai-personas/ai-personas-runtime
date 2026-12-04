@@ -55,6 +55,18 @@ fn basis(db: &Connection, s: &Snapshot, r: &str) -> bool {
                     .flatten()
                     .any(|v| v["reference"] == r)
             })
+        || d["agreements"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|v| {
+                v["reference"] == r
+                    || v["positions"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|p| p["reference"] == r)
+            })
         || d["outside_steps"]["followed_editions"]
             .as_array()
             .into_iter()

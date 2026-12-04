@@ -2239,10 +2239,11 @@ fn enrich_status(db: &Connection, status: &mut Value) -> neural::Result<()> {
 }
 
 /// Phase 0 fast status projection: one bulk `heads JOIN objects` read for core
-/// operational records + in-memory `outcome_ownership`/`handoffs`/`controls` +
-/// tiny `delivery_reviews` + index-only counts + unfinished jobs, deferring
-/// heavy `delivery_mandates`, `question_applications`, `delivery_package_reviews`,
-/// `development`, and `installations` until Phase 1.
+/// operational records (including `agreement` and `agreement_position`) +
+/// in-memory `outcome_ownership`/`handoffs`/`controls` + tiny `delivery_reviews`
+/// and `delivery_package_reviews` + index-only counts + unfinished jobs,
+/// deferring heavy `delivery_mandates`, `question_applications`, `development`,
+/// and `installations` until Phase 1.
 fn fast_status(db: &Connection) -> neural::Result<(Value, PathBuf)> {
     let mut personas: Vec<store::Record> = Vec::new();
     let mut work: Vec<store::Record> = Vec::new();
@@ -2254,6 +2255,8 @@ fn fast_status(db: &Connection) -> neural::Result<(Value, PathBuf)> {
     let mut human_requests: Vec<store::Record> = Vec::new();
     let mut human_task_roles: Vec<store::Record> = Vec::new();
     let mut acceptances: Vec<store::Record> = Vec::new();
+    let mut agreements: Vec<store::Record> = Vec::new();
+    let mut agreement_positions: Vec<store::Record> = Vec::new();
     let mut directory = PathBuf::new();
 
     {
@@ -2263,7 +2266,7 @@ fn fast_status(db: &Connection) -> neural::Result<(Value, PathBuf)> {
              WHERE h.kind IN (
                  'persona','work','participation','outcome','delivery',
                  'handoff','control','human_request','human_task_role',
-                 'acceptance','config'
+                 'acceptance','agreement','agreement_position','config'
              )
              ORDER BY h.kind,h.id",
         )?;
@@ -2305,6 +2308,8 @@ fn fast_status(db: &Connection) -> neural::Result<(Value, PathBuf)> {
                 "human_request" => human_requests.push(record),
                 "human_task_role" => human_task_roles.push(record),
                 "acceptance" => acceptances.push(record),
+                "agreement" => agreements.push(record),
+                "agreement_position" => agreement_positions.push(record),
                 _ => {}
             }
         }
@@ -2521,6 +2526,8 @@ fn fast_status(db: &Connection) -> neural::Result<(Value, PathBuf)> {
         }
     }
 
+    let delivery_package_reviews = store::delivery_package_reviews(db)?;
+
     let mut status = json!({
         "format": "neural-runtime-v2",
         "personas": personas,
@@ -2532,8 +2539,10 @@ fn fast_status(db: &Connection) -> neural::Result<(Value, PathBuf)> {
         "question_applications": [],
         "acceptances": acceptances,
         "delivery_reviews": delivery_reviews,
-        "delivery_package_reviews": {},
+        "delivery_package_reviews": delivery_package_reviews,
         "delivery_mandates": {},
+        "agreements": agreements,
+        "agreement_positions": agreement_positions,
         "outcomes": outcomes,
         "outcome_ownership": outcome_ownership,
         "handoffs": handoffs,

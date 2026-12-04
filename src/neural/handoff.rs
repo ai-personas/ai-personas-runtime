@@ -5,21 +5,35 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+/// Transfer responsibility for an unfinished outcome you own to another participant.
+/// Only unfinished owned outcomes can be offered, and ownership transfers only upon
+/// recipient acceptance.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Handoff {
+    /// Offer an unfinished outcome you own to another active participant; you remain responsible until they accept.
     Offer {
+        /// Exact current unfinished outcome:id@revision that you own in this activity.
         outcome: String,
+        /// Exact persona ID of another active participant in this activity to receive the offer.
         to: String,
+        /// Non-empty explanation for offering this handoff.
         reason: String,
     },
+    /// Accept or decline an observed unanswered handoff offer addressed to you; accepting transfers ownership.
     Answer {
+        /// Exact observed unanswered handoff:id@revision addressed to you in this activity.
         offer: String,
+        /// True to accept the offer and assume ownership of the outcome; false to decline.
         accept: bool,
+        /// Non-empty explanation for accepting or declining the offer.
         reason: String,
     },
+    /// Withdraw your own observed unanswered handoff offer before it is answered.
     Withdraw {
+        /// Exact observed unanswered handoff:id@revision that you previously offered.
         offer: String,
+        /// Non-empty explanation for withdrawing the offer.
         reason: String,
     },
 }

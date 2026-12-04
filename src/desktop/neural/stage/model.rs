@@ -251,6 +251,21 @@ pub(crate) struct OutcomeNode {
     pub artifacts: usize,
 }
 
+/// Standing summary of one current agreement edition attached to a work.
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub(crate) struct AgreementSummary {
+    pub reference: String,
+    pub title: String,
+    pub scope: String,
+    pub author: String,
+    pub endorsed: usize,
+    pub dissented: usize,
+    pub withdrew: usize,
+    pub participants: usize,
+    pub current_brief: bool,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct WorkNode {
     pub id: String,
@@ -272,6 +287,9 @@ pub(crate) struct WorkNode {
     pub outcomes: Vec<String>,
     /// Delivery editions for this work, newest first.
     pub deliveries: Vec<String>,
+    /// Standing head agreements for this work, current brief first.
+    #[allow(dead_code)]
+    pub agreements: Vec<AgreementSummary>,
     pub deliveries_verified: usize,
     pub deliveries_issues: usize,
     pub deliveries_accepted: usize,
@@ -333,6 +351,12 @@ pub(crate) struct DeliveryNode {
     pub checks_passed: usize,
     pub checks_failed: usize,
     pub checks_list: Vec<DeliveryCheck>,
+    #[allow(dead_code)]
+    pub peer_supported: usize,
+    #[allow(dead_code)]
+    pub peer_concern: usize,
+    #[allow(dead_code)]
+    pub peer_inconclusive: usize,
     pub issued_seq: Option<i64>,
     pub issued_created: Option<i64>,
 }
@@ -396,6 +420,7 @@ pub(crate) enum EntryKind {
     Delivery,
     Tool,
     Outcome,
+    Agreement,
     System,
 }
 
@@ -851,7 +876,8 @@ fn classify_kind(kind: &str) -> EntryKind {
         "message" | "reply" | "user_message" | "invitation" | "invitation_response" => EntryKind::Dialogue,
         "delivery" | "delivery_check" | "package_review" => EntryKind::Delivery,
         "tool_result" => EntryKind::Tool,
-        "outcome_changed" | "agreement_proposed" | "agreement_response" => EntryKind::Outcome,
+        "outcome_changed" => EntryKind::Outcome,
+        "agreement_proposed" | "agreement_response" => EntryKind::Agreement,
         _ => EntryKind::System,
     }
 }
@@ -2383,6 +2409,7 @@ impl Builder {
 
         // Deliveries.
         let reviews = &status["delivery_reviews"];
+        let package_reviews = &status["delivery_package_reviews"];
         let mandates = &status["delivery_mandates"];
         let mut deliveries: Vec<DeliveryNode> = rows("deliveries")
             .iter()
@@ -2390,6 +2417,13 @@ impl Builder {
                 let b = &r["body"];
                 let reference = handle(r);
                 let review = &reviews[&reference];
+                let pkg_review = &package_reviews[&reference];
+                let peer_count = |key: &str| {
+                    usize::try_from(pkg_review[key].as_u64().unwrap_or(0)).unwrap_or(usize::MAX)
+                };
+                let peer_supported = peer_count("supported");
+                let peer_concern = peer_count("concern");
+                let peer_inconclusive = peer_count("inconclusive");
                 let checks_list = self.checks.get(&reference).cloned().unwrap_or_default();
                 let checks = checks_list.len();
                 let checks_passed = checks_list.iter().filter(|c| c.passed).count();
@@ -2475,6 +2509,9 @@ impl Builder {
                     checks_passed,
                     checks_failed,
                     checks_list,
+                    peer_supported,
+                    peer_concern,
+                    peer_inconclusive,
                     issued_seq,
                     issued_created,
                     reference,
@@ -2601,6 +2638,80 @@ impl Builder {
             }
         }
 
+        // Standing agreements and position counts (O(N) single-pass grouping).
+        let mut agreement_positions: BTreeMap<&str, (usize, usize, usize)> = BTreeMap::new();
+        for r in rows("agreement_positions") {
+            let b = &r["body"];
+            let agreement_ref = s(b, "agreement");
+            if agreement_ref.is_empty() {
+                continue;
+            }
+            let counts = agreement_positions.entry(agreement_ref).or_default();
+            match s(b, "position") {
+                "endorse" => counts.0 += 1,
+                "dissent" => counts.1 += 1,
+                "withdraw" => counts.2 += 1,
+                _ => {}
+            }
+        }
+        let mut agreements_by_work: BTreeMap<&str, Vec<(Option<&str>, AgreementSummary)>> =
+            BTreeMap::new();
+        for r in rows("agreements") {
+            let ref_obj = &r["reference"];
+            let id = s(ref_obj, "id");
+            let Some(rev) = ref_obj["revision"].as_i64() else {
+                continue;
+            };
+            if id.is_empty() {
+                continue;
+            }
+            let b = &r["body"];
+            let work = s(b, "work");
+            if work.is_empty() {
+                continue;
+            }
+            let reference = format!("agreement:{id}@{rev}");
+            let (endorsed, dissented, withdrew) = agreement_positions
+                .get(reference.as_str())
+                .copied()
+                .unwrap_or((0, 0, 0));
+            let title_str = b["title"]
+                .as_str()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .unwrap_or("Untitled agreement")
+                .to_owned();
+            let scope = s(b, "scope").trim().to_owned();
+            let author = b["author"]["id"]
+                .as_str()
+                .or_else(|| b["author"].as_str())
+                .map(str::trim)
+                .filter(|a| !a.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    if b["author"]["kind"].as_str() == Some("operator") {
+                        "user".to_owned()
+                    } else {
+                        String::new()
+                    }
+                });
+            agreements_by_work.entry(work).or_default().push((
+                b["brief"].as_str(),
+                AgreementSummary {
+                    reference,
+                    title: title_str,
+                    scope,
+                    author,
+                    endorsed,
+                    dissented,
+                    withdrew,
+                    participants: 0,
+                    current_brief: false,
+                },
+            ));
+        }
+        drop(agreement_positions);
+
         // Works.
         let mut works: Vec<WorkNode> = rows("work")
             .iter()
@@ -2612,6 +2723,25 @@ impl Builder {
                 }
                 let kind = b["kind"].as_str().unwrap_or("task");
                 let need = s(b, "original_need");
+                let brief = handle(r);
+                let work_members = members.remove(id).unwrap_or_default();
+                let participants = work_members.len();
+                let mut work_agreements: Vec<AgreementSummary> = agreements_by_work
+                    .remove(id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(ag_brief, mut ag)| {
+                        ag.participants = participants;
+                        ag.current_brief = ag_brief == Some(brief.as_str());
+                        ag
+                    })
+                    .collect();
+                work_agreements.sort_by(|lhs, rhs| {
+                    rhs.current_brief
+                        .cmp(&lhs.current_brief)
+                        .then_with(|| lhs.title.cmp(&rhs.title))
+                        .then_with(|| lhs.reference.cmp(&rhs.reference))
+                });
                 let (events, last_seq, last_created) = self
                     .work_events
                     .get(id)
@@ -2636,11 +2766,12 @@ impl Builder {
                     need: need.to_owned(),
                     kind: kind.to_owned(),
                     phase: s(b, "phase").to_owned(),
-                    brief: handle(r),
+                    brief,
                     requester: s(b, "requester").to_owned(),
-                    members: members.remove(id).unwrap_or_default(),
+                    members: work_members,
                     outcomes: work_outcomes,
                     deliveries: work_deliveries,
+                    agreements: work_agreements,
                     deliveries_verified,
                     deliveries_issues,
                     deliveries_accepted,
@@ -2654,6 +2785,7 @@ impl Builder {
             .collect();
         drop(outcomes_by_work);
         drop(deliveries_by_work);
+        drop(agreements_by_work);
         works.sort_by_key(|w| (!w.is_open(), std::cmp::Reverse(w.last_seq)));
         let mut work_idx: BTreeMap<String, usize> = BTreeMap::new();
         let mut work_last_seq: BTreeMap<String, Option<i64>> = BTreeMap::new();

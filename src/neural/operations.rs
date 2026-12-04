@@ -118,6 +118,11 @@ pub fn package_paths(
         if asset.reference.kind != "asset" || asset.reference.handle() != *reference {
             return Err(failure("delivery artifacts must be exact retained assets"));
         }
+        if asset.body["retired"].as_bool() == Some(true) {
+            return Err(failure(format!(
+                "Cannot deliver retired asset {reference}; select an active revision or unretire it first"
+            )));
+        }
         let path = asset.body["path"]
             .as_str()
             .ok_or_else(|| failure("asset has no logical path"))?;
@@ -1091,6 +1096,7 @@ fn internal(
                 order.insert(did, rowid);
             }
             let reviews = store::delivery_reviews(db)?;
+            let peer_reviews = store::delivery_package_reviews(db)?;
             let mandates = store::delivery_mandates(db, Some(work))?;
             let mut records: Vec<_> = store::list(db, "delivery")?.into_iter().filter(|r| r.body["work"] == *work).collect();
             records.sort_by(|a, b| {
@@ -1113,6 +1119,7 @@ fn internal(
                         "title": r.body["title"],
                         "scope": r.body["scope"],
                         "review": reviews.get(&handle),
+                        "peer_reviews": peer_reviews.get(&handle).cloned().unwrap_or_else(|| json!({"total": 0, "supported": 0, "concern": 0, "inconclusive": 0})),
                         "remaining": r.body["remaining"],
                         "mandate": mandates.get(&handle),
                         "artifact_count": r.body["artifacts"].as_array().map(Vec::len),
@@ -1850,7 +1857,7 @@ fn validate_wait_can_end(
             params![p.persona, snapshot.work],
             |r| r.get(0),
         )?;
-        let peer_active = !p.accepted
+        let peer_active = (!p.accepted && !matches!(p.continuation, Continuation::Stop { .. }))
             || p.pending_resume.is_some()
             || matches!(
                 p.continuation,
@@ -2159,9 +2166,19 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
             _ => BTreeMap::new(),
         };
         part.pending_resume=None;
-        if snapshot.model.is_none()&&persona.model.is_some(){
-            part.context.clear();part.tools.clear();
-            if matches!(part.continuation,Continuation::Ready{..}){part.continuation=Continuation::Ready{purpose:"Consider my actual invitation under my active character model".into()};}
+        if snapshot.model.is_none() && persona.model.is_some() {
+            part.context.clear();
+            part.tools.clear();
+            if (matches!(decision.next_model, NextModel::Activate { .. })
+                && !part.accepted
+                && !part.declined)
+                || matches!(part.continuation, Continuation::Ready { .. })
+            {
+                part.continuation = Continuation::Ready {
+                    purpose: "Consider my actual invitation under my active character model".into(),
+                };
+                part.peer_request_cursors.clear();
+            }
         }
         if persona.model.is_none(){for selection in &part.context{context::bootstrap_reference(db,&snapshot.actor,selection.reference())?;}}
         if switching{store::write(db,"persona",&snapshot.actor,p.reference.revision,&persona,Some(&snapshot.invocation))?;}

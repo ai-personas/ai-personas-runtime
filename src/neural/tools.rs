@@ -161,7 +161,7 @@ pub struct ListDirectory {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceWrite {
-    /// Relative path inside the shared workspace (parent directories are created automatically; #! scripts in .bin/, .local/bin/, or .local/usr/bin/ are set executable 0o755).
+    /// Relative path inside the shared workspace (parent directories are created automatically; any #! shebang script written to any workspace path is automatically marked executable 0o755).
     pub path: String,
     /// Complete UTF-8 file contents to write atomically.
     pub text: String,
@@ -532,8 +532,8 @@ pub const NAMES: &[(&str,&str)] = &[
     ("peer.respond","Accept or decline your actual invitation, recording your own commitment only."),
     ("work.commitment","Revise your own accepted contribution as the work develops, retaining the earlier commitment and explaining unfinished obligations. Does not change the original need, assign peers or resume anyone."),
     ("work.agreements","Find proposed arrangements and earlier editions in this activity. Select an exact edition to read its complete terms, attributed endorsements, dissent and withdrawals."),
-    ("work.propose_agreement","Propose a scoped, versioned arrangement under the current brief, or revise an exact latest edition you read. Each participant chooses their own position on the new terms."),
-    ("work.agreement_position","Endorse, dissent or withdraw your own position on an exact edition whose full terms reached this decision. Give your reason. Prior responses stay recorded."),
+    ("work.propose_agreement","Propose a scoped, versioned arrangement under the current brief, or revise an exact latest edition you read via base (revising creates a new edition requiring fresh endorsements). Proposing does not auto-endorse the author; chain a same-turn work.agreement_position with agreement:\"$op_id\" to endorse immediately, and each participant chooses their own position on the new edition."),
+    ("work.agreement_position","Endorse, dissent or withdraw your own position on an exact edition whose full terms reached this decision (or on a same-turn work.propose_agreement via agreement:\"$op_id\"). Give your reason. Positions are edition-specific—a revised edition proposed via base requires fresh endorsements—and prior responses stay recorded."),
     ("work.leave","Formally leave your accepted participation and stop. Unfinished owned outcomes become unowned, unanswered offers close, and pending effects are withdrawn. State any additional remaining duties. An ordinary stop preserves membership."),
     ("work.assume","Accept an exact currently unowned unfinished outcome in this activity. Only a participating volunteer can do this for themself."),
     ("work.handoff","Offer an exact unfinished outcome to another participant, withdraw your offer or answer an offer addressed to you. Responsibility transfers only on the recipient's accepted response."),
