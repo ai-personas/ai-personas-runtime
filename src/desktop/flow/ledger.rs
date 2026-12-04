@@ -524,6 +524,8 @@ fn is_problem_verdict(verdict: &str) -> bool {
             | "error"
             | "invalid"
             | "disputed"
+            | "dissent"
+            | "dissented"
             | "problem"
             | "contradicted"
             | "declined"
@@ -4888,12 +4890,33 @@ impl FlowEngine {
                 headline = collapse_single_line(head_src, HEADLINE_MAX_CHARS);
                 body_preview = collapse_single_line(&ev.primary_text, BODY_PREVIEW_MAX_CHARS);
             }
-            "agreement_proposed" | "agreement_response" | "human_request"
-            | "human_request_packet" | "requirements_amended" | "explicit_resume" => {
+            "agreement_proposed" | "agreement_response" => {
+                kind = FlowRelayKind::Agreement;
+                kind_badge = if ev.kind == "agreement_proposed" {
+                    "Agreement"
+                } else {
+                    match verdict.as_deref().map(str::trim) {
+                        Some(v) if v.eq_ignore_ascii_case("endorse") => "Endorsed",
+                        Some(v) if v.eq_ignore_ascii_case("dissent") => "Dissented",
+                        Some(v) if v.eq_ignore_ascii_case("withdraw") => "Withdrew",
+                        _ => "Position",
+                    }
+                }
+                .to_owned();
+                headline = ev
+                    .title
+                    .as_deref()
+                    .map(|t| collapse_single_line(t, HEADLINE_MAX_CHARS))
+                    .unwrap_or_else(|| collapse_single_line(&ev.primary_text, HEADLINE_MAX_CHARS));
+                body_preview = collapse_single_line(&ev.primary_text, BODY_PREVIEW_MAX_CHARS);
+                if let Some(v) = &verdict {
+                    problem = is_problem_verdict(v);
+                }
+            }
+            "human_request" | "human_request_packet" | "requirements_amended"
+            | "explicit_resume" => {
                 kind = FlowRelayKind::Handoff;
                 kind_badge = match ev.kind.as_str() {
-                    "agreement_proposed" => "Agreement",
-                    "agreement_response" => "Position",
                     "human_request" => "Human Req",
                     "human_request_packet" => "Req Packet",
                     "requirements_amended" => "Amended",

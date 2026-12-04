@@ -356,12 +356,19 @@ impl App {
                     outcome["reference"]["revision"]
                 );
                 let ownership = &self.snapshot.status["outcome_ownership"][&reference];
-                let gap = ownership["state"] == "follow_through_gap";
-                let unowned = ownership["state"] == "unowned";
+                let withdrawn = ownership["state"] == "withdrawn" || s(b, "state") == "withdrawn";
+                let gap = !withdrawn && ownership["state"] == "follow_through_gap";
+                let unowned = !withdrawn && ownership["state"] == "unowned";
                 let description = s(b, "description");
+                let prefix = if withdrawn {
+                    "Withdrawn · "
+                } else if gap {
+                    "Follow-through gap · "
+                } else {
+                    ""
+                };
                 let heading = format!(
-                    "{}{} · {}",
-                    if gap { "Follow-through gap · " } else { "" },
+                    "{prefix}{} · {}",
                     if unowned {
                         "Unowned"
                     } else {
@@ -1534,7 +1541,7 @@ impl App {
                                 } else {
                                     (p.field, p.muted, Stroke::new(0.75_f32, p.hairline))
                                 };
-                                let files_lbl = if compact && !open { "☰" } else { "☰ Files" };
+                                let files_lbl = "Files";
                                 let mut rt = RichText::new(files_lbl).size(11.5_f32).color(files_ink);
                                 if open {
                                     rt = rt.strong();
@@ -2233,7 +2240,7 @@ impl App {
                                 );
                                 if !self.stage.artifacts_sidebar_open {
                                     ui.add_space(8.0_f32);
-                                    if ui.button("☰ Show files drawer").clicked() {
+                                    if ui.button("Show files drawer").clicked() {
                                         self.stage.artifacts_sidebar_open = true;
                                     }
                                 }

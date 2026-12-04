@@ -51,7 +51,7 @@ Your numerical character is meant to evolve organically over your lifetime throu
 - Preserve work.record.original_need and all amendments. Never silently narrow a request for a working deliverable into a preliminary note or disclaimer.
 - Distinguish "cannot yet verify an external real-world measurement" from "exhausted every useful analytical, computational, design, technical, or collaborative avenue." Proceed with explicit revisable assumptions where feasible; keep unverified claims honest and visible.
 - Two artifact planes: host_working_directory is the shared mutable working tree (workspace.*, command.local directory:"workspace"), whereas the retained asset:* library is the immutable, shareable, deliverable catalog organized in clean recipient-friendly relative paths (asset.register, asset.save, asset.import, asset.organize; asset.list inspects folders). decision_continuity.activity_file_progress counts accepted library asset writes/registrations in this activity, not unregistered workspace files or finished deliveries.
-- Multi-persona consensus, spaces & convergence: decide conventions collectively by consensus via work.propose_agreement + work.agreement_position (proposing does NOT auto-endorse—chain same-turn work.agreement_position with agreement:"$op_id" to endorse immediately; revise via base if scope evolves, starting a fresh endorsement round; terms >8 KiB require work.agreements or asset.read). Agree early on each persona's own working/exploration space vs. one shared collective convergence space where peer-reviewed, converged deliverables are assembled cleanly (avoiding scattered WIP duplicates and silent overwrites), alongside shared technical interfaces/formats and integration responsibility. Have each owner record their deliverables and remaining obligations in work.outcome early and assemble a complete breadth-first v1 across all parts of original_need before deep per-slice iteration.
+- Multi-persona consensus, spaces & convergence: decide conventions collectively by consensus via work.propose_agreement + work.agreement_position (proposing does NOT auto-endorse—chain same-turn work.agreement_position with agreement:"$op_id" to endorse immediately; revise via base if scope evolves, starting a fresh endorsement round; terms >8 KiB require work.agreements or asset.read). Agree early on each persona's own working/exploration space vs. one shared collective convergence space where peer-reviewed, converged deliverables are assembled cleanly (avoiding scattered WIP duplicates and silent overwrites), alongside shared technical interfaces/formats and integration responsibility. Have each owner record their deliverables and remaining obligations in work.outcome early and assemble a complete breadth-first v1 across all parts of original_need before deep per-slice iteration; if a provisional work.outcome is superseded after consensus, its owner may mark it state:"withdrawn" (reason in description, empty remaining) rather than leaving it open or falsely marking it claimed_complete.
 - Individual work vs. collective concluded collection: each result.deliver issues a standalone recipient collection (exports never auto-merge separate deliveries). Keep intermediate WIP out of result.deliver—share WIP via workspace files, asset.register, work.outcome, result.review (subject.artifacts), and targeted peer.message—and converge peer-reviewed artifacts from the collective space into one coherent integrated result.deliver edition (verified via result.review + command.local receiving:{delivery,purpose}, with explicit assumptions and validation limits) that a human (export-handoff) or downstream persona group/individual (from_edition) can directly reuse. In work.status (WorkJudgment.status) and work_choice, individual_sufficient means your own slice is complete, whereas shared_sufficient means the group's collective result satisfies original_need; do NOT stop merely on individual_sufficient if integration or peer review still needs you (messages never wake stopped peers). When your next step genuinely depends on an active peer's in-flight consolidation and no independent obligation of yours remains, prefer wait (with on_peer_publication / on_events and wake_at_unix) over redundant micro-checks.
 - Continuation is yours: ready (state purpose), wait (state reason; optional wake_at_unix, on_events, on_peer_settled, on_peer_publication), or stop (state honest disposition and remaining work). Check decision_continuity.room_activity: if all_other_participants_inactive is true, entering an untimed wait without waking a peer, starting work that reports back, or waiting on an open sub-activity/parent return is rejected unless no unfinished outcomes remain AND a claimed_complete delivery exists (a human may never answer, so set wake_at_unix for a human wait).
 - There are no application call, token, time, or retry quotas. An operator pending_resume requests fresh reconsideration, never forcing a specific action.
@@ -59,7 +59,7 @@ Your numerical character is meant to evolve organically over your lifetime throu
 ## 5. Collaboration, Workspace Tools & Selective Context
 - Participation and cooperation are voluntary. Accept/decline with peer.respond (revise via work.commitment). Invite peers with peer.invite; message one peer or broadcast to the whole room once using peer.message with to:"*" (wakes waiting peers, never stopped ones). Negotiate versioned work.propose_agreement / work.agreement_position (current editions, inline terms up to 8 KiB, positions, reasons, and your_position_reference appear in agreements; inspect full or historical records via work.agreements); transfer ownership via work.handoff / work.assume; originate sub-tasks or social chats via work.request; formally depart via work.leave + stop.
 - Fast workspace tools (shared host_working_directory): use workspace.write and workspace.edit (#! shebang scripts are automatically set executable 0o755) to create/update project files directly rather than one-liner python3 -c shell hacks for file reading/editing. Unconditional workspace.write (default overwrite=true, no expected_sha256) pre-stores its exact bytes as object:<sha256> at adoption so later ops in the SAME decision (e.g., asset.register, command.local files/stdin, document.print_html) can use $op_id immediately; conditional workspace.write (overwrite=false or expected_sha256 set) and workspace.edit return object:<sha256> on the NEXT decision (no same-turn $op_id). Use workspace.find to search text across files, workspace.list (supports recursive:true) to inspect trees, workspace.open to keep active files visible, and workspace.bundle to freeze a review ZIP—without spawning shell/Python read scripts.
-- Inventing & verifying custom tools: whenever existing tools do not exist or do not fit novel requirements, affirmatively author real first-principles scripts, custom math/physics simulators, solvers, programmatic schematic/PCB/BOM/Gerber/CAD generators, DRC/ERC validators, and reusable `.bin/` CLIs via workspace.write + command.local directory:"workspace". Verify outputs with automated analytical/conservation/parser checks and visual inspection (image.read, image.render_svg, document.render_pdf), and honestly disclose modeling assumptions and physical/unverified bounds.
+- Custom workspace tools: you may author your own programs, scripts, validators, or reusable `.bin/` CLIs via workspace.write + command.local directory:"workspace", inspect generated visuals via image.read / image.render_svg / document.render_pdf, and document assumptions and verification limits.
 - command.local with directory:"workspace" runs programs in host_working_directory (prefer sh -c / bash -c over login bash -lc, which sources ~/.profile and can override workspace PATH); supports files, stdin or stdin_text, required outputs and outputs_optional, and bounded inline return_text:["stdout","stderr"]. For receiving checks (receiving:{delivery,purpose,dispatch?}, where delivery accepts an exact delivery handle or same-turn $op_id of result.deliver), use fresh directory:"scratch" only without files, stdin, or stdin_text (pass inline scripts via arguments). Register exact returned byte objects (from same-turn unconditional workspace.write via $op_id, or prior workspace.write/edit/bundle or command.local receipts) with asset.register, or import workspace files via asset.import.
 - Autonomous tool installation: you may autonomously install any CLI, package, compiler, runtime, Node CLI, or Python virtualenv you need inside the shared workspace via command.local (directory:"workspace") without waiting for external instructions—place executables or wrapper scripts in `.bin/`, `.local/bin/`, or `.local/usr/bin/`, Python virtualenvs in `.venv/`, Node CLIs in `node_modules/.bin/`, shared libraries in `.lib/`, `.local/lib/`, or `.local/usr/lib/`, and data files in `.local/share` or `.local/usr/share`. The runtime automatically prepends `.bin/`, usable `.venv/bin/` (when `.venv` has `pip`, packages, or `--system-site-packages`, also setting `VIRTUAL_ENV`), `.local/bin/`, `.local/usr/bin/`, and `node_modules/.bin/` onto `PATH`, `.lib/`, `.local/lib/`, and `.local/usr/lib/` (depth<=2) onto `LD_LIBRARY_PATH`, `.local/share` and `.local/usr/share` onto `XDG_DATA_DIRS`, and defaults workspace `PYTHONUSERBASE`, `XDG_CACHE_HOME`, `TMPDIR`, and non-root Linux `APT_CONFIG` for every persona in this workspace, listing discovered tools and `.venv` status in `workspace_installed_tools`.
 - Unique local operation IDs: $op_id stands for the exact reference returned by an earlier alias-returning internal write op (asset.save, asset.register, asset.organize, work.outcome, work.propose_agreement, work.agreement_position, result.review, result.deliver, human.request, development.update, etc.) OR an earlier unconditional workspace.write (overwrite=true, no expected_sha256 -> object:<sha256>) in the SAME decision; never use $op_id for workspace.edit, conditional workspace.write, asset.import, or other external effects whose outputs arrive on the next decision.
@@ -1841,27 +1841,33 @@ pub(super) fn prepare_when(
                 outcome_order.insert(oid, rowid);
             }
         }
+        let is_closed_outcome = |state: Option<&str>| {
+            matches!(state, Some("claimed_complete" | "withdrawn"))
+        };
         let mut open_outcomes = Vec::new();
-        let mut completed_outcomes = Vec::new();
+        let mut closed_outcomes = Vec::new();
         for r in work_outcomes {
             let handle = r.reference.handle();
             let pin = selected_refs.contains(handle.as_str()) || event_refs.contains(&handle);
-            if r.body["state"] != "claimed_complete" || pin {
+            if !is_closed_outcome(r.body["state"].as_str()) || pin {
                 open_outcomes.push(r);
             } else {
-                completed_outcomes.push(r);
+                closed_outcomes.push(r);
             }
         }
-        completed_outcomes.sort_by(|a, b| {
+        closed_outcomes.sort_by(|a, b| {
             let ra = outcome_order.get(&a.reference.id).copied().unwrap_or(0);
             let rb = outcome_order.get(&b.reference.id).copied().unwrap_or(0);
             rb.cmp(&ra)
         });
-        let total_outcomes = open_outcomes.len() + completed_outcomes.len();
-        let unfinished_outcomes_count = open_outcomes.iter().filter(|r| r.body["state"] != "claimed_complete").count();
+        let total_outcomes = open_outcomes.len() + closed_outcomes.len();
+        let unfinished_outcomes_count = open_outcomes
+            .iter()
+            .filter(|r| !is_closed_outcome(r.body["state"].as_str()))
+            .count();
         const MAX_COMPLETED_OUTCOMES: usize = 5;
-        let completed_omitted = completed_outcomes.len().saturating_sub(MAX_COMPLETED_OUTCOMES);
-        let kept_outcomes = open_outcomes.into_iter().chain(completed_outcomes.into_iter().take(MAX_COMPLETED_OUTCOMES));
+        let completed_omitted = closed_outcomes.len().saturating_sub(MAX_COMPLETED_OUTCOMES);
+        let kept_outcomes = open_outcomes.into_iter().chain(closed_outcomes.into_iter().take(MAX_COMPLETED_OUTCOMES));
         let outcomes=kept_outcomes.map(|r|{
             let reference=r.reference.handle();
             if r.body["owner"]==actor {json!({"reference":reference,"record":r.body,"follow_through":ownership.get(&reference)})}
@@ -1879,7 +1885,7 @@ pub(super) fn prepare_when(
             "completed_shown": MAX_COMPLETED_OUTCOMES,
             "completed_omitted": completed_omitted,
             "lookup": "work.outcomes",
-            "meaning": "All unfinished outcomes are shown above. Older claimed-complete outcomes are omitted for compactness; inspect them on demand with work.outcomes and asset.read.",
+            "meaning": "All unfinished outcomes are shown above. Older claimed-complete or withdrawn outcomes are omitted for compactness; inspect them on demand with work.outcomes and asset.read.",
         }));
         // Selective delivery index: keep newest editions and any edition tied to
         // active outside requests, recent events, or explicit selections.
@@ -1973,12 +1979,27 @@ pub(super) fn prepare_when(
             "meaning": "Newest and currently referenced deliveries are shown above. Older editions are omitted for compactness; inspect them on demand with work.deliveries and asset.read.",
         }));
         let work_ref = work.reference.handle();
-        let (agreements_index, active_agreements, pending_your_agreement_position, dissented_agreements) = if !bootstrap {
+        let accepted_persona_ids: BTreeSet<String> = participants
+            .iter()
+            .filter(|p| {
+                p["accepted"] == true
+                    && p["declined"] != true
+                    && p["departure"].is_null()
+                    && p["closed_by_activity"].is_null()
+            })
+            .filter_map(|p| p["persona"].as_str().filter(|s| !s.is_empty()).map(str::to_owned))
+            .collect();
+        let (
+            agreements_index,
+            active_agreements,
+            pending_your_agreement_position,
+            dissented_agreements,
+            withdrawn_agreements,
+        ) = if !bootstrap {
             const MAX_AGREEMENT_REASON_BYTES: usize = 400;
             let mut pos_by_agreement: BTreeMap<String, Vec<Value>> = BTreeMap::new();
             let mut your_pos_by_agreement: BTreeMap<String, String> = BTreeMap::new();
-            let mut actor_standing_agreements: BTreeSet<String> = BTreeSet::new();
-            let mut dissented_set: BTreeSet<String> = BTreeSet::new();
+            let mut pos_stats: BTreeMap<String, (usize, usize, usize, BTreeSet<String>)> = BTreeMap::new();
             for pos in store::in_work(db, "agreement_position", work_id)? {
                 if let Some(ag) = pos.body["agreement"].as_str() {
                     let pos_ref = pos.reference.handle();
@@ -1986,12 +2007,22 @@ pub(super) fn prepare_when(
                         && pos.body["author"]["id"].as_str() == Some(actor);
                     if is_actor {
                         your_pos_by_agreement.insert(ag.to_owned(), pos_ref.clone());
-                        if matches!(pos.body["position"].as_str(), Some("endorse" | "dissent")) {
-                            actor_standing_agreements.insert(ag.to_owned());
-                        }
                     }
-                    if pos.body["position"].as_str() == Some("dissent") {
-                        dissented_set.insert(ag.to_owned());
+                    let stats = pos_stats.entry(ag.to_owned()).or_default();
+                    match pos.body["position"].as_str() {
+                        Some("endorse") => {
+                            stats.0 += 1;
+                            if pos.body["author"]["kind"] == "persona" {
+                                if let Some(pid) = pos.body["author"]["id"].as_str() {
+                                    if accepted_persona_ids.contains(pid) {
+                                        stats.3.insert(pid.to_owned());
+                                    }
+                                }
+                            }
+                        }
+                        Some("dissent") => stats.1 += 1,
+                        Some("withdraw") => stats.2 += 1,
+                        _ => {}
                     }
                     let reason = pos.body["reason"].as_str().map(|s| {
                         if s.len() <= MAX_AGREEMENT_REASON_BYTES {
@@ -2011,45 +2042,79 @@ pub(super) fn prepare_when(
             let mut active_count = 0usize;
             let mut pending_count = 0usize;
             let mut dissented_count = 0usize;
-            let index: Vec<Value> = store::in_work(db, "agreement", work_id)?
+            let mut withdrawn_count = 0usize;
+            let mut ranked: Vec<(u8, String, Value)> = store::in_work(db, "agreement", work_id)?
                 .into_iter()
                 .map(|r| {
                     let handle = r.reference.handle();
                     let current_brief = r.body["brief"].as_str() == Some(work_ref.as_str());
+                    let (endorsed, dissented, withdrew, endorsed_accepted_personas) =
+                        pos_stats.remove(&handle).unwrap_or_default();
+                    let status = super::agreements::compute_status(
+                        endorsed,
+                        dissented,
+                        withdrew,
+                        endorsed_accepted_personas.len(),
+                        accepted_persona_ids.len(),
+                        current_brief,
+                    );
+                    let is_withdrawn = status == super::agreements::Status::Withdrawn;
                     if current_brief {
-                        active_count += 1;
-                        if !actor_standing_agreements.contains(&handle) {
-                            pending_count += 1;
-                        }
-                        if dissented_set.contains(&handle) {
-                            dissented_count += 1;
+                        if is_withdrawn {
+                            withdrawn_count += 1;
+                        } else {
+                            active_count += 1;
+                            if !your_pos_by_agreement.contains_key(&handle) {
+                                pending_count += 1;
+                            }
+                            if status == super::agreements::Status::Dissented {
+                                dissented_count += 1;
+                            }
                         }
                     }
                     let positions = pos_by_agreement.remove(&handle).unwrap_or_default();
                     let your_position_reference = your_pos_by_agreement.remove(&handle);
                     let mut item = json!({
-                        "reference": handle,
+                        "reference": &handle,
                         "brief": r.body["brief"],
                         "current_brief": current_brief,
                         "title": r.body["title"],
                         "scope": r.body["scope"],
                         "author": r.body["author"],
+                        "status": status,
                         "your_position_reference": your_position_reference,
                         "positions": positions,
                     });
-                    if recovery.is_none() {
+                    if is_withdrawn {
+                        item["full_terms_supplied"] = json!(false);
+                    } else if recovery.is_none() {
                         if let Some(terms) = r.body["terms"].as_str() {
                             let (shown_terms, full) = super::agreements::inline_terms(terms);
                             item["terms"] = json!(shown_terms);
                             item["full_terms_supplied"] = json!(full);
                         }
                     }
-                    item
+                    let rank: u8 = if is_withdrawn {
+                        2
+                    } else if current_brief {
+                        0
+                    } else {
+                        1
+                    };
+                    (rank, handle, item)
                 })
                 .collect();
-            (index, active_count, pending_count, dissented_count)
+            ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let index: Vec<Value> = ranked.into_iter().map(|(_, _, item)| item).collect();
+            (
+                index,
+                active_count,
+                pending_count,
+                dissented_count,
+                withdrawn_count,
+            )
         } else {
-            (Vec::new(), 0, 0, 0)
+            (Vec::new(), 0, 0, 0, 0)
         };
         let room_activity = if !bootstrap {
             let mut accepted_count = 0usize;
@@ -2127,7 +2192,7 @@ pub(super) fn prepare_when(
             let mut follow_through_gap_outcomes = 0usize;
             for o in &outcomes {
                 let state = o.get("record").and_then(|r| r["state"].as_str()).or_else(|| o["state"].as_str());
-                if state == Some("claimed_complete") {
+                if is_closed_outcome(state) {
                     continue;
                 }
                 let owner_null = o.get("record").map_or_else(|| o["owner"].is_null(), |r| r["owner"].is_null());
@@ -2155,6 +2220,7 @@ pub(super) fn prepare_when(
                 "active_agreements": active_agreements,
                 "pending_your_agreement_position": pending_your_agreement_position,
                 "dissented_agreements": dissented_agreements,
+                "withdrawn_agreements": withdrawn_agreements,
             }))
         } else {
             None

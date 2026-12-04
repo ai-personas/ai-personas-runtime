@@ -88,6 +88,10 @@ fn is_hidden_name(name: &OsStr) -> bool {
     name.as_bytes().starts_with(b".")
 }
 
+fn is_pycache_dir(name: &OsStr, kind: std::fs::FileType) -> bool {
+    kind.is_dir() && name.as_bytes() == b"__pycache__"
+}
+
 fn open_root_dir(root: &Path) -> Result<File> {
     let dir = File::open(root)?;
     if !dir.metadata()?.is_dir() {
@@ -181,6 +185,9 @@ fn walk_list(
             continue;
         }
         let kind = entry.file_type()?;
+        if !ctx.include_hidden && is_pycache_dir(&name, kind) {
+            continue;
+        }
         let bytes = if kind.is_file() {
             match entry.metadata() {
                 Ok(meta) => Some(meta.len()),
@@ -570,7 +577,7 @@ fn walk_find(dir_fd: &File, prefix: &str, depth: usize, ctx: &mut FindCtx<'_>) -
             continue;
         }
         let kind = entry.file_type()?;
-        if kind.is_symlink() {
+        if kind.is_symlink() || (!ctx.include_hidden && is_pycache_dir(&name, kind)) {
             continue;
         }
         items.push((name, kind));

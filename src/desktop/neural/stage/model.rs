@@ -264,6 +264,20 @@ pub(crate) struct AgreementSummary {
     pub withdrew: usize,
     pub participants: usize,
     pub current_brief: bool,
+    pub status: ai_personas::neural::agreements::Status,
+}
+
+#[allow(dead_code)]
+impl AgreementSummary {
+    pub(crate) fn is_withdrawn(&self) -> bool {
+        self.status == ai_personas::neural::agreements::Status::Withdrawn
+    }
+    pub(crate) fn is_active(&self) -> bool {
+        self.current_brief && !self.is_withdrawn()
+    }
+    pub(crate) fn has_consensus(&self) -> bool {
+        self.status == ai_personas::neural::agreements::Status::Consensus
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -294,6 +308,8 @@ pub(crate) struct WorkNode {
     pub deliveries_issues: usize,
     pub deliveries_accepted: usize,
     pub outcomes_complete: usize,
+    #[allow(dead_code)]
+    pub outcomes_active: usize,
     pub open_requests: usize,
     #[allow(dead_code)]
     pub events: usize,
@@ -671,9 +687,14 @@ fn handle(record: &Value) -> String {
     format!("{}:{}@{}", s(r, "kind"), s(r, "id"), r["revision"])
 }
 
+pub(crate) fn outcome_is_withdrawn(o: &OutcomeNode) -> bool {
+    o.state == "withdrawn" || o.ownership_state == "withdrawn"
+}
+
 fn outcome_is_complete(o: &OutcomeNode) -> bool {
-    matches!(o.state.as_str(), "complete" | "done" | "claimed_complete")
-        || o.ownership_state == "claimed_complete"
+    !outcome_is_withdrawn(o)
+        && (matches!(o.state.as_str(), "complete" | "done" | "claimed_complete")
+            || o.ownership_state == "claimed_complete")
 }
 
 fn outcome_short_title(description: &str) -> String {
@@ -1066,7 +1087,15 @@ fn summarize(event: &Value) -> String {
             format!("{verdict} · {}", text(&["commitment", "reason"]))
         }
         "package_review" => format!("Review {} · {}", s(body, "verdict"), text(&["criterion"])),
-        "agreement_proposed" | "agreement_response" => {
+        "agreement_proposed" => {
+            let title_str = text(&["title", "scope", "reason"]);
+            if title_str.is_empty() {
+                "Proposed agreement".to_owned()
+            } else {
+                format!("Proposed agreement · {title_str}")
+            }
+        }
+        "agreement_response" => {
             format!("Agreement {} · {}", s(body, "position"), text(&["title", "reason"]))
         }
         "model_changed" => format!("Character changed · epoch {}", body["epoch"]),
@@ -2319,7 +2348,12 @@ impl Builder {
         for r in rows("participation") {
             let b = &r["body"];
             let persona = s(b, "persona");
-            if b["accepted"] == true && b["declined"] != true && b["departure"].is_null() {
+            if !persona.is_empty()
+                && b["accepted"] == true
+                && b["declined"] != true
+                && b["departure"].is_null()
+                && b["closed_by_activity"].is_null()
+            {
                 members
                     .entry(s(b, "work"))
                     .or_default()
@@ -2381,8 +2415,9 @@ impl Builder {
             .filter(|o| !o.id.is_empty())
             .collect();
         outcomes.sort_by(|a, b| {
-            outcome_is_complete(a)
-                .cmp(&outcome_is_complete(b))
+            outcome_is_withdrawn(a)
+                .cmp(&outcome_is_withdrawn(b))
+                .then_with(|| outcome_is_complete(a).cmp(&outcome_is_complete(b)))
                 .then_with(|| a.work.cmp(&b.work))
                 .then_with(|| a.id.cmp(&b.id))
         });
@@ -2595,7 +2630,7 @@ impl Builder {
         }
 
         // Single-pass outcome and delivery grouping for works, owners, and indices.
-        let mut outcomes_by_work: BTreeMap<&str, (Vec<String>, usize)> = BTreeMap::new();
+        let mut outcomes_by_work: BTreeMap<&str, (Vec<String>, usize, usize)> = BTreeMap::new();
         let mut outcomes_by_owner: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut outcome_idx: BTreeMap<String, usize> = BTreeMap::new();
         for (i, o) in outcomes.iter().enumerate() {
@@ -2603,8 +2638,11 @@ impl Builder {
             outcome_idx.entry(o.id.clone()).or_insert(i);
             let slot = outcomes_by_work.entry(o.work.as_str()).or_default();
             slot.0.push(o.reference.clone());
-            if outcome_is_complete(o) {
-                slot.1 += 1;
+            if !outcome_is_withdrawn(o) {
+                slot.2 += 1;
+                if outcome_is_complete(o) {
+                    slot.1 += 1;
+                }
             }
             if !o.owner.is_empty() {
                 outcomes_by_owner
@@ -2639,7 +2677,8 @@ impl Builder {
         }
 
         // Standing agreements and position counts (O(N) single-pass grouping).
-        let mut agreement_positions: BTreeMap<&str, (usize, usize, usize)> = BTreeMap::new();
+        let mut agreement_positions: BTreeMap<&str, (usize, usize, usize, BTreeSet<&str>)> =
+            BTreeMap::new();
         for r in rows("agreement_positions") {
             let b = &r["body"];
             let agreement_ref = s(b, "agreement");
@@ -2648,14 +2687,24 @@ impl Builder {
             }
             let counts = agreement_positions.entry(agreement_ref).or_default();
             match s(b, "position") {
-                "endorse" => counts.0 += 1,
+                "endorse" => {
+                    counts.0 += 1;
+                    if b["author"]["kind"] == "persona" {
+                        let author_id = s(&b["author"], "id");
+                        if !author_id.is_empty() {
+                            counts.3.insert(author_id);
+                        }
+                    }
+                }
                 "dissent" => counts.1 += 1,
                 "withdraw" => counts.2 += 1,
                 _ => {}
             }
         }
-        let mut agreements_by_work: BTreeMap<&str, Vec<(Option<&str>, AgreementSummary)>> =
-            BTreeMap::new();
+        let mut agreements_by_work: BTreeMap<
+            &str,
+            Vec<(Option<&str>, BTreeSet<&str>, AgreementSummary)>,
+        > = BTreeMap::new();
         for r in rows("agreements") {
             let ref_obj = &r["reference"];
             let id = s(ref_obj, "id");
@@ -2671,10 +2720,9 @@ impl Builder {
                 continue;
             }
             let reference = format!("agreement:{id}@{rev}");
-            let (endorsed, dissented, withdrew) = agreement_positions
-                .get(reference.as_str())
-                .copied()
-                .unwrap_or((0, 0, 0));
+            let (endorsed, dissented, withdrew, endorsed_personas) = agreement_positions
+                .remove(reference.as_str())
+                .unwrap_or_default();
             let title_str = b["title"]
                 .as_str()
                 .map(str::trim)
@@ -2697,6 +2745,7 @@ impl Builder {
                 });
             agreements_by_work.entry(work).or_default().push((
                 b["brief"].as_str(),
+                endorsed_personas,
                 AgreementSummary {
                     reference,
                     title: title_str,
@@ -2707,6 +2756,7 @@ impl Builder {
                     withdrew,
                     participants: 0,
                     current_brief: false,
+                    status: ai_personas::neural::agreements::Status::Open,
                 },
             ));
         }
@@ -2730,15 +2780,33 @@ impl Builder {
                     .remove(id)
                     .unwrap_or_default()
                     .into_iter()
-                    .map(|(ag_brief, mut ag)| {
+                    .map(|(ag_brief, endorsed_personas, mut ag)| {
+                        let mut endorsed_accepted_participants = 0usize;
+                        for pid in endorsed_personas {
+                            if work_members.iter().any(|m| m.as_str() == pid) {
+                                endorsed_accepted_participants += 1;
+                            }
+                        }
                         ag.participants = participants;
                         ag.current_brief = ag_brief == Some(brief.as_str());
+                        ag.status = ai_personas::neural::agreements::compute_status(
+                            ag.endorsed,
+                            ag.dissented,
+                            ag.withdrew,
+                            endorsed_accepted_participants,
+                            participants,
+                            ag.current_brief,
+                        );
                         ag
                     })
                     .collect();
                 work_agreements.sort_by(|lhs, rhs| {
-                    rhs.current_brief
-                        .cmp(&lhs.current_brief)
+                    rhs.is_active()
+                        .cmp(&lhs.is_active())
+                        .then_with(|| lhs.is_withdrawn().cmp(&rhs.is_withdrawn()))
+                        .then_with(|| rhs.current_brief.cmp(&lhs.current_brief))
+                        .then_with(|| rhs.dissented.cmp(&lhs.dissented))
+                        .then_with(|| rhs.endorsed.cmp(&lhs.endorsed))
                         .then_with(|| lhs.title.cmp(&rhs.title))
                         .then_with(|| lhs.reference.cmp(&rhs.reference))
                 });
@@ -2752,7 +2820,7 @@ impl Builder {
                             acc.max_created,
                         )
                     });
-                let (work_outcomes, outcomes_complete) =
+                let (work_outcomes, outcomes_complete, outcomes_active) =
                     outcomes_by_work.remove(id).unwrap_or_default();
                 let (
                     work_deliveries,
@@ -2776,6 +2844,7 @@ impl Builder {
                     deliveries_issues,
                     deliveries_accepted,
                     outcomes_complete,
+                    outcomes_active,
                     open_requests: requests_by_work.get(id).copied().unwrap_or(0),
                     events,
                     last_seq,
@@ -3341,7 +3410,7 @@ impl Builder {
                 let active_outcome_id = owned_outcomes
                     .iter()
                     .filter_map(|r| self.outcome_idx.get(r).and_then(|&i| self.outcomes.get(i)))
-                    .filter(|o| !outcome_is_complete(o))
+                    .filter(|o| !outcome_is_complete(o) && !outcome_is_withdrawn(o))
                     .min_by_key(|o| {
                         let on_active_work = work.as_deref() == Some(o.work.as_str());
                         let in_progress = matches!(

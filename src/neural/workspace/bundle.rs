@@ -17,7 +17,7 @@ use std::{
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Bundle {
-    /// Named project-relative files or directories. Directories include all descendant regular files, including hidden files. No globs.
+    /// Named project-relative files or directories. Directories include all descendant regular files, including hidden files (excluding `__pycache__` subdirectories unless explicitly named). No globs.
     pub paths: Vec<String>,
     /// Exact paths or subtrees to leave out. Each must occur below a selection.
     #[serde(default)]
@@ -77,7 +77,8 @@ pub(crate) fn capture(
 ) -> Result<Capture> {
     input.validate()?;
     let root = File::open(root)?;
-    let mut pending: BTreeSet<String> = input.paths.into_iter().collect();
+    let explicit_paths: BTreeSet<String> = input.paths.into_iter().collect();
+    let mut pending = explicit_paths.clone();
     let mut exclusions: BTreeSet<String> = input.exclude.into_iter().collect();
     let mut members = Vec::new();
     let mut names = BTreeMap::new();
@@ -102,11 +103,32 @@ pub(crate) fn capture(
         if metadata.is_dir() {
             for entry in directory_entries(&file)? {
                 check()?;
-                let part = entry?
+                let entry = entry?;
+                let part = entry
                     .file_name()
                     .into_string()
                     .map_err(|_| failure(format!("Non-UTF-8 member under {name:?}")))?;
-                pending.insert(format!("{name}/{part}"));
+                let child = format!("{name}/{part}");
+                if part == "__pycache__" && entry.file_type()?.is_dir() {
+                    let child_path = Path::new(&child);
+                    exclusions.retain(|excluded| {
+                        let excluded_path = Path::new(excluded);
+                        if !excluded_path.starts_with(child_path) {
+                            return true;
+                        }
+                        let covered_by_explicit = explicit_paths.iter().any(|p| {
+                            let p = Path::new(p);
+                            p.starts_with(child_path) && excluded_path.starts_with(p)
+                        });
+                        if covered_by_explicit {
+                            return true;
+                        }
+                        excluded.as_str() != child.as_str()
+                            && open_relative(&root, excluded_path).is_err()
+                    });
+                    continue;
+                }
+                pending.insert(child);
             }
             continue;
         }

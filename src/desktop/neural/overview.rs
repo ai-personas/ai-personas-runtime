@@ -63,6 +63,7 @@ struct OverviewWorkCache {
     outcomes_gap: usize,
     outcomes_active: usize,
     outcomes_complete: usize,
+    outcomes_withdrawn: usize,
     members: Vec<CachedOverviewMember>,
     requester_sigils: HashMap<String, design::PersonaSigilSpec>,
     deliveries: Vec<Value>,
@@ -551,6 +552,7 @@ impl App {
         let mut outcomes_gap = 0usize;
         let mut outcomes_active = 0usize;
         let mut outcomes_complete = 0usize;
+        let mut outcomes_withdrawn = 0usize;
         let mut owned_outcomes: HashMap<&str, usize> = HashMap::new();
         let ownership = &self.snapshot.status["outcome_ownership"];
         for o in self.records("outcomes") {
@@ -559,9 +561,14 @@ impl App {
             }
             let o_ref = inbox::handle(o);
             let own_state = s(&ownership[&o_ref], "state");
-            match own_state {
-                "claimed_complete" => outcomes_complete += 1,
-                "ready_owner" | "waiting_owner" => outcomes_active += 1,
+            let body_state = s(&o["body"], "state");
+            match (own_state, body_state) {
+                ("withdrawn", _) | (_, "withdrawn") => {
+                    outcomes_withdrawn += 1;
+                    continue;
+                }
+                ("claimed_complete", _) => outcomes_complete += 1,
+                ("ready_owner" | "waiting_owner", _) => outcomes_active += 1,
                 _ => outcomes_gap += 1,
             }
             let owner = s(&o["body"], "owner");
@@ -705,6 +712,7 @@ impl App {
             outcomes_gap,
             outcomes_active,
             outcomes_complete,
+            outcomes_withdrawn,
             members,
             requester_sigils,
             deliveries,
@@ -947,6 +955,17 @@ impl App {
                             (cache.outcomes_complete, PURPLE, "Claimed complete"),
                         ],
                         5.0_f32,
+                    );
+                }
+                if cache.outcomes_withdrawn > 0 {
+                    ui.add_space(3.0_f32);
+                    ui.label(
+                        RichText::new(format!(
+                            "{} withdrawn",
+                            counted(cache.outcomes_withdrawn as u64, "outcome", "outcomes")
+                        ))
+                        .size(11.0_f32)
+                        .color(p.muted),
                     );
                 }
 

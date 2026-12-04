@@ -864,6 +864,10 @@ fn position_summary_text(counts: PositionCounts, participant_count: usize) -> St
     base
 }
 
+fn is_withdrawn_edition(value: &Value, counts: PositionCounts) -> bool {
+    value["status"].as_str() == Some("withdrawn") || (counts.endorse == 0 && counts.withdraw > 0)
+}
+
 fn consensus_readout(counts: PositionCounts, participant_count: usize) -> Option<(String, Option<Color32>)> {
     let signed = counts.total() as usize;
     let denom = signed.max(participant_count);
@@ -871,14 +875,14 @@ fn consensus_readout(counts: PositionCounts, participant_count: usize) -> Option
         return None;
     }
     let pct = ((counts.endorse as f64 / denom as f64) * 100.0_f64).round() as u64;
-    if counts.dissent > 0 {
+    if counts.endorse == 0 && counts.withdraw > 0 {
+        Some((format!("Withdrawn · {}/{denom}", counts.withdraw), None))
+    } else if counts.dissent > 0 {
         Some((format!("{pct}% · {} dissent", counts.dissent), Some(PURPLE)))
     } else if counts.endorse > 0 && counts.endorse as usize == denom && counts.withdraw == 0 {
         Some((format!("100% · {}/{denom}", counts.endorse), Some(theme::GREEN)))
     } else if counts.endorse > 0 {
         Some((format!("{pct}% · {signed}/{denom}"), Some(theme::GREEN)))
-    } else if counts.withdraw > 0 {
-        Some((format!("{}/{denom} withdrew", counts.withdraw), None))
     } else {
         Some((format!("0/{denom} signed"), None))
     }
@@ -1142,6 +1146,7 @@ fn index(
             .get(reference)
             .copied()
             .unwrap_or_else(|| PositionCounts::from_value(&row["positions"]));
+        let withdrawn = is_withdrawn_edition(row, counts);
         ui.push_id(reference, |ui| {
             let label = s(row, "title");
             let id = ui.make_persistent_id(("agreement-edition-card", reference));
@@ -1214,13 +1219,21 @@ fn index(
                                 .selectable(false),
                             );
                         }
+                        if withdrawn {
+                            design::pill_tag(ui, "Withdrawn", palette.muted, false, false);
+                        }
                     });
+                    let title_ink = if withdrawn && !selected {
+                        muted_ink
+                    } else {
+                        palette.ink_on(palette.text, card_bg)
+                    };
                     ui.add(
                         egui::Label::new(
                             RichText::new(label)
                                 .strong()
                                 .size(15.5_f32)
-                                .color(palette.ink_on(palette.text, card_bg)),
+                                .color(title_ink),
                         )
                         .wrap()
                         .selectable(false),
@@ -1584,6 +1597,7 @@ fn reader(
         .as_str()
         .is_some_and(|v| v != "withdraw");
     let counts = PositionCounts::from_value(&detail["positions"]);
+    let withdrawn = is_withdrawn_edition(detail, counts);
     let palette = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
     let sheet = egui::Frame::new()
@@ -1615,10 +1629,13 @@ fn reader(
                     design::pill_tag(
                         ui,
                         &format!("Edition {}", version(reference)),
-                        theme::ACCENT,
+                        if withdrawn { palette.muted } else { theme::ACCENT },
                         true,
                         false,
                     );
+                    if withdrawn {
+                        design::pill_tag(ui, "Withdrawn", palette.muted, false, false);
+                    }
                     if !current_brief {
                         design::pill_tag(ui, "Earlier activity brief", palette.muted, false, false);
                     }

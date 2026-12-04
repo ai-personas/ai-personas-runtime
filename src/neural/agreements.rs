@@ -5,6 +5,7 @@ use rusqlite::{params, Connection};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, Args, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -31,6 +32,37 @@ pub enum Position {
     Endorse,
     Dissent,
     Withdraw,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Withdrawn,
+    Consensus,
+    Dissented,
+    Open,
+}
+
+pub fn compute_status(
+    endorsed: usize,
+    dissented: usize,
+    withdrew: usize,
+    endorsed_accepted_participants: usize,
+    accepted_participants: usize,
+    current_brief: bool,
+) -> Status {
+    if endorsed == 0 && withdrew > 0 {
+        Status::Withdrawn
+    } else if dissented > 0 {
+        Status::Dissented
+    } else if current_brief
+        && accepted_participants > 0
+        && endorsed_accepted_participants >= accepted_participants
+    {
+        Status::Consensus
+    } else {
+        Status::Open
+    }
 }
 
 #[derive(Clone, Debug, Args, Deserialize, Serialize, JsonSchema)]
@@ -272,10 +304,11 @@ pub(super) fn respond(
         return Err(failure("Your recorded position changed. Read your latest response on this edition with work.agreements and pass its reference in previous before changing it"));
     }
     if response.position == Position::Withdraw {
-        if prior
-            .as_ref()
-            .is_none_or(|r| r.body["position"] == "withdraw")
-        {
+        let can_withdraw = match prior.as_ref() {
+            Some(r) => r.body["position"] != "withdraw",
+            None => subject.body["author"] == json!(contact),
+        };
+        if !can_withdraw {
             return Err(failure(
                 "There is no standing position of yours to withdraw on this edition",
             ));
@@ -338,22 +371,96 @@ pub(super) fn available(db: &Connection, work: &str) -> Result<bool> {
         [work], |row| row.get(0))?)
 }
 
-fn position_counts(db: &Connection, reference: &str) -> Result<Value> {
-    let mut result = json!({"endorse":0,"dissent":0,"withdraw":0});
+struct PositionSummary {
+    endorse: usize,
+    dissent: usize,
+    withdraw: usize,
+    endorsed_accepted_participants: usize,
+}
+
+impl PositionSummary {
+    fn counts_json(&self) -> Value {
+        json!({
+            "endorse": self.endorse,
+            "dissent": self.dissent,
+            "withdraw": self.withdraw,
+        })
+    }
+
+    fn status(&self, accepted_participants: usize, current_brief: bool) -> Status {
+        compute_status(
+            self.endorse,
+            self.dissent,
+            self.withdraw,
+            self.endorsed_accepted_participants,
+            accepted_participants,
+            current_brief,
+        )
+    }
+}
+
+fn accepted_active_personas(db: &Connection, work: &str) -> Result<BTreeSet<String>> {
+    let mut active = BTreeSet::new();
+    for record in store::in_work(db, "participation", work)? {
+        if record.body["accepted"] == true
+            && record.body["declined"] != true
+            && record.body["departure"].is_null()
+            && record.body["closed_by_activity"].is_null()
+        {
+            if let Some(persona) = record.body["persona"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+            {
+                active.insert(persona.to_owned());
+            }
+        }
+    }
+    Ok(active)
+}
+
+fn position_summary(
+    db: &Connection,
+    reference: &str,
+    accepted_personas: &BTreeSet<String>,
+) -> Result<PositionSummary> {
+    let mut endorse = 0usize;
+    let mut dissent = 0usize;
+    let mut withdraw = 0usize;
+    let mut endorsed_active = BTreeSet::new();
     let mut stmt = db.prepare(
-        "SELECT json_extract(CAST(o.bytes AS TEXT),'$.position'),count(*)
+        "SELECT json_extract(CAST(o.bytes AS TEXT),'$.position'),
+                json_extract(CAST(o.bytes AS TEXT),'$.author.kind'),
+                json_extract(CAST(o.bytes AS TEXT),'$.author.id')
         FROM heads h JOIN objects o ON h.digest=o.digest WHERE h.kind='agreement_position'
-        AND json_extract(CAST(o.bytes AS TEXT),'$.agreement')=?1 GROUP BY 1",
+        AND json_extract(CAST(o.bytes AS TEXT),'$.agreement')=?1",
     )?;
     let mut rows = stmt.query([reference])?;
     while let Some(row) = rows.next()? {
         let position: String = row.get(0)?;
-        let count = result
-            .get_mut(&position)
-            .ok_or_else(|| failure("Unknown signed agreement position"))?;
-        *count = json!(row.get::<_, i64>(1)?);
+        match position.as_str() {
+            "endorse" => {
+                endorse += 1;
+                let author_kind: Option<String> = row.get(1)?;
+                let author_id: Option<String> = row.get(2)?;
+                if author_kind.as_deref() == Some("persona") {
+                    if let Some(id) = author_id {
+                        if accepted_personas.contains(&id) {
+                            endorsed_active.insert(id);
+                        }
+                    }
+                }
+            }
+            "dissent" => dissent += 1,
+            "withdraw" => withdraw += 1,
+            _ => return Err(failure("Unknown signed agreement position")),
+        }
     }
-    Ok(result)
+    Ok(PositionSummary {
+        endorse,
+        dissent,
+        withdraw,
+        endorsed_accepted_participants: endorsed_active.len(),
+    })
 }
 
 /// Page through actual version writes. Repeated notifications do not create extra signatories.
@@ -362,15 +469,22 @@ pub fn inspect(db: &Connection, work: &str, reader: &Contact, query: &Lookup) ->
     if query.page_size == 0 {
         return Err(failure("Page size must be positive"));
     }
-    let mut report = json!({"work":work,"brief":brief.reference.handle(),"ended":brief.body["phase"] == "dissolved"});
+    let brief_ref = brief.reference.handle();
+    let accepted_personas = accepted_active_personas(db, work)?;
+    let mut report =
+        json!({"work":work,"brief":brief_ref,"ended":brief.body["phase"] == "dissolved"});
     let kind = if let Some(reference) = &query.edition {
         let record = edition(db, work, reference)?;
+        let current_brief = record.body["brief"].as_str() == Some(brief_ref.as_str());
+        let summary = position_summary(db, reference, &accepted_personas)?;
         report["reference"] = json!(reference);
         report["latest"] = json!(store::required(db, "agreement", &record.reference.id)?
             .reference
             .handle());
         report["record"] = record.body;
-        report["positions"] = position_counts(db, reference)?;
+        report["current_brief"] = json!(current_brief);
+        report["positions"] = summary.counts_json();
+        report["status"] = json!(summary.status(accepted_personas.len(), current_brief));
         report["your_position"] = json!(store::head(
             db,
             "agreement_position",
@@ -435,9 +549,13 @@ pub fn inspect(db: &Connection, work: &str, reader: &Contact, query: &Lookup) ->
             item["reason"] = body["reason"].clone();
             item["previous"] = body["previous"].clone();
         } else {
+            let current_brief = body["brief"].as_str() == Some(brief_ref.as_str());
+            let summary = position_summary(db, &item_ref, &accepted_personas)?;
             item["title"] = body["title"].clone();
             item["scope"] = body["scope"].clone();
-            item["positions"] = position_counts(db, &item_ref)?;
+            item["current_brief"] = json!(current_brief);
+            item["positions"] = summary.counts_json();
+            item["status"] = json!(summary.status(accepted_personas.len(), current_brief));
         }
         items.push(item);
     }

@@ -293,13 +293,15 @@ pub struct Outcome {
     /// Cite exact supporting records separately in evidence when available.
     pub dependencies: Vec<String>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum OutcomeState {
     Open,
     Blocked,
     Partial,
     ClaimedComplete,
+    /// Owner voluntarily withdrew this provisional or superseded outcome (only valid when revising an existing outcome you own; explain what happened to any remaining obligation in `description` or `evidence`; never marks work complete or assigns a peer).
+    Withdrawn,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -537,7 +539,7 @@ pub const NAMES: &[(&str,&str)] = &[
     ("work.leave","Formally leave your accepted participation and stop. Unfinished owned outcomes become unowned, unanswered offers close, and pending effects are withdrawn. State any additional remaining duties. An ordinary stop preserves membership."),
     ("work.assume","Accept an exact currently unowned unfinished outcome in this activity. Only a participating volunteer can do this for themself."),
     ("work.handoff","Offer an exact unfinished outcome to another participant, withdraw your offer or answer an offer addressed to you. Responsibility transfers only on the recipient's accepted response."),
-    ("work.outcome","Record/update your intended outcome, exact artifacts, remaining work and dependencies. Returns the exact outcome revision, reusable here as $operation_id. Authored assessment does not prove correctness."),
+    ("work.outcome","Record/update your intended outcome, exact artifacts, remaining work and dependencies (use state withdrawn when revising an existing provisional or superseded outcome you own, explaining why in description or evidence with remaining empty). Returns the exact outcome revision, reusable here as $operation_id. Authored assessment does not prove correctness."),
     ("work.outcomes","Search and page through all outcomes in this activity (including completed historical outcomes omitted from the compact snapshot). Returns exact outcome references and status metadata."),
     ("work.deliveries","Search and page through all deliveries issued in this activity (including older editions omitted from the compact snapshot). Returns exact delivery references, titles, scopes, and review status."),
     ("work.request","Originate a separate task or optional social conversation. Invitees choose whether to participate. Their replies and deliveries return to you in this activity. Wait for request_return for results, declines or departures, or request_status for membership decisions. Use work.respond to correspond."),

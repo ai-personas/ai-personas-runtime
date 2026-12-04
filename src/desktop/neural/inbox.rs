@@ -1078,7 +1078,7 @@ impl App {
             tc.open_outcomes_by_owner.clear();
             for r in outcomes {
                 let b = &r["body"];
-                if s(b, "state") != "claimed_complete" {
+                if !matches!(s(b, "state"), "claimed_complete" | "withdrawn") {
                     if let Some(owner) = b["owner"].as_str() {
                         *tc.open_outcomes_by_owner
                             .entry(owner.to_owned())

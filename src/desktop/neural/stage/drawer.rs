@@ -7,8 +7,8 @@ use super::{
     canvas::StageDeltaView,
     chip, clock,
     model::{
-        clip, AgreementSummary, DeliveryArtifact, DeliveryNode, Entry, EntryKind, NeedKind, Node,
-        NowState, OutcomeNode, PersonaNow, StageModel, WorkNode,
+        clip, outcome_is_withdrawn, AgreementSummary, DeliveryArtifact, DeliveryNode, Entry,
+        EntryKind, NeedKind, Node, NowState, OutcomeNode, PersonaNow, StageModel, WorkNode,
     },
     state_color,
     stream::{self, StreamMonitorState},
@@ -880,6 +880,7 @@ fn outcome_state_color(state: &str, p: theme::Palette) -> Color32 {
         "in_progress" | "active" | "working" | "partial" => TEAL,
         "blocked" | "failed" | "abandoned" | "cancelled" => CORAL,
         "waiting" | "pending" | "open" | "needs_review" => p.amber,
+        "withdrawn" => p.muted,
         _ => p.muted,
     }
 }
@@ -889,6 +890,7 @@ fn ownership_state_color(state: &str, p: theme::Palette) -> Color32 {
         "owned" | "accepted" | "claimed" | "claimed_complete" | "committed" => theme::GREEN,
         "waiting_owner" | "pending" | "invited" | "proposed" => p.amber,
         "unowned" | "unclaimed" | "declined" | "disputed" => CORAL,
+        "withdrawn" => p.muted,
         _ => p.muted,
     }
 }
@@ -984,14 +986,40 @@ fn outcome_row(
         return;
     };
     let p = theme::palette(ui);
-    let tone = outcome_state_color(&o.state, p);
+    let withdrawn = outcome_is_withdrawn(o);
+    let tone = if withdrawn {
+        p.muted
+    } else {
+        outcome_state_color(&o.state, p)
+    };
+    let card_tone = (!withdrawn).then_some(tone);
     let selected = *focus == Focus::Outcome(reference.to_owned());
     let title = non_empty(&o.short_title)
         .map(str::to_owned)
         .unwrap_or_else(|| clip(&o.description, 64));
     let owner = non_empty(&o.owner);
 
-    let resp = clickable_card(ui, ("drawer-outcome", reference), Some(tone), selected, |ui| {
+    let resp = clickable_card(ui, ("drawer-outcome", reference), card_tone, selected, |ui| {
+        if withdrawn {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0_f32, 3.0_f32);
+                mono_badge(ui, "withdrawn", p.muted);
+                if show_owner {
+                    if let Some(ow) = owner {
+                        ui.label(
+                            RichText::new(model.label(ow))
+                                .size(10.5_f32)
+                                .color(p.muted),
+                        );
+                    }
+                }
+            });
+            ui.add_space(2.0_f32);
+            ui.add(
+                egui::Label::new(RichText::new(&title).size(11.5_f32).color(p.muted)).wrap(),
+            );
+            return;
+        }
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0_f32, 3.0_f32);
             let state_label = humanize_token(&o.state);
@@ -1005,7 +1033,7 @@ fn outcome_row(
                 }
             }
             if let Some(own_state) = non_empty(&o.ownership_state) {
-                if own_state != "owned" && own_state != "accepted" {
+                if own_state != "owned" && own_state != "accepted" && own_state != "withdrawn" {
                     let ost = ownership_state_color(own_state, p);
                     mono_badge(ui, &humanize_token(own_state), ost);
                 }
@@ -1419,36 +1447,84 @@ fn paint_team_agreements_section(
 
     let p = theme::palette(ui);
     let dark = palette_is_dark(p);
-    let total = items.len();
     let multi_work = works.len() > 1;
-    let dissented_agreements = items.iter().filter(|(_, ag)| ag.dissented > 0).count();
-    let consensus_agreements = items
+    let (active_items, withdrawn_items): (
+        Vec<(&WorkNode, &AgreementSummary)>,
+        Vec<(&WorkNode, &AgreementSummary)>,
+    ) = items.into_iter().partition(|(_, ag)| !ag.is_withdrawn());
+
+    let active_total = active_items.len();
+    let withdrawn_total = withdrawn_items.len();
+    let dissented_agreements = active_items
         .iter()
-        .filter(|(_, ag)| {
-            ag.participants > 0 && ag.endorsed >= ag.participants && ag.dissented == 0
-        })
+        .filter(|(_, ag)| ag.dissented > 0)
+        .count();
+    let consensus_agreements = active_items
+        .iter()
+        .filter(|(_, ag)| ag.has_consensus())
         .count();
 
-    let meta = if dissented_agreements > 0 {
-        format!("{total} · ! {dissented_agreements} dissent")
-    } else if consensus_agreements == total {
-        format!("✓ {total} consensus")
+    let (primary_meta, primary_meta_col, card_tone) = if active_total == 0 {
+        (format!("{withdrawn_total} withdrawn"), p.muted, None)
+    } else if dissented_agreements > 0 {
+        (
+            format!("{active_total} · ! {dissented_agreements} dissent"),
+            p.ink(CORAL),
+            Some(CORAL),
+        )
+    } else if consensus_agreements == active_total {
+        (
+            format!("✓ {active_total} consensus"),
+            p.ink(theme::GREEN),
+            Some(theme::GREEN),
+        )
     } else {
-        format!("{consensus_agreements}/{total} consensus")
+        (
+            format!("{consensus_agreements}/{active_total} consensus"),
+            p.muted,
+            None,
+        )
     };
-    section_with_meta(ui, "Team agreements", Some(&meta));
 
-    let card_tone = if dissented_agreements > 0 {
-        Some(CORAL)
-    } else if consensus_agreements == total {
-        Some(theme::GREEN)
-    } else {
-        None
-    };
+    ui.add_space(12.0_f32);
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("TEAM AGREEMENTS")
+                .monospace()
+                .size(10.0_f32)
+                .color(p.muted)
+                .extra_letter_spacing(1.2_f32),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let mut job = egui::text::LayoutJob::default();
+            job.append(
+                &primary_meta,
+                0.0_f32,
+                egui::TextFormat {
+                    font_id: FontId::monospace(10.0_f32),
+                    color: primary_meta_col,
+                    ..Default::default()
+                },
+            );
+            if active_total > 0 && withdrawn_total > 0 {
+                job.append(
+                    &format!(" · {withdrawn_total} withdrawn"),
+                    0.0_f32,
+                    egui::TextFormat {
+                        font_id: FontId::monospace(10.0_f32),
+                        color: p.muted,
+                        ..Default::default()
+                    },
+                );
+            }
+            ui.label(job);
+        });
+    });
+    ui.add_space(4.0_f32);
 
     editorial_card(ui, card_tone, |ui| {
-        let shown_count = total.min(max_visible);
-        for (idx, &(w, ag)) in items.iter().take(shown_count).enumerate() {
+        let shown_count = active_total.min(max_visible);
+        for (idx, &(w, ag)) in active_items.iter().take(shown_count).enumerate() {
             if idx > 0 {
                 hairline_divider(ui);
             }
@@ -1463,8 +1539,7 @@ fn paint_team_agreements_section(
             } else {
                 denom
             };
-            let has_consensus =
-                ag.participants > 0 && ag.endorsed >= ag.participants && ag.dissented == 0;
+            let has_consensus = ag.has_consensus();
             let title = non_empty(&ag.title)
                 .map(|t| clip(t, 64))
                 .unwrap_or_else(|| clip(&ag.reference, 40));
@@ -1546,6 +1621,100 @@ fn paint_team_agreements_section(
             paint_agreement_consensus_bar(ui, ag, &tip, p, dark);
         }
 
+        if !withdrawn_items.is_empty() {
+            if shown_count > 0 {
+                hairline_divider(ui);
+            }
+            let withdrawn_scope_id = if works.len() == 1 {
+                works[0].id.clone()
+            } else if let Some(wid) = view.scope_work {
+                wid.to_owned()
+            } else {
+                let mut ids: Vec<&str> = works.iter().map(|w| w.id.as_str()).collect();
+                ids.sort_unstable();
+                ids.join(",")
+            };
+            egui::CollapsingHeader::new(
+                RichText::new(format!("Withdrawn proposals ({withdrawn_total})"))
+                    .size(11.5_f32)
+                    .color(p.muted),
+            )
+            .id_salt(("team-agreements-withdrawn", withdrawn_scope_id))
+            .default_open(active_items.is_empty())
+            .show(ui, |ui| {
+                for (idx, &(w, ag)) in withdrawn_items.iter().enumerate() {
+                    if idx > 0 {
+                        hairline_divider(ui);
+                    }
+                    let title = non_empty(&ag.title)
+                        .map(|t| clip(t, 64))
+                        .unwrap_or_else(|| clip(&ag.reference, 40));
+
+                    let mut tip = String::new();
+                    if let Some(full_title) = non_empty(&ag.title) {
+                        tip.push_str(full_title);
+                    } else {
+                        tip.push_str(&ag.reference);
+                    }
+                    if multi_work && !w.title.trim().is_empty() {
+                        tip.push_str(&format!("\nWork: {}", w.title.trim()));
+                    }
+                    if let Some(author) = non_empty(&ag.author) {
+                        tip.push_str(&format!("\nBy {}", view.model.label(author)));
+                    }
+                    if let Some(scope) = non_empty(&ag.scope) {
+                        tip.push_str(&format!(" · {}", humanize_token(scope)));
+                    }
+                    if ag.withdrew > 0 {
+                        tip.push_str(&format!("\nWithdrawn · {} withdrew", ag.withdrew));
+                    } else {
+                        tip.push_str("\nWithdrawn");
+                    }
+                    if !ag.current_brief {
+                        tip.push_str("\nRecorded under an earlier brief edition");
+                    }
+
+                    if multi_work && !w.title.trim().is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(clip(&w.title, 38))
+                                    .monospace()
+                                    .size(9.5_f32)
+                                    .color(p.muted),
+                            )
+                            .truncate(),
+                        );
+                    }
+
+                    ui.add(
+                        egui::Label::new(RichText::new(&title).size(11.5_f32).color(p.muted))
+                            .wrap(),
+                    )
+                    .on_hover_text(&tip);
+
+                    ui.add_space(2.0_f32);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(5.0_f32, 3.0_f32);
+                        status_pill(ui, "withdrawn", p.muted, false);
+                        if let Some(author) = non_empty(&ag.author) {
+                            ui.label(
+                                RichText::new(view.model.label(author))
+                                    .size(10.5_f32)
+                                    .color(p.muted),
+                            )
+                            .on_hover_text(&tip);
+                        }
+                        if ag.withdrew > 0 {
+                            mono_badge(ui, &format!("{} withdrew", ag.withdrew), p.muted);
+                        }
+                        if !ag.current_brief {
+                            mono_badge(ui, "prior brief", p.muted);
+                        }
+                    });
+                }
+            });
+        }
+
         hairline_divider(ui);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0_f32, 3.0_f32);
@@ -1555,8 +1724,8 @@ fn paint_team_agreements_section(
             {
                 actions.push(Action::OpenTool(Tool::Agreements));
             }
-            if total > shown_count {
-                let rem = total - shown_count;
+            if active_total > shown_count {
+                let rem = active_total - shown_count;
                 ui.label(
                     RichText::new(format!("+{rem} more"))
                         .monospace()
@@ -1607,8 +1776,16 @@ fn overview(
         None => model.deliveries.iter().collect(),
     };
     let scoped_outcomes_count = match view.scope_work {
-        Some(wid) => model.outcomes.iter().filter(|o| o.work == wid).count(),
-        None => model.outcomes.len(),
+        Some(wid) => model
+            .outcomes
+            .iter()
+            .filter(|o| o.work == wid && !outcome_is_withdrawn(o))
+            .count(),
+        None => model
+            .outcomes
+            .iter()
+            .filter(|o| !outcome_is_withdrawn(o))
+            .count(),
     };
     let scoped_personas: Vec<&PersonaNow> = match view.scope_work {
         Some(wid) => {
@@ -2296,17 +2473,23 @@ fn overview_work_card(ui: &mut Ui, w: &WorkNode, focus: &mut Focus, p: theme::Pa
         ui.add_space(3.0_f32);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(5.0_f32, 3.0_f32);
-            let outcomes_noun = if w.outcomes.len() == 1 {
+            let withdrawn_outcomes = w.outcomes.len().saturating_sub(w.outcomes_active);
+            let outcomes_noun = if w.outcomes_active == 1 {
                 "outcome"
             } else {
                 "outcomes"
             };
+            let withdrawn_suffix = if withdrawn_outcomes > 0 {
+                format!(" · {withdrawn_outcomes} withdrawn")
+            } else {
+                String::new()
+            };
             ui.label(
                 RichText::new(format!(
-                    "{} · {}/{} {outcomes_noun} · {}",
+                    "{} · {}/{} {outcomes_noun}{withdrawn_suffix} · {}",
                     count_label(w.members.len(), "persona", "personas"),
                     w.outcomes_complete,
-                    w.outcomes.len(),
+                    w.outcomes_active,
                     count_label(w.deliveries.len(), "delivery", "deliveries"),
                 ))
                 .size(11.0_f32)
@@ -3118,6 +3301,14 @@ fn relay_kind_badge(kind: FlowRelayKind, problem: bool, p: theme::Palette) -> (&
         FlowRelayKind::Command => ("CMD", if problem { CORAL } else { theme::GREEN }),
         FlowRelayKind::Review => ("REVIEW", if problem { CORAL } else { theme::GREEN }),
         FlowRelayKind::Delivery => ("DELIV", p.purple),
+        FlowRelayKind::Agreement => (
+            "AGREE",
+            if problem {
+                CORAL
+            } else {
+                Color32::from_rgb(142, 152, 232)
+            },
+        ),
     }
 }
 
@@ -5737,11 +5928,14 @@ fn work(
         paint_team_agreements_section(ui, view, &[w], 8, actions);
     }
 
-    // Outcomes ({complete}/{total})
+    // Outcomes ({complete}/{active})
+    let withdrawn_outcomes = w.outcomes.len().saturating_sub(w.outcomes_active);
+    let outcomes_meta =
+        (withdrawn_outcomes > 0).then(|| format!("{withdrawn_outcomes} withdrawn"));
     section_with_meta(
         ui,
-        &format!("Outcomes ({}/{})", w.outcomes_complete, w.outcomes.len()),
-        None,
+        &format!("Outcomes ({}/{})", w.outcomes_complete, w.outcomes_active),
+        outcomes_meta.as_deref(),
     );
     if w.outcomes.is_empty() {
         ui.label(RichText::new("No outcomes defined yet.").size(12.0_f32).color(p.muted));
@@ -6088,12 +6282,21 @@ fn outcome(
         return;
     };
     let p = theme::palette(ui);
-    let tone = outcome_state_color(&o.state, p);
+    let withdrawn = outcome_is_withdrawn(o);
+    let tone = if withdrawn {
+        p.muted
+    } else {
+        outcome_state_color(&o.state, p)
+    };
     let title = non_empty(&o.short_title)
         .map(str::to_owned)
         .unwrap_or_else(|| clip(&o.description, 68));
 
-    let state_label = humanize_token(&o.state);
+    let state_label = if withdrawn {
+        "Withdrawn".to_owned()
+    } else {
+        humanize_token(&o.state)
+    };
     let eyebrow = if state_label.is_empty() {
         "Outcome".to_owned()
     } else {
@@ -6118,7 +6321,9 @@ fn outcome(
         if !o.work.is_empty() {
             work_chip(ui, model, &o.work, focus);
         }
-        if let Some(own_state) = non_empty(&o.ownership_state) {
+        if withdrawn {
+            status_pill(ui, "withdrawn", p.muted, false);
+        } else if let Some(own_state) = non_empty(&o.ownership_state) {
             let own_tone = ownership_state_color(own_state, p);
             status_pill(ui, &humanize_token(own_state), own_tone, false);
         }
@@ -6133,7 +6338,7 @@ fn outcome(
 
     // Full outcome description
     section(ui, "Description");
-    editorial_card(ui, Some(tone), |ui| {
+    editorial_card(ui, (!withdrawn).then_some(tone), |ui| {
         let desc = if o.description.trim().is_empty() {
             "No description recorded."
         } else {

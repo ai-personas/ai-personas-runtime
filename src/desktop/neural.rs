@@ -747,7 +747,7 @@ impl App {
             self.error = Some("Finish the current workspace action before starting a run.".into());
             return;
         }
-        self.spawn_follow(ctx, Some(work.to_owned()));
+        self.spawn_follow(ctx, None);
     }
 
     fn start_follow(&mut self, ctx: &egui::Context, work: Option<String>) {

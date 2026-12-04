@@ -76,7 +76,14 @@ pub(super) fn record(
         }
     }
     let (key, revision, previous) = match (&change.id, change.expected_revision) {
-        (None, None) => (id("outcome")?, 0, None),
+        (None, None) => {
+            if change.state == tools::OutcomeState::Withdrawn {
+                return Err(failure(
+                    "Cannot create a new outcome in withdrawn state; withdraw only an existing outcome you own by supplying its id and expected_revision",
+                ));
+            }
+            (id("outcome")?, 0, None)
+        }
         (Some(key), Some(n)) => (key.clone(), n, Some(store::required(db, "outcome", key)?)),
         _ => {
             return Err(failure(
@@ -85,6 +92,32 @@ pub(super) fn record(
         }
     };
     let value = body(snapshot, operation, &change, previous.as_ref())?;
+    if change.state == tools::OutcomeState::Withdrawn {
+        if change.description.trim().is_empty() {
+            return Err(failure(
+                "When withdrawing an outcome, provide a non-empty description explaining why it was withdrawn or superseded",
+            ));
+        }
+        if !change.remaining.is_empty() {
+            return Err(failure(
+                "When withdrawing a superseded outcome, explain why in description/evidence and leave remaining empty",
+            ));
+        }
+        if let Some(offer) = crate::neural::handoff::offers(db, Some(&snapshot.work))?
+            .into_iter()
+            .find(|offer| {
+                offer["state"] == "offered"
+                    && offer["outcome_id"].as_str() == Some(key.as_str())
+                    && (offer["from"].as_str() == Some(snapshot.actor.as_str())
+                        || offer["basis_current"] == true)
+            })
+        {
+            let offer_ref = offer["reference"].as_str().unwrap_or("handoff");
+            return Err(failure(format!(
+                "Withdraw open handoff offer {offer_ref} before withdrawing this outcome"
+            )));
+        }
+    }
     let edition = store::write(
         db,
         "outcome",

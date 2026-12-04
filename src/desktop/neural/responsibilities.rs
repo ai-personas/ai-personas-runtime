@@ -44,6 +44,7 @@ struct PreparedOutcome {
     is_gap: bool,
     is_partial: bool,
     is_unowned: bool,
+    is_withdrawn: bool,
     headline_excerpt: String,
     arc_tip: String,
     owner: String,
@@ -85,6 +86,7 @@ struct PreparedBoard {
     outside_in_progress: usize,
     blocked_count: usize,
     lanes: [Vec<usize>; 3],
+    withdrawn: Vec<usize>,
     outcomes: Vec<PreparedOutcome>,
     dissolution_handles: Vec<String>,
     departure_meta: Vec<PreparedDepartureMeta>,
@@ -382,6 +384,7 @@ fn prepare_board(
 
     let raw_outcomes = items(report, "outcomes");
     let mut lanes: [Vec<usize>; 3] = Default::default();
+    let mut withdrawn = Vec::new();
     let mut outcomes = Vec::with_capacity(raw_outcomes.len());
     let mut blocked_count = 0usize;
 
@@ -391,21 +394,30 @@ fn prepare_board(
         let ownership = &report["ownership"][&reference];
         let own_state = s(ownership, "state");
         let body_state = s(body, "state");
-        if own_state != "claimed_complete" && body_state == "blocked" {
+        let is_withdrawn = own_state == "withdrawn" || body_state == "withdrawn";
+        if !is_withdrawn && own_state != "claimed_complete" && body_state == "blocked" {
             blocked_count += 1;
         }
-        let lane_idx = match own_state {
-            "claimed_complete" => 2,
-            "ready_owner" | "waiting_owner" => 1,
-            _ => 0,
+        let lane_idx = if is_withdrawn {
+            None
+        } else {
+            Some(match own_state {
+                "claimed_complete" => 2,
+                "ready_owner" | "waiting_owner" => 1,
+                _ => 0,
+            })
         };
-        let (status, status_color) = match own_state {
-            "unowned" => ("Unowned", Some(theme::ACCENT)),
-            "follow_through_gap" => ("Owner unavailable", Some(theme::ACCENT)),
-            "waiting_owner" => ("Waiting", Some(TEAL)),
-            "ready_owner" => ("Ready", Some(theme::GREEN)),
-            "claimed_complete" => ("Claimed complete", Some(PURPLE)),
-            _ => ("Status unavailable", None),
+        let (status, status_color) = if is_withdrawn {
+            ("Withdrawn", None)
+        } else {
+            match own_state {
+                "unowned" => ("Unowned", Some(theme::ACCENT)),
+                "follow_through_gap" => ("Owner unavailable", Some(theme::ACCENT)),
+                "waiting_owner" => ("Waiting", Some(TEAL)),
+                "ready_owner" => ("Ready", Some(theme::GREEN)),
+                "claimed_complete" => ("Claimed complete", Some(PURPLE)),
+                _ => ("Status unavailable", None),
+            }
         };
         let linked = linked_deliveries
             .get(&reference)
@@ -413,8 +425,8 @@ fn prepare_board(
             .unwrap_or(&[]);
         let (progress, is_complete, is_blocked, is_gap) =
             outcome_progress_metrics(body, ownership, linked.len());
-        let is_partial = !is_complete && body_state == "partial";
-        let is_unowned = own_state == "unowned";
+        let is_partial = !is_withdrawn && !is_complete && body_state == "partial";
+        let is_unowned = !is_withdrawn && own_state == "unowned";
 
         let artifacts = items(body, "artifacts");
         let dependencies = items(body, "dependencies");
@@ -427,22 +439,34 @@ fn prepare_board(
             .unwrap_or("");
         let headline_excerpt = excerpt(headline, 108);
 
-        let arc_tip = format!(
-            "{status}{}\n{} · {} · {} · {} left",
-            if !body_state.is_empty() {
-                format!(" · {}", title(body_state))
-            } else {
-                String::new()
-            },
-            counted(artifacts.len() as u64, "artifact", "artifacts"),
-            counted(
-                linked.len() as u64,
-                "linked delivery",
-                "linked deliveries",
-            ),
-            counted(dependencies.len() as u64, "dependency", "dependencies"),
-            remaining.len(),
-        );
+        let arc_tip = if is_withdrawn {
+            format!(
+                "Withdrawn\n{} · {}",
+                counted(artifacts.len() as u64, "artifact", "artifacts"),
+                counted(
+                    linked.len() as u64,
+                    "linked delivery",
+                    "linked deliveries",
+                ),
+            )
+        } else {
+            format!(
+                "{status}{}\n{} · {} · {} · {} left",
+                if !body_state.is_empty() {
+                    format!(" · {}", title(body_state))
+                } else {
+                    String::new()
+                },
+                counted(artifacts.len() as u64, "artifact", "artifacts"),
+                counted(
+                    linked.len() as u64,
+                    "linked delivery",
+                    "linked deliveries",
+                ),
+                counted(dependencies.len() as u64, "dependency", "dependencies"),
+                remaining.len(),
+            )
+        };
 
         let owner = s(body, "owner").to_owned();
         let owner_name = if owner.is_empty() {
@@ -491,7 +515,7 @@ fn prepare_board(
             (!tip.is_empty()).then_some(tip)
         };
 
-        let remaining_tip = if remaining.is_empty() || is_complete {
+        let remaining_tip = if remaining.is_empty() || is_complete || is_withdrawn {
             None
         } else {
             let tip = remaining
@@ -574,6 +598,7 @@ fn prepare_board(
             is_gap,
             is_partial,
             is_unowned,
+            is_withdrawn,
             headline_excerpt,
             arc_tip,
             owner,
@@ -594,7 +619,11 @@ fn prepare_board(
             acceptance_proof,
             scope_label,
         });
-        lanes[lane_idx].push(prepared_idx);
+        if let Some(idx) = lane_idx {
+            lanes[idx].push(prepared_idx);
+        } else {
+            withdrawn.push(prepared_idx);
+        }
     }
 
     let dissolution_handles = items(report, "dissolutions")
@@ -633,6 +662,7 @@ fn prepare_board(
         outside_in_progress,
         blocked_count,
         lanes,
+        withdrawn,
         outcomes,
         dissolution_handles,
         departure_meta,
@@ -766,6 +796,9 @@ fn outcome_progress_metrics(
 ) -> (f32, bool, bool, bool) {
     let own_state = s(ownership, "state");
     let body_state = s(body, "state");
+    if own_state == "withdrawn" || body_state == "withdrawn" {
+        return (0.0_f32, false, false, false);
+    }
     let complete = own_state == "claimed_complete" || body_state == "claimed_complete";
     let blocked = !complete && body_state == "blocked";
     let gap = !complete && matches!(own_state, "unowned" | "follow_through_gap");
@@ -1278,8 +1311,9 @@ impl Board {
                     ("Claimed complete", PURPLE),
                 ];
                 let lanes = &prepared.lanes;
+                let withdrawn = &prepared.withdrawn;
                 let blocked_count = prepared.blocked_count;
-                let total_outcomes = prepared.outcomes.len();
+                let active_outcomes = lanes[0].len() + lanes[1].len() + lanes[2].len();
                 let outside_open = prepared.outside_open;
                 let outside_in_progress = prepared.outside_in_progress;
                 let accepted_personas = prepared.accepted_personas;
@@ -1394,12 +1428,12 @@ impl Board {
                         ui.label(RichText::new("·").size(12.0_f32).color(p.muted));
                     }
                     ui.label(
-                        RichText::new(counted(total_outcomes as u64, "outcome", "outcomes"))
+                        RichText::new(counted(active_outcomes as u64, "outcome", "outcomes"))
                             .size(12.0_f32)
                             .strong()
-                            .color(if total_outcomes > 0 { p.text } else { p.muted }),
+                            .color(if active_outcomes > 0 { p.text } else { p.muted }),
                     );
-                    if total_outcomes > 0 {
+                    if active_outcomes > 0 {
                         let mut parts: Vec<(String, Color32)> = Vec::new();
                         if !lanes[0].is_empty() {
                             parts.push((
@@ -1417,6 +1451,15 @@ impl Board {
                             ui.label(RichText::new("·").size(12.0_f32).color(p.muted));
                             ui.label(RichText::new(txt).size(12.0_f32).color(col));
                         }
+                    }
+                    if !withdrawn.is_empty() {
+                        design::pill_tag(
+                            ui,
+                            &format!("{} withdrawn", withdrawn.len()),
+                            p.muted,
+                            false,
+                            false,
+                        );
                     }
                     if blocked_count > 0 {
                         design::pill_tag(
@@ -1585,7 +1628,7 @@ impl Board {
                 let non_empty: Vec<usize> = (0..3).filter(|&i| !lanes[i].is_empty()).collect();
                 let empty: Vec<usize> = (0..3).filter(|&i| lanes[i].is_empty()).collect();
                 let avail_w = ui.available_width();
-                if non_empty.is_empty() {
+                if non_empty.is_empty() && withdrawn.is_empty() {
                     design::state_card(
                         ui,
                         design::StateKind::Empty,
@@ -1593,7 +1636,7 @@ impl Board {
                         "Outcomes claimed by participating personas will appear here across follow-through, active, and complete lanes.",
                         |_| {},
                     );
-                } else {
+                } else if !non_empty.is_empty() {
                     match non_empty.as_slice() {
                         [only] => {
                             lane(ui, *only);
@@ -1651,6 +1694,56 @@ impl Board {
                             }
                         });
                     }
+                }
+                if !withdrawn.is_empty() {
+                    ui.add_space(8.0_f32);
+                    let withdrawn_frame = egui::Frame::new()
+                        .fill(p.field)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .corner_radius(9)
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            let inner_w = ui.available_width().max(1.0_f32);
+                            ui.set_width(inner_w);
+                            ui.set_max_width(inner_w);
+                            egui::CollapsingHeader::new(
+                                RichText::new(format!("Withdrawn outcomes · {}", withdrawn.len()))
+                                    .strong()
+                                    .color(p.muted),
+                            )
+                            .id_salt(("responsibility-withdrawn", work))
+                            .default_open(non_empty.is_empty())
+                            .show(ui, |ui| {
+                                ui.add_space(6.0_f32);
+                                for &outcome_idx in withdrawn {
+                                    let prep = &prepared.outcomes[outcome_idx];
+                                    let outcome = &raw_outcomes[prep.report_index];
+                                    let linked = linked_deliveries
+                                        .get(&prep.reference)
+                                        .map(Vec::as_slice)
+                                        .unwrap_or(&[]);
+                                    if let Some(a) = outcome_card(
+                                        ui,
+                                        outcome,
+                                        prep,
+                                        prepared,
+                                        linked,
+                                        sigils,
+                                    ) {
+                                        action = Some(a);
+                                    }
+                                    ui.add_space(6.0_f32);
+                                }
+                            });
+                        });
+                    design::specimen_card_chrome(
+                        ui.painter(),
+                        withdrawn_frame.response.rect,
+                        9.0_f32,
+                        None,
+                        p,
+                        dark,
+                    );
                 }
                 if let Some(open) =
                     outside::current(ui, members, sigils, items(report, "outside_steps"))
@@ -2187,7 +2280,11 @@ fn outcome_card(
                                 RichText::new(prep.headline_excerpt.as_str())
                                     .size(14.0_f32)
                                     .strong()
-                                    .color(palette.text),
+                                    .color(if prep.is_withdrawn {
+                                        palette.muted
+                                    } else {
+                                        palette.text
+                                    }),
                             )
                             .wrap(),
                         );
@@ -2247,7 +2344,7 @@ fn outcome_card(
                                 Some("Originally authored before responsibility handoff"),
                             );
                         }
-                    } else if board.volunteers_available > 0 && !board.ended {
+                    } else if !prep.is_withdrawn && board.volunteers_available > 0 && !board.ended {
                         meta_chip(
                             ui,
                             &counted(
@@ -2309,7 +2406,7 @@ fn outcome_card(
                                 prep.dependencies_tip.as_deref(),
                             );
                         }
-                        if prep.remaining_count > 0 && !prep.is_complete {
+                        if prep.remaining_count > 0 && !prep.is_complete && !prep.is_withdrawn {
                             meta_chip(
                                 ui,
                                 &format!("{} left", prep.remaining_count),

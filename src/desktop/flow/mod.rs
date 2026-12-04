@@ -81,6 +81,7 @@ pub enum FlowRelayKind {
     FileHandoff,
     Delivery,
     Review,
+    Agreement,
 }
 
 impl FlowRelayKind {
@@ -92,6 +93,7 @@ impl FlowRelayKind {
             Self::FileHandoff => "File Handoff",
             Self::Delivery => "Delivery",
             Self::Review => "Review",
+            Self::Agreement => "Agreement",
         }
     }
 }

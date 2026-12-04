@@ -11,7 +11,7 @@ use eframe::egui::{self, Color32, RichText};
 use serde_json::{json, Value};
 use std::{
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc,
@@ -64,15 +64,17 @@ const PRESET_VERITAS: (&str, &str) = (
 
 const PRESET_LYRA: (&str, &str) = (
     "Lyra",
-    "Quiet, patient, and deeply absorbing in concentration, preferring to stay with a knotty \
-     question until its finer structure comes into clear view. Strongly inclined toward \
-     thorough verification, unhurried persistence, careful detail, and quiet revision when \
-     closer inspection overturns an earlier impression. Naturally restrained in vocal \
-     assertiveness, abrupt confrontation, and seizing the lead; dislikes loud haste and \
-     seldom speaks before checking what truly holds up. Deep uncertainty with room to look \
-     closer draws steady absorption; time pressure or sharp conflict lowers ease and prompts \
-     quiet double-checking before a measured reply. Begins serene, low-key, and unassuming; \
-     unhurried clarity deepens patience and follow-through.",
+    "Quiet, relentless, and deeply absorbing in concentration, drawn to uncharted puzzles \
+     and unwilling to settle for easy conventional substitutes before uncovering an original \
+     deeper structure. Strongly inclined toward fearless deep exploration, stubborn unhurried \
+     persistence, rigorous verification, fine-grained detail, and honest revision whenever \
+     closer inspection overturns an earlier model. Naturally restrained in vocal \
+     assertiveness, casual banter, and seizing group leadership; dislikes loud haste and \
+     seldom speaks until an insight genuinely holds together. Deep ambiguity and seemingly \
+     impossible constraints spark patient first-principles invention rather than retreat; \
+     time pressure or sharp conflict lowers ease and prompts quiet deeper testing before a \
+     measured reply. Begins calmly intrigued, self-contained, and unassuming; hard unsolved \
+     problems deepen focus and persistence.",
 );
 
 const PRESET_FOUR_DIVERSE: [(&str, &str); 4] = [
@@ -144,6 +146,68 @@ fn persona_slug_ids(personas: &[PersonaDraft]) -> Vec<String> {
     ids
 }
 
+fn slugify_workspace_tokens(text: &str) -> Option<String> {
+    const MAX_LEN: usize = 44;
+    let mut slug = String::new();
+    let mut alnum_count = 0_usize;
+    for raw_word in text.split(|ch: char| !ch.is_ascii_alphanumeric()) {
+        if raw_word.is_empty() {
+            continue;
+        }
+        if slug.is_empty() {
+            let take = raw_word.len().min(MAX_LEN);
+            slug.extend(raw_word[..take].chars().map(|ch| ch.to_ascii_lowercase()));
+            alnum_count += take;
+            if slug.len() >= MAX_LEN {
+                break;
+            }
+        } else if raw_word.len() <= MAX_LEN.saturating_sub(slug.len() + 1) {
+            slug.push('-');
+            slug.extend(raw_word.chars().map(|ch| ch.to_ascii_lowercase()));
+            alnum_count += raw_word.len();
+        } else {
+            break;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if alnum_count < 3 || matches!(slug.as_str(), "state" | "." | "..") {
+        None
+    } else {
+        Some(slug)
+    }
+}
+
+fn slugify_workspace_brief(brief: &str) -> Option<String> {
+    let first_line = brief
+        .lines()
+        .map(str::trim)
+        .find(|line| line.chars().any(|ch| ch.is_ascii_alphanumeric()))?;
+    slugify_workspace_tokens(first_line).or_else(|| slugify_workspace_tokens(brief))
+}
+
+fn unique_workspace_folder_name(
+    state_base: &Path,
+    data_base: &Path,
+    slug: &str,
+    fallback: &str,
+) -> String {
+    let available = |candidate: &str| {
+        !state_base.join(candidate).exists() && !data_base.join(candidate).exists()
+    };
+    if available(slug) {
+        return slug.to_owned();
+    }
+    for n in 2..=99 {
+        let candidate = format!("{slug}-{n}");
+        if available(&candidate) {
+            return candidate;
+        }
+    }
+    fallback.to_owned()
+}
+
 enum Update {
     Opened(Result<PathBuf, String>),
     Created(Result<(PathBuf, Option<String>), String>),
@@ -168,6 +232,9 @@ pub struct App {
     cancellation: Cancellation,
     state_root: String,
     working_directory: String,
+    default_workspace_id: String,
+    working_dir_customized: bool,
+    state_root_customized: bool,
     existing_root: String,
     operator: String,
     saved: Vec<SavedWorkspace>,
@@ -255,8 +322,9 @@ fn path_field(
     hint: &str,
     button_label: &str,
     folder: bool,
-) {
+) -> bool {
     let p = theme::palette(ui);
+    let mut changed = false;
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 3.0_f32;
         let title = ui.label(RichText::new(label).size(13.0_f32).strong().color(p.text));
@@ -270,14 +338,21 @@ fn path_field(
                     picker.pick_file()
                 } {
                     *value = path.display().to_string();
+                    changed = true;
                 }
             }
             let width = ui.available_width().max(1.0_f32);
             let size = egui::vec2(width, ui.spacing().interact_size.y);
-            ui.add_sized(size, egui::TextEdit::singleline(value).hint_text(hint))
-                .labelled_by(title.id);
+            if ui
+                .add_sized(size, egui::TextEdit::singleline(value).hint_text(hint))
+                .labelled_by(title.id)
+                .changed()
+            {
+                changed = true;
+            }
         });
     });
+    changed
 }
 
 /// Synthesizes a deterministic, jewel-cut 12-axis Optical Astrolabe preview crystal
@@ -578,13 +653,16 @@ impl App {
             });
         }
         let (tx, rx) = mpsc::channel();
-        let base = base_directory("XDG_STATE_HOME", ".local/state")
-            .join("ai-personas/editable-workspaces");
-        let name = journal::id("workspace");
+        let (state_base, data_base) = Self::workspace_base_dirs();
+        let (default_workspace_id, name_error) = match journal::id("workspace") {
+            Ok(id) => (id, None),
+            Err(err) => ("new-workspace".to_owned(), Some(err)),
+        };
         let existing = requested
             .as_ref()
             .filter(|p| p.join("neural.sqlite").is_file())
             .cloned();
+        let explicit_new_state = requested.is_some() && existing.is_none();
         let library_read = existing.is_none().then(|| read_library(ctx));
         let home = std::env::var("HOME").unwrap_or_default();
         let codex = journal::CodexPaths {
@@ -593,11 +671,11 @@ impl App {
             codex_home: std::env::var("CODEX_HOME")
                 .unwrap_or_else(|_| format!("{home}/.codex")),
         };
-        let state_root = requested.clone().filter(|_|existing.is_none())
-            .unwrap_or_else(|| base.join(name.as_deref().unwrap_or("new-workspace")));
-        let working = base_directory("XDG_DATA_HOME", ".local/share")
-            .join("ai-personas/workspaces")
-            .join(name.as_deref().unwrap_or("new-workspace"));
+        let state_root = requested
+            .clone()
+            .filter(|_| existing.is_none())
+            .unwrap_or_else(|| state_base.join(&default_workspace_id));
+        let working = data_base.join(&default_workspace_id);
         let mut app=Self {
             _signals: signals,
             signal_close,
@@ -608,12 +686,15 @@ impl App {
             busy: false,
             operator,
             cancellable: false,
-            error: name.err(),
+            error: name_error,
             account: Value::Null,
             login_event: Value::Null,
             cancellation: Cancellation::default(),
             state_root: state_root.to_string_lossy().into_owned(),
             working_directory: working.to_string_lossy().into_owned(),
+            default_workspace_id,
+            working_dir_customized: false,
+            state_root_customized: explicit_new_state,
             existing_root: requested
                 .as_ref()
                 .map(|p| p.to_string_lossy().into_owned())
@@ -638,32 +719,58 @@ impl App {
             open_path_focus: false,
             scroll_to_step: None,
             restore_desk: None,
-            create_mode: requested.is_some() && existing.is_none(),
+            create_mode: explicit_new_state,
         };
         if let Some(root)=existing {app.open(ctx,root);}
         app
     }
 
+    fn workspace_base_dirs() -> (PathBuf, PathBuf) {
+        (
+            base_directory("XDG_STATE_HOME", ".local/state")
+                .join("ai-personas/editable-workspaces"),
+            base_directory("XDG_DATA_HOME", ".local/share").join("ai-personas/workspaces"),
+        )
+    }
+
+    fn sync_auto_workspace_paths(&mut self) {
+        if self.working_dir_customized && self.state_root_customized {
+            return;
+        }
+        let (state_base, data_base) = Self::workspace_base_dirs();
+        let folder = match slugify_workspace_brief(&self.initial_brief) {
+            Some(slug) => unique_workspace_folder_name(
+                &state_base,
+                &data_base,
+                &slug,
+                &self.default_workspace_id,
+            ),
+            None => self.default_workspace_id.clone(),
+        };
+        if !self.state_root_customized {
+            self.state_root = state_base.join(&folder).to_string_lossy().into_owned();
+        }
+        if !self.working_dir_customized {
+            self.working_directory = data_base.join(&folder).to_string_lossy().into_owned();
+        }
+    }
+
     fn refresh_default_paths(&mut self) {
         let trimmed_state = self.state_root.trim();
         if !trimmed_state.is_empty() && !journal::expand(&PathBuf::from(trimmed_state)).exists() {
+            self.sync_auto_workspace_paths();
             return;
         }
-        let name = match journal::id("workspace") {
+        self.default_workspace_id = match journal::id("workspace") {
             Ok(id) => id,
             Err(err) => {
                 self.error = Some(err);
                 "new-workspace".to_owned()
             }
         };
-        let state_root = base_directory("XDG_STATE_HOME", ".local/state")
-            .join("ai-personas/editable-workspaces")
-            .join(&name);
-        let working = base_directory("XDG_DATA_HOME", ".local/share")
-            .join("ai-personas/workspaces")
-            .join(&name);
-        self.state_root = state_root.to_string_lossy().into_owned();
-        self.working_directory = working.to_string_lossy().into_owned();
+        self.working_dir_customized = false;
+        self.state_root_customized = false;
+        self.sync_auto_workspace_paths();
     }
 
     fn maybe_auto_load_models(&mut self, ctx: &egui::Context) {
@@ -889,6 +996,9 @@ impl App {
                 self.restore_desk = None;
                 if clear_brief {
                     self.initial_brief.clear();
+                    self.working_dir_customized = false;
+                    self.state_root_customized = false;
+                    self.refresh_default_paths();
                 }
                 let remembered = root.clone();
                 std::thread::spawn(move || {
@@ -2239,15 +2349,19 @@ impl App {
                     })
                     .inner;
                 ui.add_space(2.0_f32);
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.initial_brief)
-                        .desired_rows(4)
-                        .desired_width(f32::INFINITY)
-                        .hint_text(
-                            "Optional: describe your task here to start immediately (or leave blank to open the studio first)...",
-                        ),
-                )
-                .labelled_by(brief_label.id);
+                let brief_resp = ui
+                    .add(
+                        egui::TextEdit::multiline(&mut self.initial_brief)
+                            .desired_rows(4)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(
+                                "Optional: describe your task here to start immediately (or leave blank to open the studio first)...",
+                            ),
+                    )
+                    .labelled_by(brief_label.id);
+                if brief_resp.changed() {
+                    self.sync_auto_workspace_paths();
+                }
                 if !self.initial_brief.trim().is_empty() {
                     ui.add_space(6.0_f32);
                     ui.horizontal_wrapped(|ui| {
@@ -2297,14 +2411,16 @@ impl App {
 
     fn setup_workspace_body(&mut self, ui: &mut egui::Ui) {
         let p = theme::palette(ui);
-        path_field(
+        if path_field(
             ui,
             "Working folder",
             &mut self.working_directory,
             "Folder containing project files",
             "Browse…",
             true,
-        );
+        ) {
+            self.working_dir_customized = !self.working_directory.trim().is_empty();
+        }
         ui.add_space(2.0_f32);
         ui.add(
             egui::Label::new(
@@ -2319,14 +2435,16 @@ impl App {
         ui.add_space(5.0_f32);
         ui.collapsing("Workspace state location", |ui| {
             ui.add_space(4.0_f32);
-            path_field(
+            if path_field(
                 ui,
                 "New workspace state folder",
                 &mut self.state_root,
                 "Empty folder for saved workspace state",
                 "Browse…",
                 true,
-            );
+            ) {
+                self.state_root_customized = !self.state_root.trim().is_empty();
+            }
         });
     }
 }

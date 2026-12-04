@@ -10,6 +10,7 @@
 pub mod code;
 pub mod diagram;
 pub mod diff;
+pub mod gerber;
 pub mod kicad;
 pub mod notebook;
 pub mod plugins;
@@ -374,6 +375,7 @@ impl RendererRegistry {
                 notebook::register(&mut reg);
                 diagram::register(&mut reg);
                 visual::register(&mut reg);
+                gerber::register(&mut reg);
                 kicad::register(&mut reg);
                 spice::register(&mut reg);
                 plugins::register_discovered(&mut reg);

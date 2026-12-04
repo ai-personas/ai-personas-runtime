@@ -2057,6 +2057,7 @@ fn is_specialized_text_format(ext: &str, format_id: &str) -> bool {
             | "kicad_pcb"
             | "kicad_sch"
             | "gerber"
+            | "excellon"
     ) || matches!(
         ext,
         "md" | "markdown"
@@ -2104,6 +2105,8 @@ fn is_specialized_text_format(ext: &str, format_id: &str) -> bool {
             | "gko"
             | "gml"
             | "gm1"
+            | "gm2"
+            | "gm3"
             | "drl"
             | "xln"
             | "exc"
@@ -2303,7 +2306,7 @@ fn resolve_backend(
             return (HighlightBackend::Fallback(FallbackKind::Gerber), "EXCELLON".into());
         }
         "gtl" | "gbl" | "gts" | "gbs" | "gto" | "gbo" | "gtp" | "gbp" | "gko" | "gml" | "gm1"
-        | "gbr" | "ger" | "gerber" => {
+        | "gm2" | "gm3" | "gbr" | "ger" | "gerber" => {
             return (HighlightBackend::Fallback(FallbackKind::Gerber), "GERBER".into());
         }
         "kicad_pcb" | "kicad_sch" | "kicad_mod" | "kicad_sym" | "kicad_wks" | "kicad_dru"

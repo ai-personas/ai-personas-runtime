@@ -1114,6 +1114,13 @@ pub(crate) fn run(
     let started = now();
     let mut environment = crate::host_command::command_environment();
     let receiver = input.receiving.as_ref().and_then(|_| receiving_launcher());
+    if input.receiving.is_none() {
+        set_env_var_default(
+            &mut environment,
+            "PYTHONDONTWRITEBYTECODE",
+            OsString::from("1"),
+        );
+    }
     // Wire workspace-local tool paths, libraries, and writable install prefixes only for
     // non-receiving `directory: "workspace"` runs. Both `receiving` checks and ordinary
     // `directory: "scratch"` runs stay isolated from mutable shared-workspace tool state.

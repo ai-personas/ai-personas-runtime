@@ -1277,9 +1277,18 @@ fn detect_and_break_mutual_wait(
         };
         let outcomes = store::in_work(&store.db, "outcome", wid)?;
         let total_outcomes = outcomes.len();
+        let active_outcomes = outcomes
+            .iter()
+            .filter(|o| o.body["state"] != "withdrawn")
+            .count();
         let unfinished_outcomes = outcomes
             .iter()
-            .filter(|o| o.body["state"] != "claimed_complete")
+            .filter(|o| {
+                !matches!(
+                    o.body["state"].as_str(),
+                    Some("claimed_complete" | "withdrawn")
+                )
+            })
             .count();
         let (total_deliveries, claimed_complete_deliveries): (i64, i64) = store.db.query_row(
             "SELECT COUNT(*), COALESCE(SUM(CASE WHEN json_extract(CAST(o.bytes AS TEXT), '$.scope') = 'claimed_complete' THEN 1 ELSE 0 END), 0)
@@ -1290,7 +1299,7 @@ fn detect_and_break_mutual_wait(
         )?;
         let needs_progress = has_open_human_request
             || unfinished_outcomes > 0
-            || (total_outcomes == 0 && claimed_complete_deliveries == 0);
+            || (active_outcomes == 0 && claimed_complete_deliveries == 0);
         if !needs_progress {
             continue;
         }
@@ -1375,7 +1384,7 @@ fn detect_and_break_mutual_wait(
         let reason = match (
             waiting_parts.len() >= 2,
             unfinished_outcomes > 0,
-            total_outcomes == 0 && claimed_complete_deliveries == 0,
+            active_outcomes == 0 && claimed_complete_deliveries == 0,
         ) {
             (true, true, _) => {
                 "All active participants are waiting with no timer or pending outside request while unfinished outcomes remain."

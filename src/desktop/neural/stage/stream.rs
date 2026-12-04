@@ -14,7 +14,7 @@ use crate::desktop::{
     delta::{
         self,
         service::{DeltaService, Priority},
-        ChangeKind, DeltaResult, FileRevision, FileRevisionLedger,
+        ChangeKind, DeltaResult, DeltaVisual, FileRevision, FileRevisionLedger, RevisionSource,
     },
     design,
     flow::{
@@ -29,11 +29,13 @@ use eframe::egui::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    path::Path,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 const CORAL: Color32 = Color32::from_rgb(237, 133, 130);
+const INDIGO_AGREEMENT: Color32 = Color32::from_rgb(142, 152, 232);
 pub(crate) const WAVE_SAMPLES: usize = 28;
 const SAMPLE_INTERVAL_SECS: f64 = 0.5_f64;
 const DECAY_WINDOW_SECS: f64 = 1.6_f64;
@@ -178,15 +180,17 @@ enum FlowKindFilter {
     Passing,
     Responses,
     Reviews,
+    Agreements,
 }
 
 impl FlowKindFilter {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::All,
         Self::Commands,
         Self::Passing,
         Self::Responses,
         Self::Reviews,
+        Self::Agreements,
     ];
 
     fn label(self) -> &'static str {
@@ -196,6 +200,7 @@ impl FlowKindFilter {
             Self::Passing => "Passing",
             Self::Responses => "Responses",
             Self::Reviews => "Reviews",
+            Self::Agreements => "Agreements",
         }
     }
 
@@ -206,6 +211,7 @@ impl FlowKindFilter {
             Self::Passing => !relay.is_self_loop,
             Self::Responses => relay.response.is_some(),
             Self::Reviews => matches!(relay.kind, FlowRelayKind::Review | FlowRelayKind::Delivery),
+            Self::Agreements => relay.kind == FlowRelayKind::Agreement,
         }
     }
 }
@@ -2697,6 +2703,175 @@ fn apply_mind_card_interaction(
     }
 }
 
+#[allow(dead_code)]
+fn mind_card_width_for_row(avail_w: f32, count: usize, gap: f32, single_max: f32) -> f32 {
+    let usable_w = (avail_w - 4.0_f32).max(200.0_f32);
+    let soft_floor = 244.0_f32;
+    if count <= 1 {
+        return usable_w.floor().min(single_max).max(soft_floor.min(usable_w));
+    }
+    let all_w = ((avail_w - gap * (count - 1) as f32 - 4.0_f32) / count as f32).floor();
+    if all_w >= soft_floor {
+        let max_w = if count == 2 { 440.0_f32 } else { 404.0_f32 };
+        return all_w.min(max_w);
+    }
+    for cols in [3usize, 2, 1] {
+        if cols >= count {
+            continue;
+        }
+        let w = ((avail_w - gap * (cols - 1) as f32 - 4.0_f32) / cols as f32).floor();
+        if w >= 252.0_f32 {
+            let max_w = match cols {
+                1 => single_max,
+                2 => 440.0_f32,
+                _ => 404.0_f32,
+            };
+            return w.min(max_w);
+        }
+    }
+    usable_w.floor().min(single_max).max(soft_floor.min(usable_w))
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LatestChangeSourceTag {
+    Shared,
+    Asset,
+    SharedAndAsset,
+}
+
+#[allow(dead_code)]
+impl LatestChangeSourceTag {
+    fn from_source(source: &RevisionSource) -> Self {
+        match source {
+            RevisionSource::Workspace { .. } => Self::Shared,
+            RevisionSource::Asset { .. } => Self::Asset,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Shared => "Shared",
+            Self::Asset => "Asset",
+            Self::SharedAndAsset => "Shared + Asset",
+        }
+    }
+
+    fn tooltip_label(self) -> &'static str {
+        match self {
+            Self::Shared => "Shared workspace",
+            Self::Asset => "Registered asset",
+            Self::SharedAndAsset => "Shared workspace + Registered asset",
+        }
+    }
+
+    fn tone(self, p: theme::Palette) -> Color32 {
+        match self {
+            Self::Shared => p.blue,
+            Self::Asset => p.amber,
+            Self::SharedAndAsset => TEAL,
+        }
+    }
+}
+
+#[allow(dead_code)]
+struct LatestChangeCard<'a> {
+    rev: &'a FileRevision,
+    paired_rev_id: Option<u64>,
+    source_tag: LatestChangeSourceTag,
+}
+
+#[allow(dead_code)]
+impl LatestChangeCard<'_> {
+    fn is_selected(&self, active_rev_id: Option<u64>) -> bool {
+        active_rev_id.is_some_and(|id| id == self.rev.id || self.paired_rev_id == Some(id))
+    }
+}
+
+#[allow(dead_code)]
+fn revision_stem_key(rev: &FileRevision) -> String {
+    let short = rev.short_name();
+    let stem = Path::new(short)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(short);
+    stem.to_ascii_lowercase()
+}
+
+#[allow(dead_code)]
+fn collapse_latest_change_pairs<'a>(
+    raw_revs: &[&'a FileRevision],
+    limit: usize,
+) -> (Vec<LatestChangeCard<'a>>, usize) {
+    let mut cards: Vec<LatestChangeCard<'a>> = Vec::with_capacity(raw_revs.len().min(limit));
+    let mut open_single_idx: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+    let mut merged_pairs: usize = 0;
+
+    for &rev in raw_revs {
+        let incoming_tag = LatestChangeSourceTag::from_source(&rev.source);
+        let digest = rev.current.blob_digest.trim();
+        let key = if !digest.is_empty() {
+            Some((
+                rev.persona_id.trim().to_owned(),
+                digest.to_ascii_lowercase(),
+                revision_stem_key(rev),
+            ))
+        } else {
+            None
+        };
+
+        if let Some(ref k) = key {
+            if let Some(&idx) = open_single_idx.get(k) {
+                let existing_tag = cards[idx].source_tag;
+                if existing_tag != incoming_tag
+                    && existing_tag != LatestChangeSourceTag::SharedAndAsset
+                {
+                    let existing_rev = cards[idx].rev;
+                    let existing_has_ext = !existing_rev.ext().is_empty();
+                    let incoming_has_ext = !rev.ext().is_empty();
+                    let choose_incoming = match (&existing_rev.source, &rev.source) {
+                        (RevisionSource::Workspace { .. }, RevisionSource::Asset { .. }) => {
+                            (incoming_has_ext || !existing_has_ext)
+                                && (rev.previous.is_some() || existing_rev.previous.is_none())
+                        }
+                        (RevisionSource::Asset { .. }, RevisionSource::Workspace { .. }) => {
+                            (incoming_has_ext && !existing_has_ext)
+                                || (rev.previous.is_some() && existing_rev.previous.is_none())
+                        }
+                        _ => false,
+                    };
+                    if choose_incoming {
+                        cards[idx].paired_rev_id = Some(existing_rev.id);
+                        cards[idx].rev = rev;
+                    } else {
+                        cards[idx].paired_rev_id = Some(rev.id);
+                    }
+                    cards[idx].source_tag = LatestChangeSourceTag::SharedAndAsset;
+                    open_single_idx.remove(k);
+                    merged_pairs = merged_pairs.saturating_add(1);
+                    continue;
+                }
+            }
+        }
+
+        if cards.len() >= limit {
+            continue;
+        }
+        let idx = cards.len();
+        cards.push(LatestChangeCard {
+            rev,
+            paired_rev_id: None,
+            source_tag: incoming_tag,
+        });
+        if let Some(k) = key {
+            open_single_idx.entry(k).or_insert(idx);
+        }
+    }
+
+    (cards, merged_pairs)
+}
+
 #[allow(dead_code, clippy::too_many_arguments)]
 fn show_mode_live_and_changes(
     ui: &mut Ui,
@@ -2721,13 +2896,17 @@ fn show_mode_live_and_changes(
     } else {
         ordered.to_vec()
     };
-    let latest_revs: Vec<&FileRevision> = match view.scope_work {
-        Some(wid) => ledger.latest_for_work(wid, 24),
-        None => ledger.latest_revisions(24),
+    let raw_latest_revs: Vec<&FileRevision> = match view.scope_work {
+        Some(wid) => ledger.latest_for_work(wid, 48),
+        None => ledger.latest_revisions(48),
     };
+    let (latest_cards, merged_pairs) = collapse_latest_change_pairs(&raw_latest_revs, 24);
+    let latest_changes_count = scoped_rev_count
+        .saturating_sub(merged_pairs)
+        .max(latest_cards.len());
     let active_selected_rev = selected_rev_id.or(state.selected_delta_rev);
 
-    if visible.is_empty() && latest_revs.is_empty() {
+    if visible.is_empty() && latest_cards.is_empty() {
         ui.label(
             RichText::new("No personas or visual file changes in this workspace scope yet.")
                 .size(12.0_f32)
@@ -2742,7 +2921,7 @@ fn show_mode_live_and_changes(
     } else {
         ui.available_height().max(1.0_f32)
     };
-    let use_split = avail_w >= 960.0_f32 && !latest_revs.is_empty() && !visible.is_empty();
+    let use_split = avail_w >= 960.0_f32 && !latest_cards.is_empty() && !visible.is_empty();
     let mut card_interactions: Vec<(String, MindCardInteraction)> = Vec::new();
 
     if use_split {
@@ -2820,18 +2999,20 @@ fn show_mode_live_and_changes(
                                 });
                         } else {
                             let card_h = (pane_scroll_h - 4.0_f32).max(80.0_f32).min(pane_scroll_h);
-                            let min_card_w = 320.0_f32.min((left_w - 4.0_f32).max(250.0_f32));
-                            let card_w = match visible.len() {
-                                1 => (left_w - 4.0_f32).clamp(min_card_w, 520.0_f32),
-                                _ => 356.0_f32.clamp(min_card_w, 404.0_f32),
-                            };
+                            let card_gap = 8.0_f32;
+                            let card_w = mind_card_width_for_row(
+                                left_w,
+                                visible.len(),
+                                card_gap,
+                                520.0_f32,
+                            );
                             egui::ScrollArea::horizontal()
                                 .id_salt("stage-live-minds-split-hscroll")
                                 .max_height(pane_scroll_h)
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
                                     ui.horizontal_top(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 8.0_f32;
+                                        ui.spacing_mut().item_spacing.x = card_gap;
                                         for &person in &visible {
                                             let p_rev =
                                                 latest_scoped_for_persona(view, ledger, &person.id);
@@ -2889,7 +3070,7 @@ fn show_mode_live_and_changes(
                                 |ui| {
                                     ui.label(
                                         RichText::new(format!(
-                                            "LATEST CHANGES · {scoped_rev_count}"
+                                            "LATEST CHANGES · {latest_changes_count}"
                                         ))
                                         .monospace()
                                         .size(9.5_f32)
@@ -2932,16 +3113,16 @@ fn show_mode_live_and_changes(
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
                                     ui.spacing_mut().item_spacing.y = 8.0_f32;
-                                    for chunk in latest_revs.chunks(cols.max(1)) {
+                                    for chunk in latest_cards.chunks(cols.max(1)) {
                                         ui.horizontal_top(|ui| {
                                             ui.spacing_mut().item_spacing.x = gap_x;
-                                            for &rev in chunk {
+                                            for card in chunk {
                                                 paint_clickable_delta_card(
                                                     ui,
                                                     view,
-                                                    rev,
+                                                    card,
                                                     delta_service,
-                                                    active_selected_rev == Some(rev.id),
+                                                    card.is_selected(active_selected_rev),
                                                     card_w,
                                                     card_h,
                                                     focus,
@@ -2955,7 +3136,7 @@ fn show_mode_live_and_changes(
                                 });
                         } else {
                             let card_h = (pane_scroll_h - 4.0_f32).max(0.0_f32);
-                            let card_w = if latest_revs.len() == 1 {
+                            let card_w = if latest_cards.len() == 1 {
                                 (right_w - 4.0_f32).clamp(220.0_f32, 320.0_f32)
                             } else {
                                 244.0_f32.min((right_w - 4.0_f32).max(180.0_f32))
@@ -2967,13 +3148,13 @@ fn show_mode_live_and_changes(
                                 .show(ui, |ui| {
                                     ui.horizontal_top(|ui| {
                                         ui.spacing_mut().item_spacing.x = 8.0_f32;
-                                        for &rev in &latest_revs {
+                                        for card in &latest_cards {
                                             paint_clickable_delta_card(
                                                 ui,
                                                 view,
-                                                rev,
+                                                card,
                                                 delta_service,
-                                                active_selected_rev == Some(rev.id),
+                                                card.is_selected(active_selected_rev),
                                                 card_w,
                                                 card_h,
                                                 focus,
@@ -3004,14 +3185,13 @@ fn show_mode_live_and_changes(
 
     // Unified horizontal gallery (when avail_w < 960px or only one side has items)
     let card_h = (avail_h - 4.0_f32).max(80.0_f32).min(avail_h);
-    let min_card_w = 320.0_f32.min((avail_w - 4.0_f32).max(250.0_f32));
-    let mind_card_w = if visible.len() == 1 && latest_revs.is_empty() {
-        (avail_w - 4.0_f32).clamp(min_card_w, 560.0_f32)
-    } else if visible.len() == 2 && latest_revs.is_empty() {
-        ((avail_w - 14.0_f32) * 0.5_f32).clamp(min_card_w, 440.0_f32)
+    let card_gap = 8.0_f32;
+    let single_max = if latest_cards.is_empty() {
+        560.0_f32
     } else {
-        356.0_f32.clamp(min_card_w, 404.0_f32)
+        404.0_f32
     };
+    let mind_card_w = mind_card_width_for_row(avail_w, visible.len(), card_gap, single_max);
     let delta_card_w = 244.0_f32;
 
     egui::ScrollArea::horizontal()
@@ -3020,7 +3200,7 @@ fn show_mode_live_and_changes(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 9.0_f32;
+                ui.spacing_mut().item_spacing.x = card_gap;
                 for &person in &visible {
                     let p_rev = latest_scoped_for_persona(view, ledger, &person.id);
                     let pref = state.card_strip_pref.get(&person.id).copied();
@@ -3042,7 +3222,7 @@ fn show_mode_live_and_changes(
                     card_interactions.push((person.id.clone(), inter));
                 }
 
-                if !visible.is_empty() && !latest_revs.is_empty() {
+                if !visible.is_empty() && !latest_cards.is_empty() {
                     let (sep_r, _) =
                         ui.allocate_exact_size(vec2(6.0_f32, card_h), Sense::hover());
                     ui.painter().line_segment(
@@ -3054,13 +3234,13 @@ fn show_mode_live_and_changes(
                     );
                 }
 
-                for &rev in &latest_revs {
+                for card in &latest_cards {
                     paint_clickable_delta_card(
                         ui,
                         view,
-                        rev,
+                        card,
                         delta_service,
-                        active_selected_rev == Some(rev.id),
+                        card.is_selected(active_selected_rev),
                         delta_card_w,
                         card_h,
                         focus,
@@ -3080,11 +3260,187 @@ fn show_mode_live_and_changes(
     }
 }
 
+#[allow(dead_code)]
+fn measure_delta_micro_pill_w(ui: &Ui, text: &str) -> f32 {
+    let galley = WidgetText::from(RichText::new(text).monospace().size(9.0_f32)).into_galley(
+        ui,
+        Some(TextWrapMode::Extend),
+        f32::INFINITY,
+        TextStyle::Small,
+    );
+    (galley.size().x + 8.0_f32).ceil()
+}
+
+#[allow(dead_code)]
+fn paint_delta_micro_pill(ui: &mut Ui, text: &str, tone: Color32, p: theme::Palette) {
+    let fill = p.wash(tone);
+    let ink = p.ink_on(tone, fill);
+    let border = p.border_for(tone);
+    let galley = WidgetText::from(RichText::new(text).monospace().size(9.0_f32).color(ink))
+        .into_galley(
+            ui,
+            Some(TextWrapMode::Extend),
+            f32::INFINITY,
+            TextStyle::Small,
+        );
+    let pad_x = 4.0_f32;
+    let pad_y = 1.5_f32;
+    let desired = vec2(
+        (galley.size().x + pad_x * 2.0_f32).ceil(),
+        (galley.size().y + pad_y * 2.0_f32).ceil().max(14.5_f32),
+    );
+    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CornerRadius::same(4),
+        fill,
+        Stroke::new(0.75_f32, border),
+        StrokeKind::Inside,
+    );
+    let gsz = galley.size();
+    painter.galley(
+        pos2(rect.left() + pad_x, rect.center().y - gsz.y * 0.5_f32),
+        galley,
+        ink,
+    );
+}
+
+#[allow(dead_code)]
+fn paint_bounded_change_label(
+    ui: &mut Ui,
+    rich: RichText,
+    max_w: f32,
+    row_h: f32,
+    fallback_col: Color32,
+) {
+    let cap_w = max_w.max(24.0_f32);
+    let galley = WidgetText::from(rich).into_galley(
+        ui,
+        Some(TextWrapMode::Truncate),
+        cap_w,
+        TextStyle::Body,
+    );
+    let gsz = galley.size();
+    let alloc_w = gsz.x.min(cap_w).ceil().max(1.0_f32);
+    let (rect, _) = ui.allocate_exact_size(vec2(alloc_w, row_h), Sense::hover());
+    ui.painter().galley(
+        pos2(rect.left(), rect.center().y - gsz.y * 0.5_f32),
+        galley,
+        fallback_col,
+    );
+}
+
+#[allow(dead_code)]
+fn format_change_timestamp(unix_secs: i64) -> String {
+    if unix_secs <= 0 {
+        return "-".to_owned();
+    }
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    if now_secs >= unix_secs {
+        let elapsed = now_secs - unix_secs;
+        if elapsed < 45 {
+            return "just now".to_owned();
+        }
+        if elapsed < 3600 {
+            return format!("{}m ago", elapsed / 60);
+        }
+        if elapsed < 86_400 {
+            return format!("{}h ago", elapsed / 3600);
+        }
+    }
+    format!("{} UTC", clock(unix_secs))
+}
+
+#[allow(dead_code)]
+fn format_change_byte_delta(delta: i64) -> String {
+    let sign = if delta > 0 {
+        "+"
+    } else if delta < 0 {
+        "-"
+    } else {
+        ""
+    };
+    let mag = delta.unsigned_abs();
+    if mag >= 1_048_576 {
+        format!("{sign}{:.1} MB", mag as f64 / 1_048_576.0_f64)
+    } else if mag >= 1024 {
+        format!("{sign}{:.1} KB", mag as f64 / 1024.0_f64)
+    } else {
+        format!("{sign}{mag} B")
+    }
+}
+
+#[allow(dead_code)]
+fn delta_card_key_chip(
+    rev: &FileRevision,
+    delta: Option<&DeltaResult>,
+    thumb_rect: Rect,
+    p: theme::Palette,
+) -> Option<(String, Color32)> {
+    let thumb_has_code_stat =
+        thumb_rect.width() >= 72.0_f32 && thumb_rect.height() >= 28.0_f32;
+    let thumb_has_metric_stat =
+        thumb_rect.width() >= 76.0_f32 && thumb_rect.height() >= 48.0_f32;
+    let thumb_has_image_stat =
+        thumb_rect.width() >= 34.0_f32 && thumb_rect.height() >= 20.0_f32;
+    if let Some(d) = delta {
+        match &d.visual {
+            DeltaVisual::Code(c) if c.added_lines > 0 || c.removed_lines > 0 => {
+                if !thumb_has_code_stat || rev.byte_delta().is_none() {
+                    let tone = if c.added_lines >= c.removed_lines {
+                        theme::GREEN
+                    } else {
+                        CORAL
+                    };
+                    return Some((format!("+{} -{}", c.added_lines, c.removed_lines), tone));
+                }
+            }
+            DeltaVisual::Metrics(_) if thumb_has_metric_stat => {
+                if let Some(bd) = rev.byte_delta() {
+                    let tone = if bd > 0 {
+                        theme::GREEN
+                    } else if bd < 0 {
+                        CORAL
+                    } else {
+                        p.muted
+                    };
+                    return Some((format_change_byte_delta(bd), tone));
+                }
+            }
+            DeltaVisual::Image(img) if img.changed_pct.is_some() && thumb_has_image_stat => {
+                if let Some((txt, col)) = d.chips.iter().find(|(t, _)| !t.starts_with('Δ')) {
+                    return Some((txt.replace('\u{2212}', "-"), *col));
+                }
+            }
+            _ => {
+                if let Some((txt, col)) = d.chips.first() {
+                    return Some((txt.replace('\u{2212}', "-"), *col));
+                }
+            }
+        }
+    }
+    if let Some(bd) = rev.byte_delta() {
+        let tone = if bd > 0 {
+            theme::GREEN
+        } else if bd < 0 {
+            CORAL
+        } else {
+            p.muted
+        };
+        return Some((format_change_byte_delta(bd), tone));
+    }
+    None
+}
+
 #[allow(dead_code, clippy::too_many_arguments)]
 fn paint_clickable_delta_card(
     ui: &mut Ui,
     view: &View,
-    rev: &FileRevision,
+    card: &LatestChangeCard<'_>,
     delta_service: &mut DeltaService,
     selected: bool,
     card_w: f32,
@@ -3094,12 +3450,20 @@ fn paint_clickable_delta_card(
     p: theme::Palette,
     dark: bool,
 ) {
-    let slot_rect = Rect::from_min_size(ui.cursor().min, vec2(card_w, card_h));
-    let delta = if ui.is_rect_visible(slot_rect.expand(card_w * 0.5_f32)) {
+    let rev = card.rev;
+    let w = card_w.max(160.0_f32);
+    let h = card_h.max(112.0_f32);
+    let (alloc_id, slot_rect) = ui.allocate_space(vec2(w, h));
+    let delta = if ui.is_rect_visible(slot_rect.expand(w * 0.5_f32)) {
         delta_service.get_or_request(rev.delta_key(), Priority::Visible)
     } else {
         delta_service.get(&rev.delta_key())
     };
+    if !ui.is_rect_visible(slot_rect) {
+        let _ = ui.interact(slot_rect, alloc_id, Sense::hover());
+        return;
+    }
+
     let persona_name = if rev.persona_id.is_empty() {
         ""
     } else {
@@ -3110,19 +3474,255 @@ fn paint_clickable_delta_card(
     } else {
         view.color(&rev.persona_id)
     };
-    let resp = delta::ui::paint_delta_card(
-        ui,
-        rev,
-        delta.as_deref(),
-        delta_service,
-        persona_name,
-        persona_color,
-        selected,
-        card_w,
-        card_h,
+
+    let corner = CornerRadius::same(9);
+    let margin = Margin::symmetric(9, 7);
+    let inner_w = (w - f32::from(margin.left + margin.right)).max(120.0_f32);
+    let inner_h = (h - f32::from(margin.top + margin.bottom)).max(92.0_f32);
+    let gap_y = 4.0_f32;
+    let row1_h = 20.0_f32;
+    let row3_h = 18.0_f32;
+    let row4_h = 16.0_f32;
+    let fixed_h = row1_h + row3_h + row4_h + gap_y * 3.0_f32;
+    let thumb_h = (inner_h - fixed_h).clamp(32.0_f32, 96.0_f32);
+
+    let hovered = ui.is_enabled() && ui.rect_contains_pointer(slot_rect);
+    let fill = if selected {
+        p.panel
+            .lerp_to_gamma(persona_color, if dark { 0.12_f32 } else { 0.065_f32 })
+    } else if hovered {
+        p.panel
+            .lerp_to_gamma(p.hover, if dark { 0.45_f32 } else { 0.55_f32 })
+    } else {
+        p.panel
+    };
+    let border_col = if selected {
+        p.ink_on(persona_color, fill)
+    } else if hovered {
+        p.border_for(persona_color)
+    } else {
+        p.border
+    };
+    let stroke_w = if selected { 1.35_f32 } else { 0.9_f32 };
+
+    let (fmt_tag, fmt_tone) = widgets::format_pill(&rev.current.path);
+    let rev_badge = rev.rev_badge();
+    let src_label = card.source_tag.label();
+    let src_tone = card.source_tag.tone(p);
+    let ts_label = format_change_timestamp(rev.created);
+    let headline = revision_headline_text(rev, delta.as_deref());
+
+    let outer = ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(slot_rect)
+            .layout(egui::Layout::top_down(Align::Min)),
+        |ui| {
+            ui.set_width(w);
+            ui.set_min_height(h);
+            ui.set_max_height(h);
+
+            egui::Frame::new()
+                .fill(fill)
+                .stroke(Stroke::new(stroke_w, border_col))
+                .corner_radius(corner)
+                .shadow(p.shadow())
+                .inner_margin(margin)
+                .show(ui, |ui| {
+                    ui.set_width(inner_w);
+                    ui.set_min_height(inner_h);
+                    ui.set_max_height(inner_h);
+                    ui.spacing_mut().item_spacing.y = gap_y;
+
+                    // Row 1 (20px): Persona dot + name + format pill + rev_badge + source tag | timestamp
+                    egui::Sides::new()
+                        .height(row1_h)
+                        .spacing(6.0_f32)
+                        .shrink_left()
+                        .show(
+                            ui,
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 3.5_f32;
+                                let (dot_r, _) =
+                                    ui.allocate_exact_size(vec2(8.0_f32, 8.0_f32), Sense::hover());
+                                let dot_ink = p.ink_on(persona_color, fill);
+                                ui.painter().circle_filled(
+                                    dot_r.center(),
+                                    4.0_f32,
+                                    dot_ink.gamma_multiply(0.24_f32),
+                                );
+                                ui.painter().circle_filled(dot_r.center(), 2.3_f32, dot_ink);
+
+                                let name_disp = if persona_name.trim().is_empty() {
+                                    rev.persona_id.as_str()
+                                } else {
+                                    persona_name
+                                };
+                                let fmt_w = measure_delta_micro_pill_w(ui, fmt_tag);
+                                let rev_w = measure_delta_micro_pill_w(ui, &rev_badge);
+                                let src_w = measure_delta_micro_pill_w(ui, src_label);
+                                let rem_after_dot = ui.available_width();
+
+                                let (show_rev_pill, eff_src_label): (bool, String) =
+                                    match card.source_tag {
+                                        LatestChangeSourceTag::Shared
+                                        | LatestChangeSourceTag::Asset => {
+                                            (true, src_label.to_owned())
+                                        }
+                                        LatestChangeSourceTag::SharedAndAsset => {
+                                            let full_w = fmt_w + rev_w + src_w + 10.5_f32;
+                                            let combined_w = fmt_w + src_w + 7.0_f32;
+                                            if rem_after_dot - full_w >= 56.0_f32 {
+                                                (true, src_label.to_owned())
+                                            } else if rem_after_dot - combined_w >= 44.0_f32 {
+                                                (false, src_label.to_owned())
+                                            } else if rev_badge.len() <= 5 {
+                                                (false, format!("{rev_badge} · Shared"))
+                                            } else {
+                                                (false, src_label.to_owned())
+                                            }
+                                        }
+                                    };
+                                let eff_src_w = if eff_src_label == src_label {
+                                    src_w
+                                } else {
+                                    measure_delta_micro_pill_w(ui, &eff_src_label)
+                                };
+                                let pills_reserve = fmt_w
+                                    + eff_src_w
+                                    + if show_rev_pill {
+                                        rev_w + 10.5_f32
+                                    } else {
+                                        7.0_f32
+                                    };
+                                let name_cap = (rem_after_dot - pills_reserve).max(28.0_f32);
+                                paint_bounded_change_label(
+                                    ui,
+                                    RichText::new(name_disp).size(11.0_f32).color(p.text),
+                                    name_cap,
+                                    row1_h,
+                                    p.text,
+                                );
+
+                                paint_delta_micro_pill(ui, fmt_tag, fmt_tone, p);
+                                if show_rev_pill {
+                                    paint_delta_micro_pill(ui, &rev_badge, p.muted, p);
+                                }
+                                paint_delta_micro_pill(ui, &eff_src_label, src_tone, p);
+                            },
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&ts_label)
+                                            .monospace()
+                                            .size(9.0_f32)
+                                            .color(p.muted),
+                                    )
+                                    .extend()
+                                    .selectable(false),
+                                );
+                            },
+                        );
+
+                    // Row 2 (flex visual preview): crisp miniature delta thumbnail
+                    let (thumb_rect, _) =
+                        ui.allocate_exact_size(vec2(inner_w, thumb_h), Sense::hover());
+                    delta::ui::paint_delta_mini_thumb(
+                        ui,
+                        thumb_rect,
+                        rev,
+                        delta.as_deref(),
+                        delta_service,
+                        persona_color,
+                        p,
+                        dark,
+                    );
+
+                    let key_chip = delta_card_key_chip(rev, delta.as_deref(), thumb_rect, p);
+
+                    // Row 3 (18px): Filename bold truncated | key change chip
+                    egui::Sides::new()
+                        .height(row3_h)
+                        .spacing(6.0_f32)
+                        .shrink_left()
+                        .show(
+                            ui,
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(rev.short_name())
+                                            .size(12.2_f32)
+                                            .strong()
+                                            .color(p.text),
+                                    )
+                                    .truncate()
+                                    .selectable(false),
+                                );
+                            },
+                            |ui| {
+                                if let Some((ref chip_txt, chip_col)) = key_chip {
+                                    paint_delta_micro_pill(ui, chip_txt, chip_col, p);
+                                }
+                            },
+                        );
+
+                    // Row 4 (16px): Plain-English delta headline truncated cleanly
+                    ui.allocate_ui_with_layout(
+                        vec2(inner_w, row4_h),
+                        egui::Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.set_width(inner_w);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&headline).size(11.0_f32).color(p.muted),
+                                )
+                                .truncate()
+                                .selectable(false),
+                            );
+                        },
+                    );
+                })
+        },
+    );
+
+    let card_rect = outer.inner.response.rect;
+    design::specimen_card_chrome(
+        ui.painter(),
+        card_rect,
+        9.0_f32,
+        selected.then_some(persona_color),
         p,
         dark,
     );
+
+    let card_id = ui.id().with(("delta-card", rev.id, &rev.current.blob_digest));
+    let mut resp = ui
+        .interact(card_rect, card_id, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+
+    let source_tip = card.source_tag.tooltip_label();
+    resp = resp.on_hover_ui(|ui| {
+        let mut tip = format!("{} ({} · {})", rev.current.path, rev_badge, source_tip);
+        let who = if persona_name.trim().is_empty() {
+            rev.persona_id.as_str()
+        } else {
+            persona_name
+        };
+        if !who.is_empty() {
+            tip.push_str(&format!("\nBy {who} · {ts_label}"));
+        }
+        if !headline.is_empty() {
+            tip.push_str(&format!("\n{headline}"));
+        }
+        let desc_trimmed = rev.description.trim();
+        if !desc_trimmed.is_empty() && desc_trimmed != headline {
+            tip.push_str(&format!("\n\n{desc_trimmed}"));
+        }
+        if let Some(bd) = rev.byte_delta() {
+            tip.push_str(&format!("\nSize delta: {}", format_change_byte_delta(bd)));
+        }
+        ui.label(tip);
+    });
+
     if resp.clicked() {
         if !rev.persona_id.is_empty() {
             *focus = Focus::Persona(rev.persona_id.clone());
@@ -4079,10 +4679,20 @@ fn paint_mind_card_with_delta(
                                 } else {
                                     58.0_f32
                                 };
-                                let right_min_w =
-                                    (elapsed_w + tp_w + min_stepper_w).min(inner_w * 0.56_f32);
+                                let right_cap_frac = if inner_w < 280.0_f32 {
+                                    0.44_f32
+                                } else {
+                                    0.56_f32
+                                };
+                                let right_min_w = (elapsed_w + tp_w + min_stepper_w)
+                                    .min(inner_w * right_cap_frac);
 
                                 let state_chip_w = measure_mini_state_chip_width(ui, person.state);
+                                let name_floor = if inner_w < 280.0_f32 {
+                                    58.0_f32
+                                } else {
+                                    48.0_f32
+                                };
                                 let max_name_w = (inner_w
                                     - 24.0_f32
                                     - 6.0_f32
@@ -4090,7 +4700,7 @@ fn paint_mind_card_with_delta(
                                     - 6.0_f32
                                     - right_min_w
                                     - 8.0_f32)
-                                    .max(48.0_f32);
+                                    .max(name_floor);
                                 let name_g = WidgetText::from(
                                     RichText::new(&person.label)
                                         .size(13.0_f32)
@@ -6249,6 +6859,13 @@ fn relay_badge_spec(relay: &FlowRelay, p: theme::Palette) -> (String, Color32) {
                 ("REVIEW".to_owned(), theme::GREEN)
             }
         }
+        FlowRelayKind::Agreement => {
+            if relay.problem {
+                ("AGREE !".to_owned(), CORAL)
+            } else {
+                ("AGREE".to_owned(), INDIGO_AGREEMENT)
+            }
+        }
         FlowRelayKind::Command => ("CMD".to_owned(), theme::GREEN),
     }
 }
@@ -6532,6 +7149,7 @@ fn show_mode_flow_and_outputs(
                         FlowKindFilter::Passing => p.blue,
                         FlowKindFilter::Responses => p.accent,
                         FlowKindFilter::Reviews => theme::GREEN,
+                        FlowKindFilter::Agreements => INDIGO_AGREEMENT,
                     };
                     if theater_pill_btn(ui, kind.label(), active, tone, p, dark).clicked() {
                         next_kind = Some(kind);

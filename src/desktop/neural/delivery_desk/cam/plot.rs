@@ -43,7 +43,7 @@ pub fn format(path: &str) -> Option<&'static str> {
     match ext.as_str() {
         "drl" | "xln" | "exc" => Some("Excellon"),
         "gbr" | "ger" | "gerber" | "gtl" | "gbl" | "gts" | "gbs" | "gto" | "gbo" | "gtp"
-        | "gbp" | "gko" | "gml" | "gm1" => Some("Gerber"),
+        | "gbp" | "gko" | "gml" | "gm1" | "gm2" | "gm3" => Some("Gerber"),
         other if crate::desktop::neural::widgets::is_numbered_gerber_ext(other) => Some("Gerber"),
         _ => None,
     }

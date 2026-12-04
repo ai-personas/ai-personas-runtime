@@ -133,10 +133,23 @@ impl App {
         let deciding_all = self.snapshot.active.iter().filter(|call|
             call["work"] == self.work && call["stage"] == "ordinary"
         ).count();
+        let ownership = &self.snapshot.status["outcome_ownership"];
+        let mut withdrawn_count = 0usize;
         let (unfinished, claims): (Vec<_>, Vec<_>) = self
             .records("outcomes")
             .iter()
-            .filter(|r| r["body"]["work"] == self.work)
+            .filter(|r| {
+                if r["body"]["work"] != self.work {
+                    return false;
+                }
+                if r["body"]["state"] == "withdrawn"
+                    || ownership[&inbox::handle(r)]["state"] == "withdrawn"
+                {
+                    withdrawn_count += 1;
+                    return false;
+                }
+                true
+            })
             .partition(|r| r["body"]["state"] != "claimed_complete");
         let qualified: Vec<_> = claims
             .into_iter()
@@ -302,15 +315,28 @@ impl App {
                         "OPEN OUTCOMES",
                         unfinished.len().to_string(),
                         if !qualified.is_empty() {
-                            format!("+{} with remaining notes", qualified.len())
+                            if withdrawn_count > 0 {
+                                format!(
+                                    "+{} with remaining · {withdrawn_count} withdrawn",
+                                    qualified.len()
+                                )
+                            } else {
+                                format!("+{} with remaining notes", qualified.len())
+                            }
                         } else if unfinished.is_empty() {
-                            "None unfinished".into()
+                            if withdrawn_count > 0 {
+                                format!("None unfinished · {withdrawn_count} withdrawn")
+                            } else {
+                                "None unfinished".into()
+                            }
+                        } else if withdrawn_count > 0 {
+                            format!("Not claimed complete · {withdrawn_count} withdrawn")
                         } else {
                             "Not claimed complete".into()
                         },
                         PURPLE,
                         !unfinished.is_empty() || !qualified.is_empty(),
-                        "Individual commitments not claimed complete by their owners.",
+                        "Individual commitments not claimed complete by their owners (excluding withdrawn).",
                     ),
                     (
                         "OPEN OUTSIDE STEPS",

@@ -58,7 +58,10 @@ pub(super) fn frame(db: &Connection, part: &Participation, data: &Value) -> Resu
     // An individual judgment of sufficiency can coexist with unfinished shared
     // outcomes. Use their visible, authored states; don't infer feasibility.
     let outstanding = data["outcomes"].as_array().into_iter().flatten().any(|v| {
-        v["state"].as_str().or(v["record"]["state"].as_str()).is_some_and(|s| s != "claimed_complete")
+        v["state"]
+            .as_str()
+            .or(v["record"]["state"].as_str())
+            .is_some_and(|s| !matches!(s, "claimed_complete" | "withdrawn"))
     });
     let from = match part.continuation {
         Continuation::Ready { .. } => "ready", Continuation::Wait { .. } => "wait", Continuation::Stop { .. } => return Ok(None),

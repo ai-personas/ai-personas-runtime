@@ -181,7 +181,7 @@ impl Format {
             ("md" | "markdown", _) | (_, "text/markdown") => Kind::Markdown,
             (
                 "gbr" | "ger" | "gerber" | "gtl" | "gbl" | "gts" | "gbs" | "gto" | "gbo" | "gtp"
-                | "gbp" | "gko" | "gml" | "gm1",
+                | "gbp" | "gko" | "gml" | "gm1" | "gm2" | "gm3",
                 _,
             ) => Kind::Cam(false),
             ("drl" | "xln" | "exc", _) => Kind::Cam(true),
@@ -4251,7 +4251,7 @@ fn cam_layer_style(info: &CamLayerInfo, path: &str, excellon: bool) -> (&'static
         "gbo" => return ("Bottom Silk", [208, 224, 138]),
         "gtp" => return ("Top Paste", [238, 122, 144]),
         "gbp" => return ("Bottom Paste", [126, 176, 238]),
-        "gko" | "gml" | "gm1" => return ("Board Outline", [202, 218, 234]),
+        "gko" | "gml" | "gm1" | "gm2" | "gm3" => return ("Board Outline", [202, 218, 234]),
         _ if widgets::is_numbered_gerber_ext(ext) => {
             return ("Inner Copper", [224, 188, 92]);
         }
@@ -4400,6 +4400,8 @@ fn cam_layer_style(info: &CamLayerInfo, path: &str, excellon: bool) -> (&'static
         "mech",
         "mechanical",
         "gm1",
+        "gm2",
+        "gm3",
         "gko",
         "gml",
     ]) || stem.contains("edgecuts")

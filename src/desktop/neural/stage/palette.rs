@@ -1,7 +1,7 @@
 //! ⌘K Command & Jump Palette: jump to any persona, work, outcome, delivery,
 //! or urgent need (sets Focus), or invoke Stage commands without menus.
 use super::{
-    model::{clip, Need, NeedKind, NowState, StageModel},
+    model::{clip, outcome_is_withdrawn, Need, NeedKind, NowState, StageModel},
     state_color,
     stream::DockMode,
     Action, Actions, Focus, Tool, View,
@@ -531,7 +531,9 @@ fn build_results(view: &View, query: &str) -> (Vec<Row>, usize) {
             }
             let owner_id = (!o.owner.is_empty()).then_some(o.owner.as_str());
             let owner_label = owner_id.map_or("Unowned", |id| model.label(id));
-            let state_raw = if o.state.is_empty() {
+            let state_raw = if outcome_is_withdrawn(o) {
+                "withdrawn"
+            } else if o.state.is_empty() {
                 o.ownership_state.as_str()
             } else {
                 o.state.as_str()
@@ -554,6 +556,7 @@ fn build_results(view: &View, query: &str) -> (Vec<Row>, usize) {
                     };
                     let state_label = state_raw.replace('_', " ");
                     let state_tone = match state_raw {
+                        "withdrawn" => StatusTone::Muted,
                         "claimed_complete" | "complete" | "done" | "accepted" => StatusTone::Green,
                         "ready_owner" | "in_progress" | "active" => StatusTone::Teal,
                         "waiting_owner" | "waiting" => StatusTone::Amber,

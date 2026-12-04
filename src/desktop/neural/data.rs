@@ -2416,6 +2416,17 @@ fn fast_status(db: &Connection) -> neural::Result<(Value, PathBuf)> {
         let (Some(w), Some(owner)) = (b["work"].as_str(), b["owner"].as_str()) else {
             return Err(neural::failure("Incomplete outcome ownership"));
         };
+        if b["state"].as_str() == Some("withdrawn") {
+            outcome_ownership.insert(
+                o.reference.handle(),
+                json!({
+                    "state": "withdrawn",
+                    "owner": owner,
+                    "follow_through_gap": false,
+                }),
+            );
+            continue;
+        }
         let part_key = format!("{w}/{owner}");
         let member = parts_by_id.get(part_key.as_str()).copied();
         let continuation = member.and_then(|r| r.body["continuation"]["kind"].as_str());

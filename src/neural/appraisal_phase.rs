@@ -1599,7 +1599,12 @@ fn prepare(
 
         let open_outcomes: Vec<Value> = store::in_work(db, "outcome", work_id)?
             .into_iter()
-            .filter(|r| r.body["state"] != "claimed_complete")
+            .filter(|r| {
+                !matches!(
+                    r.body["state"].as_str(),
+                    Some("claimed_complete" | "withdrawn")
+                )
+            })
             .take(8)
             .map(|r| {
                 json!({

@@ -6,7 +6,9 @@
 use super::super::{widgets, TEAL};
 use super::{
     clock,
-    model::{clip, DeliveryNode, Node, NowState, OutcomeNode, PersonaNow, WorkNode},
+    model::{
+        clip, outcome_is_withdrawn, DeliveryNode, Node, NowState, OutcomeNode, PersonaNow, WorkNode,
+    },
     state_color,
     stream::{self, StreamMonitorState},
     Action, Actions, Focus, Tool, View,
@@ -3598,7 +3600,7 @@ fn paint_work_card(
                                 RichText::new(format!(
                                     "OUTCOMES ({}/{})",
                                     work.outcomes_complete,
-                                    work.outcomes.len()
+                                    work.outcomes_active
                                 ))
                                 .monospace()
                                 .size(9.5_f32)
@@ -3789,30 +3791,37 @@ fn paint_work_agreements_pill(
     p: theme::Palette,
     dark: bool,
 ) -> Rect {
-    let has_current = work.agreements.iter().any(|a| a.current_brief);
+    let has_active_current = work.agreements.iter().any(|a| a.is_active());
     let mut count = 0usize;
     let mut any_dissent = false;
     let mut all_endorsed = true;
     let mut total_endorsed = 0usize;
     let mut total_participants = 0usize;
     for a in &work.agreements {
-        if has_current && !a.current_brief {
+        let in_cohort = if has_active_current {
+            a.is_active()
+        } else {
+            !a.is_withdrawn()
+        };
+        if !in_cohort {
             continue;
         }
         count += 1;
         if a.dissented > 0 {
             any_dissent = true;
         }
-        if !(a.participants > 0 && a.endorsed >= a.participants) {
+        if !a.has_consensus() {
             all_endorsed = false;
         }
         total_endorsed += a.endorsed;
         total_participants += a.participants;
     }
 
-    let (label, tone) = if any_dissent {
+    let (label, tone) = if count == 0 {
+        (format!("{} withdrawn", work.agreements.len()), p.muted)
+    } else if any_dissent {
         ("! dissent".to_owned(), CORAL_ISSUE)
-    } else if count > 0 && all_endorsed {
+    } else if all_endorsed {
         (format!("✓ {count} agreed"), theme::GREEN)
     } else if total_participants > 0 {
         (
@@ -3861,26 +3870,46 @@ fn paint_work_agreements_pill(
 
 fn format_work_agreements_tooltip(work: &WorkNode) -> String {
     let total = work.agreements.len();
-    let noun = if total == 1 { "agreement" } else { "agreements" };
+    let withdrawn = work.agreements.iter().filter(|a| a.is_withdrawn()).count();
+    let active = total.saturating_sub(withdrawn);
     let mut lines = Vec::with_capacity(total.min(6) + 2);
-    lines.push(format!("{total} {noun}"));
-    for a in work.agreements.iter().take(6) {
+    let header = if withdrawn == 0 {
+        let noun = if total == 1 { "agreement" } else { "agreements" };
+        format!("{total} {noun}")
+    } else if active == 0 {
+        format!("{withdrawn} withdrawn")
+    } else {
+        format!("{active} active · {withdrawn} withdrawn")
+    };
+    lines.push(header);
+    for a in work
+        .agreements
+        .iter()
+        .filter(|a| !a.is_withdrawn())
+        .chain(work.agreements.iter().filter(|a| a.is_withdrawn()))
+        .take(6)
+    {
         let title = if a.title.trim().is_empty() {
             a.reference.as_str()
         } else {
             a.title.as_str()
         };
-        let mut counts = if a.participants > 0 {
-            format!("{}/{} endorsed", a.endorsed, a.participants)
+        let mut counts = if a.is_withdrawn() {
+            format!("(withdrawn · {} withdrew)", a.withdrew)
         } else {
-            format!("{} endorsed", a.endorsed)
+            let mut c = if a.participants > 0 {
+                format!("{}/{} endorsed", a.endorsed, a.participants)
+            } else {
+                format!("{} endorsed", a.endorsed)
+            };
+            if a.dissented > 0 {
+                c.push_str(&format!(" · {} dissented", a.dissented));
+            }
+            if a.withdrew > 0 {
+                c.push_str(&format!(" · {} withdrew", a.withdrew));
+            }
+            c
         };
-        if a.dissented > 0 {
-            counts.push_str(&format!(" · {} dissented", a.dissented));
-        }
-        if a.withdrew > 0 {
-            counts.push_str(&format!(" · {} withdrew", a.withdrew));
-        }
         if !a.current_brief {
             counts.push_str(" · prior brief");
         }
@@ -3918,7 +3947,10 @@ fn paint_outcome_row(
     };
     let owner_persona = (!outcome.owner.is_empty()).then(|| view.model.persona(&outcome.owner)).flatten();
     let owner_live = owner_persona.is_some_and(|person| person.state.is_live());
-    let actively_advancing = owner_live
+    let (glyph, glyph_tone, state_tag) = outcome_state_visual(outcome, owner_live, p);
+    let is_withdrawn = state_tag.is_some();
+    let actively_advancing = !is_withdrawn
+        && owner_live
         && owner_persona
             .is_some_and(|person| person.active_outcome_id.as_deref() == Some(outcome.reference.as_str()));
     let breath = if actively_advancing {
@@ -3955,7 +3987,6 @@ fn paint_outcome_row(
         }
     }
 
-    let (glyph, glyph_tone) = outcome_state_visual(outcome, owner_live, p);
     let bg_for_contrast = if row_bg == Color32::TRANSPARENT { p.panel } else { row_bg };
     let owner_ink = p.ink_on(owner_col, bg_for_contrast);
 
@@ -3980,7 +4011,11 @@ fn paint_outcome_row(
             owner_ink.gamma_multiply(0.22_f32 * breath),
         );
     }
-    painter.circle_filled(dot_c, 3.0_f32, owner_ink);
+    painter.circle_filled(
+        dot_c,
+        3.0_f32,
+        if is_withdrawn { p.muted } else { owner_ink },
+    );
 
     // State glyph
     painter.text(
@@ -3991,10 +4026,19 @@ fn paint_outcome_row(
         p.ink_on(glyph_tone, bg_for_contrast),
     );
 
+    // Optional right-aligned muted state label (e.g. "withdrawn")
+    let tag_galley = state_tag.map(|tag| {
+        WidgetText::from(RichText::new(tag).monospace().size(9.5_f32).color(p.muted))
+            .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small)
+    });
+    let tag_reserve = tag_galley.as_ref().map_or(0.0_f32, |g| g.size().x + 8.0_f32);
+
     // Crisp single-line truncated outcome title
     let text_x = rect.left() + 27.0_f32;
-    let text_max_w = (rect.right() - text_x - 5.0_f32).max(30.0_f32);
-    let label_col = if selected || hovered || outcome_lit {
+    let text_max_w = (rect.right() - text_x - 5.0_f32 - tag_reserve).max(30.0_f32);
+    let label_col = if is_withdrawn && !(selected || hovered) {
+        p.muted
+    } else if selected || hovered || outcome_lit {
         p.text
     } else {
         p.text.lerp_to_gamma(p.muted, 0.18_f32)
@@ -4007,6 +4051,16 @@ fn paint_outcome_row(
         galley,
         label_col,
     );
+    if let Some(tg) = tag_galley {
+        let tsz = tg.size();
+        if rect.right() - 5.0_f32 - tsz.x >= text_x + 24.0_f32 {
+            painter.galley(
+                pos2(rect.right() - 5.0_f32 - tsz.x, rect.center().y - tsz.y * 0.5_f32),
+                tg,
+                p.muted,
+            );
+        }
+    }
 
     // Rich hover tooltip (built lazily on hover — zero allocations when idle)
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
@@ -4016,14 +4070,18 @@ fn paint_outcome_row(
         } else {
             view.model.label(&outcome.owner)
         };
-        let state_clean = outcome.state.replace('_', " ");
+        let state_clean = if is_withdrawn {
+            "withdrawn".to_owned()
+        } else {
+            outcome.state.replace('_', " ")
+        };
         let rem_n = outcome.remaining.len();
         let mut tip = format!("{owner_name} · {state_clean}");
         if !outcome.description.trim().is_empty() {
             tip.push('\n');
             tip.push_str(&clip(&outcome.description, 260));
         }
-        if rem_n > 0 {
+        if !is_withdrawn && rem_n > 0 {
             tip.push_str(&format!("\nRemaining: {rem_n}"));
             if let Some(first) = outcome.remaining.first() {
                 tip.push_str(&format!(" — {}", clip(first, 110)));
@@ -4048,17 +4106,21 @@ fn outcome_state_visual(
     outcome: &OutcomeNode,
     owner_live: bool,
     p: theme::Palette,
-) -> (&'static str, Color32) {
+) -> (&'static str, Color32, Option<&'static str>) {
     let st = outcome.state.as_str();
     let own = outcome.ownership_state.as_str();
-    if matches!(st, "complete" | "claimed_complete" | "achieved" | "done") || own == "claimed_complete" {
-        ("●", theme::GREEN)
+    if outcome_is_withdrawn(outcome) {
+        ("·", p.muted, Some("withdrawn"))
+    } else if matches!(st, "complete" | "claimed_complete" | "achieved" | "done")
+        || own == "claimed_complete"
+    {
+        ("●", theme::GREEN, None)
     } else if matches!(st, "partial" | "in_progress" | "active" | "working")
         || matches!(own, "ready_owner" | "waiting_owner")
     {
-        ("◐", if owner_live { TEAL } else { p.amber })
+        ("◐", if owner_live { TEAL } else { p.amber }, None)
     } else {
-        ("○", p.muted)
+        ("○", p.muted, None)
     }
 }
 

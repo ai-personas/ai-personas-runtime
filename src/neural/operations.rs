@@ -1876,7 +1876,7 @@ fn validate_wait_can_end(
     }
     let unfinished_outcomes = store::in_work(db, "outcome", &snapshot.work)?
         .iter()
-        .any(|o| o.body["state"] != "claimed_complete");
+        .any(|o| !matches!(o.body["state"].as_str(), Some("claimed_complete" | "withdrawn")));
     let has_claimed_complete_delivery: bool = db.query_row(
         "SELECT EXISTS(
             SELECT 1 FROM heads h JOIN objects o ON h.digest = o.digest

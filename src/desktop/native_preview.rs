@@ -187,7 +187,7 @@ pub(super) const ROUTES: &[Route] = &[
         label: "Gerber / Excellon layer · Gerbonara / gerbv",
         extensions: &[
             "gbr", "ger", "gerber", "gtl", "gbl", "gts", "gbs", "gto", "gbo", "gtp", "gbp", "gko",
-            "gml", "gm1", "drl", "xln", "exc",
+            "gml", "gm1", "gm2", "gm3", "drl", "xln", "exc",
         ],
         kind: Kind::Gerber,
         tools: &["python3"],

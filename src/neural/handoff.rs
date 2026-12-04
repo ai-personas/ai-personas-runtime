@@ -54,6 +54,9 @@ fn pending(db: &Connection, reference: &str, work: &str) -> Result<store::Record
 }
 
 pub(super) fn unfinished(body: &Value) -> bool {
+    if body["state"] == "withdrawn" {
+        return false;
+    }
     body["state"] != "claimed_complete"
         || body["remaining"]
             .as_array()
@@ -290,7 +293,9 @@ pub(super) fn ownership(
         let continuation = member
             .as_ref()
             .and_then(|r| r.body["continuation"]["kind"].as_str());
-        let state = if !unfinished(b) {
+        let state = if b["state"] == "withdrawn" {
+            "withdrawn"
+        } else if !unfinished(b) {
             "claimed_complete"
         } else if member.as_ref().is_none_or(|r| {
             r.body["accepted"] != true
