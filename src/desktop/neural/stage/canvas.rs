@@ -1846,7 +1846,7 @@ fn paint_persona_card(
                     ui.id().with(("persona-self-iter-tip", &person.id, in_delta_rail)),
                     Sense::hover(),
                 )
-                .on_hover_text("Self-iterating · command/tool outputs feeding back into next turn");
+                .on_hover_text("Recent command or tool activity");
             if resp.hovered() {
                 child_hovered = true;
             }

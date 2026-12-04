@@ -2777,9 +2777,9 @@ fn paint_next_turn_callout(ui: &mut Ui, rx: &NextTurnReaction, p: theme::Palette
     let amber_ink = p.ink_on(p.amber, strip_fill);
 
     let turn_prefix = if rx.turn_no > 0 {
-        format!("↻ Consumed in Turn #{}", rx.turn_no)
+        format!("↻ Later recorded turn #{}", rx.turn_no)
     } else {
-        "↻ Consumed in next turn".to_owned()
+        "↻ Later recorded turn".to_owned()
     };
     let status_part = non_empty(&rx.work_status)
         .map(|st| format!(" · [{}]", st.replace('_', " ")))
@@ -2826,18 +2826,16 @@ fn paint_next_turn_callout(ui: &mut Ui, rx: &NextTurnReaction, p: theme::Palette
         })
         .response;
 
-    if !rx.next_tools.is_empty() || rx.accepted_at > 0 {
-        let mut tip_parts = Vec::new();
-        if rx.accepted_at > 0 {
-            tip_parts.push(format!("Accepted at {} UTC", clock(rx.accepted_at)));
-        }
-        if !rx.next_tools.is_empty() {
-            tip_parts.push(format!("Next tools: {}", rx.next_tools.join(" › ")));
-        }
-        if !tip_parts.is_empty() {
-            frame_resp.on_hover_text(tip_parts.join("\n"));
-        }
+    let mut tip_parts = vec![
+        "The activity cursor crossed this command result. This does not verify which output reached the model.".to_owned(),
+    ];
+    if rx.accepted_at > 0 {
+        tip_parts.push(format!("Accepted at {} UTC", clock(rx.accepted_at)));
     }
+    if !rx.next_tools.is_empty() {
+        tip_parts.push(format!("Next tools: {}", rx.next_tools.join(" › ")));
+    }
+    frame_resp.on_hover_text(tip_parts.join("\n"));
 }
 
 #[allow(clippy::too_many_arguments)]
