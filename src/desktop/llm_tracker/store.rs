@@ -14,6 +14,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
     time::UNIX_EPOCH,
 };
 
@@ -201,6 +202,8 @@ pub struct CallRecord {
     /// Canonical account key: `<provider_label>::<short_hash>`.
     pub account_key: String,
     pub account_short: String,
+    /// Optional loopback host:port extracted from workspace/persona Local LLM config (e.g. `"127.0.0.1:18080"`).
+    pub local_endpoint: Option<String>,
     pub model: String,
     pub effort: String,
     pub input_tokens: u64,
@@ -210,6 +213,8 @@ pub struct CallRecord {
     pub reasoning_tokens: u64,
     pub total_tokens: u64,
     pub tokens_reported: bool,
+    pub cache_reported: bool,
+    pub measured_decode_tok_s: Option<f64>,
     pub actual_cost_microusd: Option<u64>,
     pub http_status: Option<u16>,
     pub error_message: Option<String>,
@@ -217,6 +222,23 @@ pub struct CallRecord {
     pub is_daily_free_limit: bool,
     pub is_rate_limit: bool,
     pub rate_limit: Option<RateLimitDiagnostic>,
+}
+
+impl CallRecord {
+    pub fn is_in_flight(&self) -> bool {
+        matches!(
+            self.state.as_str(),
+            "dispatched" | "prepared" | "probe_dispatched" | "probe_prepared"
+        )
+    }
+
+    pub fn effective_output_tok_s(&self) -> Option<f64> {
+        if !self.is_in_flight() && self.output_tokens > 0 && self.elapsed_ms > 0 {
+            Some(self.output_tokens as f64 / (self.elapsed_ms as f64 / 1000.0))
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -234,6 +256,7 @@ pub struct WorkspaceTelemetry {
     pub calls: Vec<CallRecord>,
     pub openrouter_key_file: Option<PathBuf>,
     pub codex_route: Option<(PathBuf, PathBuf, PathBuf)>,
+    pub is_local_llm_configured: bool,
 }
 
 #[derive(Default)]
@@ -321,6 +344,81 @@ fn friendly_work_title(body: &Value, id: &str) -> String {
     }
 }
 
+fn format_local_endpoint_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(u) = url::Url::parse(trimmed) {
+        if let Some(host) = u.host_str() {
+            return Some(match u.port() {
+                Some(port) => format!("{host}:{port}"),
+                None => host.to_owned(),
+            });
+        }
+    }
+    let no_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed);
+    let host_port = no_scheme.split('/').next().unwrap_or(no_scheme).trim();
+    (!host_port.is_empty()).then(|| host_port.to_owned())
+}
+
+fn format_network_diagnostic(nd: &Value) -> Option<String> {
+    if !nd.is_object() {
+        return None;
+    }
+    let kind = if nd["is_connect"].as_bool() == Some(true) {
+        "Connection failed"
+    } else if nd["is_timeout"].as_bool() == Some(true) {
+        "Request timed out"
+    } else if nd["is_body"].as_bool() == Some(true) {
+        "Response body error"
+    } else if nd["is_decode"].as_bool() == Some(true) {
+        "Response decode error"
+    } else if nd["is_request"].as_bool() == Some(true) {
+        "Network request error"
+    } else {
+        "Network error"
+    };
+    let stage = nd["stage"].as_str().unwrap_or("");
+    let io_kind = nd["causes"]
+        .as_array()
+        .and_then(|arr| arr.iter().find_map(|c| c["io_kind"].as_str()));
+    let mut msg = kind.to_owned();
+    if let Some(io) = io_kind {
+        msg.push_str(&format!(" ({io})"));
+    }
+    if !stage.is_empty() {
+        msg.push_str(&format!(" during {}", stage.replace('_', " ")));
+    }
+    Some(msg)
+}
+
+fn format_stream_diagnostic(sd: &Value) -> Option<String> {
+    if !sd.is_object() {
+        return None;
+    }
+    let rule = sd["rule"].as_str().map(str::trim).filter(|s| !s.is_empty())?;
+    let mut parts = vec![format!("Stream: {rule}")];
+    if let Some(code) = sd["remote_error_code"]
+        .as_str()
+        .or_else(|| sd["remote_error_type"].as_str())
+        .or_else(|| sd["incomplete_reason"].as_str())
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(code.to_owned());
+    }
+    if let Some(field) = sd["field"].as_str().filter(|s| !s.is_empty()) {
+        parts.push(format!("field={field}"));
+    }
+    if let Some(stage) = sd["stage"].as_str().filter(|s| !s.is_empty()) {
+        parts.push(format!("stage={stage}"));
+    }
+    Some(parts.join(" · "))
+}
+
 fn scan_workspace(dir: &Path, stamp: FileStamp) -> Result<WorkspaceTelemetry, String> {
     let db_path = dir.join("neural.sqlite");
     let conn = Connection::open_with_flags(
@@ -341,9 +439,12 @@ fn scan_workspace(dir: &Path, stamp: FileStamp) -> Result<WorkspaceTelemetry, St
     let mut actor_models: HashMap<String, String> = HashMap::new();
     let mut actor_profiles: HashMap<String, String> = HashMap::new();
     let mut actor_accounts: HashMap<String, String> = HashMap::new();
+    let mut actor_endpoints: HashMap<String, String> = HashMap::new();
     let mut default_model: Option<String> = None;
     let mut default_profile: Option<String> = None;
     let mut default_account: Option<String> = None;
+    let mut default_endpoint: Option<String> = None;
+    let mut default_local_endpoint: Option<String> = None;
     let mut openrouter_key_file: Option<PathBuf> = None;
     let mut codex_route: Option<(PathBuf, PathBuf, PathBuf)> = None;
 
@@ -393,6 +494,12 @@ fn scan_workspace(dir: &Path, stamp: FileStamp) -> Result<WorkspaceTelemetry, St
                         {
                             actor_accounts.insert(id.clone(), acct.to_owned());
                         }
+                        if let Some(ep) = body["provider"]["endpoint_url"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                        {
+                            actor_endpoints.insert(id.clone(), ep.to_owned());
+                        }
                     }
                     "config" => {
                         if let Some(m) = body["provider"]["model"]
@@ -412,6 +519,19 @@ fn scan_workspace(dir: &Path, stamp: FileStamp) -> Result<WorkspaceTelemetry, St
                             .filter(|s| !s.is_empty())
                         {
                             default_account = Some(acct.to_owned());
+                        }
+                        if let Some(ep) = body["local_llm"]["endpoint_base"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                        {
+                            default_local_endpoint = Some(ep.to_owned());
+                            default_endpoint = Some(ep.to_owned());
+                        }
+                        if let Some(ep) = body["provider"]["endpoint_url"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                        {
+                            default_endpoint = Some(ep.to_owned());
                         }
                         if let Some(or_file) = body["openrouter_key_file"]
                             .as_str()
@@ -446,6 +566,12 @@ fn scan_workspace(dir: &Path, stamp: FileStamp) -> Result<WorkspaceTelemetry, St
             }
         }
     }
+
+    let is_local_llm_configured = default_local_endpoint.is_some()
+        || default_profile.as_deref().is_some_and(|tp| {
+            let l = tp.to_ascii_lowercase();
+            l.contains("local") || l.contains("llama") || l.contains("ollama") || l.contains("vllm")
+        });
 
     let mut calls = Vec::new();
     let mut stmt = conn
@@ -486,19 +612,24 @@ fn scan_workspace(dir: &Path, stamp: FileStamp) -> Result<WorkspaceTelemetry, St
             .or_else(|| default_profile.clone())
             .unwrap_or_else(|| "unknown".to_owned());
 
+        let lower_tp = transport_profile.to_ascii_lowercase();
         let provider_label = transport_label(&transport_profile)
             .unwrap_or_else(|| {
-                if transport_profile.contains("openrouter") {
-                    "OpenRouter API key"
-                } else if transport_profile.contains("chatgpt") {
-                    "ChatGPT OAuth"
-                } else if transport_profile.contains("anthropic") {
-                    "Anthropic API key"
-                } else if transport_profile.contains("openai")
-                    || transport_profile.contains("platform")
+                if lower_tp.contains("local")
+                    || lower_tp.contains("llama")
+                    || lower_tp.contains("ollama")
+                    || lower_tp.contains("vllm")
                 {
+                    "Local LLM"
+                } else if lower_tp.contains("openrouter") {
+                    "OpenRouter API key"
+                } else if lower_tp.contains("chatgpt") {
+                    "ChatGPT OAuth"
+                } else if lower_tp.contains("anthropic") {
+                    "Anthropic API key"
+                } else if lower_tp.contains("openai") || lower_tp.contains("platform") {
                     "OpenAI API key"
-                } else if transport_profile == "unknown" {
+                } else if lower_tp == "unknown" {
                     "Unknown provider"
                 } else {
                     "Custom provider"
@@ -508,8 +639,18 @@ fn scan_workspace(dir: &Path, stamp: FileStamp) -> Result<WorkspaceTelemetry, St
 
         let account_sha256 = actor_accounts
             .get(&actor)
+            .filter(|_| {
+                actor_profiles
+                    .get(&actor)
+                    .is_some_and(|p| p == &transport_profile)
+            })
             .cloned()
-            .or_else(|| default_account.clone())
+            .or_else(|| {
+                default_account
+                    .as_ref()
+                    .filter(|_| default_profile.as_deref() == Some(transport_profile.as_str()))
+                    .cloned()
+            })
             .or_else(|| {
                 rec["audit"]["configuration_sha256"]
                     .as_str()
@@ -524,6 +665,30 @@ fn scan_workspace(dir: &Path, stamp: FileStamp) -> Result<WorkspaceTelemetry, St
             "default".to_owned()
         };
         let account_key = format!("{provider_label}::{account_short}");
+
+        let is_local_call = provider_label.eq_ignore_ascii_case("local llm")
+            || lower_tp.contains("local")
+            || lower_tp.contains("llama")
+            || lower_tp.contains("ollama")
+            || lower_tp.contains("vllm");
+        let local_endpoint = if is_local_call {
+            actor_endpoints
+                .get(&actor)
+                .filter(|_| {
+                    actor_profiles
+                        .get(&actor)
+                        .is_some_and(|p| p == &transport_profile)
+                })
+                .or_else(|| {
+                    default_endpoint.as_ref().filter(|_| {
+                        default_profile.as_deref() == Some(transport_profile.as_str())
+                    })
+                })
+                .or(default_local_endpoint.as_ref())
+                .and_then(|raw| format_local_endpoint_host(raw))
+        } else {
+            None
+        };
 
         let model = rec["reported_model"]
             .as_str()
@@ -541,16 +706,23 @@ fn scan_workspace(dir: &Path, stamp: FileStamp) -> Result<WorkspaceTelemetry, St
             .to_owned();
 
         let usage = &rec["usage"];
-        let input_tokens = usage["input_tokens"].as_u64().unwrap_or(0);
-        let cached_input_tokens = usage["cached_input_tokens"]
-            .as_u64()
-            .unwrap_or(0)
-            .min(input_tokens);
-        let cache_write_tokens = usage["cache_write_input_tokens"]
-            .as_u64()
-            .unwrap_or(0)
-            .saturating_add(usage["cache_write_30m_input_tokens"].as_u64().unwrap_or(0))
-            .saturating_add(usage["cache_write_12h_input_tokens"].as_u64().unwrap_or(0));
+        let raw_input = usage["input_tokens"].as_u64().unwrap_or(0);
+        let raw_cached = usage["cached_input_tokens"].as_u64().unwrap_or(0);
+        let raw_write = usage["cache_write_input_tokens"].as_u64();
+        let ttl_30m = usage["cache_write_30m_input_tokens"].as_u64().unwrap_or(0);
+        let ttl_12h = usage["cache_write_12h_input_tokens"].as_u64().unwrap_or(0);
+        let ttl_sum = ttl_30m.saturating_add(ttl_12h);
+        let cache_write_tokens = raw_write.map(|w| w.max(ttl_sum)).unwrap_or(ttl_sum);
+        let is_legacy_anthropic =
+            transport_profile == "anthropic_messages_v1" && usage["total_tokens"].is_null();
+        let input_tokens = if is_legacy_anthropic {
+            raw_input
+                .saturating_add(raw_cached)
+                .saturating_add(cache_write_tokens)
+        } else {
+            raw_input
+        };
+        let cached_input_tokens = raw_cached.min(input_tokens);
         let output_tokens = usage["output_tokens"].as_u64().unwrap_or(0);
         let reasoning_tokens = usage["reasoning_tokens"]
             .as_u64()
@@ -561,7 +733,14 @@ fn scan_workspace(dir: &Path, stamp: FileStamp) -> Result<WorkspaceTelemetry, St
             .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
         let tokens_reported = usage["input_tokens"].is_u64()
             || usage["output_tokens"].is_u64()
-            || usage["total_tokens"].is_u64();
+            || usage["total_tokens"].is_u64()
+            || (is_legacy_anthropic
+                && (usage["cached_input_tokens"].is_u64()
+                    || usage["cache_write_input_tokens"].is_u64()));
+        let cache_reported = usage["cached_input_tokens"].is_u64();
+        let measured_decode_tok_s = rec["stream_progress"]["measured_decode_tok_s"]
+            .as_f64()
+            .filter(|v| v.is_finite() && *v > 0.0);
         let actual_cost_microusd = usage["actual_cost_microusd"].as_u64();
 
         let http_status = rec["http_status"].as_u64().map(|v| v as u16);
@@ -573,7 +752,9 @@ fn scan_workspace(dir: &Path, stamp: FileStamp) -> Result<WorkspaceTelemetry, St
             .or_else(|| rec["error"].as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
+            .map(ToOwned::to_owned)
+            .or_else(|| format_network_diagnostic(&rec["network_diagnostic"]))
+            .or_else(|| format_stream_diagnostic(&rec["stream_diagnostic"]));
         let lower_err = error_message
             .as_deref()
             .map(str::to_ascii_lowercase)
@@ -639,6 +820,7 @@ fn scan_workspace(dir: &Path, stamp: FileStamp) -> Result<WorkspaceTelemetry, St
             account_sha256,
             account_key,
             account_short,
+            local_endpoint,
             model,
             effort,
             input_tokens,
@@ -648,6 +830,8 @@ fn scan_workspace(dir: &Path, stamp: FileStamp) -> Result<WorkspaceTelemetry, St
             reasoning_tokens,
             total_tokens,
             tokens_reported,
+            cache_reported,
+            measured_decode_tok_s,
             actual_cost_microusd,
             http_status,
             error_message,
@@ -666,6 +850,7 @@ fn scan_workspace(dir: &Path, stamp: FileStamp) -> Result<WorkspaceTelemetry, St
         calls,
         openrouter_key_file,
         codex_route,
+        is_local_llm_configured,
     })
 }
 
@@ -721,11 +906,12 @@ pub struct MetricBucket {
     pub input_tokens: u64,
     pub cached_input_tokens: u64,
     pub cache_write_tokens: u64,
+    pub cache_reported_input_tokens: u64,
+    pub cache_reported_calls: u64,
     pub output_tokens: u64,
     pub reasoning_tokens: u64,
     pub total_tokens: u64,
     pub actual_billed_usd: f64,
-    pub actual_billed_calls: u64,
     pub market_equiv_usd: f64,
     pub uncached_equiv_usd: f64,
     pub cache_savings_usd: f64,
@@ -736,12 +922,15 @@ pub struct MetricBucket {
 
 impl MetricBucket {
     pub fn cache_hit_ratio(&self) -> Option<f64> {
-        (self.input_tokens > 0)
-            .then_some((self.cached_input_tokens as f64 / self.input_tokens as f64).clamp(0.0, 1.0))
+        (self.cache_reported_calls > 0 && self.cache_reported_input_tokens > 0).then_some(
+            (self.cached_input_tokens as f64 / self.cache_reported_input_tokens as f64)
+                .clamp(0.0, 1.0),
+        )
     }
 
     pub fn fresh_input_tokens(&self) -> u64 {
-        self.input_tokens.saturating_sub(self.cached_input_tokens)
+        let uncached = self.input_tokens.saturating_sub(self.cached_input_tokens);
+        uncached.saturating_sub(self.cache_write_tokens.min(uncached))
     }
 
     pub fn direct_output_tokens(&self) -> u64 {
@@ -768,6 +957,7 @@ impl MetricBucket {
         cache_saved_usd: f64,
     ) {
         self.calls += 1;
+        let mut is_in_flight = false;
         match c.state.as_str() {
             "accepted" => self.accepted += 1,
             "probe_complete" => self.appraisals += 1,
@@ -778,7 +968,10 @@ impl MetricBucket {
                 self.wasted_rejected_market_usd += market_usd;
             }
             "provider_failed" => self.provider_failed += 1,
-            "dispatched" | "prepared" => self.in_flight += 1,
+            "dispatched" | "prepared" | "probe_dispatched" | "probe_prepared" => {
+                self.in_flight += 1;
+                is_in_flight = true;
+            }
             _ => {}
         }
         if c.is_rate_limit {
@@ -792,20 +985,26 @@ impl MetricBucket {
             .cached_input_tokens
             .saturating_add(c.cached_input_tokens);
         self.cache_write_tokens = self.cache_write_tokens.saturating_add(c.cache_write_tokens);
+        if c.cache_reported {
+            self.cache_reported_calls += 1;
+            self.cache_reported_input_tokens = self
+                .cache_reported_input_tokens
+                .saturating_add(c.input_tokens);
+        }
         self.output_tokens = self.output_tokens.saturating_add(c.output_tokens);
         self.reasoning_tokens = self.reasoning_tokens.saturating_add(c.reasoning_tokens);
         self.total_tokens = self.total_tokens.saturating_add(c.total_tokens);
         if has_actual {
             self.actual_billed_usd += actual_usd;
-            self.actual_billed_calls += 1;
         } else if matches!(billing, BillingMode::PayPerToken) && c.tokens_reported {
             self.actual_billed_usd += market_usd;
-            self.actual_billed_calls += 1;
         }
         self.market_equiv_usd += market_usd;
         self.uncached_equiv_usd += uncached_usd;
         self.cache_savings_usd += cache_saved_usd;
-        self.elapsed_ms_total = self.elapsed_ms_total.saturating_add(c.elapsed_ms);
+        if !is_in_flight {
+            self.elapsed_ms_total = self.elapsed_ms_total.saturating_add(c.elapsed_ms);
+        }
     }
 }
 
@@ -870,6 +1069,8 @@ pub struct FlowNode {
     pub subtitle: String,
     pub billing_mode: Option<BillingMode>,
     pub tokens: u64,
+    pub input_tokens: u64,
+    pub cache_reported_input_tokens: u64,
     pub cached_tokens: u64,
     pub market_usd: f64,
     pub actual_usd: f64,
@@ -885,6 +1086,8 @@ pub struct FlowLink {
     pub from_idx: usize,
     pub to_idx: usize,
     pub tokens: u64,
+    pub input_tokens: u64,
+    pub cache_reported_input_tokens: u64,
     pub cached_tokens: u64,
 }
 
@@ -1004,8 +1207,23 @@ pub struct LocalModelUsage {
     pub model: String,
     pub calls: u64,
     pub total_tokens: u64,
+    pub input_tokens: u64,
     pub cached_tokens: u64,
+    pub cache_reported_input_tokens: u64,
+    pub cache_reported_calls: u64,
+    pub output_tokens: u64,
+    pub elapsed_ms_total: u64,
+    pub avg_measured_decode_tok_s: Option<f64>,
+    pub effective_output_tok_s: Option<f64>,
     pub hypothetical_api_usd: f64,
+}
+
+impl LocalModelUsage {
+    pub fn cache_hit_ratio(&self) -> Option<f64> {
+        (self.cache_reported_calls > 0 && self.cache_reported_input_tokens > 0).then_some(
+            (self.cached_tokens as f64 / self.cache_reported_input_tokens as f64).clamp(0.0, 1.0),
+        )
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1014,14 +1232,66 @@ pub struct LocalUsageSummary {
     pub total_tokens: u64,
     pub input_tokens: u64,
     pub cached_tokens: u64,
+    pub cache_reported_input_tokens: u64,
+    pub cache_reported_calls: u64,
     pub output_tokens: u64,
+    pub elapsed_ms_total: u64,
+    pub avg_measured_decode_tok_s: Option<f64>,
+    pub effective_output_tok_s: Option<f64>,
     pub active_hours: f64,
     pub billed_hours: f64,
     pub actual_power_usd: f64,
     pub hypothetical_api_usd: f64,
+    pub cache_savings_usd: f64,
     pub savings_vs_api_usd: f64,
     pub effective_usd_per_m_tokens: Option<f64>,
     pub models: Vec<LocalModelUsage>,
+}
+
+impl LocalUsageSummary {
+    pub fn cache_hit_ratio(&self) -> Option<f64> {
+        (self.cache_reported_calls > 0 && self.cache_reported_input_tokens > 0).then_some(
+            (self.cached_tokens as f64 / self.cache_reported_input_tokens as f64).clamp(0.0, 1.0),
+        )
+    }
+}
+
+/// Lightweight hint populated by all-time Workspace/Global rollups so `paint_topbar_pill`
+/// can distinguish local-only traffic (and local-configured 0-call workspaces) without
+/// changing `TopBarSummary`'s external API.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct TopBarLocalHint {
+    pub calls: u64,
+    pub total_tokens: u64,
+    pub local_only: bool,
+    pub local_configured_empty: bool,
+    pub local_power_usd: f64,
+    pub local_tok_s: Option<f64>,
+}
+
+static TOPBAR_LOCAL_HINTS: OnceLock<Mutex<(Option<TopBarLocalHint>, Option<TopBarLocalHint>)>> =
+    OnceLock::new();
+
+fn record_topbar_local_hint(global: bool, hint: TopBarLocalHint) {
+    let lock = TOPBAR_LOCAL_HINTS.get_or_init(|| Mutex::new((None, None)));
+    if let Ok(mut guard) = lock.lock() {
+        if global {
+            guard.0 = Some(hint);
+        } else {
+            guard.1 = Some(hint);
+        }
+    }
+}
+
+pub(crate) fn topbar_local_hint(
+    global: bool,
+    calls: u64,
+    total_tokens: u64,
+) -> Option<TopBarLocalHint> {
+    let lock = TOPBAR_LOCAL_HINTS.get()?;
+    let guard = lock.lock().ok()?;
+    let slot = if global { guard.0 } else { guard.1 }?;
+    (slot.calls == calls && slot.total_tokens == total_tokens).then_some(slot)
 }
 
 #[derive(Clone, Debug)]
@@ -1116,7 +1386,12 @@ fn resolve_account_display(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return (nick.to_owned(), matched_or_label.or(matched_chatgpt_email));
+        return (
+            nick.to_owned(),
+            matched_or_label
+                .or(matched_chatgpt_email)
+                .or_else(|| c.local_endpoint.clone()),
+        );
     }
     if let Some(lbl) = &matched_or_label {
         return (format!("OpenRouter ({lbl})"), Some(lbl.clone()));
@@ -1124,10 +1399,43 @@ fn resolve_account_display(
     if let Some(email) = &matched_chatgpt_email {
         return (format!("ChatGPT ({email})"), Some(email.clone()));
     }
+    if let Some(ep) = &c.local_endpoint {
+        return (format!("{} ({ep})", c.provider_label), Some(ep.clone()));
+    }
     (
         format!("{} · #{}", c.provider_label, c.account_short),
         None,
     )
+}
+
+fn estimate_local_inference_hours(calls: &[&CallRecord]) -> f64 {
+    let mut intervals: Vec<(u64, u64)> = calls
+        .iter()
+        .filter(|c| !c.is_in_flight() && c.elapsed_ms > 0)
+        .map(|c| {
+            let start_ms = c.created_unix.saturating_mul(1000);
+            let end_ms = start_ms.saturating_add(c.elapsed_ms);
+            (start_ms, end_ms)
+        })
+        .collect();
+    if intervals.is_empty() {
+        return 0.0;
+    }
+    intervals.sort_by_key(|&(s, _)| s);
+    let mut total_ms: u64 = 0;
+    let mut cur_s = intervals[0].0;
+    let mut cur_e = intervals[0].1;
+    for &(s, e) in &intervals[1..] {
+        if s <= cur_e {
+            cur_e = cur_e.max(e);
+        } else {
+            total_ms = total_ms.saturating_add(cur_e.saturating_sub(cur_s));
+            cur_s = s;
+            cur_e = e;
+        }
+    }
+    total_ms = total_ms.saturating_add(cur_e.saturating_sub(cur_s));
+    (total_ms as f64) / 3_600_000.0
 }
 
 fn estimate_active_hours(calls: &[&CallRecord]) -> f64 {
@@ -1291,9 +1599,13 @@ pub fn compute_rollup(
     }
     let mut account_map: BTreeMap<String, AcctAcc> = BTreeMap::new();
 
-    // Flow ribbon accumulators: (tokens, cached_tokens)
-    let mut flow_acct_model: BTreeMap<(String, String), (u64, u64)> = BTreeMap::new();
-    let mut flow_model_purpose: BTreeMap<(String, (PathBuf, String)), (u64, u64)> = BTreeMap::new();
+    // Flow ribbon accumulators: (total_tokens, input_tokens, cache_reported_input_tokens, cached_tokens)
+    let mut flow_acct_model: BTreeMap<(String, (String, String)), (u64, u64, u64, u64)> =
+        BTreeMap::new();
+    let mut flow_model_purpose: BTreeMap<
+        ((String, String), (PathBuf, String)),
+        (u64, u64, u64, u64),
+    > = BTreeMap::new();
 
     // Trailing quota alerts grouped per account_key: (consec_trailing, total_hits, models_hit, latest_call)
     let mut trail_state: BTreeMap<
@@ -1445,17 +1757,26 @@ pub fn compute_rollup(
         );
 
         // Flow links
+        let mkey = (c.model.clone(), c.provider_label.clone());
         let am = flow_acct_model
-            .entry((c.account_key.clone(), c.model.clone()))
-            .or_insert((0, 0));
+            .entry((c.account_key.clone(), mkey.clone()))
+            .or_insert((0, 0, 0, 0));
         am.0 = am.0.saturating_add(c.total_tokens);
-        am.1 = am.1.saturating_add(c.cached_input_tokens);
+        am.1 = am.1.saturating_add(c.input_tokens);
+        if c.cache_reported {
+            am.2 = am.2.saturating_add(c.input_tokens);
+        }
+        am.3 = am.3.saturating_add(c.cached_input_tokens);
 
         let mp = flow_model_purpose
-            .entry((c.model.clone(), (c.workspace_dir.clone(), c.work_id.clone())))
-            .or_insert((0, 0));
+            .entry((mkey, (c.workspace_dir.clone(), c.work_id.clone())))
+            .or_insert((0, 0, 0, 0));
         mp.0 = mp.0.saturating_add(c.total_tokens);
-        mp.1 = mp.1.saturating_add(c.cached_input_tokens);
+        mp.1 = mp.1.saturating_add(c.input_tokens);
+        if c.cache_reported {
+            mp.2 = mp.2.saturating_add(c.input_tokens);
+        }
+        mp.3 = mp.3.saturating_add(c.cached_input_tokens);
 
         // Provider row
         let prow = provider_map
@@ -1824,6 +2145,50 @@ pub fn compute_rollup(
     // Strictly ACTUAL Local Hardware usage (ONLY `BillingMode::LocalSelfHosted` calls — ZERO leakage!)
     let local_summary = compute_actual_local_usage(&config.local_hosting, &enriched_calls);
 
+    if window == TimeWindow::AllTime && filter_account.is_none() && filter_day_utc.is_none() {
+        let local_only = local_summary.calls > 0 && local_summary.calls == total.calls;
+        let local_tok_s = local_summary
+            .avg_measured_decode_tok_s
+            .or(local_summary.effective_output_tok_s);
+        match scope {
+            TrackerScope::Global => {
+                let local_configured_empty = total.calls == 0
+                    && !all_workspaces.is_empty()
+                    && all_workspaces.iter().all(|w| w.is_local_llm_configured);
+                record_topbar_local_hint(
+                    true,
+                    TopBarLocalHint {
+                        calls: total.calls,
+                        total_tokens: total.total_tokens,
+                        local_only,
+                        local_configured_empty,
+                        local_power_usd: local_summary.actual_power_usd,
+                        local_tok_s,
+                    },
+                );
+            }
+            TrackerScope::Workspace(ws_dir) => {
+                let local_configured_empty = total.calls == 0
+                    && all_workspaces
+                        .iter()
+                        .find(|w| &w.dir == ws_dir)
+                        .is_some_and(|w| w.is_local_llm_configured);
+                record_topbar_local_hint(
+                    false,
+                    TopBarLocalHint {
+                        calls: total.calls,
+                        total_tokens: total.total_tokens,
+                        local_only,
+                        local_configured_empty,
+                        local_power_usd: local_summary.actual_power_usd,
+                        local_tok_s,
+                    },
+                );
+            }
+            TrackerScope::Task { .. } => {}
+        }
+    }
+
     enriched_calls.reverse();
 
     TrackerRollup {
@@ -2024,40 +2389,103 @@ fn compute_actual_local_usage(
     cfg: &super::pricing::LocalHostingConfig,
     enriched_calls: &[EnrichedCall],
 ) -> LocalUsageSummary {
+    struct LocalModelAcc {
+        usage: LocalModelUsage,
+        measured_tok_s_sum: f64,
+        measured_tok_s_count: u64,
+        eff_output_tokens: u64,
+        eff_elapsed_ms: u64,
+    }
+
     let mut raw_refs: Vec<&CallRecord> = Vec::new();
     let mut calls = 0_u64;
     let mut total_tokens = 0_u64;
     let mut input_tokens = 0_u64;
     let mut cached_tokens = 0_u64;
+    let mut cache_reported_input_tokens = 0_u64;
+    let mut cache_reported_calls = 0_u64;
     let mut output_tokens = 0_u64;
+    let mut elapsed_ms_total = 0_u64;
+    let mut measured_tok_s_sum = 0.0_f64;
+    let mut measured_tok_s_count = 0_u64;
+    let mut eff_output_tokens = 0_u64;
+    let mut eff_elapsed_ms = 0_u64;
     let mut hypothetical_api_usd = 0.0_f64;
-    let mut by_model: BTreeMap<String, LocalModelUsage> = BTreeMap::new();
+    let mut cache_savings_usd = 0.0_f64;
+    let mut by_model: BTreeMap<String, LocalModelAcc> = BTreeMap::new();
 
     for ec in enriched_calls {
         if ec.billing_mode != BillingMode::LocalSelfHosted {
             continue;
         }
-        raw_refs.push(&ec.raw);
+        let c = &ec.raw;
+        raw_refs.push(c);
         calls += 1;
-        total_tokens = total_tokens.saturating_add(ec.raw.total_tokens);
-        input_tokens = input_tokens.saturating_add(ec.raw.input_tokens);
-        cached_tokens = cached_tokens.saturating_add(ec.raw.cached_input_tokens);
-        output_tokens = output_tokens.saturating_add(ec.raw.output_tokens);
+        total_tokens = total_tokens.saturating_add(c.total_tokens);
+        input_tokens = input_tokens.saturating_add(c.input_tokens);
+        cached_tokens = cached_tokens.saturating_add(c.cached_input_tokens);
+        if c.cache_reported {
+            cache_reported_calls += 1;
+            cache_reported_input_tokens =
+                cache_reported_input_tokens.saturating_add(c.input_tokens);
+        }
+        output_tokens = output_tokens.saturating_add(c.output_tokens);
+        if !c.is_in_flight() {
+            elapsed_ms_total = elapsed_ms_total.saturating_add(c.elapsed_ms);
+            if c.output_tokens > 0 && c.elapsed_ms > 0 {
+                eff_output_tokens = eff_output_tokens.saturating_add(c.output_tokens);
+                eff_elapsed_ms = eff_elapsed_ms.saturating_add(c.elapsed_ms);
+            }
+        }
+        if let Some(tps) = c.measured_decode_tok_s {
+            measured_tok_s_sum += tps;
+            measured_tok_s_count += 1;
+        }
         hypothetical_api_usd += ec.market_equiv_usd;
+        cache_savings_usd += ec.cache_savings_usd;
 
         let entry = by_model
-            .entry(ec.raw.model.clone())
-            .or_insert_with(|| LocalModelUsage {
-                model: ec.raw.model.clone(),
-                ..Default::default()
+            .entry(c.model.clone())
+            .or_insert_with(|| LocalModelAcc {
+                usage: LocalModelUsage {
+                    model: c.model.clone(),
+                    ..Default::default()
+                },
+                measured_tok_s_sum: 0.0,
+                measured_tok_s_count: 0,
+                eff_output_tokens: 0,
+                eff_elapsed_ms: 0,
             });
-        entry.calls += 1;
-        entry.total_tokens = entry.total_tokens.saturating_add(ec.raw.total_tokens);
-        entry.cached_tokens = entry.cached_tokens.saturating_add(ec.raw.cached_input_tokens);
-        entry.hypothetical_api_usd += ec.market_equiv_usd;
+        entry.usage.calls += 1;
+        entry.usage.total_tokens = entry.usage.total_tokens.saturating_add(c.total_tokens);
+        entry.usage.input_tokens = entry.usage.input_tokens.saturating_add(c.input_tokens);
+        entry.usage.cached_tokens = entry
+            .usage
+            .cached_tokens
+            .saturating_add(c.cached_input_tokens);
+        if c.cache_reported {
+            entry.usage.cache_reported_calls += 1;
+            entry.usage.cache_reported_input_tokens = entry
+                .usage
+                .cache_reported_input_tokens
+                .saturating_add(c.input_tokens);
+        }
+        entry.usage.output_tokens = entry.usage.output_tokens.saturating_add(c.output_tokens);
+        if !c.is_in_flight() {
+            entry.usage.elapsed_ms_total = entry.usage.elapsed_ms_total.saturating_add(c.elapsed_ms);
+            if c.output_tokens > 0 && c.elapsed_ms > 0 {
+                entry.eff_output_tokens = entry.eff_output_tokens.saturating_add(c.output_tokens);
+                entry.eff_elapsed_ms = entry.eff_elapsed_ms.saturating_add(c.elapsed_ms);
+            }
+        }
+        if let Some(tps) = c.measured_decode_tok_s {
+            entry.measured_tok_s_sum += tps;
+            entry.measured_tok_s_count += 1;
+        }
+        entry.usage.hypothetical_api_usd += ec.market_equiv_usd;
     }
 
-    let active_hours = estimate_active_hours(&raw_refs);
+    let active_hours = estimate_local_inference_hours(&raw_refs);
     let billed_hours = if cfg.use_manual_hours {
         cfg.manual_hours.max(0.0)
     } else {
@@ -2066,7 +2494,20 @@ fn compute_actual_local_usage(
     let actual_power_usd = billed_hours * cfg.hourly_power_usd();
     let effective_usd_per_m_tokens =
         (total_tokens > 0).then_some(actual_power_usd * 1_000_000.0 / total_tokens as f64);
-    let mut models: Vec<LocalModelUsage> = by_model.into_values().collect();
+    let avg_measured_decode_tok_s =
+        (measured_tok_s_count > 0).then_some(measured_tok_s_sum / measured_tok_s_count as f64);
+    let effective_output_tok_s = (eff_output_tokens > 0 && eff_elapsed_ms > 0)
+        .then_some(eff_output_tokens as f64 / (eff_elapsed_ms as f64 / 1000.0));
+    let mut models: Vec<LocalModelUsage> = by_model
+        .into_values()
+        .map(|mut acc| {
+            acc.usage.avg_measured_decode_tok_s = (acc.measured_tok_s_count > 0)
+                .then_some(acc.measured_tok_s_sum / acc.measured_tok_s_count as f64);
+            acc.usage.effective_output_tok_s = (acc.eff_output_tokens > 0 && acc.eff_elapsed_ms > 0)
+                .then_some(acc.eff_output_tokens as f64 / (acc.eff_elapsed_ms as f64 / 1000.0));
+            acc.usage
+        })
+        .collect();
     models.sort_by(|a, b| b.total_tokens.cmp(&a.total_tokens));
 
     LocalUsageSummary {
@@ -2074,11 +2515,17 @@ fn compute_actual_local_usage(
         total_tokens,
         input_tokens,
         cached_tokens,
+        cache_reported_input_tokens,
+        cache_reported_calls,
         output_tokens,
+        elapsed_ms_total,
+        avg_measured_decode_tok_s,
+        effective_output_tok_s,
         active_hours,
         billed_hours,
         actual_power_usd,
         hypothetical_api_usd,
+        cache_savings_usd,
         savings_vs_api_usd: hypothetical_api_usd - actual_power_usd,
         effective_usd_per_m_tokens,
         models,
@@ -2194,8 +2641,8 @@ fn build_flow_graph(
     accounts: &[AccountRow],
     models: &[ModelRow],
     tasks: &[TaskRow],
-    acct_model: &BTreeMap<(String, String), (u64, u64)>,
-    model_purpose: &BTreeMap<(String, (PathBuf, String)), (u64, u64)>,
+    acct_model: &BTreeMap<(String, (String, String)), (u64, u64, u64, u64)>,
+    model_purpose: &BTreeMap<((String, String), (PathBuf, String)), (u64, u64, u64, u64)>,
 ) -> FlowGraph {
     let top_accounts: Vec<&AccountRow> = accounts.iter().take(6).collect();
     let top_models: Vec<&ModelRow> = models.iter().take(6).collect();
@@ -2228,6 +2675,8 @@ fn build_flow_graph(
                 subtitle: format!("{} · {}", a.billing_mode.short_badge(), a.short_hash),
                 billing_mode: Some(a.billing_mode),
                 tokens: a.metrics.total_tokens,
+                input_tokens: a.metrics.input_tokens,
+                cache_reported_input_tokens: a.metrics.cache_reported_input_tokens,
                 cached_tokens: a.metrics.cached_input_tokens,
                 market_usd: a.metrics.market_equiv_usd,
                 actual_usd: a.metrics.actual_billed_usd,
@@ -2240,18 +2689,20 @@ fn build_flow_graph(
         })
         .collect();
 
-    let mut model_idx: HashMap<&str, usize> = HashMap::new();
+    let mut model_idx: HashMap<(String, String), usize> = HashMap::new();
     let flow_models: Vec<FlowNode> = top_models
         .iter()
         .enumerate()
         .map(|(i, m)| {
-            model_idx.insert(m.model.as_str(), i);
+            model_idx.insert((m.model.clone(), m.provider_label.clone()), i);
             FlowNode {
-                id: m.model.clone(),
+                id: format!("{}::{}", m.provider_label, m.model),
                 title: m.model.clone(),
                 subtitle: m.rate_source.label().to_owned(),
                 billing_mode: Some(m.billing_mode),
                 tokens: m.metrics.total_tokens,
+                input_tokens: m.metrics.input_tokens,
+                cache_reported_input_tokens: m.metrics.cache_reported_input_tokens,
                 cached_tokens: m.metrics.cached_input_tokens,
                 market_usd: m.metrics.market_equiv_usd,
                 actual_usd: m.metrics.actual_billed_usd,
@@ -2307,6 +2758,8 @@ fn build_flow_graph(
                 subtitle: t.workspace_name.clone(),
                 billing_mode: None,
                 tokens: t.metrics.total_tokens,
+                input_tokens: t.metrics.input_tokens,
+                cache_reported_input_tokens: t.metrics.cache_reported_input_tokens,
                 cached_tokens: t.metrics.cached_input_tokens,
                 market_usd: t.metrics.market_equiv_usd,
                 actual_usd: t.metrics.actual_billed_usd,
@@ -2320,25 +2773,28 @@ fn build_flow_graph(
         .collect();
 
     let mut acct_to_model = Vec::new();
-    for ((ak, mod_name), &(tok, cac)) in acct_model {
-        if let (Some(&fi), Some(&ti)) = (acct_idx.get(ak.as_str()), model_idx.get(mod_name.as_str()))
-        {
+    for ((ak, mkey), &(tok, inp, cac_rep_inp, cac)) in acct_model {
+        if let (Some(&fi), Some(&ti)) = (acct_idx.get(ak.as_str()), model_idx.get(mkey)) {
             acct_to_model.push(FlowLink {
                 from_idx: fi,
                 to_idx: ti,
                 tokens: tok,
+                input_tokens: inp,
+                cache_reported_input_tokens: cac_rep_inp,
                 cached_tokens: cac,
             });
         }
     }
 
     let mut model_to_purpose = Vec::new();
-    for ((mod_name, tkey), &(tok, cac)) in model_purpose {
-        if let (Some(&fi), Some(&ti)) = (model_idx.get(mod_name.as_str()), task_idx.get(tkey)) {
+    for ((mkey, tkey), &(tok, inp, cac_rep_inp, cac)) in model_purpose {
+        if let (Some(&fi), Some(&ti)) = (model_idx.get(mkey), task_idx.get(tkey)) {
             model_to_purpose.push(FlowLink {
                 from_idx: fi,
                 to_idx: ti,
                 tokens: tok,
+                input_tokens: inp,
+                cache_reported_input_tokens: cac_rep_inp,
                 cached_tokens: cac,
             });
         }
@@ -2373,6 +2829,7 @@ fn build_series(calls: &[EnrichedCall]) -> Vec<SeriesPoint> {
             .map(|x| x.raw.updated_unix.max(x.raw.created_unix))
             .unwrap_or(start_unix);
         let mut inp_total = 0_u64;
+        let mut inp_cache_reported = 0_u64;
         let mut inp_cached = 0_u64;
         let mut out_tok = 0_u64;
         let mut usd = 0.0_f64;
@@ -2381,6 +2838,9 @@ fn build_series(calls: &[EnrichedCall]) -> Vec<SeriesPoint> {
         let mut purposes = BTreeSet::new();
         for item in slice {
             inp_total = inp_total.saturating_add(item.raw.input_tokens);
+            if item.raw.cache_reported {
+                inp_cache_reported = inp_cache_reported.saturating_add(item.raw.input_tokens);
+            }
             inp_cached = inp_cached.saturating_add(item.raw.cached_input_tokens);
             out_tok = out_tok.saturating_add(item.raw.output_tokens);
             usd += item.market_equiv_usd;
@@ -2391,8 +2851,8 @@ fn build_series(calls: &[EnrichedCall]) -> Vec<SeriesPoint> {
             purposes.insert(item.raw.work_title.clone());
         }
         let fresh = inp_total.saturating_sub(inp_cached);
-        let cache_ratio = if inp_total > 0 {
-            (inp_cached as f32 / inp_total as f32).clamp(0.0, 1.0)
+        let cache_ratio = if inp_cache_reported > 0 {
+            (inp_cached as f32 / inp_cache_reported as f32).clamp(0.0, 1.0)
         } else {
             0.0
         };

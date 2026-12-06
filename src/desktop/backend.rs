@@ -1295,6 +1295,13 @@ impl Controller {
             journal::require(!required.is_empty(), "Current API-key provider settings are unavailable.")?;
             environment = self.credentials.environment(&required)?;
             json!({"kind":"saved_environment"})
+        } else if settings["mode"] == "local_llm" {
+            if let Some(raw) = settings.get("api_key_settings").filter(|v| !v.is_null()) {
+                let required: Vec<ai_personas::provider::DirectSettings> = serde_json::from_value(raw.clone())
+                    .map_err(|_| "Current provider credential references are unavailable. Use matching runtime helpers.")?;
+                environment = self.credentials.environment(&required)?;
+            }
+            json!({"kind":"saved_environment"})
         } else if settings["mode"] == "siwc_oauth" {
             json!({"kind":"native_siwc","vault":self.j.data.vault.as_ref().ok_or("Select the workspace's native account.")?})
         } else {

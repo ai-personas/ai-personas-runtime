@@ -14,6 +14,7 @@ mod network_error;
 mod output_items;
 mod input_history;
 mod decision_grammar;
+mod chat_completions;
 mod messages;
 mod web_search;
 pub use http_error::Diagnostic as HttpErrorDiagnostic;
@@ -89,12 +90,13 @@ pub enum AccessMode {
     OpenRouterApiKey,
     AnthropicApiKey,
     OpenCodeApiKey,
+    LocalLlm,
 }
 impl AccessMode {
-    pub const ALL: [Self; 6] = [Self::ChatgptOAuth, Self::SiwcOAuth, Self::PlatformApiKey,
-        Self::OpenRouterApiKey, Self::AnthropicApiKey, Self::OpenCodeApiKey];
+    pub const ALL: [Self; 7] = [Self::ChatgptOAuth, Self::SiwcOAuth, Self::PlatformApiKey,
+        Self::OpenRouterApiKey, Self::AnthropicApiKey, Self::OpenCodeApiKey, Self::LocalLlm];
     pub fn is_api_key(self) -> bool {
-        matches!(self, Self::PlatformApiKey | Self::OpenRouterApiKey | Self::AnthropicApiKey | Self::OpenCodeApiKey)
+        matches!(self, Self::PlatformApiKey | Self::OpenRouterApiKey | Self::AnthropicApiKey | Self::OpenCodeApiKey | Self::LocalLlm)
     }
     pub(crate) fn is_api_key_profile(profile: &str) -> bool {
         Self::ALL.into_iter().any(|mode| mode.is_api_key() && mode.profile() == profile)
@@ -104,6 +106,7 @@ impl AccessMode {
             Self::OpenRouterApiKey => "openrouter",
             Self::AnthropicApiKey => "anthropic",
             Self::OpenCodeApiKey => "opencode",
+            Self::LocalLlm => "local_llm",
             _ => "openai",
         }
     }
@@ -136,6 +139,7 @@ impl AccessMode {
             Self::OpenRouterApiKey => ("openrouter_responses_v1", "https://openrouter.ai/api/v1/responses", PUBLIC_HEADERS, None),
             Self::AnthropicApiKey => ("anthropic_messages_v1", "https://api.anthropic.com/v1/messages", ANTHROPIC_HEADERS, None),
             Self::OpenCodeApiKey => ("opencode_responses_v1", "https://opencode.ai/inference/openai/v1/responses", PUBLIC_HEADERS, None),
+            Self::LocalLlm => ("local_llm_chat_v1", "http://127.0.0.1:18080/v1/chat/completions", PUBLIC_HEADERS, None),
         };
         WireProfile {
             id,
@@ -146,7 +150,7 @@ impl AccessMode {
             authorization_scheme: if self == Self::AnthropicApiKey { "" } else { "Bearer" },
             account_header,
             input_role: "user",
-            reusable_prefix_role: "developer",
+            reusable_prefix_role: if self == Self::LocalLlm { "system" } else { "developer" },
             instructions: if self == Self::PlatformApiKey { RESEARCH_INSTRUCTIONS } else { INSTRUCTIONS },
         }
     }
@@ -257,6 +261,9 @@ pub struct DirectSettings {
     /// Explicit operator/provider limit required by the Messages API; no application default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u64>,
+    /// Explicit loopback Chat Completions endpoint for `AccessMode::LocalLlm` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_url: Option<String>,
     pub credentials: CredentialReference,
     pub evidence: CapabilityEvidence,
 }
@@ -270,6 +277,8 @@ impl<'de> Deserialize<'de> for DirectSettings {
             effort: String,
             #[serde(default)]
             max_output_tokens: Option<u64>,
+            #[serde(default)]
+            endpoint_url: Option<String>,
             credentials: CredentialReference,
             evidence: CapabilityEvidence,
         }
@@ -284,6 +293,7 @@ impl<'de> Deserialize<'de> for DirectSettings {
             model: document.model,
             effort: document.effort,
             max_output_tokens: document.max_output_tokens,
+            endpoint_url: document.endpoint_url,
             credentials: document.credentials,
             evidence: document.evidence,
         })
@@ -325,6 +335,15 @@ impl DirectSettings {
             || (self.max_output_tokens.is_some() && !self.mode.is_api_key())
             || (self.mode == AccessMode::AnthropicApiKey && self.max_output_tokens.is_none()) {
             return Err(Failure::Configuration);
+        }
+        if let Some(url) = &self.endpoint_url {
+            if self.mode != AccessMode::LocalLlm
+                || url.trim().is_empty()
+                || crate::local_llm::normalize_loopback_endpoint_base(url).as_deref()
+                    != Ok(url.as_str())
+            {
+                return Err(Failure::Configuration);
+            }
         }
         if self.evidence.mode != self.mode
             || self.evidence.model != self.model
@@ -373,6 +392,17 @@ impl DirectSettings {
                 {
                     return Err(Failure::Configuration);
                 }
+                if self.mode == AccessMode::LocalLlm
+                    && (key_env.env != "PERSONAS_LOCAL_LLM_API_KEY"
+                        || account_env.env != "PERSONAS_LOCAL_LLM_BINDING"
+                        || self
+                            .evidence
+                            .account_env
+                            .environment()
+                            .is_none_or(|r| r.env != "PERSONAS_LOCAL_LLM_BINDING"))
+                {
+                    return Err(Failure::Configuration);
+                }
                 None
             }
             CredentialReference::EphemeralAuthOnly {
@@ -399,9 +429,60 @@ impl DirectSettings {
         }
         Ok(())
     }
+    /// Construct validated settings for a loopback Local LLM server (`llama-server`, Ollama, etc.).
+    pub fn local_llm(endpoint_base: &str, model: &str, effort: &str) -> Result<Self, ProviderError> {
+        let base = crate::local_llm::normalize_loopback_endpoint_base(endpoint_base)
+            .map_err(|_| ProviderError::Rejected(Failure::Configuration))?;
+        let binding = local_llm_binding(&base);
+        let account_ref = SecretReference {
+            env: "PERSONAS_LOCAL_LLM_BINDING".into(),
+        };
+        let settings = Self {
+            mode: AccessMode::LocalLlm,
+            model: model.trim().into(),
+            effort: if effort.trim().is_empty() {
+                "default".into()
+            } else {
+                effort.trim().into()
+            },
+            max_output_tokens: None,
+            endpoint_url: Some(base),
+            credentials: CredentialReference::ApiKey {
+                key_env: SecretReference {
+                    env: "PERSONAS_LOCAL_LLM_API_KEY".into(),
+                },
+                account_env: account_ref.clone(),
+            },
+            evidence: CapabilityEvidence {
+                mode: AccessMode::LocalLlm,
+                model: model.trim().into(),
+                efforts: BTreeSet::new(),
+                account_env: AccountBindingReference::Environment(account_ref),
+                account_sha256: digest(binding.as_bytes()),
+                transport_profile: AccessMode::LocalLlm.profile().into(),
+                catalog_evidence_sha256: None,
+                structured_output_evidence_sha256: None,
+            },
+        };
+        settings.validate()?;
+        Ok(settings)
+    }
+
     /// Builds a client without reading credentials or making a request.
     pub fn connect(&self) -> Result<DirectProvider, ProviderError> {
         self.validate()?;
+        if self.mode == AccessMode::LocalLlm {
+            let base = self
+                .endpoint_url
+                .as_deref()
+                .unwrap_or("http://127.0.0.1:18080/v1");
+            return DirectProvider::new(
+                self.clone(),
+                Arc::new(LocalLlmCredentialSource::new(base)),
+                Arc::new(ReqwestTransport::new()?),
+                Arc::new(SystemClock),
+            );
+        }
         DirectProvider::new(
             self.clone(),
             Arc::new(EnvironmentCredentialSource),
@@ -512,6 +593,65 @@ impl CredentialSource for EnvironmentCredentialSource {
         })
     }
 }
+
+pub(crate) fn local_llm_binding(endpoint_base: &str) -> String {
+    format!("local-llm:{}", digest(endpoint_base.as_bytes()))
+}
+
+/// Loopback credential source for `AccessMode::LocalLlm`.
+/// Resolves managed or explicitly configured local API keys without contacting remote hosts.
+pub struct LocalLlmCredentialSource {
+    endpoint_base: String,
+}
+impl LocalLlmCredentialSource {
+    pub fn new(endpoint_base: &str) -> Self {
+        let normalized = crate::local_llm::normalize_loopback_endpoint_base(endpoint_base)
+            .unwrap_or_else(|_| endpoint_base.trim().to_owned());
+        Self {
+            endpoint_base: normalized,
+        }
+    }
+}
+impl CredentialSource for LocalLlmCredentialSource {
+    fn load(
+        &self,
+        reference: &CredentialReference,
+        evidence_account: &SecretReference,
+    ) -> Result<CredentialBundle, Failure> {
+        match reference {
+            CredentialReference::ApiKey {
+                key_env,
+                account_env,
+            } if key_env.env == "PERSONAS_LOCAL_LLM_API_KEY"
+                && account_env.env == "PERSONAS_LOCAL_LLM_BINDING"
+                && evidence_account.env == "PERSONAS_LOCAL_LLM_BINDING" =>
+            {
+                let key = match crate::local_llm::resolve_local_api_key(&self.endpoint_base) {
+                    crate::local_llm::ResolvedLocalApiKey::Managed(k)
+                    | crate::local_llm::ResolvedLocalApiKey::EnvOverride(k) => k,
+                    crate::local_llm::ResolvedLocalApiKey::UnauthenticatedDefault => {
+                        crate::local_llm::DEFAULT_FALLBACK_LOCAL_API_KEY.to_owned()
+                    }
+                    crate::local_llm::ResolvedLocalApiKey::ManagedKeyUnavailable => {
+                        return Err(Failure::CredentialMissing);
+                    }
+                    crate::local_llm::ResolvedLocalApiKey::InvalidEnvKey => {
+                        return Err(Failure::InvalidCredential);
+                    }
+                };
+                let binding = local_llm_binding(&self.endpoint_base);
+                Ok(CredentialBundle {
+                    credential: Credential::ApiKey {
+                        key: Secret::new(key),
+                        account: Secret::new(binding.clone()),
+                    },
+                    evidence_account: Secret::new(binding),
+                })
+            }
+            _ => Err(Failure::Configuration),
+        }
+    }
+}
 pub trait Clock: Send + Sync {
     fn unix_seconds(&self) -> Result<u64, Failure>;
 }
@@ -598,7 +738,7 @@ pub enum Failure {
     Cancelled,
     #[error("local transport deadline exceeded")]
     Timeout,
-    #[error("HTTPS transport failed")]
+    #[error("HTTP transport failed")]
     Network,
     #[error("HTTP response was not successful")]
     HttpStatus,
@@ -762,7 +902,11 @@ pub struct StreamDiagnostic {
 pub struct RetainedResponseId(String);
 impl RetainedResponseId {
     fn from_wire(value: &str) -> Option<Self> {
-        ((value.starts_with("resp_") || value.starts_with("msg_") || value.starts_with("gen-"))
+        ((value.starts_with("resp_")
+            || value.starts_with("msg_")
+            || value.starts_with("gen-")
+            || value.starts_with("chatcmpl-")
+            || value.starts_with("chatcmpl_"))
             && value.len() > 5
             && value
                 .bytes()
@@ -1153,12 +1297,14 @@ impl Cancellation {
     }
 }
 
-/// No URL field: routing is fixed by the explicit mode.
+/// No arbitrary remote URL routing: fixed by explicit mode, with validated
+/// loopback-only override exclusively for `AccessMode::LocalLlm`.
 pub struct HttpRequest {
     pub mode: AccessMode,
     pub body: Vec<u8>,
     pub bearer: Secret,
     pub account_header: Option<Secret>,
+    pub endpoint_override: Option<String>,
 }
 impl fmt::Debug for HttpRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1213,6 +1359,7 @@ pub trait HttpTransport: Send + Sync {
 
 pub struct ReqwestTransport {
     client: reqwest::Client,
+    local_client: reqwest::Client,
 }
 impl ReqwestTransport {
     pub fn new() -> Result<Self, ProviderError> {
@@ -1233,7 +1380,23 @@ impl ReqwestTransport {
             .no_zstd()
             .build()
             .map_err(|_| ProviderError::Rejected(Failure::Configuration))?;
-        Ok(Self { client })
+        let local_client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .http1_only()
+            .pool_max_idle_per_host(0)
+            .connection_verbose(false)
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .tcp_keepalive(Some(std::time::Duration::from_secs(30)))
+            .read_timeout(std::time::Duration::from_secs(900))
+            .no_gzip()
+            .no_brotli()
+            .no_deflate()
+            .no_zstd()
+            .build()
+            .map_err(|_| ProviderError::Rejected(Failure::Configuration))?;
+        Ok(Self { client, local_client })
     }
     /// Builds the actual wire request without sending or resolving credentials.
     pub fn build_request(&self, request: HttpRequest) -> Result<reqwest::Request, Failure> {
@@ -1250,9 +1413,27 @@ impl ReqwestTransport {
         authorization.set_sensitive(true);
         let method = reqwest::Method::from_bytes(profile.method.as_bytes())
             .map_err(|_| Failure::Configuration)?;
-        let mut builder = self
-            .client
-            .request(method, profile.url)
+        let (active_client, target_url) = if request.mode == AccessMode::LocalLlm {
+            let url = match request.endpoint_override.as_deref() {
+                Some(override_url) => {
+                    if override_url.trim().is_empty() {
+                        return Err(Failure::Configuration);
+                    }
+                    let base = crate::local_llm::normalize_loopback_endpoint_base(override_url)
+                        .map_err(|_| Failure::Configuration)?;
+                    crate::local_llm::chat_completions_url_from_base(&base)
+                }
+                None => profile.url.to_owned(),
+            };
+            (&self.local_client, url)
+        } else {
+            if request.endpoint_override.is_some() {
+                return Err(Failure::Configuration);
+            }
+            (&self.client, profile.url.to_owned())
+        };
+        let mut builder = active_client
+            .request(method, target_url)
             .header(profile.authorization_header, authorization);
         for &(name, value) in profile.headers {
             builder = builder.header(name, value);
@@ -1314,8 +1495,12 @@ impl ReqwestTransport {
             if let Some(guard) = &guard {
                 guard.begin_launch()?;
             }
-            let response = self
-                .client
+            let active_client = if mode == AccessMode::LocalLlm {
+                &self.local_client
+            } else {
+                &self.client
+            };
+            let response = active_client
                 .execute(request)
                 .await
                 .map_err(|error| {
@@ -1548,6 +1733,9 @@ fn response_only_body_for_contract(
     if profile.id == AccessMode::AnthropicApiKey.profile() {
         return messages::body(profile, model, effort, prompt, reusable_prefix_bytes, images, input_history, schema, max_output_tokens);
     }
+    if profile.id == AccessMode::LocalLlm.profile() {
+        return chat_completions::body(profile, model, effort, prompt, reusable_prefix_bytes, images, input_history, schema, max_output_tokens);
+    }
     let format = if schema == &json_object_schema() {
         json!({"type":"json_object"})
     } else {
@@ -1613,38 +1801,100 @@ pub(crate) fn response_only_request_matches(
     if !images.iter().all(ImageInput::is_data_image) {
         return false;
     }
-    AccessMode::ALL
-    .into_iter()
-    .any(|mode| {
+    let Ok(schema_vec) = serde_json::to_vec(schema) else {
+        return false;
+    };
+    let common_matches = audit["prompt_sha256"] == digest(prompt.as_bytes())
+        && audit["prompt_bytes"] == prompt.len() as u64
+        && audit["reusable_prefix_bytes"] == json!(reusable_prefix_bytes)
+        && input_history
+            .map(InputHistory::metadata)
+            .transpose()
+            .is_ok_and(|metadata| audit["input_history"] == json!(metadata))
+        && audit["schema_sha256"] == digest(&schema_vec)
+        && audit["schema_bytes"] == schema_vec.len() as u64
+        && if images.is_empty() {
+            audit.get("image_inputs").is_none()
+        } else {
+            serde_json::to_value(images.iter().map(ImageInput::audit).collect::<Vec<_>>())
+                .is_ok_and(|expected| audit["image_inputs"] == expected)
+        };
+    if !common_matches {
+        return false;
+    }
+    let body_matches = |profile: &WireProfile, body: Result<Value, Failure>| -> bool {
+        let Ok(body) = body else { return false };
+        let matches_bytes = |bytes: &[u8]| {
+            audit["instructions_sha256"] == digest(profile.instructions.as_bytes())
+                && audit["request_sha256"] == digest(bytes)
+                && audit["request_bytes"] == bytes.len() as u64
+        };
+        if profile.id == AccessMode::LocalLlm.profile() {
+            if chat_completions::encode_body(&body)
+                .is_ok_and(|bytes| matches_bytes(&bytes))
+            {
+                return true;
+            }
+        }
+        let Ok(bytes) = serde_json::to_vec(&body) else {
+            return false;
+        };
+        matches_bytes(&bytes)
+    };
+    AccessMode::ALL.into_iter().any(|mode| {
         let profile = mode.wire_profile();
-        if audit["transport_profile"] != profile.id { return false; }
+        if audit["transport_profile"] != profile.id {
+            return false;
+        }
+        let max_output_tokens = audit["max_output_tokens"].as_u64();
+        if mode == AccessMode::AnthropicApiKey {
+            return body_matches(
+                &profile,
+                messages::body(
+                    &profile,
+                    model,
+                    effort,
+                    prompt,
+                    reusable_prefix_bytes,
+                    images,
+                    input_history,
+                    schema,
+                    max_output_tokens,
+                ),
+            ) || body_matches(
+                &profile,
+                messages::body_legacy_v1(
+                    &profile,
+                    model,
+                    effort,
+                    prompt,
+                    reusable_prefix_bytes,
+                    images,
+                    input_history,
+                    schema,
+                    max_output_tokens,
+                ),
+            );
+        }
         // Reconstruct from the exact audited schema, not equality with today's
         // generated schema. Both supported response contracts are checked by
         // the complete original request hash; no old payload is dispatched.
         [false, true].into_iter().any(|ordinary| {
-            let Ok(body) = response_only_body_for_contract(
-                &profile, model, effort, prompt, reusable_prefix_bytes, images, input_history, schema,
-                audit["max_output_tokens"].as_u64(), ordinary,
-            ) else { return false };
-            let (Ok(body), Ok(schema)) = (serde_json::to_vec(&body), serde_json::to_vec(schema)) else {
-                return false;
-            };
-            audit["prompt_sha256"] == digest(prompt.as_bytes())
-                && audit["prompt_bytes"] == prompt.len() as u64
-                && audit["reusable_prefix_bytes"] == json!(reusable_prefix_bytes)
-                && input_history.map(InputHistory::metadata).transpose()
-                    .is_ok_and(|metadata| audit["input_history"] == json!(metadata))
-                && audit["schema_sha256"] == digest(&schema)
-                && audit["schema_bytes"] == schema.len() as u64
-                && audit["instructions_sha256"] == digest(profile.instructions.as_bytes())
-                && audit["request_sha256"] == digest(&body)
-                && audit["request_bytes"] == body.len() as u64
-                && if images.is_empty() {
-                    audit.get("image_inputs").is_none()
-                } else {
-                    serde_json::to_value(images.iter().map(ImageInput::audit).collect::<Vec<_>>())
-                        .is_ok_and(|expected| audit["image_inputs"] == expected)
-                }
+            body_matches(
+                &profile,
+                response_only_body_for_contract(
+                    &profile,
+                    model,
+                    effort,
+                    prompt,
+                    reusable_prefix_bytes,
+                    images,
+                    input_history,
+                    schema,
+                    max_output_tokens,
+                    ordinary,
+                ),
+            )
         })
     })
 }
@@ -1670,7 +1920,7 @@ impl ModelProvider for DirectProvider {
             let schema = schema_bytes(&request.output_schema)?;
             let (_, account) = self.inner.credentials(None)?;
             let profile = settings.mode.wire_profile();
-            let body = encoded(&response_only_body(
+            let body_value = response_only_body(
                 &profile,
                 &settings.model,
                 &settings.effort,
@@ -1680,7 +1930,12 @@ impl ModelProvider for DirectProvider {
                 request.input_history.as_ref(),
                 &request.output_schema,
                 settings.max_output_tokens,
-            )?)?;
+            )?;
+            let body = if profile.id == AccessMode::LocalLlm.profile() {
+                chat_completions::encode_body(&body_value)?
+            } else {
+                encoded(&body_value)?
+            };
             let audit = RequestAudit {
                 invocation_id: request.invocation_id.clone(),
                 prompt_sha256: digest(request.prompt.as_bytes()),
@@ -1786,7 +2041,13 @@ impl DirectCall {
             let (bearer, account) = cred_result
                 .map_err(|failure| attempt_error(failure, receipt.clone()))?;
             let settings = &inner.settings;
-            let error_secrets = [bearer.clone(), account.clone()];
+            let error_secrets = if settings.mode == AccessMode::LocalLlm
+                && bearer.expose() == crate::local_llm::DEFAULT_FALLBACK_LOCAL_API_KEY
+            {
+                [account.clone(), account.clone()]
+            } else {
+                [bearer.clone(), account.clone()]
+            };
             let mut collector = messages::Stream::new(
                 settings, decision_carrier, web_search, &cancellation, &audit.invocation_id,
             );
@@ -1804,6 +2065,7 @@ impl DirectCall {
                         bearer,
                         account_header: (settings.mode == AccessMode::ChatgptOAuth)
                             .then_some(account),
+                        endpoint_override: settings.endpoint_url.clone(),
                     };
                     if intake_guard.is_none() {
                         receipt.dispatch_may_have_begun = true;
@@ -1923,7 +2185,7 @@ fn grant_matches(mode: AccessMode, grant: Option<OAuthGrant>) -> bool {
             AccessMode::ChatgptOAuth,
             Some(OAuthGrant::TraditionalChatgpt)
         ) | (AccessMode::SiwcOAuth, Some(OAuthGrant::SiwcTokenSharing))
-            | (AccessMode::PlatformApiKey | AccessMode::OpenRouterApiKey | AccessMode::AnthropicApiKey | AccessMode::OpenCodeApiKey, None)
+            | (AccessMode::PlatformApiKey | AccessMode::OpenRouterApiKey | AccessMode::AnthropicApiKey | AccessMode::OpenCodeApiKey | AccessMode::LocalLlm, None)
     )
 }
 fn secret_valid(secret: &Secret, _historical_maximum: usize) -> bool {
@@ -1949,6 +2211,8 @@ fn digest_string(s: &str) -> bool {
 pub(crate) fn retained_decision_matches(items: &Value, expected: &[u8], profile: &str) -> Option<bool> {
     if profile == AccessMode::AnthropicApiKey.profile() {
         messages::retained_decision_matches(items, expected)
+    } else if profile == AccessMode::LocalLlm.profile() {
+        chat_completions::retained_decision_matches(items, expected)
     } else {
         sse::retained_decision_matches(items, expected, profile)
     }

@@ -6,6 +6,17 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
 fn temporary_overload(d: &crate::provider::StreamDiagnostic) -> bool {
+    if d.rule == "local_llm_error" {
+        return d.stage == "event"
+            && d.event_type == Some("error")
+            && d.remote_error_type == Some("server_error")
+            && d.remote_error_code.is_none_or(|code| {
+                matches!(
+                    code,
+                    "server_is_overloaded" | "server_error" | "rate_limit_exceeded" | "slow_down"
+                )
+            });
+    }
     d.stage == "event"
         && matches!(
             d.event_type,
@@ -47,6 +58,7 @@ fn non_retryable_http_error(d: &crate::provider::HttpErrorDiagnostic) -> bool {
                 | "billing_error"
                 | "request_too_large"
                 | "not_found_error"
+                | "exceed_context_size_error"
         )
     ) || matches!(
         d.error_code,
@@ -55,6 +67,7 @@ fn non_retryable_http_error(d: &crate::provider::HttpErrorDiagnostic) -> bool {
                 | "invalid_api_key"
                 | "model_not_found"
                 | "context_length_exceeded"
+                | "exceed_context_size_error"
                 | "unsupported_parameter"
                 | "unknown_parameter"
                 | "invalid_value"
@@ -104,15 +117,20 @@ pub fn schedule(
     if probe || receipt.response_completed {
         return Ok(false);
     }
+    let is_temporary_overload = receipt
+        .stream_diagnostic
+        .as_ref()
+        .is_some_and(temporary_overload)
+        && !receipt
+            .stream_error_diagnostic
+            .as_ref()
+            .is_some_and(non_retryable_http_error);
     let transient_terminal_failed = matches!(
         receipt.reported_terminal_status,
         Some(ReportedTerminalStatus::Failed)
     ) && matches!(kind, Failure::RemoteFailure)
         && receipt.http_status == Some(200)
-        && receipt
-            .stream_diagnostic
-            .as_ref()
-            .is_some_and(temporary_overload);
+        && is_temporary_overload;
     if receipt.reported_terminal_status.is_some() && !transient_terminal_failed {
         return Ok(false);
     }
@@ -127,9 +145,10 @@ pub fn schedule(
         {
             "network"
         }
-        // An upstream proxy/gateway can close an established HTTP 200 SSE stream
-        // with a clean TCP FIN before response completion. Treat that premature
-        // EOF identically to a mid-stream transport drop (zero response adopted).
+        // An upstream proxy/gateway or local LLM server can close an established
+        // HTTP 200 SSE stream with a clean TCP FIN before response completion.
+        // Treat that premature EOF identically to a mid-stream transport drop
+        // (zero response adopted).
         (Failure::Protocol, Some(200))
             if receipt.stream_eof
                 && receipt
@@ -142,13 +161,8 @@ pub fn schedule(
         // An established SSE stream can explicitly reject a request because
         // the service is overloaded, rate-limited, or encountering a transient
         // server error (via standalone error or response.failed). Quota,
-        // authentication, and request errors keep their disposition.
-        (Failure::RemoteFailure, Some(200))
-            if receipt
-                .stream_diagnostic
-                .as_ref()
-                .is_some_and(temporary_overload) =>
-        {
+        // authentication, context-size, and request errors keep their disposition.
+        (Failure::RemoteFailure, Some(200)) if is_temporary_overload => {
             "provider_overload"
         }
         // Transient HTTP 429 rate limits before any stream event, excluding

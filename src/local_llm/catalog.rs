@@ -1,0 +1,1508 @@
+//! Hugging Face GGUF model catalog, live Hub search/inspection, and
+//! hardware-ranked recommendations (with estimated and measured tok/s).
+use super::{
+    benchmarks::cached_community_benchmarks,
+    hardware::{LocalHardwareProfile, ModelHardwareEstimate},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+fn default_supports_tools() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LocalModelSpec {
+    /// Stable model identifier passed in OpenAI-compatible `model` field and llama-server `--alias`.
+    pub model_id: String,
+    pub display_name: String,
+    /// Hugging Face repository ID (e.g. `unsloth/Qwen3-4B-Instruct-2507-GGUF`).
+    pub hf_repo: String,
+    /// Exact `.gguf` file path within the repository.
+    pub hf_file: String,
+    /// Quantization tag (e.g. `Q4_K_M`, `MXFP4`, `Q8_0`).
+    pub quant: String,
+    /// Exact GGUF file size in bytes.
+    pub size_bytes: u64,
+    /// Total parameter count in billions (e.g. 30.5 for Qwen3-30B-A3B).
+    pub total_params_b: f64,
+    /// Active parameter count per token in billions (equals `total_params_b` for dense models).
+    pub active_params_b: f64,
+    /// Native context window in tokens.
+    pub context_length: u32,
+    /// Unquantized (f16) KV-cache size per token in bytes (`4 * n_kv_layers * n_kv_heads * head_dim`).
+    /// Zero means unknown (hardware estimator falls back to GQA approximation).
+    #[serde(default)]
+    pub kv_bytes_per_token_f16: u32,
+    /// Total number of transformer layers (used for accurate partial GPU layer offloading).
+    #[serde(default)]
+    pub num_layers: u16,
+    /// Relative reasoning / structured-JSON capability tier (1 = basic .. 5 = strong).
+    pub quality_tier: u8,
+    /// Whether the model emits `<think>` reasoning traces by default.
+    pub supports_thinking: bool,
+    /// Whether the model reliably supports OpenAI-style structured tool/function calling.
+    #[serde(default = "default_supports_tools")]
+    pub supports_tools: bool,
+    pub notes: String,
+}
+
+impl LocalModelSpec {
+    pub fn is_moe(&self) -> bool {
+        self.total_params_b > 0.0 && (self.active_params_b / self.total_params_b) < 0.75
+    }
+
+    pub fn size_gb(&self) -> f64 {
+        (self.size_bytes as f64) / (1024.0 * 1024.0 * 1024.0)
+    }
+
+    /// Windows-safe local filename that preserves parent subdirectory disambiguation
+    /// (e.g. `Q4_K_M/model.gguf` vs `Q8_0/model.gguf`) and sanitizes `:`.
+    pub fn local_filename(&self) -> String {
+        let sanitize = |s: &str| -> String {
+            s.chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect()
+        };
+        let safe_repo = sanitize(&self.hf_repo);
+        let safe_file = self
+            .hf_file
+            .split(['/', '\\'])
+            .filter(|seg| !seg.is_empty() && *seg != "." && *seg != "..")
+            .map(sanitize)
+            .collect::<Vec<_>>()
+            .join("__");
+        let safe_file = if safe_file.is_empty() {
+            "model.gguf".to_owned()
+        } else {
+            safe_file
+        };
+        format!("{safe_repo}__{safe_file}")
+    }
+
+    /// Safe Hugging Face resolve URL with each path segment RFC-3986 percent-encoded.
+    pub fn hf_download_url(&self) -> String {
+        let repo = self.hf_repo.trim_matches('/');
+        let encoded_file = self
+            .hf_file
+            .split('/')
+            .filter(|seg| !seg.is_empty())
+            .map(percent_encode_path_segment)
+            .collect::<Vec<_>>()
+            .join("/");
+        format!("https://huggingface.co/{repo}/resolve/main/{encoded_file}")
+    }
+
+    /// Construct a fallback spec for a user-supplied custom `(hf_repo, hf_file)` pair.
+    pub fn custom_hf(
+        model_id: Option<&str>,
+        hf_repo: &str,
+        hf_file: &str,
+        notes: &str,
+    ) -> Self {
+        let quant = infer_quant_tag(hf_file);
+        let (name_total, name_active) = infer_params_from_name(&format!("{hf_repo} {hf_file}"));
+        let total_b = name_total.unwrap_or(7.0);
+        let active_b = name_active.unwrap_or(total_b).min(total_b);
+        let est_bytes = (total_b * 1e9 * bytes_per_param(&quant)) as u64;
+        let resolved_id = model_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("hf/{hf_repo}:{quant}"));
+        let thinking = infer_supports_thinking(hf_repo, None);
+        let tools = infer_supports_tools(hf_repo, None);
+        Self {
+            model_id: resolved_id,
+            display_name: format!("{hf_repo} ({hf_file})"),
+            hf_repo: hf_repo.to_owned(),
+            hf_file: hf_file.to_owned(),
+            quant,
+            size_bytes: est_bytes.max(1_000_000_000),
+            total_params_b: total_b,
+            active_params_b: active_b,
+            context_length: 65_536,
+            kv_bytes_per_token_f16: 0,
+            num_layers: 0,
+            quality_tier: quality_tier_for_params(total_b),
+            supports_thinking: thinking,
+            supports_tools: tools,
+            notes: notes.to_owned(),
+        }
+    }
+}
+
+fn percent_encode_path_segment(seg: &str) -> String {
+    let mut out = String::with_capacity(seg.len());
+    for &b in seg.as_bytes() {
+        let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~');
+        if unreserved {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RankedLocalModel {
+    pub spec: LocalModelSpec,
+    pub estimate: ModelHardwareEstimate,
+    pub downloaded: bool,
+    pub local_path: Option<PathBuf>,
+    pub running: bool,
+    pub measured_decode_tok_s: Option<f64>,
+    pub badge: Option<String>,
+    pub is_suggested_best: bool,
+}
+
+impl RankedLocalModel {
+    /// Returns measured real tok/s if observed on this machine, else hardware estimate.
+    pub fn effective_tok_s(&self) -> f64 {
+        self.measured_decode_tok_s
+            .unwrap_or(self.estimate.estimated_decode_tok_s)
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct BenchmarkStore {
+    pub measured_decode_tok_s: BTreeMap<String, f64>,
+}
+
+impl BenchmarkStore {
+    pub fn path() -> Option<PathBuf> {
+        super::state_dir().map(|d| d.join("benchmarks.json"))
+    }
+
+    pub fn load() -> Self {
+        let Some(p) = Self::path() else {
+            return Self::default();
+        };
+        let Ok(bytes) = fs::read(p) else {
+            return Self::default();
+        };
+        serde_json::from_slice(&bytes).unwrap_or_default()
+    }
+
+    pub fn record(&mut self, model_id: &str, tok_s: f64) {
+        if !tok_s.is_finite() || tok_s <= 0.0 || tok_s > 5000.0 {
+            return;
+        }
+        let rounded = (tok_s * 10.0).round() / 10.0;
+        let entry = self
+            .measured_decode_tok_s
+            .entry(model_id.to_owned())
+            .or_insert(rounded);
+        // Smooth EMA toward latest observed tok/s.
+        *entry = (((*entry * 0.4) + (rounded * 0.6)) * 10.0).round() / 10.0;
+        if let Some(p) = Self::path() {
+            if let Some(parent) = p.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if let Ok(bytes) = serde_json::to_vec_pretty(self) {
+                let pid = std::process::id();
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let tmp = p.with_file_name(format!("benchmarks.{pid}.{nanos}.tmp"));
+                if fs::write(&tmp, bytes).is_ok() && fs::rename(&tmp, &p).is_err() {
+                    let _ = fs::remove_file(&tmp);
+                }
+            }
+        }
+    }
+}
+
+/// Curated catalog of verified single-file Hugging Face GGUF models covering
+/// every hardware tier from 8 GB CPU laptops to 80 GB+ GPU workstations.
+pub fn curated_catalog() -> Vec<LocalModelSpec> {
+    vec![
+        LocalModelSpec {
+            model_id: "hf/unsloth/Qwen3-4B-Instruct-2507-GGUF:Q4_K_M".into(),
+            display_name: "Qwen3 4B Instruct (2507)".into(),
+            hf_repo: "unsloth/Qwen3-4B-Instruct-2507-GGUF".into(),
+            hf_file: "Qwen3-4B-Instruct-2507-Q4_K_M.gguf".into(),
+            quant: "Q4_K_M".into(),
+            size_bytes: 2_497_280_000,
+            total_params_b: 4.0,
+            active_params_b: 4.0,
+            context_length: 262_144,
+            kv_bytes_per_token_f16: 147_456, // 36L * 8 kv_heads * 128 head_dim * 4B
+            num_layers: 36,
+            quality_tier: 4,
+            supports_thinking: false,
+            supports_tools: true,
+            notes: "Fast 256K non-thinking instruct model; excels at strict JSON & tool use on CPU and entry GPUs.".into(),
+        },
+        LocalModelSpec {
+            model_id: "hf/unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF:Q4_K_M".into(),
+            display_name: "Qwen3 30B-A3B Instruct MoE (2507)".into(),
+            hf_repo: "unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF".into(),
+            hf_file: "Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf".into(),
+            quant: "Q4_K_M".into(),
+            size_bytes: 18_556_690_000,
+            total_params_b: 30.5,
+            active_params_b: 3.3,
+            context_length: 262_144,
+            kv_bytes_per_token_f16: 98_304, // 48L * 4 kv_heads * 128 head_dim * 4B
+            num_layers: 48,
+            quality_tier: 5,
+            supports_thinking: false,
+            supports_tools: true,
+            notes: "30B MoE with only 3.3B active params/token — 30B intelligence at 3B decode speed on 24GB+ RAM/VRAM.".into(),
+        },
+        LocalModelSpec {
+            model_id: "hf/bartowski/Qwen2.5-7B-Instruct-GGUF:Q4_K_M".into(),
+            display_name: "Qwen2.5 7B Instruct".into(),
+            hf_repo: "bartowski/Qwen2.5-7B-Instruct-GGUF".into(),
+            hf_file: "Qwen2.5-7B-Instruct-Q4_K_M.gguf".into(),
+            quant: "Q4_K_M".into(),
+            size_bytes: 4_683_075_000,
+            total_params_b: 7.6,
+            active_params_b: 7.6,
+            context_length: 32_768,
+            kv_bytes_per_token_f16: 57_344, // 28L * 4 kv_heads * 128 head_dim * 4B
+            num_layers: 28,
+            quality_tier: 4,
+            supports_thinking: false,
+            supports_tools: true,
+            notes: "Rock-solid JSON adherence and instruction following; tiny KV cache for 8-12 GB GPUs or 16+ GB CPU.".into(),
+        },
+        LocalModelSpec {
+            model_id: "hf/Qwen/Qwen2.5-3B-Instruct-GGUF:Q4_K_M".into(),
+            display_name: "Qwen2.5 3B Instruct".into(),
+            hf_repo: "Qwen/Qwen2.5-3B-Instruct-GGUF".into(),
+            hf_file: "qwen2.5-3b-instruct-q4_k_m.gguf".into(),
+            quant: "Q4_K_M".into(),
+            size_bytes: 2_104_933_000,
+            total_params_b: 3.1,
+            active_params_b: 3.1,
+            context_length: 32_768,
+            kv_bytes_per_token_f16: 36_864, // 36L * 2 kv_heads * 128 head_dim * 4B
+            num_layers: 36,
+            quality_tier: 3,
+            supports_thinking: false,
+            supports_tools: true,
+            notes: "Very fast CPU decode with reliable JSON formatting for lightweight hardware.".into(),
+        },
+        LocalModelSpec {
+            model_id: "hf/unsloth/Qwen3.5-4B-GGUF:Q4_K_M".into(),
+            display_name: "Qwen3.5 4B".into(),
+            hf_repo: "unsloth/Qwen3.5-4B-GGUF".into(),
+            hf_file: "Qwen3.5-4B-Q4_K_M.gguf".into(),
+            quant: "Q4_K_M".into(),
+            size_bytes: 2_740_000_000,
+            total_params_b: 4.0,
+            active_params_b: 4.0,
+            context_length: 262_144,
+            kv_bytes_per_token_f16: 32_768, // Hybrid DeltaNet + 8 full GQA layers * 4 kv * 256 dim * 4B
+            num_layers: 32,
+            quality_tier: 4,
+            supports_thinking: true,
+            supports_tools: true,
+            notes: "Compact Qwen3.5 generation with tiny hybrid-attention KV footprint, 256K context & reasoning.".into(),
+        },
+        LocalModelSpec {
+            model_id: "hf/Qwen/Qwen3-8B-GGUF:Q4_K_M".into(),
+            display_name: "Qwen3 8B".into(),
+            hf_repo: "Qwen/Qwen3-8B-GGUF".into(),
+            hf_file: "Qwen3-8B-Q4_K_M.gguf".into(),
+            quant: "Q4_K_M".into(),
+            size_bytes: 5_027_784_000,
+            total_params_b: 8.2,
+            active_params_b: 8.2,
+            context_length: 40_960,
+            kv_bytes_per_token_f16: 147_456, // 36L * 8 kv_heads * 128 head_dim * 4B
+            num_layers: 36,
+            quality_tier: 4,
+            supports_thinking: true,
+            supports_tools: true,
+            notes: "Strong 8B reasoning & coding model; great on 8-12 GB GPUs.".into(),
+        },
+        LocalModelSpec {
+            model_id: "hf/unsloth/Qwen3.5-9B-GGUF:Q4_K_M".into(),
+            display_name: "Qwen3.5 9B".into(),
+            hf_repo: "unsloth/Qwen3.5-9B-GGUF".into(),
+            hf_file: "Qwen3.5-9B-Q4_K_M.gguf".into(),
+            quant: "Q4_K_M".into(),
+            size_bytes: 5_680_000_000,
+            total_params_b: 9.0,
+            active_params_b: 9.0,
+            context_length: 262_144,
+            kv_bytes_per_token_f16: 32_768, // Hybrid DeltaNet + 8 full GQA layers * 4 kv * 256 dim * 4B
+            num_layers: 32,
+            quality_tier: 4,
+            supports_thinking: true,
+            supports_tools: true,
+            notes: "High-capability 9B model with 256K context and small hybrid KV cache for 12-16 GB GPUs.".into(),
+        },
+        LocalModelSpec {
+            model_id: "hf/bartowski/Meta-Llama-3.1-8B-Instruct-GGUF:Q4_K_M".into(),
+            display_name: "Llama 3.1 8B Instruct".into(),
+            hf_repo: "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF".into(),
+            hf_file: "Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf".into(),
+            quant: "Q4_K_M".into(),
+            size_bytes: 4_920_739_000,
+            total_params_b: 8.0,
+            active_params_b: 8.0,
+            context_length: 131_072,
+            kv_bytes_per_token_f16: 131_072, // 32L * 8 kv_heads * 128 head_dim * 4B
+            num_layers: 32,
+            quality_tier: 4,
+            supports_thinking: false,
+            supports_tools: true,
+            notes: "Meta Llama 3.1 8B general instruct model with 128K context and native tool calling.".into(),
+        },
+        LocalModelSpec {
+            model_id: "hf/bartowski/Llama-3.2-3B-Instruct-GGUF:Q4_K_M".into(),
+            display_name: "Llama 3.2 3B Instruct".into(),
+            hf_repo: "bartowski/Llama-3.2-3B-Instruct-GGUF".into(),
+            hf_file: "Llama-3.2-3B-Instruct-Q4_K_M.gguf".into(),
+            quant: "Q4_K_M".into(),
+            size_bytes: 2_019_377_000,
+            total_params_b: 3.2,
+            active_params_b: 3.2,
+            context_length: 131_072,
+            kv_bytes_per_token_f16: 114_688, // 28L * 8 kv_heads * 128 head_dim * 4B
+            num_layers: 28,
+            quality_tier: 3,
+            supports_thinking: false,
+            supports_tools: true,
+            notes: "Lightweight 3B Llama model with 128K context for fast CPU runs.".into(),
+        },
+        LocalModelSpec {
+            model_id: "hf/unsloth/gemma-3-4b-it-GGUF:Q4_K_M".into(),
+            display_name: "Gemma 3 4B Instruct".into(),
+            hf_repo: "unsloth/gemma-3-4b-it-GGUF".into(),
+            hf_file: "gemma-3-4b-it-Q4_K_M.gguf".into(),
+            quant: "Q4_K_M".into(),
+            size_bytes: 2_489_757_000,
+            total_params_b: 4.0,
+            active_params_b: 4.0,
+            context_length: 131_072,
+            kv_bytes_per_token_f16: 24_576, // 5 global layers * 4 kv * 256 dim * 4B + SWA-1024 amortised
+            num_layers: 34,
+            quality_tier: 3,
+            supports_thinking: false,
+            supports_tools: false,
+            notes: "Google Gemma 3 4B instruct with 128K context (no native OpenAI tool-calling template).".into(),
+        },
+        LocalModelSpec {
+            model_id: "hf/unsloth/Phi-4-mini-instruct-GGUF:Q4_K_M".into(),
+            display_name: "Phi-4 Mini Instruct (3.8B)".into(),
+            hf_repo: "unsloth/Phi-4-mini-instruct-GGUF".into(),
+            hf_file: "Phi-4-mini-instruct-Q4_K_M.gguf".into(),
+            quant: "Q4_K_M".into(),
+            size_bytes: 2_491_875_000,
+            total_params_b: 3.8,
+            active_params_b: 3.8,
+            context_length: 131_072,
+            kv_bytes_per_token_f16: 131_072, // 32L * 8 kv_heads * 128 head_dim * 4B
+            num_layers: 32,
+            quality_tier: 3,
+            supports_thinking: false,
+            supports_tools: true,
+            notes: "Microsoft Phi-4 Mini compact reasoning & structured output model.".into(),
+        },
+        LocalModelSpec {
+            model_id: "hf/Qwen/Qwen2.5-1.5B-Instruct-GGUF:Q4_K_M".into(),
+            display_name: "Qwen2.5 1.5B Instruct (Ultra-Fast)".into(),
+            hf_repo: "Qwen/Qwen2.5-1.5B-Instruct-GGUF".into(),
+            hf_file: "qwen2.5-1.5b-instruct-q4_k_m.gguf".into(),
+            quant: "Q4_K_M".into(),
+            size_bytes: 1_117_320_000,
+            total_params_b: 1.5,
+            active_params_b: 1.5,
+            context_length: 32_768,
+            kv_bytes_per_token_f16: 28_672, // 28L * 2 kv_heads * 128 head_dim * 4B
+            num_layers: 28,
+            quality_tier: 2,
+            supports_thinking: false,
+            supports_tools: true,
+            notes: "Smallest / fastest model for 4-8 GB low-RAM systems.".into(),
+        },
+        LocalModelSpec {
+            model_id: "hf/unsloth/gemma-3-12b-it-GGUF:Q4_K_M".into(),
+            display_name: "Gemma 3 12B Instruct".into(),
+            hf_repo: "unsloth/gemma-3-12b-it-GGUF".into(),
+            hf_file: "gemma-3-12b-it-Q4_K_M.gguf".into(),
+            quant: "Q4_K_M".into(),
+            size_bytes: 7_300_580_000,
+            total_params_b: 12.2,
+            active_params_b: 12.2,
+            context_length: 131_072,
+            kv_bytes_per_token_f16: 73_728, // 8 global layers * 8 kv * 256 dim * 4B + SWA-1024 amortised
+            num_layers: 48,
+            quality_tier: 4,
+            supports_thinking: false,
+            supports_tools: false,
+            notes: "Strong 12B general model for 12-16 GB GPUs (no native OpenAI tool-calling template).".into(),
+        },
+        LocalModelSpec {
+            model_id: "hf/bartowski/Qwen2.5-14B-Instruct-GGUF:Q4_K_M".into(),
+            display_name: "Qwen2.5 14B Instruct".into(),
+            hf_repo: "bartowski/Qwen2.5-14B-Instruct-GGUF".into(),
+            hf_file: "Qwen2.5-14B-Instruct-Q4_K_M.gguf".into(),
+            quant: "Q4_K_M".into(),
+            size_bytes: 8_988_124_000,
+            total_params_b: 14.8,
+            active_params_b: 14.8,
+            context_length: 32_768,
+            kv_bytes_per_token_f16: 196_608, // 48L * 8 kv_heads * 128 head_dim * 4B
+            num_layers: 48,
+            quality_tier: 5,
+            supports_thinking: false,
+            supports_tools: true,
+            notes: "High-accuracy 14B instruct model with native 32K context; ideal for 16 GB+ GPUs.".into(),
+        },
+        LocalModelSpec {
+            model_id: "hf/Qwen/Qwen3-14B-GGUF:Q4_K_M".into(),
+            display_name: "Qwen3 14B".into(),
+            hf_repo: "Qwen/Qwen3-14B-GGUF".into(),
+            hf_file: "Qwen3-14B-Q4_K_M.gguf".into(),
+            quant: "Q4_K_M".into(),
+            size_bytes: 9_001_754_000,
+            total_params_b: 14.8,
+            active_params_b: 14.8,
+            context_length: 40_960,
+            kv_bytes_per_token_f16: 163_840, // 40L * 8 kv_heads * 128 head_dim * 4B
+            num_layers: 40,
+            quality_tier: 5,
+            supports_thinking: true,
+            supports_tools: true,
+            notes: "Strong 14B Qwen3 reasoning & tool-calling model for 16 GB+ GPUs.".into(),
+        },
+        LocalModelSpec {
+            model_id: "hf/ggml-org/gpt-oss-20b-GGUF:MXFP4".into(),
+            display_name: "GPT-OSS 20B MoE (3.6B Active)".into(),
+            hf_repo: "ggml-org/gpt-oss-20b-GGUF".into(),
+            hf_file: "gpt-oss-20b-MXFP4.gguf".into(),
+            quant: "MXFP4".into(),
+            size_bytes: 12_109_566_624,
+            total_params_b: 20.9,
+            active_params_b: 3.6,
+            context_length: 131_072,
+            kv_bytes_per_token_f16: 24_576, // 12 full + 12 SWA-128 layers, 8 kv_heads * 64 head_dim * 4B
+            num_layers: 24,
+            quality_tier: 5,
+            supports_thinking: true,
+            supports_tools: true,
+            notes: "Open-weight 20.9B MoE (3.6B active, native MXFP4) with tiny KV footprint, reasoning & tool calling for 16 GB+ GPUs.".into(),
+        },
+        LocalModelSpec {
+            model_id: "hf/unsloth/Mistral-Small-3.2-24B-Instruct-2506-GGUF:Q4_K_M".into(),
+            display_name: "Mistral Small 3.2 24B Instruct".into(),
+            hf_repo: "unsloth/Mistral-Small-3.2-24B-Instruct-2506-GGUF".into(),
+            hf_file: "Mistral-Small-3.2-24B-Instruct-2506-Q4_K_M.gguf".into(),
+            quant: "Q4_K_M".into(),
+            size_bytes: 14_334_000_000,
+            total_params_b: 24.0,
+            active_params_b: 24.0,
+            context_length: 131_072,
+            kv_bytes_per_token_f16: 163_840, // 40L * 8 kv_heads * 128 head_dim * 4B
+            num_layers: 40,
+            quality_tier: 5,
+            supports_thinking: false,
+            supports_tools: true,
+            notes: "Fast 24B non-thinking workhorse with upgraded function calling and 128K context for 24 GB GPUs.".into(),
+        },
+        LocalModelSpec {
+            model_id: "hf/unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:Q4_K_M".into(),
+            display_name: "Qwen3 Coder 30B-A3B MoE".into(),
+            hf_repo: "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF".into(),
+            hf_file: "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf".into(),
+            quant: "Q4_K_M".into(),
+            size_bytes: 18_556_690_000,
+            total_params_b: 30.5,
+            active_params_b: 3.3,
+            context_length: 262_144,
+            kv_bytes_per_token_f16: 98_304, // 48L * 4 kv_heads * 128 head_dim * 4B
+            num_layers: 48,
+            quality_tier: 5,
+            supports_thinking: false,
+            supports_tools: true,
+            notes: "Agentic coding & tool-calling 30B MoE (3.3B active) with 256K context.".into(),
+        },
+        LocalModelSpec {
+            model_id: "hf/unsloth/gemma-3-27b-it-GGUF:Q4_K_M".into(),
+            display_name: "Gemma 3 27B Instruct".into(),
+            hf_repo: "unsloth/gemma-3-27b-it-GGUF".into(),
+            hf_file: "gemma-3-27b-it-Q4_K_M.gguf".into(),
+            quant: "Q4_K_M".into(),
+            size_bytes: 16_553_400_000,
+            total_params_b: 27.0,
+            active_params_b: 27.0,
+            context_length: 131_072,
+            kv_bytes_per_token_f16: 94_208, // 10 global layers * 16 kv * 128 dim * 4B + SWA-1024 amortised
+            num_layers: 62,
+            quality_tier: 5,
+            supports_thinking: false,
+            supports_tools: false,
+            notes: "Flagship Gemma 3 27B for 24 GB+ GPUs (no native OpenAI tool-calling template).".into(),
+        },
+        LocalModelSpec {
+            model_id: "hf/Qwen/Qwen3-32B-GGUF:Q4_K_M".into(),
+            display_name: "Qwen3 32B".into(),
+            hf_repo: "Qwen/Qwen3-32B-GGUF".into(),
+            hf_file: "Qwen3-32B-Q4_K_M.gguf".into(),
+            quant: "Q4_K_M".into(),
+            size_bytes: 19_762_150_000,
+            total_params_b: 32.8,
+            active_params_b: 32.8,
+            context_length: 40_960,
+            kv_bytes_per_token_f16: 262_144, // 64L * 8 kv_heads * 128 head_dim * 4B
+            num_layers: 64,
+            quality_tier: 5,
+            supports_thinking: true,
+            supports_tools: true,
+            notes: "Dense 32B powerhouse for 32 GB+ VRAM workstations.".into(),
+        },
+        LocalModelSpec {
+            model_id: "hf/unsloth/Qwen3.5-35B-A3B-GGUF:Q4_K_M".into(),
+            display_name: "Qwen3.5 35B-A3B MoE".into(),
+            hf_repo: "unsloth/Qwen3.5-35B-A3B-GGUF".into(),
+            hf_file: "Qwen3.5-35B-A3B-Q4_K_M.gguf".into(),
+            quant: "Q4_K_M".into(),
+            size_bytes: 22_020_000_000,
+            total_params_b: 35.0,
+            active_params_b: 3.0,
+            context_length: 262_144,
+            kv_bytes_per_token_f16: 20_480, // Hybrid DeltaNet + 10 full GQA layers * 2 kv * 256 dim * 4B
+            num_layers: 40,
+            quality_tier: 5,
+            supports_thinking: true,
+            supports_tools: true,
+            notes: "35B MoE (3B active) with ultra-low KV footprint — top-tier local intelligence for 32+ GB RAM/VRAM.".into(),
+        },
+        LocalModelSpec {
+            model_id: "hf/unsloth/Llama-3.3-70B-Instruct-GGUF:Q4_K_M".into(),
+            display_name: "Llama 3.3 70B Instruct".into(),
+            hf_repo: "unsloth/Llama-3.3-70B-Instruct-GGUF".into(),
+            hf_file: "Llama-3.3-70B-Instruct-Q4_K_M.gguf".into(),
+            quant: "Q4_K_M".into(),
+            size_bytes: 42_520_400_000,
+            total_params_b: 70.6,
+            active_params_b: 70.6,
+            context_length: 131_072,
+            kv_bytes_per_token_f16: 327_680, // 80L * 8 kv_heads * 128 head_dim * 4B
+            num_layers: 80,
+            quality_tier: 5,
+            supports_thinking: false,
+            supports_tools: true,
+            notes: "70B flagship dense model for 48-80 GB+ VRAM or 64+ GB unified workstations.".into(),
+        },
+    ]
+}
+
+/// Rank all catalog models for a given hardware profile, annotate downloaded/running status,
+/// attach measured tok/s (feeding observed speed back into ranking score), and assign badges.
+pub fn rank_models_for_hardware(
+    hw: &LocalHardwareProfile,
+    extra_models: &[LocalModelSpec],
+    running_model_id: Option<&str>,
+) -> Vec<RankedLocalModel> {
+    let models_dir = super::models_dir();
+    let benchmarks = BenchmarkStore::load();
+    // Load community benchmark profiles ONCE for the whole ranking pass.
+    let community_profiles = cached_community_benchmarks();
+
+    let mut specs = curated_catalog();
+    for extra in extra_models {
+        if !specs.iter().any(|s| s.model_id == extra.model_id) {
+            specs.push(extra.clone());
+        }
+    }
+
+    let mut ranked: Vec<RankedLocalModel> = specs
+        .into_iter()
+        .map(|spec| {
+            let mut estimate = hw.estimate_spec_with_profiles(&community_profiles, &spec);
+            let local_path = models_dir
+                .as_ref()
+                .map(|d| d.join(spec.local_filename()))
+                .filter(|p| p.is_file());
+            let downloaded = local_path.is_some();
+            let running = running_model_id.is_some_and(|r| r == spec.model_id);
+            let measured_decode_tok_s = benchmarks.measured_decode_tok_s.get(&spec.model_id).copied();
+            if let Some(measured) = measured_decode_tok_s {
+                if estimate.fit.runnable() {
+                    estimate.recommendation_score =
+                        hw.recompute_score_with_measured_tps(&estimate, &spec, measured);
+                }
+            }
+            RankedLocalModel {
+                spec,
+                estimate,
+                downloaded,
+                local_path,
+                running,
+                measured_decode_tok_s,
+                badge: None,
+                is_suggested_best: false,
+            }
+        })
+        .collect();
+
+    ranked.sort_by(|a, b| {
+        b.estimate
+            .fit
+            .runnable()
+            .cmp(&a.estimate.fit.runnable())
+            .then_with(|| {
+                b.estimate
+                    .recommendation_score
+                    .partial_cmp(&a.estimate.recommendation_score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| {
+                b.effective_tok_s()
+                    .partial_cmp(&a.effective_tok_s())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+
+    // Mark #1 runnable model as Suggested Best.
+    if let Some(best) = ranked.iter_mut().find(|m| m.estimate.fit.runnable()) {
+        best.is_suggested_best = true;
+        best.badge = Some("SUGGESTED BEST".into());
+    }
+
+    // Tag the fastest >=2.5B runnable model (if distinct from suggested best).
+    let fastest_idx = ranked
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.estimate.fit.runnable() && m.spec.total_params_b >= 2.5)
+        .max_by(|(ia, a), (ib, b)| {
+            a.effective_tok_s()
+                .partial_cmp(&b.effective_tok_s())
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| ib.cmp(ia))
+        })
+        .map(|(i, _)| i);
+    if let Some(idx) = fastest_idx {
+        if !ranked[idx].is_suggested_best {
+            ranked[idx].badge = Some("FASTEST TOK/S".into());
+        }
+    }
+
+    // Tag highest-quality runnable model achieving >= 6.0 tok/s (preferring supports_tools).
+    let best_qual_idx = ranked
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.estimate.fit.runnable() && m.effective_tok_s() >= 6.0)
+        .max_by(|(ia, a), (ib, b)| {
+            a.spec
+                .supports_tools
+                .cmp(&b.spec.supports_tools)
+                .then_with(|| a.spec.quality_tier.cmp(&b.spec.quality_tier))
+                .then_with(|| {
+                    a.spec
+                        .total_params_b
+                        .partial_cmp(&b.spec.total_params_b)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| {
+                    a.estimate
+                        .recommendation_score
+                        .partial_cmp(&b.estimate.recommendation_score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                // Tie-break in favor of earlier-ranked / earlier-curated entry.
+                .then_with(|| ib.cmp(ia))
+        })
+        .map(|(i, _)| i);
+    if let Some(idx) = best_qual_idx {
+        if ranked[idx].badge.is_none() {
+            ranked[idx].badge = Some("HIGHEST QUALITY".into());
+        }
+    }
+
+    ranked
+}
+
+pub fn find_curated_model(selector: &str) -> Option<LocalModelSpec> {
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let catalog = curated_catalog();
+
+    // 1. Exact case-insensitive matches on canonical identifiers.
+    let stripped_hf = trimmed
+        .strip_prefix("hf/")
+        .or_else(|| trimmed.strip_prefix("HF/"))
+        .unwrap_or(trimmed);
+    let stripped_quant = stripped_hf.split(':').next().unwrap_or(stripped_hf);
+
+    if let Some(found) = catalog.iter().find(|m| {
+        m.model_id.eq_ignore_ascii_case(trimmed)
+            || m.hf_repo.eq_ignore_ascii_case(trimmed)
+            || m.hf_repo.eq_ignore_ascii_case(stripped_hf)
+            || m.hf_repo.eq_ignore_ascii_case(stripped_quant)
+            || m.display_name.eq_ignore_ascii_case(trimmed)
+            || m.hf_file.eq_ignore_ascii_case(trimmed)
+    }) {
+        return Some(found.clone());
+    }
+
+    // 2. Tightened substring fallback: reject short (< 4 chars) or overly generic tokens
+    //    (e.g. "a", "8b", "gguf", "q4_k_m", "unsloth") that would ambiguously hit arbitrary models.
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.len() < 4
+        || matches!(
+            lower.as_str(),
+            "gguf"
+                | "q4_k_m"
+                | "q4_k_s"
+                | "q5_k_m"
+                | "q6_k"
+                | "q8_0"
+                | "mxfp4"
+                | "instruct"
+                | "unsloth"
+                | "bartowski"
+                | "ggml-org"
+                | "qwen"
+                | "qwen3"
+                | "qwen2.5"
+                | "llama"
+                | "gemma"
+                | "mistral"
+                | "model"
+                | "local"
+        )
+    {
+        return None;
+    }
+
+    let matches: Vec<LocalModelSpec> = catalog
+        .into_iter()
+        .filter(|m| {
+            let repo_slug = m
+                .hf_repo
+                .split('/')
+                .nth(1)
+                .unwrap_or(&m.hf_repo)
+                .trim_end_matches("-GGUF")
+                .trim_end_matches("-gguf")
+                .to_ascii_lowercase();
+            repo_slug.contains(&lower) || m.display_name.to_ascii_lowercase().contains(&lower)
+        })
+        .collect();
+
+    if matches.len() == 1 {
+        return matches.into_iter().next();
+    }
+    // If multiple models share a prefix (e.g. "qwen3-4b"), pick the shortest slug match
+    // only when the query contains a digit or hyphen identifying a specific family/size.
+    if !matches.is_empty() && lower.chars().any(|c| c.is_ascii_digit() || c == '-') {
+        return matches
+            .into_iter()
+            .min_by_key(|m| m.display_name.len());
+    }
+    None
+}
+
+/// Parse a Hugging Face selector like `hf/owner/repo:Q5_K_M`, `https://huggingface.co/owner/repo`,
+/// or `owner/repo:UD-Q4_K_XL` into `(repo_id, optional_requested_quant)`.
+pub fn parse_hf_selector_quant(selector: &str) -> (&str, Option<&str>) {
+    let stripped = selector
+        .trim()
+        .trim_start_matches("https://huggingface.co/")
+        .trim_start_matches("http://huggingface.co/")
+        .trim_start_matches("hf/")
+        .trim_start_matches("HF/");
+    if let Some((repo, quant)) = stripped.split_once(':') {
+        let q = quant.trim();
+        (
+            repo.trim_matches('/'),
+            (!q.is_empty() && !q.eq_ignore_ascii_case("GGUF")).then_some(q),
+        )
+    } else {
+        (stripped.trim_matches('/'), None)
+    }
+}
+
+/// Select the best matching GGUF spec from an inspected Hugging Face repo for an optional
+/// `:QUANT` suffix (e.g. from `hf/owner/repo:Q5_K_M`).
+///
+/// - When `requested_quant` is `None`, returns the top-ranked spec (`specs.first()`).
+/// - When `requested_quant` is `Some(q)`, matches exact quant tag, normalized quant tag
+///   (`-` vs `_`), or filename containing the requested quant token.
+pub fn select_repo_quant(
+    specs: &[LocalModelSpec],
+    requested_quant: Option<&str>,
+) -> Option<LocalModelSpec> {
+    let Some(req) = requested_quant
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("GGUF"))
+    else {
+        return specs.first().cloned();
+    };
+
+    // 1. Exact case-insensitive quant match.
+    if let Some(m) = specs.iter().find(|s| s.quant.eq_ignore_ascii_case(req)) {
+        return Some(m.clone());
+    }
+    // 2. Separator-normalized quant match (e.g. Q4-K-M vs Q4_K_M).
+    let req_norm = req.to_ascii_uppercase().replace('-', "_");
+    if let Some(m) = specs
+        .iter()
+        .find(|s| s.quant.to_ascii_uppercase().replace('-', "_") == req_norm)
+    {
+        return Some(m.clone());
+    }
+    // 3. Filename / model_id substring fallback (exact token boundary preferred).
+    let req_upper = req.to_ascii_uppercase();
+    specs
+        .iter()
+        .find(|s| {
+            let f_upper = s.hf_file.to_ascii_uppercase();
+            f_upper.contains(&req_upper) || f_upper.replace('-', "_").contains(&req_norm)
+        })
+        .cloned()
+}
+
+#[derive(Clone, Debug, Default)]
+struct HfGgufMeta {
+    total_params: Option<u64>,
+    context_length: Option<u32>,
+    architecture: Option<String>,
+    chat_template: Option<String>,
+}
+
+fn parse_hf_gguf_meta(val: &Value) -> HfGgufMeta {
+    let g = &val["gguf"];
+    if !g.is_object() {
+        return HfGgufMeta::default();
+    }
+    HfGgufMeta {
+        total_params: g["total"].as_u64().filter(|&n| n >= 100_000_000),
+        context_length: g["context_length"]
+            .as_u64()
+            .and_then(|c| u32::try_from(c).ok())
+            .filter(|&c| (2_048..=2_097_152).contains(&c)),
+        architecture: g["architecture"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        chat_template: g["chat_template"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+    }
+}
+
+fn is_hf_repo_gated(val: &Value) -> bool {
+    match &val["gated"] {
+        Value::Bool(b) => *b,
+        Value::String(s) => {
+            let t = s.trim();
+            !t.is_empty() && !t.eq_ignore_ascii_case("false")
+        }
+        _ => false,
+    }
+}
+
+fn has_hf_token() -> bool {
+    std::env::var("HF_TOKEN")
+        .or_else(|_| std::env::var("HUGGING_FACE_HUB_TOKEN"))
+        .is_ok_and(|t| !t.trim().is_empty())
+}
+
+/// Live Hugging Face Hub GGUF model search (public API, optional HF_TOKEN).
+pub async fn search_huggingface_gguf(
+    query: &str,
+    limit: usize,
+) -> Result<Vec<LocalModelSpec>, String> {
+    let q = query.trim();
+    let client = hf_client()?;
+    let url = format!(
+        "https://huggingface.co/api/models?search={}&filter=gguf&sort=downloads&direction=-1&limit={}&expand[]=gguf&expand[]=gated",
+        url::form_urlencoded::byte_serialize(q.as_bytes()).collect::<String>(),
+        limit.clamp(1, 20)
+    );
+    let resp = add_hf_auth(client.get(&url))
+        .send()
+        .await
+        .map_err(|e| format!("Hugging Face search failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Hugging Face search returned HTTP {}",
+            resp.status().as_u16()
+        ));
+    }
+    let raw = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Failed reading Hugging Face search body: {e}"))?;
+    let items: Vec<Value> = serde_json::from_slice(&raw)
+        .map_err(|e| format!("Invalid Hugging Face search JSON: {e}"))?;
+
+    let authed = has_hf_token();
+    let mut out = Vec::new();
+    for item in items.into_iter().take(limit.clamp(1, 12)) {
+        if !authed && is_hf_repo_gated(&item) {
+            continue;
+        }
+        let Some(repo_id) = item["id"].as_str().filter(|s| s.contains('/')) else {
+            continue;
+        };
+        let meta = parse_hf_gguf_meta(&item);
+        if let Ok(mut specs) = fetch_repo_gguf_specs(&client, repo_id, 2, Some(&meta)).await {
+            out.append(&mut specs);
+        }
+    }
+    Ok(out)
+}
+
+/// Inspect a specific Hugging Face repo (e.g. `unsloth/Qwen3-4B-Instruct-2507-GGUF`
+/// or `hf/unsloth/Qwen3-4B-Instruct-2507-GGUF:Q5_K_M`) and return ranked GGUF file specs
+/// with exact byte sizes and metadata.
+pub async fn inspect_huggingface_repo(repo_id: &str) -> Result<Vec<LocalModelSpec>, String> {
+    let (repo, _) = parse_hf_selector_quant(repo_id);
+    if !repo.contains('/') {
+        return Err("Enter a Hugging Face repository ID in the form owner/repo.".into());
+    }
+    let client = hf_client()?;
+
+    // Fetch model metadata (/api/models/{repo}) for exact GGUF param count, context, chat template, and gated check.
+    let meta_url = format!(
+        "https://huggingface.co/api/models/{repo}?expand[]=gguf&expand[]=gated"
+    );
+    let mut meta = None::<HfGgufMeta>;
+    if let Ok(resp) = add_hf_auth(client.get(&meta_url)).send().await {
+        if resp.status().is_success() {
+            if let Ok(bytes) = resp.bytes().await {
+                if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                    if is_hf_repo_gated(&val) && !has_hf_token() {
+                        return Err(format!(
+                            "Hugging Face repo {repo} is gated. Set HF_TOKEN (with accepted license access) to inspect and download it."
+                        ));
+                    }
+                    meta = Some(parse_hf_gguf_meta(&val));
+                }
+            }
+        }
+    }
+
+    fetch_repo_gguf_specs(&client, repo, 24, meta.as_ref()).await
+}
+
+async fn fetch_tree_entries(
+    client: &reqwest::Client,
+    repo_id: &str,
+    recursive: bool,
+) -> Result<Vec<Value>, String> {
+    let url = if recursive {
+        format!("https://huggingface.co/api/models/{repo_id}/tree/main?recursive=true")
+    } else {
+        format!("https://huggingface.co/api/models/{repo_id}/tree/main")
+    };
+    let resp = add_hf_auth(client.get(&url))
+        .send()
+        .await
+        .map_err(|e| format!("Could not inspect Hugging Face repo {repo_id}: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Hugging Face repo {repo_id} returned HTTP {}",
+            resp.status().as_u16()
+        ));
+    }
+    let raw = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Failed reading Hugging Face file list: {e}"))?;
+    serde_json::from_slice(&raw)
+        .map_err(|e| format!("Invalid Hugging Face file list JSON: {e}"))
+}
+
+fn collect_gguf_candidates(files: &[Value]) -> (Vec<(String, u64, String, u8)>, bool) {
+    let mut candidates = Vec::new();
+    let mut has_dirs = false;
+
+    for f in files {
+        if f["type"].as_str() == Some("directory") {
+            has_dirs = true;
+            continue;
+        }
+        let Some(path) = f["path"].as_str() else {
+            continue;
+        };
+        let lower = path.to_ascii_lowercase();
+        if !lower.ends_with(".gguf") {
+            continue;
+        }
+        if is_auxiliary_or_draft_gguf(&lower) || is_sharded_gguf(&lower) {
+            continue;
+        }
+        let size = f["lfs"]["size"]
+            .as_u64()
+            .or_else(|| f["size"].as_u64())
+            .unwrap_or(0);
+        if size < 100_000_000 {
+            continue;
+        }
+        let quant = infer_quant_tag(path);
+        let priority = quant_priority(&quant);
+        candidates.push((path.to_owned(), size, quant, priority));
+    }
+
+    candidates.sort_by(|a, b| a.3.cmp(&b.3).then_with(|| a.1.cmp(&b.1)));
+    (candidates, has_dirs)
+}
+
+fn is_auxiliary_or_draft_gguf(lower_path: &str) -> bool {
+    let file_name = Path::new(lower_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(lower_path);
+    for needle in [
+        "mmproj",
+        "projector",
+        "imatrix",
+        "vocab",
+        "dflash",
+        "dspark",
+        "medusa",
+        "draft",
+        "eagle",
+    ] {
+        if file_name.contains(needle) || lower_path.contains(&format!("/{needle}")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detect multi-part split GGUF shards like `-00001-of-00004.gguf`, `-00012-of-00016.gguf`,
+/// or `-of-00...`.
+fn is_sharded_gguf(lower_path: &str) -> bool {
+    if lower_path.contains("-of-00") || lower_path.ends_with(".part") {
+        return true;
+    }
+    let bytes = lower_path.as_bytes();
+    let mut i = 0;
+    while i + 8 < bytes.len() {
+        if bytes[i] == b'-' && bytes[i + 1].is_ascii_digit() {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            let part_digits = j - (i + 1);
+            if part_digits >= 4 && lower_path[j..].starts_with("-of-") {
+                let k_start = j + 4;
+                let mut k = k_start;
+                while k < bytes.len() && bytes[k].is_ascii_digit() {
+                    k += 1;
+                }
+                if k - k_start >= 4 {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+async fn fetch_repo_gguf_specs(
+    client: &reqwest::Client,
+    repo_id: &str,
+    max_files: usize,
+    meta: Option<&HfGgufMeta>,
+) -> Result<Vec<LocalModelSpec>, String> {
+    let root_files = fetch_tree_entries(client, repo_id, false).await?;
+    let (mut candidates, has_dirs) = collect_gguf_candidates(&root_files);
+
+    // Fallback to recursive tree scan when root has subdirectories and no root single-file GGUFs.
+    if candidates.is_empty() && has_dirs {
+        if let Ok(rec_files) = fetch_tree_entries(client, repo_id, true).await {
+            let (rec_candidates, _) = collect_gguf_candidates(&rec_files);
+            candidates = rec_candidates;
+        }
+    }
+
+    let (name_total_b, name_active_b) = infer_params_from_name(repo_id);
+    let meta_total_b = meta.and_then(|m| m.total_params).map(|p| (p as f64) / 1e9);
+    let ctx_len = meta.and_then(|m| m.context_length).unwrap_or(65_536);
+    let chat_tmpl = meta.and_then(|m| m.chat_template.as_deref());
+    let arch_note = meta
+        .and_then(|m| m.architecture.as_deref())
+        .map(|a| format!(" ({a})"))
+        .unwrap_or_default();
+
+    let supports_thinking = infer_supports_thinking(repo_id, chat_tmpl);
+    let supports_tools = infer_supports_tools(repo_id, chat_tmpl);
+
+    let short_name = repo_id
+        .split('/')
+        .nth(1)
+        .unwrap_or(repo_id)
+        .trim_end_matches("-GGUF")
+        .trim_end_matches("-gguf");
+
+    let mut out = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+    for (idx, (file, size, quant, _)) in candidates.into_iter().take(max_files).enumerate() {
+        let (file_total_b, file_active_b) = infer_params_from_name(&file);
+        let total_b = meta_total_b
+            .or(name_total_b)
+            .or(file_total_b)
+            .unwrap_or_else(|| {
+                let est = (size as f64) / (bytes_per_param(&quant) * 1e9);
+                ((est * 10.0).round() / 10.0).clamp(0.5, 500.0)
+            });
+        let active_b = name_active_b
+            .or(file_active_b)
+            .unwrap_or(total_b)
+            .min(total_b);
+
+        let base_id = format!("hf/{repo_id}:{quant}");
+        let model_id = if seen_ids.insert(base_id.clone()) {
+            base_id
+        } else {
+            let stem = Path::new(&file)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&quant);
+            let alt = format!("hf/{repo_id}:{stem}");
+            if seen_ids.insert(alt.clone()) {
+                alt
+            } else {
+                let numbered = format!("hf/{repo_id}:{quant}-{}", idx + 1);
+                seen_ids.insert(numbered.clone());
+                numbered
+            }
+        };
+
+        out.push(LocalModelSpec {
+            model_id,
+            display_name: format!("{short_name} ({quant})"),
+            hf_repo: repo_id.to_owned(),
+            hf_file: file,
+            quant,
+            size_bytes: size,
+            total_params_b: (total_b * 10.0).round() / 10.0,
+            active_params_b: (active_b * 10.0).round() / 10.0,
+            context_length: ctx_len,
+            kv_bytes_per_token_f16: 0,
+            num_layers: 0,
+            quality_tier: quality_tier_for_params(total_b),
+            supports_thinking,
+            supports_tools,
+            notes: format!("Hugging Face GGUF{arch_note} from {repo_id}"),
+        });
+    }
+    Ok(out)
+}
+
+fn quality_tier_for_params(total_b: f64) -> u8 {
+    if total_b >= 20.0 {
+        5
+    } else if total_b >= 7.0 {
+        4
+    } else if total_b >= 3.0 {
+        3
+    } else {
+        2
+    }
+}
+
+fn infer_supports_thinking(repo_id: &str, chat_template: Option<&str>) -> bool {
+    if let Some(tmpl) = chat_template {
+        if tmpl.contains("<think>")
+            || tmpl.contains("</think>")
+            || tmpl.contains("reasoning_content")
+            || tmpl.contains("<|channel|>analysis")
+        {
+            return true;
+        }
+    }
+    let lower = repo_id.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '.')
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if tokens
+        .iter()
+        .any(|t| matches!(*t, "thinking" | "reasoning" | "qwq" | "r1"))
+    {
+        return true;
+    }
+    if lower.contains("gpt-oss") {
+        return true;
+    }
+    let is_qwen3_family = tokens
+        .iter()
+        .any(|t| *t == "qwen3" || *t == "qwen3.5");
+    if is_qwen3_family
+        && !tokens
+            .iter()
+            .any(|t| matches!(*t, "instruct" | "coder" | "base"))
+    {
+        return true;
+    }
+    false
+}
+
+fn infer_supports_tools(repo_id: &str, chat_template: Option<&str>) -> bool {
+    if let Some(tmpl) = chat_template {
+        let l = tmpl.to_ascii_lowercase();
+        if l.contains("tools") || l.contains("tool_call") || l.contains("function_call") {
+            return true;
+        }
+    }
+    let lower = repo_id.to_ascii_lowercase();
+    if lower.contains("gemma-2") || lower.contains("gemma-3") || lower.contains("gemma2") || lower.contains("gemma3") {
+        return false;
+    }
+    true
+}
+
+fn hf_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .https_only(true)
+        .timeout(std::time::Duration::from_secs(15))
+        .user_agent("ai-personas/local-llm-v1")
+        .build()
+        .map_err(|e| format!("Failed initializing HTTP client: {e}"))
+}
+
+pub(crate) fn add_hf_auth(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    if let Ok(token) = std::env::var("HF_TOKEN").or_else(|_| std::env::var("HUGGING_FACE_HUB_TOKEN"))
+    {
+        let t = token.trim();
+        if !t.is_empty() {
+            return req.bearer_auth(t);
+        }
+    }
+    req
+}
+
+/// Longest-first GGUF quantization tag recognizer covering Unsloth Dynamic (`UD-*`),
+/// MXFP4, K-quants, I-quants, Ternary quants, legacy quants, and FP16/BF16.
+fn infer_quant_tag(filename: &str) -> String {
+    let upper = filename.to_ascii_uppercase();
+    let normalized = upper.replace('-', "_");
+    // Strict longest-first order so e.g. `UD-Q4_K_XL` matches before `Q4_K`,
+    // `IQ4_XS` before `Q4`, `Q3_K_XL` before `Q3_K`, etc.
+    const TAGS: &[(&str, &str)] = &[
+        ("UD_Q8_K_XL", "UD-Q8_K_XL"),
+        ("UD_Q6_K_XL", "UD-Q6_K_XL"),
+        ("UD_Q5_K_XL", "UD-Q5_K_XL"),
+        ("UD_Q4_K_XL", "UD-Q4_K_XL"),
+        ("UD_Q3_K_XL", "UD-Q3_K_XL"),
+        ("UD_Q2_K_XL", "UD-Q2_K_XL"),
+        ("UD_IQ4_XS", "UD-IQ4_XS"),
+        ("UD_IQ3_XXS", "UD-IQ3_XXS"),
+        ("UD_IQ2_XXS", "UD-IQ2_XXS"),
+        ("UD_IQ2_M", "UD-IQ2_M"),
+        ("UD_IQ1_M", "UD-IQ1_M"),
+        ("UD_IQ1_S", "UD-IQ1_S"),
+        ("IQ3_XXS", "IQ3_XXS"),
+        ("IQ2_XXS", "IQ2_XXS"),
+        ("Q8_K_XL", "Q8_K_XL"),
+        ("Q6_K_XL", "Q6_K_XL"),
+        ("Q5_K_XL", "Q5_K_XL"),
+        ("Q4_K_XL", "Q4_K_XL"),
+        ("Q3_K_XL", "Q3_K_XL"),
+        ("IQ4_XS", "IQ4_XS"),
+        ("IQ4_NL", "IQ4_NL"),
+        ("IQ3_XS", "IQ3_XS"),
+        ("IQ2_XS", "IQ2_XS"),
+        ("Q6_K_L", "Q6_K_L"),
+        ("Q5_K_L", "Q5_K_L"),
+        ("Q5_K_M", "Q5_K_M"),
+        ("Q5_K_S", "Q5_K_S"),
+        ("Q4_K_L", "Q4_K_L"),
+        ("Q4_K_M", "Q4_K_M"),
+        ("Q4_K_S", "Q4_K_S"),
+        ("Q3_K_L", "Q3_K_L"),
+        ("Q3_K_M", "Q3_K_M"),
+        ("Q3_K_S", "Q3_K_S"),
+        ("Q2_K_L", "Q2_K_L"),
+        ("Q2_K_S", "Q2_K_S"),
+        ("MXFP4", "MXFP4"),
+        ("IQ3_M", "IQ3_M"),
+        ("IQ3_S", "IQ3_S"),
+        ("IQ2_M", "IQ2_M"),
+        ("IQ2_S", "IQ2_S"),
+        ("IQ1_M", "IQ1_M"),
+        ("IQ1_S", "IQ1_S"),
+        ("TQ2_0", "TQ2_0"),
+        ("TQ1_0", "TQ1_0"),
+        ("Q6_K", "Q6_K"),
+        ("Q8_0", "Q8_0"),
+        ("Q5_1", "Q5_1"),
+        ("Q5_0", "Q5_0"),
+        ("Q4_1", "Q4_1"),
+        ("Q4_0", "Q4_0"),
+        ("Q2_K", "Q2_K"),
+        ("BF16", "BF16"),
+        ("FP16", "F16"),
+        ("F16", "F16"),
+    ];
+    for &(needle, canonical) in TAGS {
+        if normalized.contains(needle) {
+            return canonical.to_owned();
+        }
+    }
+    "GGUF".to_owned()
+}
+
+fn quant_priority(quant: &str) -> u8 {
+    match quant {
+        "Q4_K_M" | "MXFP4" => 0,
+        "UD-Q4_K_XL" | "Q4_K_L" => 1,
+        "IQ4_XS" | "UD-IQ4_XS" | "IQ4_NL" | "Q4_K_S" => 2,
+        "Q5_K_M" | "UD-Q5_K_XL" | "Q5_K_L" | "Q5_K_S" => 3,
+        "Q6_K" | "UD-Q6_K_XL" | "Q6_K_L" => 4,
+        "Q8_0" | "UD-Q8_K_XL" => 5,
+        "Q4_0" | "Q4_1" | "Q5_0" | "Q5_1" => 6,
+        "Q3_K_M" | "Q3_K_L" | "Q3_K_XL" | "UD-Q3_K_XL" | "IQ3_M" | "IQ3_XS" => 7,
+        _ => 8,
+    }
+}
+
+/// Approximate average GGUF bytes per parameter for size-based fallback parameter estimation.
+fn bytes_per_param(quant: &str) -> f64 {
+    let q = quant.to_ascii_uppercase().replace('-', "_");
+    if q == "BF16" || q == "F16" || q == "FP16" {
+        2.0
+    } else if q.contains("Q8") {
+        1.06
+    } else if q.contains("Q6_K") {
+        0.82
+    } else if q.contains("Q5") {
+        0.70
+    } else if q.contains("MXFP4") {
+        0.58
+    } else if q.contains("Q4_K_L") || q.contains("Q4_K_XL") {
+        0.64
+    } else if q.contains("Q4") {
+        0.60
+    } else if q.contains("IQ4") {
+        0.56
+    } else if q.contains("Q3") || q.contains("IQ3") {
+        0.46
+    } else if q.contains("Q2") || q.contains("IQ2") || q.contains("TQ2") {
+        0.34
+    } else if q.contains("IQ1") || q.contains("TQ1") {
+        0.24
+    } else {
+        0.62
+    }
+}
+
+/// Parse `(Option<total_params_b>, Option<active_params_b>)` from a repo or filename.
+/// Supports dense `7B`/`14.8B`, sub-billion `500M`/`360M`, `30B-A3B` MoE, `8x7B` Mixtral MoE,
+/// `17B-16E` / `17B-128E` Llama 4 MoE, and `gpt-oss-20b` / `gpt-oss-120b`.
+fn infer_params_from_name(name: &str) -> (Option<f64>, Option<f64>) {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("gpt-oss-20b") || lower.contains("gpt_oss_20b") {
+        return (Some(20.9), Some(3.6));
+    }
+    if lower.contains("gpt-oss-120b") || lower.contains("gpt_oss_120b") {
+        return (Some(116.8), Some(5.1));
+    }
+
+    let upper = name.to_ascii_uppercase();
+    let tokens: Vec<&str> = upper
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '.')
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut total = None::<f64>;
+    let mut active = None::<f64>;
+    let mut experts = None::<f64>;
+
+    for tok in &tokens {
+        // 1. Mixtral-style NxMB (e.g. 8x7B, 8x22B)
+        if let Some((lhs, rhs)) = tok.split_once('X') {
+            if let (Ok(n), Some(m_str)) = (lhs.parse::<f64>(), rhs.strip_suffix('B')) {
+                if let Ok(m) = m_str.parse::<f64>() {
+                    if n >= 2.0 && n <= 64.0 && m >= 0.5 && m <= 200.0 {
+                        total = Some(((n * m * 0.83) * 10.0).round() / 10.0);
+                        active = Some(((2.0 * m * 0.92) * 10.0).round() / 10.0);
+                        continue;
+                    }
+                }
+            }
+        }
+        // 2. Active-params token like A3B, A3.6B, A22B
+        if let Some(rest) = tok.strip_prefix('A').and_then(|s| s.strip_suffix('B')) {
+            if let Ok(n) = rest.parse::<f64>() {
+                if n > 0.2 && n < 200.0 {
+                    active = Some(n);
+                    continue;
+                }
+            }
+        }
+        // 3. Expert-count token like 16E, 128E (Llama 4 Scout / Maverick)
+        if let Some(rest) = tok.strip_suffix('E') {
+            if let Ok(e) = rest.parse::<f64>() {
+                if (4.0..=512.0).contains(&e) {
+                    experts = Some(e);
+                    continue;
+                }
+            }
+        }
+        // 4. Standard billions token like 4B, 7.6B, 30B, 70B
+        if let Some(rest) = tok.strip_suffix('B') {
+            if let Ok(n) = rest.parse::<f64>() {
+                if n > 0.2 && n < 1000.0 && total.is_none() {
+                    total = Some(n);
+                    continue;
+                }
+            }
+        }
+        // 5. Sub-billion millions token like 500M, 360M, 135M (avoid quant tags like Q4_K_M)
+        if let Some(rest) = tok.strip_suffix('M') {
+            if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                if let Ok(m) = rest.parse::<f64>() {
+                    if (50.0..=999.0).contains(&m) && total.is_none() {
+                        total = Some(((m / 1000.0) * 100.0).round() / 100.0);
+                    }
+                }
+            }
+        }
+    }
+
+    // Llama 4 style "<active>B-<experts>E" (e.g. 17B-16E -> 109B total / 17B active; 17B-128E -> 400B total / 17B active).
+    if let (Some(base_b), Some(e)) = (total, experts) {
+        if active.is_none() {
+            let est_total = if (base_b - 17.0).abs() < 0.5 && (e - 16.0).abs() < 0.5 {
+                109.0
+            } else if (base_b - 17.0).abs() < 0.5 && (e - 128.0).abs() < 0.5 {
+                400.0
+            } else {
+                // Rough MoE ratio when E experts share attention layers (~35% FFN weight per active expert).
+                (base_b * (0.4 + 0.35 * e)).min(1000.0)
+            };
+            active = Some(base_b);
+            total = Some((est_total * 10.0).round() / 10.0);
+        }
+    }
+
+    (total, active)
+}

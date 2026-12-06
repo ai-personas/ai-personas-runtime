@@ -37,11 +37,19 @@ impl InputHistory {
         include_current_input: bool,
     ) -> Result<Self, Failure> {
         let native_messages = transport_profile == AccessMode::AnthropicApiKey.profile();
+        let native_chat = transport_profile == AccessMode::LocalLlm.profile();
         if !include_current_input && (previous.is_some() || !supports_output_continuation(transport_profile)) {
             return Err(Failure::Configuration);
         }
+        let expected_retained_format = if native_messages {
+            super::output_items::MESSAGES_FORMAT
+        } else if native_chat {
+            super::output_items::CHAT_COMPLETIONS_FORMAT
+        } else {
+            super::output_items::FORMAT
+        };
         if !identifier(invocation) || !identifier(model)
-            || retained["format"] != if native_messages { super::output_items::MESSAGES_FORMAT } else { super::output_items::FORMAT } {
+            || retained["format"] != expected_retained_format {
             return Err(Failure::Configuration);
         }
         // A full terminal output is an unambiguous ordered output sequence.
@@ -49,7 +57,7 @@ impl InputHistory {
         // event inventory whose completeness has not been established here.
         let output = retained["terminal_output"].as_array()
             .filter(|items| !items.is_empty()).ok_or(Failure::Configuration)?;
-        if !native_messages && !output.iter().all(|item| matches!(item["type"].as_str(), Some("message" | "reasoning"))
+        if !native_messages && !native_chat && !output.iter().all(|item| matches!(item["type"].as_str(), Some("message" | "reasoning"))
             || (transport_profile == AccessMode::PlatformApiKey.profile()
                 && super::web_search::valid_item(item, true))
             || (item["type"] == "custom_tool_call" && item["name"] == super::decision_grammar::TOOL
@@ -83,6 +91,21 @@ impl InputHistory {
                 .map(|item| json!({"type":"tool_result","tool_use_id":item["id"],"content":super::decision_grammar::ACKNOWLEDGMENT})).collect();
             if results.len() != 1 { return Err(Failure::Configuration); }
             items.push(json!({"role":"user","content":results}));
+        } else if native_chat {
+            if output.len() != 1
+                || output[0]["role"] != "assistant"
+                || !output[0]["content"].is_string()
+            {
+                return Err(Failure::Configuration);
+            }
+            super::chat_completions::append_turn(
+                &mut items,
+                &profile,
+                prompt,
+                reusable_prefix_bytes,
+                images,
+            )?;
+            items.extend(output.iter().cloned());
         } else {
             if include_current_input {
                 items.extend(current_input(&profile, prompt, reusable_prefix_bytes, images)?);
@@ -99,11 +122,24 @@ impl InputHistory {
                 "output":super::decision_grammar::ACKNOWLEDGMENT}));
         }
         turns.push(invocation.to_owned());
-        Ok(Self { format: if native_messages { "selected-messages-input-history-v1" } else { FORMAT }.into(), model: model.into(), transport_profile: transport_profile.into(), turns, input_omitted_turns, items })
+        let format_str = if native_messages {
+            "selected-messages-input-history-v1"
+        } else if native_chat {
+            "selected-chat-input-history-v1"
+        } else {
+            FORMAT
+        };
+        Ok(Self { format: format_str.into(), model: model.into(), transport_profile: transport_profile.into(), turns, input_omitted_turns, items })
     }
 
     pub(crate) fn validate(&self, model: &str) -> Result<(), Failure> {
-        let expected = if self.transport_profile == AccessMode::AnthropicApiKey.profile() { "selected-messages-input-history-v1" } else { FORMAT };
+        let expected = if self.transport_profile == AccessMode::AnthropicApiKey.profile() {
+            "selected-messages-input-history-v1"
+        } else if self.transport_profile == AccessMode::LocalLlm.profile() {
+            "selected-chat-input-history-v1"
+        } else {
+            FORMAT
+        };
         if self.format != expected || self.model != model || self.turns.is_empty()
             || self.items.is_empty() || !self.turns.iter().all(|turn| identifier(turn))
             || self.turns.iter().collect::<BTreeSet<_>>().len() != self.turns.len()
@@ -137,7 +173,7 @@ impl InputHistory {
     pub(crate) fn metadata(&self) -> Result<Value, Failure> {
         let bytes = encoded(self)?;
         let parts: Vec<_> = self.items.iter().flat_map(|item| item["content"].as_array().into_iter().flatten()).collect();
-        let images = parts.iter().filter(|part| matches!(part["type"].as_str(), Some("input_image" | "image"))).count();
+        let images = parts.iter().filter(|part| matches!(part["type"].as_str(), Some("input_image" | "image" | "image_url"))).count();
         let retained_items: Vec<_> = self.items.iter().chain(parts.iter().copied()).collect();
         let mut metadata = json!({
             "format":self.format,"sha256":digest(&bytes),"source_model":self.model,
@@ -167,9 +203,12 @@ impl InputHistory {
     }
 }
 
-/// Native Messages requires its original user/tool-use conversation. Do not
-/// invent a user message to make an output-only history appear compatible.
+/// Native Messages and Chat Completions require their original user/assistant
+/// conversation. Do not invent a user message to make an output-only history
+/// appear compatible.
 pub(crate) fn supports_output_continuation(profile: &str) -> bool {
-    AccessMode::ALL.into_iter()
-        .any(|mode| mode != AccessMode::AnthropicApiKey && mode.profile() == profile)
+    AccessMode::ALL.into_iter().any(|mode| {
+        !matches!(mode, AccessMode::AnthropicApiKey | AccessMode::LocalLlm)
+            && mode.profile() == profile
+    })
 }

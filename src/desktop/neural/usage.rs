@@ -832,6 +832,36 @@ struct CompactUsage {
 }
 
 impl CompactUsage {
+    fn normalize_for_transport(mut self, transport_profile: Option<&str>) -> Self {
+        if transport_profile == Some("anthropic_messages_v1") && self.total_tokens.is_none() {
+            let raw_cached = self.cached_input_tokens.unwrap_or(0);
+            let ttl_sum = self
+                .cache_write_30m_input_tokens
+                .unwrap_or(0)
+                .saturating_add(self.cache_write_12h_input_tokens.unwrap_or(0));
+            let raw_write = self
+                .cache_write_input_tokens
+                .map(|w| w.max(ttl_sum))
+                .unwrap_or(ttl_sum);
+            if let Some(raw_input) = self.input_tokens {
+                let total_input = raw_input
+                    .saturating_add(raw_cached)
+                    .saturating_add(raw_write);
+                self.input_tokens = Some(total_input);
+                if let Some(out) = self.output_tokens {
+                    self.total_tokens = Some(total_input.saturating_add(out));
+                }
+            } else if raw_cached > 0 || raw_write > 0 {
+                let total_input = raw_cached.saturating_add(raw_write);
+                self.input_tokens = Some(total_input);
+                if let Some(out) = self.output_tokens {
+                    self.total_tokens = Some(total_input.saturating_add(out));
+                }
+            }
+        }
+        self
+    }
+
     fn to_json(&self) -> Value {
         json!({
             "input_tokens": self.input_tokens,
@@ -1423,7 +1453,9 @@ fn parse_invocation_row(row: &Row<'_>) -> Result<(CallData, i64), String> {
                         }
                         call.reported_model = parsed.reported_model;
                         call.reported_effort = parsed.reported_effort;
-                        call.usage = parsed.usage;
+                        call.usage = parsed
+                            .usage
+                            .map(|u| u.normalize_for_transport(call.transport_profile.as_deref()));
                         call.elapsed_ms = parsed.elapsed_ms;
                         call.response_completed = parsed.response_completed == Some(true);
                         call.input_evidence = if call.response_completed {
@@ -1476,7 +1508,9 @@ fn parse_invocation_row(row: &Row<'_>) -> Result<(CallData, i64), String> {
                         }
                         call.reported_model = parsed.reported_model;
                         call.reported_effort = parsed.reported_effort;
-                        call.usage = parsed.usage;
+                        call.usage = parsed
+                            .usage
+                            .map(|u| u.normalize_for_transport(call.transport_profile.as_deref()));
                         call.elapsed_ms = parsed.elapsed_ms;
                         call.response_completed = true;
                         call.input_evidence = "pending_verification";
@@ -3921,19 +3955,16 @@ fn activity_view(
         .unwrap_or(0)
         .min(output_sum);
     let direct_output = output_sum.saturating_sub(reasoning_sum);
-    let cache_writes = totals["cache_write_input_tokens"]["sum"]
+    let ttl_sum = totals["cache_write_30m_input_tokens"]["sum"]
         .as_u64()
         .unwrap_or(0)
-        .saturating_add(
-            totals["cache_write_30m_input_tokens"]["sum"]
-                .as_u64()
-                .unwrap_or(0),
-        )
         .saturating_add(
             totals["cache_write_12h_input_tokens"]["sum"]
                 .as_u64()
                 .unwrap_or(0),
         );
+    let raw_write = totals["cache_write_input_tokens"]["sum"].as_u64();
+    let cache_writes = raw_write.map(|w| w.max(ttl_sum)).unwrap_or(ttl_sum);
 
     ui.add_space(7.0_f32);
     let overall_ratio = overall_cache.ratio();
@@ -5359,6 +5390,7 @@ fn call_list(
                                                     paint_token_bar_aligned(
                                                         ui,
                                                         &call["usage"],
+                                                        call["transport_profile"].as_str(),
                                                         max,
                                                         bar_w,
                                                         is_chartable,
@@ -5535,6 +5567,7 @@ fn call_list(
                                                     if token_bar(
                                                         ui,
                                                         &call["usage"],
+                                                        call["transport_profile"].as_str(),
                                                         max,
                                                         narrow_bar_w,
                                                         is_chartable,
@@ -5781,6 +5814,7 @@ const CACHED: Color32 = Color32::from_rgb(102, 154, 208);
 fn paint_token_bar_aligned(
     ui: &mut Ui,
     usage: &Value,
+    transport_profile: Option<&str>,
     max: u64,
     width: f32,
     is_chartable: bool,
@@ -5794,14 +5828,33 @@ fn paint_token_bar_aligned(
     let painter = ui.painter();
     painter.rect_filled(track, radius, p.field);
     if is_chartable {
-        if let (Some(input), Some(output)) = (
+        if let (Some(raw_input), Some(output)) = (
             usage["input_tokens"].as_u64(),
             usage["output_tokens"].as_u64(),
         ) {
-            let cached = usage["cached_input_tokens"]
+            let raw_cached = usage["cached_input_tokens"].as_u64().unwrap_or(0);
+            let ttl_sum = usage["cache_write_30m_input_tokens"]
                 .as_u64()
-                .filter(|n| *n <= input)
-                .unwrap_or(0);
+                .unwrap_or(0)
+                .saturating_add(
+                    usage["cache_write_12h_input_tokens"]
+                        .as_u64()
+                        .unwrap_or(0),
+                );
+            let raw_write = usage["cache_write_input_tokens"]
+                .as_u64()
+                .map(|w| w.max(ttl_sum))
+                .unwrap_or(ttl_sum);
+            let is_legacy_anthropic = transport_profile == Some("anthropic_messages_v1")
+                && usage["total_tokens"].is_null();
+            let input = if is_legacy_anthropic {
+                raw_input
+                    .saturating_add(raw_cached)
+                    .saturating_add(raw_write)
+            } else {
+                raw_input
+            };
+            let cached = raw_cached.min(input);
             let fresh = input.saturating_sub(cached);
             let segments: Vec<(u64, Color32)> = [(fresh, TEAL), (cached, CACHED), (output, PURPLE)]
                 .into_iter()
@@ -5854,12 +5907,13 @@ fn paint_token_bar_aligned(
 fn token_bar(
     ui: &mut Ui,
     usage: &Value,
+    transport_profile: Option<&str>,
     max: u64,
     width: f32,
     is_chartable: bool,
     tip: &str,
 ) -> bool {
-    let resp = paint_token_bar_aligned(ui, usage, max, width, is_chartable);
+    let resp = paint_token_bar_aligned(ui, usage, transport_profile, max, width, is_chartable);
     ui.interact(
         resp.rect,
         ui.id().with("token-bar-click"),

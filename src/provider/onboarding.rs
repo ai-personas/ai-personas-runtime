@@ -253,6 +253,7 @@ pub(crate) async fn probe(
                         body,
                         bearer,
                         account_header: None,
+                        endpoint_override: None,
                     },
                     guard.clone(),
                 )

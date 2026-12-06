@@ -13,7 +13,8 @@ use super::{
     },
     store::{
         fmt_relative_age, fmt_span, fmt_utc_date, fmt_utc_datetime, fmt_utc_datetime_sec,
-        EnrichedCall, FlowGraph, FlowNode, MetricBucket, TimeWindow, TrackerRollup, TrackerScope,
+        topbar_local_hint, EnrichedCall, FlowGraph, FlowNode, MetricBucket, TimeWindow,
+        TrackerRollup, TrackerScope,
     },
     BreakdownKind, CallFilter, EconomicsSubTab, TopBarSummary, TrackerAction, TrackerController,
     TrackerTab,
@@ -58,10 +59,25 @@ pub fn fmt_usd(usd: f64) -> String {
 }
 
 pub fn fmt_usd_rate(usd: f64) -> String {
-    if usd.abs() >= 100.0 {
+    let abs = usd.abs();
+    if abs >= 100.0 {
         format!("${usd:.0}")
-    } else {
+    } else if abs >= 0.01 || abs == 0.0 {
         format!("${usd:.2}")
+    } else if abs >= 0.001 {
+        format!("${usd:.3}")
+    } else {
+        format!("${usd:.4}")
+    }
+}
+
+fn fmt_tok_s(measured: Option<f64>, effective: Option<f64>) -> Option<String> {
+    if let Some(m) = measured.filter(|v| v.is_finite() && *v > 0.0) {
+        Some(format!("{m:.1} tok/s"))
+    } else if let Some(e) = effective.filter(|v| v.is_finite() && *v > 0.0) {
+        Some(format!("~{e:.1} out/s"))
+    } else {
+        None
     }
 }
 
@@ -140,7 +156,7 @@ fn badge(ui: &mut Ui, text: &str, tone: Color32, p: theme::Palette) -> egui::Res
     let ink = p.ink_on(tone, fill);
     egui::Frame::new()
         .fill(fill)
-        .stroke(Stroke::new(0.8, tone.gamma_multiply(0.45)))
+        .stroke(Stroke::new(0.8_f32, tone.gamma_multiply(0.45)))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(egui::Margin::symmetric(6, 2))
         .show(ui, |ui| {
@@ -162,7 +178,7 @@ fn badge(ui: &mut Ui, text: &str, tone: Color32, p: theme::Palette) -> egui::Res
 fn section_card(p: theme::Palette) -> egui::Frame {
     egui::Frame::new()
         .fill(p.panel)
-        .stroke(Stroke::new(1.0, p.border))
+        .stroke(Stroke::new(1.0_f32, p.border))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(egui::Margin::symmetric(14, 12))
 }
@@ -203,6 +219,9 @@ pub fn paint_topbar_pill(
     dark: bool,
 ) -> bool {
     let has_alert = summary.active_quota_alert.is_some();
+    let local_hint = topbar_local_hint(global_label, summary.calls, summary.total_tokens);
+    let is_local_only = local_hint.is_some_and(|h| h.local_only);
+    let is_local_empty = local_hint.is_some_and(|h| h.local_configured_empty);
     let tone = if has_alert {
         p.coral
     } else if summary.has_data {
@@ -222,20 +241,38 @@ pub fn paint_topbar_pill(
             )
         }
     } else if !summary.has_data {
-        if global_label {
+        if is_local_empty {
+            if global_label {
+                "Local Tracker".to_owned()
+            } else {
+                "Local · 0 tok".to_owned()
+            }
+        } else if global_label {
             "API Tracker".to_owned()
         } else {
             "API · 0 tok".to_owned()
         }
     } else if compact {
-        let prefix = if global_label { "API " } else { "" };
+        let prefix = if is_local_only {
+            "Local · "
+        } else if global_label {
+            "API "
+        } else {
+            ""
+        };
         format!(
             "{prefix}{} · ~{}",
             compact_tokens(summary.total_tokens),
             fmt_usd_short(summary.market_equiv_usd)
         )
     } else {
-        let prefix = if global_label { "API · " } else { "" };
+        let prefix = if is_local_only {
+            "Local · "
+        } else if global_label {
+            "API · "
+        } else {
+            ""
+        };
         let cache_part = summary
             .cache_hit_pct
             .map(|pct| format!(" · {:.0}% cache", pct))
@@ -295,7 +332,7 @@ pub fn paint_topbar_pill(
         rect,
         CornerRadius::same(11),
         bg,
-        Stroke::new(if has_alert { 1.1 } else { 0.85 }, border),
+        Stroke::new(if has_alert { 1.1_f32 } else { 0.85_f32 }, border),
         StrokeKind::Inside,
     );
     let dot_c = pos2(rect.left() + 11.0, rect.center().y);
@@ -307,13 +344,29 @@ pub fn paint_topbar_pill(
         ink,
     );
 
+    let title = if is_local_only || is_local_empty {
+        "Live Local LLM Tracker"
+    } else {
+        "Live LLM API Tracker"
+    };
     let mut tip = format!(
-        "Live LLM API Tracker ({} calls)\nTokens: {}\nActual paid: {}\nCommercial API market value: ~{}",
+        "{title} ({} calls)\nTokens: {}\nActual paid: {}\nCommercial API market value: ~{}",
         fmt_int(summary.calls),
         fmt_int(summary.total_tokens),
         fmt_usd(summary.actual_usd),
         fmt_usd(summary.market_equiv_usd),
     );
+    if is_local_only {
+        if let Some(h) = local_hint {
+            tip.push_str(&format!(
+                "\nEstimated local electricity: {}",
+                fmt_usd(h.local_power_usd)
+            ));
+            if let Some(tps) = h.local_tok_s {
+                tip.push_str(&format!("\nLocal throughput: {tps:.1} tok/s"));
+            }
+        }
+    }
     if let Some(pct) = summary.cache_hit_pct {
         tip.push_str(&format!("\nPrompt cache hit: {pct:.1}%"));
     }
@@ -433,7 +486,7 @@ pub fn show_console(
                     }),
             )
             .fill(fill)
-            .stroke(Stroke::new(if selected { 1.1 } else { 0.8 }, stroke_col))
+            .stroke(Stroke::new(if selected { 1.1_f32 } else { 0.8_f32 }, stroke_col))
             .corner_radius(CornerRadius::same(8))
             .min_size(vec2(0.0, 26.0));
             if ui
@@ -442,6 +495,7 @@ pub fn show_console(
                 .clicked()
             {
                 ctrl.tab = tab_id;
+                ui.ctx().request_repaint();
             }
         }
     });
@@ -450,7 +504,7 @@ pub fn show_console(
     ui.painter().hline(
         ui.available_rect_before_wrap().x_range(),
         ui.cursor().top(),
-        Stroke::new(1.0, p.hairline),
+        Stroke::new(1.0_f32, p.hairline),
     );
     ui.add_space(8.0);
 
@@ -463,7 +517,7 @@ pub fn show_console(
                     .unwrap_or("active workspace");
                 egui::Frame::new()
                     .fill(p.field)
-                    .stroke(Stroke::new(0.8, p.border))
+                    .stroke(Stroke::new(0.8_f32, p.border))
                     .corner_radius(CornerRadius::same(7))
                     .inner_margin(egui::Margin::symmetric(10, 5))
                     .show(ui, |ui| {
@@ -629,7 +683,7 @@ fn show_control_ribbon(
             ui.spacing_mut().item_spacing.x = 6.0;
             let refresh_btn = egui::Button::new(RichText::new("Refresh").size(11.5).color(p.text))
                 .fill(p.panel)
-                .stroke(Stroke::new(0.9, p.border))
+                .stroke(Stroke::new(0.9_f32, p.border))
                 .corner_radius(CornerRadius::same(7))
                 .min_size(vec2(0.0, 24.0));
             if ui
@@ -648,7 +702,7 @@ fn show_control_ribbon(
                         .color(p.accent),
                 )
                 .fill(p.panel.lerp_to_gamma(p.accent, 0.10))
-                .stroke(Stroke::new(0.85, p.accent.gamma_multiply(0.5)))
+                .stroke(Stroke::new(0.85_f32, p.accent.gamma_multiply(0.5)))
                 .corner_radius(CornerRadius::same(7))
                 .min_size(vec2(0.0, 24.0));
                 if ui
@@ -727,7 +781,7 @@ fn show_context_provenance_strip(
                             .color(p.text),
                     )
                     .fill(p.panel.lerp_to_gamma(p.purple, 0.22))
-                    .stroke(Stroke::new(0.85, p.purple))
+                    .stroke(Stroke::new(0.85_f32, p.purple))
                     .corner_radius(CornerRadius::same(8)),
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -748,7 +802,7 @@ fn show_context_provenance_strip(
                             .color(p.text),
                     )
                     .fill(p.panel.lerp_to_gamma(p.teal, 0.22))
-                    .stroke(Stroke::new(0.85, p.teal))
+                    .stroke(Stroke::new(0.85_f32, p.teal))
                     .corner_radius(CornerRadius::same(8)),
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -769,7 +823,7 @@ fn scope_chip(ui: &mut Ui, label: &str, selected: bool, p: theme::Palette) -> bo
     ui.add(
         egui::Button::new(RichText::new(label).size(11.5).color(ink))
             .fill(fill)
-            .stroke(Stroke::new(if selected { 1.0 } else { 0.75 }, border))
+            .stroke(Stroke::new(if selected { 1.0_f32 } else { 0.75_f32 }, border))
             .corner_radius(CornerRadius::same(7))
             .min_size(vec2(0.0, 24.0)),
     )
@@ -789,8 +843,21 @@ fn show_observatory_tab(
 ) {
     // 1. Live Provider Quota / Account Alert Strip (with clear Free-tier vs Credits wording!)
     let active_alerts: Vec<_> = r.quota_alerts.iter().filter(|a| a.active_now).collect();
-    if !active_alerts.is_empty() || r.openrouter_free.is_some() {
-        show_quota_strip(ui, r, &active_alerts, has_workspace_context, p, actions);
+    let show_openrouter_quota = r.openrouter_free.is_some()
+        && (matches!(ctrl.scope, TrackerScope::Global)
+            || r.accounts
+                .iter()
+                .any(|a| a.provider_label.eq_ignore_ascii_case("openrouter")));
+    if !active_alerts.is_empty() || show_openrouter_quota {
+        show_quota_strip(
+            ui,
+            r,
+            &active_alerts,
+            show_openrouter_quota,
+            has_workspace_context,
+            p,
+            actions,
+        );
         ui.add_space(10.0);
     }
 
@@ -824,6 +891,7 @@ fn show_quota_strip(
     ui: &mut Ui,
     r: &TrackerRollup,
     active_alerts: &[&super::store::QuotaAlert],
+    show_openrouter_quota: bool,
     has_workspace_context: bool,
     p: theme::Palette,
     actions: &mut Vec<TrackerAction>,
@@ -844,7 +912,7 @@ fn show_quota_strip(
 
     egui::Frame::new()
         .fill(bg)
-        .stroke(Stroke::new(1.0, border))
+        .stroke(Stroke::new(1.0_f32, border))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(egui::Margin::symmetric(14, 10))
         .show(ui, |ui| {
@@ -924,7 +992,10 @@ fn show_quota_strip(
                 ui.add_space(5.0);
             }
 
-            if let Some(or) = &r.openrouter_free {
+            if let Some(or) = show_openrouter_quota
+                .then_some(r.openrouter_free.as_ref())
+                .flatten()
+            {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     let hit = or.daily_limit_hit_today || or.requests_today_utc >= or.daily_cap;
@@ -1176,11 +1247,14 @@ fn paint_token_observatory_instrument(
 }
 
 fn paint_cache_arc_dial_instrument(ui: &mut Ui, t: &MetricBucket, p: theme::Palette) {
-    let ratio = t.cache_hit_ratio().unwrap_or(0.0);
-    let tone = t.cache_hit_ratio().map(|v| cache_color(v, p)).unwrap_or(p.muted);
-    let fresh = t.fresh_input_tokens();
-    let reuse_str = if t.cached_input_tokens > 0 && fresh > 0 {
-        format!("{:.2}× input reuse", t.input_tokens as f64 / fresh as f64)
+    let ratio_opt = t.cache_hit_ratio();
+    let ratio = ratio_opt.unwrap_or(0.0);
+    let tone = ratio_opt.map(|v| cache_color(v, p)).unwrap_or(p.muted);
+    let uncached = t.input_tokens.saturating_sub(t.cached_input_tokens);
+    let reuse_str = if t.cached_input_tokens > 0 && uncached > 0 {
+        format!("{:.2}× input reuse", t.input_tokens as f64 / uncached as f64)
+    } else if t.cached_input_tokens > 0 && uncached == 0 {
+        "Full cache".to_owned()
     } else {
         "Prompt prefix reuse".to_owned()
     };
@@ -1215,7 +1289,7 @@ fn paint_cache_arc_dial_instrument(ui: &mut Ui, t: &MetricBucket, p: theme::Pale
                 // Recessed aperture background
                 ui.painter().circle_filled(center, radius + 5.0, p.plinth);
                 ui.painter()
-                    .circle_stroke(center, radius + 5.0, Stroke::new(0.8, p.hairline));
+                    .circle_stroke(center, radius + 5.0, Stroke::new(0.8_f32, p.hairline));
 
                 // Background track arc
                 paint_arc(
@@ -1225,7 +1299,7 @@ fn paint_cache_arc_dial_instrument(ui: &mut Ui, t: &MetricBucket, p: theme::Pale
                     start_deg,
                     sweep_deg,
                     36,
-                    Stroke::new(6.0, p.border.gamma_multiply(0.7)),
+                    Stroke::new(6.0_f32, p.border.gamma_multiply(0.7)),
                 );
                 // Active luminous progress arc
                 if ratio > 0.002 {
@@ -1236,14 +1310,13 @@ fn paint_cache_arc_dial_instrument(ui: &mut Ui, t: &MetricBucket, p: theme::Pale
                         start_deg,
                         sweep_deg * (ratio as f32).clamp(0.0, 1.0),
                         36,
-                        Stroke::new(6.0, tone),
+                        Stroke::new(6.0_f32, tone),
                     );
                 }
                 // Center percentage readout
-                let pct_txt = if t.input_tokens > 0 {
-                    format!("{:.1}%", ratio * 100.0)
-                } else {
-                    "—".to_owned()
+                let pct_txt = match ratio_opt {
+                    Some(r) => format!("{:.1}%", r * 100.0),
+                    None => "—".to_owned(),
                 };
                 ui.painter().text(
                     pos2(center.x, center.y - 2.0),
@@ -1255,17 +1328,23 @@ fn paint_cache_arc_dial_instrument(ui: &mut Ui, t: &MetricBucket, p: theme::Pale
                 ui.painter().text(
                     pos2(center.x, center.y + 13.0),
                     Align2::CENTER_CENTER,
-                    "HIT",
+                    if ratio_opt.is_some() { "HIT" } else { "N/R" },
                     FontId::monospace(8.5),
                     p.muted,
                 );
-                resp.on_hover_text(format!(
-                    "Prompt cache hit rate: {:.1}%\n{} cached tokens served out of {} total prompt tokens.\nEstimated commercial API savings from caching: {}",
-                    ratio * 100.0,
-                    fmt_int(t.cached_input_tokens),
-                    fmt_int(t.input_tokens),
-                    fmt_usd(t.cache_savings_usd),
-                ));
+                let dial_tip = if let Some(r) = ratio_opt {
+                    format!(
+                        "Prompt cache hit rate: {:.1}%\n{} cached tokens served out of {} prompt tokens across {} cache-reporting calls.\nEstimated commercial API savings from caching: {}",
+                        r * 100.0,
+                        fmt_int(t.cached_input_tokens),
+                        fmt_int(t.cache_reported_input_tokens),
+                        fmt_int(t.cache_reported_calls),
+                        fmt_usd(t.cache_savings_usd),
+                    )
+                } else {
+                    "Prompt cache hit rate not reported by provider receipts in this scope.".to_owned()
+                };
+                resp.on_hover_text(dial_tip);
 
                 ui.add_space(10.0);
                 ui.vertical(|ui| {
@@ -1444,7 +1523,7 @@ fn paint_spend_value_bridge_instrument(
                 let y = brect.center().y - 4.0;
                 ui.painter().line_segment(
                     [pos2(brect.left(), y), pos2(brect.right() - 5.0, y)],
-                    Stroke::new(1.5, p.accent.gamma_multiply(0.75)),
+                    Stroke::new(1.5_f32, p.accent.gamma_multiply(0.75)),
                 );
                 ui.painter().add(Shape::convex_polygon(
                     vec![
@@ -1529,7 +1608,7 @@ fn show_sankey_flow_ribbon_card(
         ui.painter().rect_stroke(
             rect,
             CornerRadius::same(8),
-            Stroke::new(0.8, p.hairline),
+            Stroke::new(0.8_f32, p.hairline),
             StrokeKind::Inside,
         );
 
@@ -1646,8 +1725,13 @@ fn show_sankey_flow_ribbon_card(
             let base_col = billing_color(mode, p);
             let thickness =
                 (((l.tokens.max(1) as f64 / max_link_tok).sqrt()) * 14.0).clamp(2.5, 16.0) as f32;
-            let cache_frac = if l.tokens > 0 {
-                (l.cached_tokens as f32 / l.tokens as f32).clamp(0.0, 1.0)
+            let cache_denom = if l.cache_reported_input_tokens > 0 {
+                l.cache_reported_input_tokens
+            } else {
+                l.input_tokens
+            };
+            let cache_frac = if l.cache_reported_input_tokens > 0 && cache_denom > 0 {
+                (l.cached_tokens as f32 / cache_denom as f32).clamp(0.0, 1.0)
             } else {
                 0.0
             };
@@ -1674,8 +1758,13 @@ fn show_sankey_flow_ribbon_card(
             let base_col = billing_color(mode, p);
             let thickness =
                 (((l.tokens.max(1) as f64 / max_link_tok).sqrt()) * 14.0).clamp(2.5, 16.0) as f32;
-            let cache_frac = if l.tokens > 0 {
-                (l.cached_tokens as f32 / l.tokens as f32).clamp(0.0, 1.0)
+            let cache_denom = if l.cache_reported_input_tokens > 0 {
+                l.cache_reported_input_tokens
+            } else {
+                l.input_tokens
+            };
+            let cache_frac = if l.cache_reported_input_tokens > 0 && cache_denom > 0 {
+                (l.cached_tokens as f32 / cache_denom as f32).clamp(0.0, 1.0)
             } else {
                 0.0
             };
@@ -1755,10 +1844,15 @@ fn show_sankey_flow_ribbon_card(
         // Plain-English live hover callout bar right underneath the Sankey canvas!
         ui.add_space(6.0);
         let fmt_cache_share = |node: &FlowNode| -> String {
-            if node.tokens > 0 && node.cached_tokens > 0 {
+            let denom = if node.cache_reported_input_tokens > 0 {
+                node.cache_reported_input_tokens
+            } else {
+                node.input_tokens
+            };
+            if node.cache_reported_input_tokens > 0 && denom > 0 && node.cached_tokens > 0 {
                 format!(
                     " ({:.0}% cached)",
-                    (node.cached_tokens as f64 / node.tokens as f64) * 100.0
+                    (node.cached_tokens as f64 / denom as f64) * 100.0
                 )
             } else {
                 String::new()
@@ -1889,7 +1983,7 @@ fn paint_bezier_ribbon(
     painter.add(Shape::line(
         center_pts,
         Stroke::new(
-            if lit { 1.6 } else { 0.9 },
+            if lit { 1.6_f32 } else { 0.9_f32 },
             spine_col.gamma_multiply(spine_alpha),
         ),
     ));
@@ -1936,7 +2030,7 @@ fn paint_flow_node(
         CornerRadius::same(7),
         fill,
         Stroke::new(
-            if selected || hovered { 1.25 } else { 0.85 },
+            if selected || hovered { 1.25_f32 } else { 0.85_f32 },
             border_col.gamma_multiply(alpha_mul),
         ),
         StrokeKind::Inside,
@@ -2045,11 +2139,11 @@ fn show_daily_and_timeline_card(
                                 .lerp_to_gamma(tint, intensity * if p.dark { 0.12 } else { 0.07 })
                         };
                         let stroke = if selected {
-                            Stroke::new(1.25, p.accent)
+                            Stroke::new(1.25_f32, p.accent)
                         } else if d.rate_limited > 0 {
-                            Stroke::new(0.9, p.coral.gamma_multiply(0.55))
+                            Stroke::new(0.9_f32, p.coral.gamma_multiply(0.55))
                         } else {
-                            Stroke::new(0.8, p.border)
+                            Stroke::new(0.8_f32, p.border)
                         };
                         let inner = egui::Frame::new()
                             .fill(fill)
@@ -2184,13 +2278,13 @@ fn show_daily_and_timeline_card(
             ui.painter().hline(
                 rect.x_range(),
                 y,
-                Stroke::new(0.6, p.hairline.gamma_multiply(0.75)),
+                Stroke::new(0.6_f32, p.hairline.gamma_multiply(0.75)),
             );
         }
         ui.painter().hline(
             rect.x_range(),
             base_y,
-            Stroke::new(0.8, p.border.gamma_multiply(0.7)),
+            Stroke::new(0.8_f32, p.border.gamma_multiply(0.7)),
         );
 
         let max_tok = r
@@ -2279,7 +2373,7 @@ fn show_daily_and_timeline_card(
                 ui.painter().rect_stroke(
                     slot_rect,
                     CornerRadius::same(3),
-                    Stroke::new(1.0, p.accent.gamma_multiply(0.65)),
+                    Stroke::new(1.0_f32, p.accent.gamma_multiply(0.65)),
                     StrokeKind::Inside,
                 );
                 slot_resp.on_hover_text(format!(
@@ -2305,7 +2399,7 @@ fn show_daily_and_timeline_card(
 
         if cache_pts.len() >= 2 {
             ui.painter()
-                .add(Shape::line(cache_pts, Stroke::new(1.75, p.green)));
+                .add(Shape::line(cache_pts, Stroke::new(1.75_f32, p.green)));
         }
     });
 }
@@ -2623,7 +2717,7 @@ fn show_accounts_and_purposes_tab(
         let is_filtered = ctrl.filter_account.as_deref() == Some(acct.account_key.as_str());
         section_card(p)
             .stroke(Stroke::new(
-                if is_filtered { 1.3 } else { 1.0 },
+                if is_filtered { 1.3_f32 } else { 1.0_f32 },
                 if acct.quota_blocked_now {
                     p.coral.gamma_multiply(0.65)
                 } else if is_filtered {
@@ -2688,7 +2782,7 @@ fn show_accounts_and_purposes_tab(
                                     .color(p.accent),
                                 )
                                 .fill(p.field)
-                                .stroke(Stroke::new(0.8, p.border))
+                                .stroke(Stroke::new(0.8_f32, p.border))
                                 .corner_radius(CornerRadius::same(6)),
                             )
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -2700,7 +2794,7 @@ fn show_accounts_and_purposes_tab(
                             .add(
                                 egui::Button::new(RichText::new("Rename").size(11.0).color(p.muted))
                                     .fill(p.field)
-                                    .stroke(Stroke::new(0.8, p.border))
+                                    .stroke(Stroke::new(0.8_f32, p.border))
                                     .corner_radius(CornerRadius::same(6)),
                             )
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -2812,7 +2906,7 @@ fn show_accounts_and_purposes_tab(
                 for purp in &acct.purposes {
                     let row_resp = egui::Frame::new()
                         .fill(p.field)
-                        .stroke(Stroke::new(0.8, p.hairline))
+                        .stroke(Stroke::new(0.8_f32, p.hairline))
                         .corner_radius(CornerRadius::same(6))
                         .inner_margin(egui::Margin::symmetric(10, 6))
                         .show(ui, |ui| {
@@ -2941,7 +3035,7 @@ fn show_breakdown_tab(
                     let row_resp = egui::Frame::new()
                         .fill(p.field)
                         .stroke(Stroke::new(
-                            0.8,
+                            0.8_f32,
                             if task.quota_blocked_now {
                                 p.coral.gamma_multiply(0.6)
                             } else {
@@ -3039,7 +3133,7 @@ fn show_breakdown_tab(
                 for m in &r.models {
                     egui::Frame::new()
                         .fill(p.field)
-                        .stroke(Stroke::new(0.8, p.hairline))
+                        .stroke(Stroke::new(0.8_f32, p.hairline))
                         .corner_radius(CornerRadius::same(7))
                         .inner_margin(egui::Margin::symmetric(10, 8))
                         .show(ui, |ui| {
@@ -3141,7 +3235,7 @@ fn show_breakdown_tab(
                 for per in &r.personas {
                     egui::Frame::new()
                         .fill(p.field)
-                        .stroke(Stroke::new(0.8, p.hairline))
+                        .stroke(Stroke::new(0.8_f32, p.hairline))
                         .corner_radius(CornerRadius::same(7))
                         .inner_margin(egui::Margin::symmetric(10, 7))
                         .show(ui, |ui| {
@@ -3224,7 +3318,7 @@ fn show_breakdown_tab(
                     egui::Frame::new()
                         .fill(p.field)
                         .stroke(Stroke::new(
-                            0.8,
+                            0.8_f32,
                             if ws.quota_blocked_now {
                                 p.coral.gamma_multiply(0.55)
                             } else {
@@ -3324,11 +3418,18 @@ fn show_breakdown_tab(
                         .color(p.text),
                 );
                 ui.add_space(6.0);
+                let max_tok = r
+                    .providers
+                    .iter()
+                    .map(|pr| pr.metrics.total_tokens)
+                    .max()
+                    .unwrap_or(1)
+                    .max(1);
                 for prov in &r.providers {
                     egui::Frame::new()
                         .fill(p.field)
                         .stroke(Stroke::new(
-                            0.85,
+                            0.85_f32,
                             if prov.quota_blocked_now {
                                 p.coral.gamma_multiply(0.6)
                             } else {
@@ -3366,10 +3467,11 @@ fn show_breakdown_tab(
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.label(
                                         RichText::new(format!(
-                                            "{} tok · Billed {} · Market ~{}",
+                                            "{} tok · Billed {} · Market ~{} (cache saved ~{})",
                                             compact_tokens(prov.metrics.total_tokens),
                                             fmt_usd(prov.metrics.actual_billed_usd),
-                                            fmt_usd(prov.metrics.market_equiv_usd)
+                                            fmt_usd(prov.metrics.market_equiv_usd),
+                                            fmt_usd(prov.metrics.cache_savings_usd),
                                         ))
                                         .monospace()
                                         .size(11.0)
@@ -3377,6 +3479,24 @@ fn show_breakdown_tab(
                                     );
                                 });
                             });
+                            ui.add_space(4.0);
+                            mini_metric_bar(
+                                ui,
+                                prov.metrics.total_tokens,
+                                max_tok,
+                                prov.metrics.cache_hit_ratio(),
+                                &format!(
+                                    "{} calls · {} tok · Cache {} · Cache savings ~{}",
+                                    fmt_int(prov.metrics.calls),
+                                    compact_tokens(prov.metrics.total_tokens),
+                                    prov.metrics
+                                        .cache_hit_ratio()
+                                        .map(|v| format!("{:.1}%", v * 100.0))
+                                        .unwrap_or_else(|| "—".into()),
+                                    fmt_usd(prov.metrics.cache_savings_usd),
+                                ),
+                                p,
+                            );
                             if let Some(err) = &prov.last_error {
                                 ui.add_space(3.0);
                                 ui.label(
@@ -3496,6 +3616,7 @@ fn show_economics_tab(
         ] {
             if scope_chip(ui, &lbl, ctrl.econ_tab == sub, p) {
                 ctrl.econ_tab = sub;
+                ui.ctx().request_repaint();
             }
         }
     });
@@ -3693,7 +3814,7 @@ fn show_economics_verdict_ribbon(
         for (col, (k, v, sub, tone)) in cols.iter_mut().zip(cards) {
             egui::Frame::new()
                 .fill(p.panel)
-                .stroke(Stroke::new(0.9, p.border))
+                .stroke(Stroke::new(0.9_f32, p.border))
                 .corner_radius(CornerRadius::same(9))
                 .inner_margin(egui::Margin::symmetric(11, 8))
                 .show(col, |ui| {
@@ -3743,7 +3864,7 @@ fn show_econ_overview_pillar(
                             RichText::new("Refresh live plans").size(10.5).color(p.accent),
                         )
                         .fill(p.field)
-                        .stroke(Stroke::new(0.8, p.accent.gamma_multiply(0.5)))
+                        .stroke(Stroke::new(0.8_f32, p.accent.gamma_multiply(0.5)))
                         .corner_radius(CornerRadius::same(6)),
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -3791,7 +3912,7 @@ fn show_econ_overview_pillar(
             let tone = billing_color(acct.billing_mode, p);
             egui::Frame::new()
                 .fill(p.field)
-                .stroke(Stroke::new(0.85, tone.gamma_multiply(0.45)))
+                .stroke(Stroke::new(0.85_f32, tone.gamma_multiply(0.45)))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(egui::Margin::symmetric(12, 9))
                 .show(ui, |ui| {
@@ -4027,6 +4148,17 @@ fn show_econ_overview_pillar(
                             });
                         }
                         BillingMode::LocalSelfHosted => {
+                            let local_acct_count = r
+                                .accounts
+                                .iter()
+                                .filter(|a| a.billing_mode == BillingMode::LocalSelfHosted)
+                                .count();
+                            let acct_power_usd = if local_acct_count <= 1 {
+                                r.local_summary.actual_power_usd
+                            } else {
+                                (acct.metrics.elapsed_ms_total as f64 / 3_600_000.0)
+                                    * ctrl.config.local_hosting.hourly_power_usd()
+                            };
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
                                     RichText::new(format!(
@@ -4039,6 +4171,18 @@ fn show_econ_overview_pillar(
                                 if ui.small_button("View Local Hardware Usage →").clicked() {
                                     ctrl.econ_tab = EconomicsSubTab::LocalRig;
                                 }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Actual $0.00 (power {}) → Hypothetical API ~{}",
+                                            fmt_usd(acct_power_usd),
+                                            fmt_usd(acct.metrics.market_equiv_usd)
+                                        ))
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(p.green),
+                                    );
+                                });
                             });
                         }
                     }
@@ -4184,9 +4328,13 @@ fn show_econ_overview_pillar(
                     .color(p.muted),
                 );
             } else {
+                let speed_suffix =
+                    fmt_tok_s(ls.avg_measured_decode_tok_s, ls.effective_output_tok_s)
+                        .map(|s| format!(" · {s}"))
+                        .unwrap_or_default();
                 ui.label(
                     RichText::new(format!(
-                        "Actual local usage: {} tok ({} calls) · {:.2}h",
+                        "Actual local usage: {} tok ({} calls) · {:.2}h{speed_suffix}",
                         compact_tokens(ls.total_tokens),
                         fmt_int(ls.calls),
                         ls.billed_hours
@@ -4255,7 +4403,7 @@ fn show_econ_cloud_pillar(
         if ctrl.config.cloud_hosting.credit_sources.is_empty() {
             egui::Frame::new()
                 .fill(p.field)
-                .stroke(Stroke::new(0.8, p.border))
+                .stroke(Stroke::new(0.8_f32, p.border))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(egui::Margin::symmetric(12, 9))
                 .show(ui, |ui| {
@@ -4296,7 +4444,7 @@ fn show_econ_cloud_pillar(
                 egui::Frame::new()
                     .fill(p.field)
                     .stroke(Stroke::new(
-                        0.85,
+                        0.85_f32,
                         if src.enabled {
                             tone.gamma_multiply(0.5)
                         } else {
@@ -4420,7 +4568,7 @@ fn show_econ_cloud_pillar(
                             .color(p.text),
                         )
                         .fill(p.field)
-                        .stroke(Stroke::new(0.75, kcol.gamma_multiply(0.5)))
+                        .stroke(Stroke::new(0.75_f32, kcol.gamma_multiply(0.5)))
                         .corner_radius(CornerRadius::same(6)),
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -4457,7 +4605,7 @@ fn show_econ_cloud_pillar(
                         .color(p.accent),
                     )
                     .fill(p.panel.lerp_to_gamma(p.accent, 0.12))
-                    .stroke(Stroke::new(0.8, p.accent.gamma_multiply(0.55)))
+                    .stroke(Stroke::new(0.8_f32, p.accent.gamma_multiply(0.55)))
                     .corner_radius(CornerRadius::same(6)),
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -4471,7 +4619,7 @@ fn show_econ_cloud_pillar(
             ui.add_space(6.0);
             egui::Frame::new()
                 .fill(p.field)
-                .stroke(Stroke::new(0.9, p.accent))
+                .stroke(Stroke::new(0.9_f32, p.accent))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(egui::Margin::symmetric(10, 8))
                 .show(ui, |ui| {
@@ -4635,7 +4783,7 @@ fn show_econ_cloud_pillar(
         if ctrl.adding_cloud_instance {
             egui::Frame::new()
                 .fill(p.field)
-                .stroke(Stroke::new(0.95, p.accent))
+                .stroke(Stroke::new(0.95_f32, p.accent))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(egui::Margin::symmetric(11, 9))
                 .show(ui, |ui| {
@@ -4650,7 +4798,7 @@ fn show_econ_cloud_pillar(
                                         RichText::new(format!("{gpu} (${hr:.2}/h)")).size(10.0),
                                     )
                                     .fill(p.panel)
-                                    .stroke(Stroke::new(0.75, p.border))
+                                    .stroke(Stroke::new(0.75_f32, p.border))
                                     .corner_radius(CornerRadius::same(6)),
                                 )
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -4846,7 +4994,7 @@ fn show_econ_cloud_pillar(
         if ctrl.config.cloud_hosting.deployed_instances.is_empty() {
             egui::Frame::new()
                 .fill(p.field)
-                .stroke(Stroke::new(0.8, p.border))
+                .stroke(Stroke::new(0.8_f32, p.border))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(egui::Margin::symmetric(12, 10))
                 .show(ui, |ui| {
@@ -4880,7 +5028,7 @@ fn show_econ_cloud_pillar(
                 let u = usage_map.get(inst.id.as_str()).copied();
                 egui::Frame::new()
                     .fill(p.field)
-                    .stroke(Stroke::new(0.85, p.blue.gamma_multiply(0.5)))
+                    .stroke(Stroke::new(0.85_f32, p.blue.gamma_multiply(0.5)))
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(egui::Margin::symmetric(11, 9))
                     .show(ui, |ui| {
@@ -5013,7 +5161,7 @@ fn show_econ_cloud_pillar(
                                 for (col, (k, v, sub, tone)) in cols.iter_mut().zip(tiles) {
                                     egui::Frame::new()
                                         .fill(p.panel)
-                                        .stroke(Stroke::new(0.75, p.hairline))
+                                        .stroke(Stroke::new(0.75_f32, p.hairline))
                                         .corner_radius(CornerRadius::same(6))
                                         .inner_margin(egui::Margin::symmetric(8, 6))
                                         .show(col, |ui| {
@@ -5069,6 +5217,12 @@ fn show_econ_local_pillar(
             ui.spacing_mut().item_spacing.x = 7.0;
             badge(ui, "THIS MACHINE · AUTO-DETECTED", p.teal, p);
             badge(ui, &hw.capability_tier, p.green, p);
+            badge(
+                ui,
+                &hw.accelerator.label(),
+                if hw.has_gpu() { p.green } else { p.amber },
+                p,
+            );
             if let Some(g) = hw.gpus.first() {
                 badge(ui, &format!("via {}", g.detection_source), p.muted, p);
             }
@@ -5082,7 +5236,7 @@ fn show_econ_local_pillar(
                                     .color(p.teal),
                             )
                             .fill(p.panel.lerp_to_gamma(p.teal, 0.12))
-                            .stroke(Stroke::new(0.8, p.teal.gamma_multiply(0.55)))
+                            .stroke(Stroke::new(0.8_f32, p.teal.gamma_multiply(0.55)))
                             .corner_radius(CornerRadius::same(6)),
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -5101,20 +5255,33 @@ fn show_econ_local_pillar(
         });
         ui.add_space(8.0);
 
+        let simd_label = if hw.has_avx512 {
+            "AVX-512"
+        } else if hw.has_avx2 {
+            "AVX2"
+        } else if hw.has_neon {
+            "NEON"
+        } else {
+            "scalar"
+        };
         let hw_cards = [
             (
-                "DETECTED GPU / VRAM",
+                "DETECTED ACCELERATOR",
                 if hw.gpus.is_empty() {
-                    "CPU-only".to_owned()
+                    hw.accelerator.label()
                 } else {
                     format!("{:.0} GB VRAM", hw.total_vram_gb)
                 },
-                hw.gpu_headline(),
+                if hw.has_gpu() {
+                    format!("{} · {}", hw.accelerator.label(), hw.gpu_headline())
+                } else {
+                    hw.gpu_headline()
+                },
                 if hw.gpus.is_empty() { p.amber } else { p.green },
             ),
             (
                 "DETECTED CPU",
-                format!("{} threads", hw.logical_cores),
+                format!("{}c / {}t · {simd_label}", hw.physical_cores, hw.logical_cores),
                 hw.cpu_model.clone(),
                 p.teal,
             ),
@@ -5140,7 +5307,7 @@ fn show_econ_local_pillar(
             for (col, (k, v, sub, tone)) in cols.iter_mut().zip(hw_cards) {
                 egui::Frame::new()
                     .fill(p.field)
-                    .stroke(Stroke::new(0.8, p.hairline))
+                    .stroke(Stroke::new(0.8_f32, p.hairline))
                     .corner_radius(CornerRadius::same(7))
                     .inner_margin(egui::Margin::symmetric(9, 7))
                     .show(col, |ui| {
@@ -5156,7 +5323,7 @@ fn show_econ_local_pillar(
         ui.add_space(7.0);
         egui::Frame::new()
             .fill(p.plinth)
-            .stroke(Stroke::new(0.8, p.hairline))
+            .stroke(Stroke::new(0.8_f32, p.hairline))
             .corner_radius(CornerRadius::same(6))
             .inner_margin(egui::Margin::symmetric(10, 6))
             .show(ui, |ui| {
@@ -5176,6 +5343,52 @@ fn show_econ_local_pillar(
                     );
                 });
             });
+        if let Some(hint) = hw
+            .gpu_access_hint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            ui.add_space(6.0);
+            egui::Frame::new()
+                .fill(
+                    p.panel
+                        .lerp_to_gamma(p.amber, if p.dark { 0.16 } else { 0.11 }),
+                )
+                .stroke(Stroke::new(0.9_f32, p.amber.gamma_multiply(0.65)))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        badge(ui, "HOST GPU NOT EXPOSED", p.amber, p);
+                        if !hw.unexposed_host_gpus.is_empty() {
+                            let names = hw
+                                .unexposed_host_gpus
+                                .iter()
+                                .map(|g| g.name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            ui.label(
+                                RichText::new(names)
+                                    .monospace()
+                                    .strong()
+                                    .size(10.5)
+                                    .color(p.text),
+                            );
+                        }
+                    });
+                    ui.add_space(3.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(hint)
+                                .size(10.5)
+                                .color(p.text.gamma_multiply(0.92)),
+                        )
+                        .wrap(),
+                    );
+                });
+        }
     });
 
     ui.add_space(10.0);
@@ -5183,6 +5396,7 @@ fn show_econ_local_pillar(
     // Section B: STRICTLY ACTUAL Local LLM Usage on This Machine
     section_card(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
+        let overall_speed = fmt_tok_s(ls.avg_measured_decode_tok_s, ls.effective_output_tok_s);
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new("Actual Local LLM Usage on This Machine")
@@ -5201,11 +5415,14 @@ fn show_econ_local_pillar(
                     if ls.calls > 0 { p.green } else { p.muted },
                     p,
                 );
+                if let Some(spd) = &overall_speed {
+                    badge(ui, spd, p.teal, p);
+                }
             });
         });
         ui.label(
             RichText::new(
-                "Tracks strictly calls served by local runtimes (Ollama / vLLM / llama.cpp / models marked Local self-hosted) — never mixes cloud or OAuth tokens into local stats.",
+                "Tracks strictly calls served by Persona Studio's built-in Local LLM server or external local runtimes (Ollama / vLLM / llama.cpp / models marked Local self-hosted) — never mixes cloud or OAuth tokens into local stats.",
             )
             .size(11.0)
             .color(p.muted),
@@ -5289,20 +5506,28 @@ fn show_econ_local_pillar(
 
         ui.add_space(10.0);
 
-        let cache_pct = if ls.input_tokens > 0 {
+        let cache_pct = ls
+            .cache_hit_ratio()
+            .map(|r| format!("{:.1}% cache", r * 100.0))
+            .unwrap_or_else(|| "cache —".to_owned());
+        let speed_sub = overall_speed
+            .as_deref()
+            .map(|s| format!(" · {s}"))
+            .unwrap_or_default();
+        let hyp_sub = if ls.cache_savings_usd > 0.0001 {
             format!(
-                "{:.0}% cache",
-                (ls.cached_tokens as f64 / ls.input_tokens as f64) * 100.0
+                "Commercial API equiv (incl. ~{} cache savings)",
+                fmt_usd(ls.cache_savings_usd)
             )
         } else {
-            "0% cache".to_owned()
+            "Commercial API cost of your actual local tokens".to_owned()
         };
         let tiles = [
             (
                 "ACTUAL LOCAL TOKENS",
                 format!("{} tok", compact_tokens(ls.total_tokens)),
                 format!(
-                    "{} calls · {} in ({cache_pct}) · {} out",
+                    "{} calls · {} in ({cache_pct}) · {} out{speed_sub}",
                     fmt_int(ls.calls),
                     compact_tokens(ls.input_tokens),
                     compact_tokens(ls.output_tokens)
@@ -5312,18 +5537,28 @@ fn show_econ_local_pillar(
             (
                 "ACTUAL ELECTRICITY COST",
                 fmt_usd(ls.actual_power_usd),
-                format!(
-                    "{:.2}h × {}/hr ({:.0}W)",
-                    ls.billed_hours,
-                    fmt_usd_rate(ctrl.config.local_hosting.hourly_power_usd()),
-                    ctrl.config.local_hosting.load_watts
-                ),
+                if ls.elapsed_ms_total > 0 {
+                    format!(
+                        "{:.2}h × {}/hr ({:.0}W · {} compute)",
+                        ls.billed_hours,
+                        fmt_usd_rate(ctrl.config.local_hosting.hourly_power_usd()),
+                        ctrl.config.local_hosting.load_watts,
+                        fmt_duration_ms(ls.elapsed_ms_total)
+                    )
+                } else {
+                    format!(
+                        "{:.2}h × {}/hr ({:.0}W)",
+                        ls.billed_hours,
+                        fmt_usd_rate(ctrl.config.local_hosting.hourly_power_usd()),
+                        ctrl.config.local_hosting.load_watts
+                    )
+                },
                 if ls.actual_power_usd > 0.0 { p.amber } else { p.muted },
             ),
             (
                 "HYPOTHETICAL API PRICE",
                 format!("~{}", fmt_usd(ls.hypothetical_api_usd)),
-                "Commercial API cost of your actual local tokens".to_owned(),
+                hyp_sub,
                 if ls.hypothetical_api_usd > 0.0 { p.accent } else { p.muted },
             ),
             (
@@ -5348,7 +5583,7 @@ fn show_econ_local_pillar(
             for (col, (k, v, sub, tone)) in cols.iter_mut().zip(tiles) {
                 egui::Frame::new()
                     .fill(p.field)
-                    .stroke(Stroke::new(0.8, p.hairline))
+                    .stroke(Stroke::new(0.8_f32, p.hairline))
                     .corner_radius(CornerRadius::same(7))
                     .inner_margin(egui::Margin::symmetric(9, 7))
                     .show(col, |ui| {
@@ -5366,7 +5601,7 @@ fn show_econ_local_pillar(
         if ls.models.is_empty() {
             egui::Frame::new()
                 .fill(p.field)
-                .stroke(Stroke::new(0.8, p.border))
+                .stroke(Stroke::new(0.8_f32, p.border))
                 .corner_radius(CornerRadius::same(7))
                 .inner_margin(egui::Margin::symmetric(11, 8))
                 .show(ui, |ui| {
@@ -5378,7 +5613,7 @@ fn show_econ_local_pillar(
                             .color(p.text),
                     );
                     ui.label(
-                        RichText::new("Point a persona to a local endpoint (Ollama, vLLM, or llama.cpp) — or set a model's billing mode to \"Local self-hosted LLM\" in Market Rates — to track its live local token volume, electricity cost, and hypothetical API savings here.")
+                        RichText::new("Use Persona Studio's built-in Local LLM setup or connect an external Ollama, vLLM, or llama.cpp endpoint — or set a model's billing mode to \"Local self-hosted LLM\" in Market Rates — to track live local throughput (tok/s), cache reuse, electricity cost, and hypothetical API savings here.")
                             .size(10.5)
                             .color(p.muted),
                     );
@@ -5393,9 +5628,20 @@ fn show_econ_local_pillar(
             );
             ui.add_space(4.0);
             for lm in &ls.models {
+                let lm_speed = fmt_tok_s(lm.avg_measured_decode_tok_s, lm.effective_output_tok_s);
+                let lm_cache = lm
+                    .cache_hit_ratio()
+                    .map(|r| {
+                        format!(
+                            "{} cached ({:.1}%)",
+                            compact_tokens(lm.cached_tokens),
+                            r * 100.0
+                        )
+                    })
+                    .unwrap_or_else(|| "cache —".to_owned());
                 egui::Frame::new()
                     .fill(p.field)
-                    .stroke(Stroke::new(0.8, p.hairline))
+                    .stroke(Stroke::new(0.8_f32, p.hairline))
                     .corner_radius(CornerRadius::same(6))
                     .inner_margin(egui::Margin::symmetric(10, 6))
                     .show(ui, |ui| {
@@ -5408,13 +5654,18 @@ fn show_econ_local_pillar(
                                     .size(11.5)
                                     .color(p.text),
                             );
+                            if let Some(spd) = &lm_speed {
+                                badge(ui, spd, p.teal, p);
+                            }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(
                                     RichText::new(format!(
-                                        "{} calls · {} tok ({} cached) · Hypothetical API ~{}",
+                                        "{} calls · {} tok ({} in / {} out · {lm_cache}) · {} · Hypothetical API ~{}",
                                         fmt_int(lm.calls),
                                         compact_tokens(lm.total_tokens),
-                                        compact_tokens(lm.cached_tokens),
+                                        compact_tokens(lm.input_tokens),
+                                        compact_tokens(lm.output_tokens),
+                                        fmt_duration_ms(lm.elapsed_ms_total),
                                         fmt_usd(lm.hypothetical_api_usd)
                                     ))
                                     .monospace()
@@ -5473,7 +5724,7 @@ fn show_econ_rates_pillar(
                         )
                         .fill(if active { p.selection } else { p.field })
                         .stroke(Stroke::new(
-                            if active { 1.0 } else { 0.75 },
+                            if active { 1.0_f32 } else { 0.75_f32 },
                             if active { p.accent } else { p.border },
                         ))
                         .corner_radius(CornerRadius::same(6)),
@@ -5497,7 +5748,7 @@ fn show_econ_rates_pillar(
         if let Some(editing) = ctrl.editing_model.clone() {
             egui::Frame::new()
                 .fill(p.field)
-                .stroke(Stroke::new(1.0, p.accent))
+                .stroke(Stroke::new(1.0_f32, p.accent))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(egui::Margin::symmetric(10, 8))
                 .show(ui, |ui| {
@@ -5746,7 +5997,7 @@ fn show_calls_tab(
         egui::Frame::new()
             .fill(p.panel)
             .stroke(Stroke::new(
-                0.8,
+                0.8_f32,
                 if c.is_quota_error || c.is_rate_limit {
                     p.coral.gamma_multiply(0.55)
                 } else {
@@ -5788,9 +6039,12 @@ fn show_calls_tab(
                     } else {
                         String::new()
                     };
+                    let speed_part = fmt_tok_s(c.measured_decode_tok_s, c.effective_output_tok_s())
+                        .map(|s| format!(" · {s}"))
+                        .unwrap_or_default();
                     ui.label(
                         RichText::new(format!(
-                            "· {}{effort_part} · {}",
+                            "· {}{effort_part} · {}{speed_part}",
                             c.kind.label(),
                             fmt_duration_ms(c.elapsed_ms)
                         ))
@@ -5821,19 +6075,25 @@ fn show_calls_tab(
                     .color(p.text.gamma_multiply(0.85)),
                 );
                 if c.tokens_reported {
-                    let cache_pct = if c.input_tokens > 0 {
-                        (c.cached_input_tokens as f64 / c.input_tokens as f64) * 100.0
+                    let cache_part = if c.cache_reported && c.input_tokens > 0 {
+                        let cache_pct =
+                            (c.cached_input_tokens as f64 / c.input_tokens as f64) * 100.0;
+                        format!(
+                            "{} cached [{:.0}%, saved {}]",
+                            fmt_int(c.cached_input_tokens),
+                            cache_pct,
+                            fmt_usd(item.cache_savings_usd)
+                        )
+                    } else if c.cache_reported {
+                        format!("{} cached [—]", fmt_int(c.cached_input_tokens))
                     } else {
-                        0.0
+                        "cache —".to_owned()
                     };
                     ui.label(
                         RichText::new(format!(
-                            "Tokens: {} total ({} in · {} cached [{:.0}%, saved {}] · {} out · {} reas)  [{}]",
+                            "Tokens: {} total ({} in · {cache_part} · {} out · {} reas)  [{}]",
                             fmt_int(c.total_tokens),
                             fmt_int(c.input_tokens),
-                            fmt_int(c.cached_input_tokens),
-                            cache_pct,
-                            fmt_usd(item.cache_savings_usd),
                             fmt_int(c.output_tokens),
                             fmt_int(c.reasoning_tokens),
                             item.rate_source.label()
@@ -5845,17 +6105,16 @@ fn show_calls_tab(
                 }
                 if let Some(err) = &c.error_message {
                     ui.add_space(2.0);
+                    let err_line = match c.http_status {
+                        Some(s) => format!("HTTP {s} · {err}"),
+                        None => err.clone(),
+                    };
                     ui.add(
                         egui::Label::new(
-                            RichText::new(format!(
-                                "HTTP {} · {err}",
-                                c.http_status
-                                    .map(|s| s.to_string())
-                                    .unwrap_or_else(|| "?".into())
-                            ))
-                            .monospace()
-                            .size(10.0)
-                            .color(p.coral),
+                            RichText::new(err_line)
+                                .monospace()
+                                .size(10.0)
+                                .color(p.coral),
                         )
                         .wrap(),
                     );

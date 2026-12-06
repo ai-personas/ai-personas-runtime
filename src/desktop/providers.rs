@@ -9,14 +9,22 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Name only a recognized transport profile, not a credential file or account.
 /// Unknown or historical profiles can still be inspected on the exact receipt.
 pub(super) fn transport_label(profile: &str) -> Option<&'static str> {
-    Some(match AccessMode::ALL.into_iter().find(|mode| mode.profile() == profile)? {
-        AccessMode::ChatgptOAuth => "ChatGPT OAuth",
-        AccessMode::SiwcOAuth => "OpenAI OAuth",
-        AccessMode::PlatformApiKey => "OpenAI API key",
-        AccessMode::OpenRouterApiKey => "OpenRouter API key",
-        AccessMode::AnthropicApiKey => "Anthropic API key",
-        AccessMode::OpenCodeApiKey => "OpenCode API key",
-    })
+    if let Some(mode) = AccessMode::ALL.into_iter().find(|mode| mode.profile() == profile) {
+        return Some(match mode {
+            AccessMode::ChatgptOAuth => "ChatGPT OAuth",
+            AccessMode::SiwcOAuth => "OpenAI OAuth",
+            AccessMode::PlatformApiKey => "OpenAI API key",
+            AccessMode::OpenRouterApiKey => "OpenRouter API key",
+            AccessMode::AnthropicApiKey => "Anthropic API key",
+            AccessMode::OpenCodeApiKey => "OpenCode API key",
+            AccessMode::LocalLlm => "Local LLM",
+        });
+    }
+    match profile {
+        "anthropic_messages_v1" | "anthropic_messages_v2" => Some("Anthropic"),
+        "local_llm_chat_v1" | "local_llm_chat_v2" => Some("Local LLM"),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -100,6 +108,12 @@ impl Credentials {
     pub fn environment(&self, required: &[DirectSettings]) -> Result<BTreeMap<String, String>> {
         let mut env = BTreeMap::new();
         for settings in required {
+            if settings.mode == AccessMode::LocalLlm {
+                if let Some(url) = settings.endpoint_url.as_deref() {
+                    ai_personas::local_llm::normalize_loopback_endpoint_base(url)?;
+                }
+                continue;
+            }
             let provider = ApiProvider::ALL.into_iter().find(|p| p.mode() == settings.mode).ok_or("The workspace uses an unsupported credential route.")?;
             let key = self.key(provider)?;
             let binding = Self::binding(provider, &key);

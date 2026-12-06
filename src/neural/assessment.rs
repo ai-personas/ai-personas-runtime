@@ -10,7 +10,7 @@ use super::{
 };
 use crate::persona_model::{Appraisal, FeatureContract, ModelPackage};
 use rusqlite::{Connection, OptionalExtension};
-use serde::Deserialize;
+use serde::{ser::SerializeMap, Deserialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -31,7 +31,66 @@ mod encounter;
 mod paused;
 mod questions;
 
-pub(super) const REPLAY_PROJECTION: u64 = 15;
+pub(super) const REPLAY_PROJECTION: u64 = 16;
+
+/// Deterministic wire key order for isolated assessment arms: place shared
+/// case fields (`output_meanings`, `situation`, `resources`) FIRST so all arms
+/// in a matched comparison share a byte-identical KV/prompt-cache prefix, and
+/// place arm-specific numerical projections LAST.
+pub(crate) fn arm_data_order(data: &Value) -> Vec<String> {
+    const ORDER: &[&str] = &[
+        "output_meanings",
+        "situation",
+        "resources",
+        "character",
+        "character_state",
+        "option_inclinations",
+        "active_character_cue",
+    ];
+    let Some(fields) = data.as_object() else {
+        return Vec::new();
+    };
+    let mut order = Vec::with_capacity(fields.len());
+    for &name in ORDER {
+        if fields.contains_key(name) {
+            order.push(name.to_owned());
+        }
+    }
+    for key in fields.keys() {
+        if !ORDER.contains(&key.as_str()) {
+            order.push(key.clone());
+        }
+    }
+    order
+}
+
+/// Render an assessment arm's `data` JSON object using its retained `data_order`
+/// (falling back to canonical alphabetical serialization when `order` is empty).
+pub(crate) fn render_arm_data(data: &Value, order: &[String]) -> Result<String> {
+    if order.is_empty() {
+        return Ok(serde_json::to_string(data)?);
+    }
+    let fields = data
+        .as_object()
+        .ok_or_else(|| failure("assessment arm data is not an object"))?;
+    let mut remaining: BTreeSet<&str> = fields.keys().map(String::as_str).collect();
+    let mut bytes = Vec::new();
+    let mut serializer = serde_json::Serializer::new(&mut bytes);
+    let mut map = serde::Serializer::serialize_map(&mut serializer, Some(fields.len()))?;
+    for name in order {
+        if !remaining.remove(name.as_str()) {
+            return Err(failure(
+                "assessment arm data_order has an unknown or duplicate field",
+            ));
+        }
+        map.serialize_entry(name, &fields[name])?;
+    }
+    if !remaining.is_empty() {
+        return Err(failure("assessment arm data_order omits fields"));
+    }
+    map.end()?;
+    Ok(String::from_utf8(bytes)?)
+}
 
 pub(super) fn schema() -> Value {
     schema_for_projection(REPLAY_PROJECTION)
@@ -747,13 +806,33 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
                     .as_str()
                     .and_then(|r| r.strip_prefix("object:"))
                     .ok_or_else(|| failure("Missing schema reference"))?;
+                let rendered_data = if projection >= 16 {
+                    if let Some(raw_order) = input.get("data_order").filter(|v| !v.is_null()) {
+                        let order: Vec<String> = serde_json::from_value(raw_order.clone())?;
+                        if !order.is_empty() && order != arm_data_order(&input["data"]) {
+                            return Err(failure(
+                                "Comparison arm data_order differs from the canonical arm layout",
+                            ));
+                        }
+                        render_arm_data(&input["data"], &order)?
+                    } else {
+                        serde_json::to_string(&input["data"])?
+                    }
+                } else {
+                    if input.get("data_order").is_some_and(|v| !v.is_null()) {
+                        return Err(failure(
+                            "Historical comparison arm unexpectedly declared data_order",
+                        ));
+                    }
+                    serde_json::to_string(&input["data"])?
+                };
                 if fixed["data"].get("character").is_some()
                     || fixed["data"].get("character_state").is_some()
                     || fixed["data"].get("active_character_cue").is_some()
                     || fixed["data"].get("option_inclinations").is_some()
                     || input["data"] != numbers.data(&fixed["data"])
                     || input["matched_input"] != case["matched_input"]
-                    || prompt != format!("{prefix}{}", serde_json::to_string(&input["data"])?)
+                    || prompt != format!("{prefix}{rendered_data}")
                     || audit["schema_sha256"] != format
                     || input["image_blobs"] != fixed["image_blobs"]
                     || audit

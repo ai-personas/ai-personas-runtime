@@ -10,6 +10,7 @@ use ai_personas::{
 use eframe::egui::{self, Color32, RichText};
 use serde_json::{json, Value};
 use std::{
+    borrow::Cow,
     io::Write,
     path::{Path, PathBuf},
     sync::{
@@ -312,6 +313,7 @@ pub struct App {
     tx: mpsc::Sender<Update>,
     rx: mpsc::Receiver<Update>,
     busy: bool,
+    closing: bool,
     cancellable: bool,
     error: Option<String>,
     account: Value,
@@ -341,10 +343,13 @@ pub struct App {
     openrouter_models: Value,
     openrouter_free_only: bool,
     openrouter_model_filter: String,
+    local_llm: super::local_llm_ui::LocalLlmPanel,
     personas: Vec<PersonaDraft>,
     initial_brief: String,
     auto_run_brief: bool,
     create_mode: bool,
+    was_create_mode: bool,
+    local_llm_needs_probe: bool,
     library_dark: bool,
     open_path: bool,
     open_path_focus: bool,
@@ -779,6 +784,7 @@ impl App {
             tx,
             rx,
             busy: false,
+            closing: false,
             operator,
             cancellable: false,
             error: name_error,
@@ -819,6 +825,7 @@ impl App {
             openrouter_models: Value::Null,
             openrouter_free_only: true,
             openrouter_model_filter: String::new(),
+            local_llm: super::local_llm_ui::LocalLlmPanel::new(),
             personas: drafts_from_preset(&PRESET_FOUR_DIVERSE),
             initial_brief: String::new(),
             auto_run_brief: true,
@@ -829,6 +836,8 @@ impl App {
             scroll_to_step: None,
             restore_desk: None,
             create_mode: explicit_new_state,
+            was_create_mode: explicit_new_state,
+            local_llm_needs_probe: false,
             llm_tracker: super::llm_tracker::TrackerController::new(None, None),
             show_global_tracker: false,
         };
@@ -1057,11 +1066,13 @@ impl App {
         let operator = self.operator.trim().to_owned();
         let root = journal::expand(&PathBuf::from(self.state_root.trim()));
         let directory = journal::expand(&PathBuf::from(self.working_directory.trim()));
+        let route_is_openrouter = self.provider_route == 3;
+        let route_is_local_llm = self.provider_route == 4;
         let persona_ids = persona_slug_ids(&self.personas);
         let seeds = json!({"personas": self.personas.iter().zip(persona_ids.iter()).map(|(p, id)| {
             let mut obj = json!({"id": id, "label": p.name.trim(), "seed": p.profile});
             let pm = p.model.trim();
-            if !pm.is_empty() {
+            if !route_is_local_llm && !pm.is_empty() {
                 obj["model"] = json!(pm);
             }
             obj
@@ -1087,7 +1098,30 @@ impl App {
             .join("ai-personas/keys/openrouter.key");
         let provider = (self.provider_route == 2)
             .then(|| journal::expand(&PathBuf::from(self.provider_file.trim())));
-        let route_is_openrouter = self.provider_route == 3;
+        let local_llm_endpoint = route_is_local_llm
+            .then(|| self.local_llm.endpoint_base.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let local_llm_hf_repo = route_is_local_llm
+            .then(|| self.local_llm.selected_hf_repo.clone())
+            .flatten();
+        let local_llm_hf_file = route_is_local_llm
+            .then(|| self.local_llm.selected_hf_file.clone())
+            .flatten();
+        let local_llm_auto_setup = route_is_local_llm
+            && !self.local_llm.is_selected_running()
+            && local_llm_hf_repo.is_some();
+        let allow_persona_local_llm_api = self.local_llm.allow_persona_api;
+        let local_llm_allowed_personas = self.local_llm.allowed_personas_vec();
+        let effective_model = if route_is_local_llm {
+            self.local_llm.selected_model_id.trim().to_owned()
+        } else {
+            model
+        };
+        let effective_effort = if route_is_local_llm {
+            "default".to_owned()
+        } else {
+            effort
+        };
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -1124,7 +1158,8 @@ impl App {
                 file.flush().map_err(|e| e.to_string())?;
                 let codex = provider.is_none()
                     && platform_key_file.is_none()
-                    && openrouter_key_file.is_none();
+                    && openrouter_key_file.is_none()
+                    && !route_is_local_llm;
                 let choose_model = provider.is_none();
                 let command = cli::Command::Init {
                     seeds: file.path().into(),
@@ -1132,11 +1167,18 @@ impl App {
                     provider_config: provider,
                     platform_key_file,
                     openrouter_key_file,
+                    local_llm: route_is_local_llm,
+                    local_llm_endpoint,
+                    local_llm_hf_repo,
+                    local_llm_hf_file,
+                    local_llm_auto_setup,
+                    allow_persona_local_llm_api,
+                    local_llm_allowed_personas,
                     codex_executable: codex.then(|| PathBuf::from(c.executable)),
                     host_home: codex.then(|| PathBuf::from(c.host_home)),
                     codex_home: codex.then(|| PathBuf::from(c.codex_home)),
-                    model: choose_model.then_some(model),
-                    effort: choose_model.then_some(effort),
+                    model: choose_model.then_some(effective_model),
+                    effort: choose_model.then_some(effective_effort),
                 };
                 let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
                 runtime
@@ -1188,6 +1230,9 @@ impl App {
                 std::thread::spawn(move || {
                     let _ = remember_workspace(&remembered);
                 });
+                if self.closing {
+                    return;
+                }
                 let mut app = neural::App::new(ctx, root, self.gl.as_ref(), self.operator.clone());
                 if let Some(work) = auto_work {
                     app.start_work_run(ctx, &work);
@@ -1251,10 +1296,10 @@ impl App {
     }
 
     fn setup_progress(&self) -> SetupProgress {
-        let mut missing: Vec<&'static str> = Vec::new();
+        let mut missing: Vec<Cow<'static, str>> = Vec::new();
         let has_operator = !self.operator.trim().is_empty();
         if !has_operator {
-            missing.push("your author name");
+            missing.push("your author name".into());
         }
         let has_personas = !self.personas.is_empty();
         let all_named = self
@@ -1266,13 +1311,13 @@ impl App {
             .iter()
             .all(|persona| !persona.profile.trim().is_empty());
         if !has_personas {
-            missing.push("at least one persona");
+            missing.push("at least one persona".into());
         } else {
             if !all_named {
-                missing.push("every persona's name");
+                missing.push("every persona's name".into());
             }
             if !all_seeded {
-                missing.push("every persona's starting character");
+                missing.push("every persona's starting character".into());
             }
         }
         let ensemble_ready = has_operator && has_personas && all_named && all_seeded;
@@ -1280,10 +1325,10 @@ impl App {
         let connection_ready = match self.provider_route {
             1 => {
                 if self.platform_key.trim().is_empty() {
-                    missing.push("private key file");
+                    missing.push("private key file".into());
                 }
                 if self.model.trim().is_empty() || self.effort.trim().is_empty() {
-                    missing.push("model and reasoning effort");
+                    missing.push("model and reasoning effort".into());
                 }
                 !self.platform_key.trim().is_empty()
                     && !self.model.trim().is_empty()
@@ -1291,7 +1336,7 @@ impl App {
             }
             2 => {
                 if self.provider_file.trim().is_empty() {
-                    missing.push("provider configuration file");
+                    missing.push("provider configuration file".into());
                 }
                 !self.provider_file.trim().is_empty()
             }
@@ -1299,19 +1344,40 @@ impl App {
                 let has_key = !self.openrouter_key_input.trim().is_empty()
                     || !self.openrouter_key_file.trim().is_empty();
                 if !has_key {
-                    missing.push("OpenRouter API key");
+                    missing.push("OpenRouter API key".into());
                 }
                 if self.model.trim().is_empty() || self.effort.trim().is_empty() {
-                    missing.push("model and reasoning effort");
+                    missing.push("model and reasoning effort".into());
                 }
                 has_key && !self.model.trim().is_empty() && !self.effort.trim().is_empty()
             }
+            4 => {
+                let has_model = !self.local_llm.selected_model_id.trim().is_empty();
+                if !has_model {
+                    missing.push("local Hugging Face model".into());
+                }
+                let endpoint_ok = match ai_personas::local_llm::normalize_loopback_endpoint_base(
+                    &self.local_llm.endpoint_base,
+                ) {
+                    Ok(_) => true,
+                    Err(err) => {
+                        missing.push(err.into());
+                        false
+                    }
+                };
+                if self.local_llm.busy_pulling {
+                    missing.push(
+                        "Local LLM model download / startup is still in progress".into(),
+                    );
+                }
+                has_model && endpoint_ok && !self.local_llm.busy_pulling
+            }
             _ => {
                 if self.codex.executable.trim().is_empty() {
-                    missing.push("Codex executable");
+                    missing.push("Codex executable".into());
                 }
                 if self.model.trim().is_empty() || self.effort.trim().is_empty() {
-                    missing.push("model and reasoning effort");
+                    missing.push("model and reasoning effort".into());
                 }
                 !self.codex.executable.trim().is_empty()
                     && !self.model.trim().is_empty()
@@ -1322,10 +1388,10 @@ impl App {
         let has_working = !self.working_directory.trim().is_empty();
         let has_state = !self.state_root.trim().is_empty();
         if !has_working {
-            missing.push("working folder");
+            missing.push("working folder".into());
         }
         if !has_state {
-            missing.push("workspace state folder");
+            missing.push("workspace state folder".into());
         }
         let workspace_ready = has_working && has_state;
 
@@ -1431,6 +1497,17 @@ impl App {
                     "Enter OpenRouter API key and choose a model".to_owned()
                 }
             }
+            4 => {
+                let m = self.local_llm.selected_model_id.trim();
+                let accel = self.local_llm.hw.accelerator.short_tag();
+                if self.local_llm.busy_pulling {
+                    format!("Local LLM ({accel}) · download / startup in progress")
+                } else if m.is_empty() {
+                    format!("Local LLM ({accel}) · select a Hugging Face model")
+                } else {
+                    format!("Local LLM ({accel}) · {m}")
+                }
+            }
             _ => {
                 if !self.model.trim().is_empty() {
                     if self.effort.trim().is_empty() {
@@ -1533,6 +1610,10 @@ impl App {
     }
 
     fn setup(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if !self.was_create_mode {
+            self.was_create_mode = true;
+            self.local_llm_needs_probe = true;
+        }
         let progress = self.setup_progress();
         self.setup_onboarding_strip(ui, &progress);
         ui.add_space(10.0_f32);
@@ -1597,9 +1678,14 @@ impl App {
                         ui.scope(|ui| {
                             ui.spacing_mut().button_padding = egui::vec2(16.0_f32, 7.0_f32);
                             if ui
-                                .add_enabled(!self.busy && valid, theme::primary(primary_label))
+                                .add_enabled(
+                                    !self.busy && !self.closing && valid,
+                                    theme::primary(primary_label),
+                                )
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_disabled_hover_text(if self.busy {
+                                .on_disabled_hover_text(if self.closing {
+                                    "Closing Studio…".to_owned()
+                                } else if self.busy {
                                     "Wait for the current operation to finish.".to_owned()
                                 } else {
                                     format!("Still needed: {}.", progress.missing.join(", "))
@@ -1610,7 +1696,7 @@ impl App {
                             }
                         });
                         if ui
-                            .add_enabled(!self.busy, egui::Button::new("Cancel"))
+                            .add_enabled(!self.busy && !self.closing, egui::Button::new("Cancel"))
                             .clicked()
                         {
                             back = true;
@@ -1659,6 +1745,23 @@ impl App {
                                             format!("API key · {m}")
                                         } else {
                                             format!("API key · {m} ({e})")
+                                        }
+                                    }
+                                    3 => {
+                                        let m = self.model.trim();
+                                        if m.is_empty() {
+                                            "OpenRouter".to_owned()
+                                        } else {
+                                            format!("OpenRouter · {m}")
+                                        }
+                                    }
+                                    4 => {
+                                        let m = self.local_llm.selected_model_id.trim();
+                                        let accel = self.local_llm.hw.accelerator.short_tag();
+                                        if m.is_empty() {
+                                            format!("Local LLM ({accel})")
+                                        } else {
+                                            format!("Local LLM ({accel}) · {m}")
                                         }
                                     }
                                     _ => {
@@ -1793,6 +1896,9 @@ impl App {
 
         if back {
             self.create_mode = false;
+            if self.local_llm.busy_pulling {
+                self.local_llm.cancel_pull();
+            }
         } else if launch {
             self.create(ctx);
         }
@@ -2167,9 +2273,13 @@ impl App {
                                 ),
                         )
                         .labelled_by(char_label.id);
-                        if self.provider_route == 3 || !persona.model.trim().is_empty() {
+                        if self.provider_route != 4
+                            && (self.provider_route == 3 || !persona.model.trim().is_empty())
+                        {
                             ui.add_space(6.0_f32);
-                            let or_models = self.openrouter_models["models"].as_array();
+                            let or_models = (self.provider_route == 3)
+                                .then(|| self.openrouter_models["models"].as_array())
+                                .flatten();
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
                                     RichText::new("Model (optional)")
@@ -2388,23 +2498,78 @@ impl App {
                     let prev_route = self.provider_route;
                     ui.selectable_value(&mut self.provider_route, 0, "Codex account");
                     ui.selectable_value(&mut self.provider_route, 1, "OpenAI API key");
-                    if ui
-                        .selectable_value(&mut self.provider_route, 3, "OpenRouter")
-                        .clicked()
-                    {
-                        if self.effort == "high" || self.effort.trim().is_empty() {
-                            self.effort = "default".into();
-                        }
-                    }
+                    ui.selectable_value(&mut self.provider_route, 3, "OpenRouter");
+                    ui.selectable_value(&mut self.provider_route, 4, "Local LLM");
                     ui.selectable_value(&mut self.provider_route, 2, "Configuration file");
-                    if self.provider_route != prev_route && self.busy && self.cancellable {
-                        self.cancellation.cancel();
-                        self.openrouter_cancel.store(true, Ordering::Release);
+                    if self.provider_route != prev_route {
+                        if self.busy && self.cancellable {
+                            self.cancellation.cancel();
+                            self.openrouter_cancel.store(true, Ordering::Release);
+                        }
+                        if prev_route == 4 && self.local_llm.busy_pulling {
+                            self.local_llm.cancel_pull();
+                        }
+                        match self.provider_route {
+                            0 | 1 => {
+                                if self.effort == "default" || self.effort.trim().is_empty() {
+                                    self.effort = "high".into();
+                                }
+                                if self.model.trim().starts_with("hf/") {
+                                    self.model.clear();
+                                }
+                            }
+                            3 => {
+                                if self.effort == "high" || self.effort.trim().is_empty() {
+                                    self.effort = "default".into();
+                                }
+                                if self.model.trim().starts_with("hf/") {
+                                    self.model.clear();
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 });
             });
         ui.add_space(10.0_f32);
-        if self.provider_route == 3 {
+        if self.provider_route == 4 {
+            if self.local_llm_needs_probe {
+                self.local_llm_needs_probe = false;
+                if !self.local_llm.busy_pulling {
+                    self.local_llm.server_status = None;
+                    self.local_llm.trigger_probe(ctx);
+                }
+            }
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Run open-weight GGUF models directly from Hugging Face on your local machine — automatically accelerates on GPU if detected, or runs efficiently on CPU via llama.cpp.",
+                    )
+                    .size(12.5_f32)
+                    .color(p.muted),
+                )
+                .wrap(),
+            );
+            ui.add_space(6.0_f32);
+            let known_personas: Vec<(String, String)> = self
+                .personas
+                .iter()
+                .zip(persona_slug_ids(&self.personas))
+                .map(|(draft, id)| {
+                    let label = draft.name.trim();
+                    let display = if label.is_empty() {
+                        id.clone()
+                    } else {
+                        label.to_owned()
+                    };
+                    (id, display)
+                })
+                .collect();
+            self.local_llm.set_known_personas(known_personas);
+            let _ = self
+                .local_llm
+                .show(ui, ctx, !self.busy && !self.closing, 300.0);
+        } else if self.provider_route == 3 {
             ui.add(
                 egui::Label::new(
                     RichText::new(
@@ -3116,7 +3281,7 @@ struct SetupProgress {
     ensemble_ready: bool,
     connection_ready: bool,
     workspace_ready: bool,
-    missing: Vec<&'static str>,
+    missing: Vec<Cow<'static, str>>,
 }
 
 struct OnboardingStepSpec<'a> {
@@ -3369,11 +3534,19 @@ impl Drop for App {
     fn drop(&mut self) {
         self.cancellation.cancel();
         self.openrouter_cancel.store(true, Ordering::Release);
+        if self.local_llm.busy_pulling {
+            self.local_llm.cancel_pull();
+        }
     }
 }
 
 impl eframe::App for App {
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.cancellation.cancel();
+        self.openrouter_cancel.store(true, Ordering::Release);
+        if self.local_llm.busy_pulling {
+            self.local_llm.cancel_pull();
+        }
         if let Some(workspace) = &mut self.workspace {
             workspace.on_exit(gl);
         }
@@ -3382,6 +3555,9 @@ impl eframe::App for App {
         if self.signal_close.swap(false, Ordering::AcqRel) {
             self.cancellation.cancel();
             self.openrouter_cancel.store(true, Ordering::Release);
+            if self.local_llm.busy_pulling {
+                self.local_llm.cancel_pull();
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         self.drain(ctx);
@@ -3406,17 +3582,45 @@ impl eframe::App for App {
                 self.workspace=None;
                 self.library_read=Some(read_library(ctx));
                 self.create_mode=false;
+                self.was_create_mode=false;
+                self.local_llm_needs_probe=true;
+                self.local_llm.server_status=None;
                 self.error=None;
                 self.library_dark = ctx.style().visuals.dark_mode;
                 theme::apply(ctx, self.library_dark, ctx.zoom_factor());
             }
             return;
         }
+        if self.local_llm.busy_pulling {
+            let _ = self.local_llm.poll(ctx);
+        }
+        if ctx.input(|i| i.viewport().close_requested())
+            && (self.busy || self.local_llm.busy_pulling)
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if !self.closing {
+                self.closing = true;
+                self.cancellation.cancel();
+                self.openrouter_cancel.store(true, Ordering::Release);
+                if self.local_llm.busy_pulling {
+                    self.local_llm.cancel_pull();
+                }
+            }
+        }
+        if self.closing && !self.busy && !self.local_llm.busy_pulling {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         if self.llm_tracker.poll(false, self.show_global_tracker) {
             ctx.request_repaint();
         }
         let _timing = super::timings::frame(ctx, frame);
         self.library(ctx);
+        if self.was_create_mode && !self.create_mode {
+            self.was_create_mode = false;
+            if self.local_llm.busy_pulling {
+                self.local_llm.cancel_pull();
+            }
+        }
     }
 }
 
@@ -3469,7 +3673,7 @@ impl App {
             .as_str()
             .or(self.login_event["code"].as_str())
             .map(str::to_owned);
-        if self.busy || login_url.is_some() || login_code.is_some() {
+        if self.closing || self.busy || login_url.is_some() || login_code.is_some() {
             egui::Frame::new()
                 .fill(p.panel)
                 .stroke(egui::Stroke::new(1.0_f32, p.border))
@@ -3477,13 +3681,28 @@ impl App {
                 .inner_margin(egui::Margin::symmetric(14, 10))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    if self.busy {
+                    if self.closing {
+                        let msg = if self.local_llm.busy_pulling {
+                            "Closing… cancelling active Local LLM download / startup…"
+                        } else if self.cancellable {
+                            "Closing… cancelling active connection…"
+                        } else {
+                            "Closing… waiting for current workspace operation to finish safely…"
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spinner();
+                            ui.label(RichText::new(msg).strong().color(p.ink(theme::ACCENT)));
+                        });
+                    } else if self.busy {
                         ui.horizontal_wrapped(|ui| {
                             ui.spinner();
                             ui.label(RichText::new("Working…").strong().color(p.text));
                             if self.cancellable && ui.button("Cancel connection").clicked() {
                                 self.cancellation.cancel();
                                 self.openrouter_cancel.store(true, Ordering::Release);
+                                if self.local_llm.busy_pulling {
+                                    self.local_llm.cancel_pull();
+                                }
                             }
                         });
                     }

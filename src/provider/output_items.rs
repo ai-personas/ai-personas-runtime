@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 
 pub(super) const MESSAGES_FORMAT: &str = "retained-messages-output-items-v1";
+pub(super) const CHAT_COMPLETIONS_FORMAT: &str = "retained-chat-completions-output-items-v1";
 pub(super) const FORMAT: &str = "retained-responses-output-items-v1";
 
 #[derive(Clone, Serialize)]
@@ -31,6 +32,17 @@ impl RetainedOutputItems {
             terminal_output: output,
             completed_item_events: BTreeMap::new(),
             decision_input_sha256: raw_decision.map(|text| digest(text.as_bytes())),
+        }
+    }
+    pub(super) fn capture_chat_completions(raw_decision: &str, reasoning: Option<&str>) -> Self {
+        Self {
+            format: CHAT_COMPLETIONS_FORMAT,
+            terminal_reasoning: reasoning
+                .filter(|text| !text.is_empty())
+                .map(|text| json!({"reasoning_content": text})),
+            terminal_output: vec![json!({"role": "assistant", "content": raw_decision})],
+            completed_item_events: BTreeMap::new(),
+            decision_input_sha256: Some(digest(raw_decision.as_bytes())),
         }
     }
     pub(super) fn capture(
@@ -64,7 +76,10 @@ pub(crate) fn metadata_matches(value: &Value, recorded: &Value) -> bool {
 }
 
 pub(crate) fn metadata(value: &Value) -> Option<Value> {
-    if value["format"] != FORMAT && value["format"] != MESSAGES_FORMAT {
+    if value["format"] != FORMAT
+        && value["format"] != MESSAGES_FORMAT
+        && value["format"] != CHAT_COMPLETIONS_FORMAT
+    {
         return None;
     }
     let output = value["terminal_output"].as_array()?;

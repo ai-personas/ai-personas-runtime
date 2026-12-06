@@ -1,0 +1,2889 @@
+//! Local LLM runtime manager: auto-installs GPU/CPU `llama-server` binary
+//! (with CUDA runtime companion verification via `--list-devices`), pulls
+//! Hugging Face GGUF models with ETag/Content-Range resume & disk-space
+//! validation, and manages an authenticated loopback OpenAI-compatible HTTP
+//! server lifecycle.
+use super::{
+    catalog::{add_hf_auth, LocalModelSpec},
+    hardware::{AcceleratorKind, ExecutionFit, LocalHardwareProfile, ModelHardwareEstimate},
+};
+use futures_util::StreamExt;
+use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_RANGE, RANGE};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    net::TcpListener,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, OnceLock,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+pub const DEFAULT_LOCAL_LLM_PORT: u16 = 18080;
+pub const PINNED_LLAMA_CPP_TAG: &str = "b13033";
+pub const DEFAULT_FALLBACK_LOCAL_API_KEY: &str = "local-llm";
+pub const LOCAL_LLM_API_KEY_ENV: &str = "PERSONAS_LOCAL_LLM_API_KEY";
+
+static RUNTIME_OP_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PullProgress {
+    pub phase: String,
+    pub message: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub speed_bytes_per_sec: f64,
+}
+
+impl PullProgress {
+    pub fn pct(&self) -> Option<f32> {
+        let total = self.total_bytes.filter(|&t| t > 0)?;
+        Some((self.downloaded_bytes as f32 / total as f32).clamp(0.0, 1.0))
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ManagedServerState {
+    pub pid: u32,
+    pub host: String,
+    pub port: u16,
+    pub endpoint_base: String,
+    pub chat_completions_url: String,
+    pub model_id: String,
+    pub hf_repo: String,
+    pub hf_file: String,
+    pub model_path: PathBuf,
+    pub accelerator: String,
+    pub gpu_layers: i32,
+    pub threads: usize,
+    pub ctx_size: u32,
+    pub parallel_slots: u32,
+    pub started_unix: u64,
+    pub log_path: PathBuf,
+    #[serde(default)]
+    pub auth_enabled: bool,
+    #[serde(default)]
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LocalServerStatus {
+    pub healthy: bool,
+    pub managed: bool,
+    pub endpoint_base: String,
+    pub active_model: Option<String>,
+    pub served_models: Vec<String>,
+    pub state: Option<ManagedServerState>,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolvedLocalApiKey {
+    Managed(String),
+    EnvOverride(String),
+    UnauthenticatedDefault,
+    ManagedKeyUnavailable,
+    InvalidEnvKey,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct InstallMeta {
+    tag: String,
+    asset_name: String,
+    gpu_capable: bool,
+}
+
+pub fn default_endpoint_base(port: u16) -> String {
+    format!("http://127.0.0.1:{port}/v1")
+}
+
+pub fn chat_completions_url_from_base(endpoint_base: &str) -> String {
+    let trimmed = endpoint_base.trim().trim_end_matches('/');
+    if trimmed.ends_with("/chat/completions") {
+        return trimmed.to_owned();
+    }
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        let path = parsed.path().trim_end_matches('/');
+        if path.is_empty() {
+            return format!("{trimmed}/v1/chat/completions");
+        }
+        return format!("{trimmed}/chat/completions");
+    }
+    if trimmed.ends_with("/v1") {
+        format!("{trimmed}/chat/completions")
+    } else {
+        format!("{trimmed}/v1/chat/completions")
+    }
+}
+
+pub fn normalize_loopback_endpoint_base(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(default_endpoint_base(DEFAULT_LOCAL_LLM_PORT));
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| "Enter a valid local HTTP URL such as http://127.0.0.1:18080/v1".to_owned())?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err(
+            "Local LLM endpoint must use http:// on loopback (127.0.0.1 or localhost).".into(),
+        );
+    }
+    let host = parsed.host_str().unwrap_or("");
+    let is_loopback = matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]");
+    if !is_loopback {
+        return Err(format!(
+            "Local LLM endpoint must stay on loopback (127.0.0.1 / localhost), got host '{host}'."
+        ));
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err("Local LLM endpoint must not include credentials, query, or fragment.".into());
+    }
+    let port = parsed
+        .port_or_known_default()
+        .unwrap_or(DEFAULT_LOCAL_LLM_PORT);
+    let path = parsed.path().trim_end_matches('/');
+    let stripped = path.strip_suffix("/chat/completions").unwrap_or(path);
+    let base_path = if stripped.is_empty() { "/v1" } else { stripped };
+    let host_fmt = if host == "::1" { "[::1]" } else { host };
+    Ok(format!(
+        "{}://{}:{}{}",
+        parsed.scheme(),
+        host_fmt,
+        port,
+        base_path
+    ))
+}
+
+fn health_url_from_base(normalized_base: &str) -> String {
+    if let Ok(parsed) = url::Url::parse(normalized_base) {
+        if let Some(host) = parsed.host_str() {
+            let host_fmt = if host == "::1" { "[::1]" } else { host };
+            if let Some(port) = parsed.port_or_known_default() {
+                return format!("{}://{host_fmt}:{port}/health", parsed.scheme());
+            }
+            return format!("{}://{host_fmt}/health", parsed.scheme());
+        }
+    }
+    format!("{}/health", normalized_base.trim_end_matches('/'))
+}
+
+pub fn endpoint_matches_managed(state: &ManagedServerState, normalized_base: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(normalized_base.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return false;
+    }
+    if parsed.port_or_known_default() != Some(state.port) {
+        return false;
+    }
+    if parsed.path().trim_end_matches('/') != "/v1" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let state_host = state.host.trim();
+    host.eq_ignore_ascii_case(state_host)
+        || (host.eq_ignore_ascii_case("127.0.0.1") && state_host.eq_ignore_ascii_case("localhost"))
+        || (host.eq_ignore_ascii_case("localhost") && state_host.eq_ignore_ascii_case("127.0.0.1"))
+}
+
+pub fn server_state_path() -> Option<PathBuf> {
+    super::state_dir().map(|d| d.join("server.json"))
+}
+
+pub fn server_key_path() -> Option<PathBuf> {
+    super::state_dir().map(|d| d.join("server.key"))
+}
+
+pub fn server_log_path() -> Option<PathBuf> {
+    super::state_dir().map(|d| d.join("llama-server.log"))
+}
+
+fn ensure_private_state_dir(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("Failed creating local-llm state dir: {e}"))?;
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|e| format!("Failed inspecting local-llm state dir: {e}"))?;
+    if !meta.is_dir() {
+        return Err(format!(
+            "Local LLM state path {} is not a real directory.",
+            dir.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("Failed setting permissions on local-llm state dir: {e}"))?;
+    }
+    Ok(())
+}
+
+fn write_file_atomic_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("Invalid state file path {}", path.display()))?;
+    ensure_private_state_dir(parent)?;
+
+    let mut suffix = [0u8; 8];
+    getrandom::fill(&mut suffix)
+        .map_err(|e| format!("Failed generating temporary file suffix: {e}"))?;
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("state");
+    let tmp = parent.join(format!(".{fname}.{}.tmp", hex::encode(suffix)));
+
+    let open_result = {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        opts.open(&tmp)
+    };
+    let mut file = open_result.map_err(|e| format!("Failed creating temporary file: {e}"))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("Failed setting 0600 permissions: {e}"));
+        }
+    }
+
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.flush()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Failed writing {}: {e}", path.display()));
+    }
+    drop(file);
+
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Failed saving {}: {e}", path.display()));
+    }
+    Ok(())
+}
+
+fn generate_local_api_key() -> Result<String, String> {
+    let mut raw = [0u8; 32];
+    getrandom::fill(&mut raw)
+        .map_err(|e| format!("Failed generating local LLM API key: {e}"))?;
+    Ok(format!("local-{}", hex::encode(raw)))
+}
+
+fn is_valid_api_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 512
+        && !key.starts_with('#')
+        && key.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn save_server_key(key: &str) -> Result<PathBuf, String> {
+    if !is_valid_api_key(key) {
+        return Err("Refusing to write invalid local LLM API key.".into());
+    }
+    let path = server_key_path().ok_or("Could not resolve local-llm key path.")?;
+    let payload = format!("{key}\n");
+    write_file_atomic_private(&path, payload.as_bytes())?;
+    Ok(path)
+}
+
+fn load_server_key() -> Option<String> {
+    let path = server_key_path()?;
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() > 4096 {
+            return None;
+        }
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid || (meta.mode() & 0o077) != 0 {
+            return None;
+        }
+        file
+    };
+    #[cfg(not(unix))]
+    let mut file = {
+        let file = File::open(&path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() > 4096 {
+            return None;
+        }
+        file
+    };
+
+    let mut buf = String::new();
+    file.read_to_string(&mut buf).ok()?;
+    for line in buf.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if is_valid_api_key(trimmed) {
+            return Some(trimmed.to_owned());
+        }
+        return None;
+    }
+    None
+}
+
+fn remove_server_key() {
+    if let Some(path) = server_key_path() {
+        let _ = fs::remove_file(path);
+    }
+}
+
+pub fn load_server_state() -> Option<ManagedServerState> {
+    let path = server_state_path()?;
+    let bytes = fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+pub fn load_live_server_state() -> Option<ManagedServerState> {
+    let state = load_server_state()?;
+    if process_alive(state.pid) {
+        Some(state)
+    } else {
+        remove_server_state();
+        remove_server_key();
+        None
+    }
+}
+
+fn save_server_state(state: &ManagedServerState) -> Result<(), String> {
+    let path = server_state_path().ok_or("Could not resolve local-llm state directory.")?;
+    let bytes = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
+    write_file_atomic_private(&path, &bytes)
+}
+
+fn remove_server_state() {
+    if let Some(path) = server_state_path() {
+        let _ = fs::remove_file(path);
+    }
+}
+
+pub fn resolve_local_api_key(endpoint_base: &str) -> ResolvedLocalApiKey {
+    let normalized = normalize_loopback_endpoint_base(endpoint_base)
+        .unwrap_or_else(|_| endpoint_base.trim().to_owned());
+
+    if let Some(state) = load_live_server_state() {
+        if endpoint_matches_managed(&state, &normalized) && state.auth_enabled {
+            return match load_server_key() {
+                Some(key) => ResolvedLocalApiKey::Managed(key),
+                None => ResolvedLocalApiKey::ManagedKeyUnavailable,
+            };
+        }
+    }
+
+    match std::env::var(LOCAL_LLM_API_KEY_ENV) {
+        Ok(raw) if !raw.is_empty() => {
+            let trimmed = raw.trim();
+            if is_valid_api_key(trimmed) {
+                ResolvedLocalApiKey::EnvOverride(trimmed.to_owned())
+            } else {
+                ResolvedLocalApiKey::InvalidEnvKey
+            }
+        }
+        Err(std::env::VarError::NotUnicode(_)) => ResolvedLocalApiKey::InvalidEnvKey,
+        _ => ResolvedLocalApiKey::UnauthenticatedDefault,
+    }
+}
+
+fn process_alive(pid: u32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if rc != 0 {
+            return false;
+        }
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some(after_comm) = stat.rfind(')').and_then(|idx| stat.get(idx + 1..)) else {
+            return false;
+        };
+        let Some(state_ch) = after_comm.trim_start().chars().next() else {
+            return false;
+        };
+        if matches!(state_ch, 'Z' | 'X' | 'x') {
+            return false;
+        }
+        let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline")) else {
+            return false;
+        };
+        if cmdline.is_empty() {
+            return false;
+        }
+        let cmd_str = String::from_utf8_lossy(&cmdline).to_ascii_lowercase();
+        cmd_str.contains("llama-server")
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if rc != 0 {
+            return false;
+        }
+        if let Ok(state_out) = Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "state="])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if state_out.status.success() {
+                let st = String::from_utf8_lossy(&state_out.stdout);
+                if st.trim().starts_with('Z') {
+                    return false;
+                }
+            }
+        }
+        let Ok(comm_out) = Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "comm="])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return false;
+        };
+        if !comm_out.status.success() {
+            return false;
+        }
+        let comm = String::from_utf8_lossy(&comm_out.stdout).to_ascii_lowercase();
+        comm.contains("llama-server")
+    }
+
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+    {
+        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let Ok(out) = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+        stdout.contains("llama-server") && stdout.contains(&format!("\"{pid}\""))
+    }
+
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        false
+    }
+}
+
+fn kill_and_reap_child(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        if pid > 1 {
+            let pgid = -(pid as libc::pid_t);
+            unsafe {
+                let _ = libc::kill(pgid, libc::SIGTERM);
+                let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            }
+        }
+    }
+    let _ = child.kill();
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        if pid > 1 {
+            let pgid = -(pid as libc::pid_t);
+            unsafe {
+                let _ = libc::kill(pgid, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.wait();
+}
+
+/// Stop any managed `llama-server` process cleanly.
+pub fn stop_managed_server() -> Result<bool, String> {
+    let Some(state) = load_server_state() else {
+        remove_server_key();
+        return Ok(false);
+    };
+    let mut stopped = false;
+
+    if process_alive(state.pid) {
+        #[cfg(unix)]
+        {
+            let pid = state.pid as libc::pid_t;
+            unsafe {
+                let _ = libc::kill(-pid, libc::SIGTERM);
+                let _ = libc::kill(pid, libc::SIGTERM);
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline && process_alive(state.pid) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if process_alive(state.pid) {
+                unsafe {
+                    let _ = libc::kill(-pid, libc::SIGKILL);
+                    let _ = libc::kill(pid, libc::SIGKILL);
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            stopped = true;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = Command::new("taskkill")
+                .args(["/PID", &state.pid.to_string(), "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && process_alive(state.pid) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            stopped = true;
+        }
+    }
+
+    remove_server_state();
+    remove_server_key();
+    Ok(stopped)
+}
+
+/// Query `/health` and `/v1/models` on a loopback endpoint.
+pub async fn probe_server(endpoint_base: &str) -> LocalServerStatus {
+    let base = match normalize_loopback_endpoint_base(endpoint_base) {
+        Ok(b) => b,
+        Err(detail) => {
+            return LocalServerStatus {
+                healthy: false,
+                managed: false,
+                endpoint_base: endpoint_base.trim().to_owned(),
+                active_model: None,
+                served_models: Vec::new(),
+                state: None,
+                detail,
+            };
+        }
+    };
+
+    let health_url = health_url_from_base(&base);
+    let models_url = format!("{}/models", base.trim_end_matches('/'));
+
+    let saved = load_live_server_state();
+    let managed = saved
+        .as_ref()
+        .is_some_and(|s| endpoint_matches_managed(s, &base));
+
+    let resolved_key = resolve_local_api_key(&base);
+    let managed_key_missing = matches!(resolved_key, ResolvedLocalApiKey::ManagedKeyUnavailable);
+    let invalid_env_key = matches!(resolved_key, ResolvedLocalApiKey::InvalidEnvKey);
+    let bearer_token = match &resolved_key {
+        ResolvedLocalApiKey::Managed(k) | ResolvedLocalApiKey::EnvOverride(k) => Some(k.as_str()),
+        _ => None,
+    };
+
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()
+    else {
+        return LocalServerStatus {
+            healthy: false,
+            managed,
+            endpoint_base: base,
+            active_model: saved
+                .as_ref()
+                .filter(|_| managed)
+                .map(|s| s.model_id.clone()),
+            served_models: Vec::new(),
+            state: if managed { saved } else { None },
+            detail: "HTTP client unavailable".into(),
+        };
+    };
+
+    let health_ok = match client.get(&health_url).send().await {
+        Ok(resp) if resp.status().is_success() => true,
+        Ok(resp) if resp.status().as_u16() == 503 => {
+            return LocalServerStatus {
+                healthy: false,
+                managed,
+                endpoint_base: base,
+                active_model: saved
+                    .as_ref()
+                    .filter(|_| managed)
+                    .map(|s| s.model_id.clone()),
+                served_models: Vec::new(),
+                state: if managed { saved } else { None },
+                detail: "Local LLM server is loading model weights…".into(),
+            };
+        }
+        _ => false,
+    };
+
+    let mut served_models = Vec::new();
+    let mut models_unauthorized = false;
+    let mut models_req = client.get(&models_url);
+    if let Some(token) = bearer_token {
+        models_req = models_req.bearer_auth(token);
+    }
+    let models_ok = match models_req.send().await {
+        Ok(resp) if resp.status().is_success() => {
+            if let Ok(bytes) = resp.bytes().await {
+                if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                    if let Some(arr) = val["data"].as_array() {
+                        for item in arr {
+                            if let Some(id) = item["id"].as_str().filter(|s| !s.is_empty()) {
+                                served_models.push(id.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            true
+        }
+        Ok(resp) if matches!(resp.status().as_u16(), 401 | 403) => {
+            models_unauthorized = true;
+            false
+        }
+        _ => false,
+    };
+
+    let healthy = !models_unauthorized
+        && !managed_key_missing
+        && !invalid_env_key
+        && (health_ok || (models_ok && !served_models.is_empty()));
+    let active_model = saved
+        .as_ref()
+        .filter(|_| managed)
+        .map(|s| s.model_id.clone())
+        .or_else(|| served_models.first().cloned());
+
+    let detail = if managed_key_missing {
+        "Managed Local LLM API key is missing or unreadable (restart server to regenerate server.key)."
+            .into()
+    } else if models_unauthorized {
+        "Local LLM endpoint rejected authentication (HTTP 401/403). Check server.key or PERSONAS_LOCAL_LLM_API_KEY."
+            .into()
+    } else if invalid_env_key {
+        "PERSONAS_LOCAL_LLM_API_KEY contains invalid characters.".into()
+    } else if healthy {
+        if let Some(m) = &active_model {
+            format!("Running · serving {m}")
+        } else {
+            "Running".into()
+        }
+    } else if managed
+        && saved
+            .as_ref()
+            .is_some_and(|s| s.status.eq_ignore_ascii_case("starting"))
+    {
+        "Local LLM server is starting…".into()
+    } else {
+        "Local LLM server is not running".into()
+    };
+
+    LocalServerStatus {
+        healthy,
+        managed,
+        endpoint_base: base,
+        active_model,
+        served_models,
+        state: if managed { saved } else { None },
+        detail,
+    }
+}
+
+pub fn probe_server_blocking(endpoint_base: &str) -> LocalServerStatus {
+    let base = endpoint_base.to_owned();
+    let run = move || match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt.block_on(probe_server(&base)),
+        Err(_) => LocalServerStatus {
+            healthy: false,
+            managed: false,
+            endpoint_base: base,
+            active_model: None,
+            served_models: Vec::new(),
+            state: None,
+            detail: "Async runtime unavailable".into(),
+        },
+    };
+    if tokio::runtime::Handle::try_current().is_ok() {
+        let fallback_base = endpoint_base.to_owned();
+        std::thread::spawn(run)
+            .join()
+            .unwrap_or_else(|_| LocalServerStatus {
+                healthy: false,
+                managed: false,
+                endpoint_base: fallback_base,
+                active_model: None,
+                served_models: Vec::new(),
+                state: None,
+                detail: "Local LLM probe thread panicked".into(),
+            })
+    } else {
+        run()
+    }
+}
+
+/// Locate an existing working `llama-server` binary (explicit override, managed `bin/current`, `bin`, or PATH).
+pub fn find_installed_llama_server() -> Option<(PathBuf, Option<PathBuf>)> {
+    if let Ok(custom) = std::env::var("AI_PERSONAS_LLAMA_SERVER") {
+        let p = PathBuf::from(custom.trim());
+        if p.is_file() && verify_llama_binary(&p, p.parent()) {
+            let parent = p.parent().map(Path::to_path_buf);
+            return Some((p, parent));
+        }
+    }
+    if let Some(bin_dir) = super::bin_dir() {
+        let current_dir = bin_dir.join("current");
+        let current_bin = current_dir.join(llama_server_exe_name());
+        if current_bin.is_file() && verify_llama_binary(&current_bin, Some(&current_dir)) {
+            return Some((current_bin, Some(current_dir)));
+        }
+        let direct = bin_dir.join(llama_server_exe_name());
+        if direct.is_file() && verify_llama_binary(&direct, Some(&bin_dir)) {
+            return Some((direct, Some(bin_dir)));
+        }
+        if let Ok(entries) = fs::read_dir(&bin_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() && path != current_dir {
+                    let fname = entry.file_name();
+                    if fname.to_string_lossy().starts_with("extract-") {
+                        continue;
+                    }
+                    let sub = path.join(llama_server_exe_name());
+                    if sub.is_file() && verify_llama_binary(&sub, Some(&path)) {
+                        return Some((sub, Some(path)));
+                    }
+                }
+            }
+        }
+    }
+    if verify_llama_binary(Path::new(llama_server_exe_name()), None) {
+        return Some((PathBuf::from(llama_server_exe_name()), None));
+    }
+    None
+}
+
+fn llama_server_exe_name() -> &'static str {
+    if cfg!(windows) {
+        "llama-server.exe"
+    } else {
+        "llama-server"
+    }
+}
+
+fn verify_llama_binary(bin: &Path, lib_dir: Option<&Path>) -> bool {
+    let mut cmd = Command::new(bin);
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(dir) = lib_dir {
+        apply_library_path(&mut cmd, dir);
+    }
+    cmd.status().is_ok_and(|s| s.success())
+}
+
+fn binary_help_text(bin: &Path, lib_dir: Option<&Path>) -> String {
+    let mut cmd = Command::new(bin);
+    cmd.arg("--help").stdin(Stdio::null());
+    if let Some(dir) = lib_dir {
+        apply_library_path(&mut cmd, dir);
+    }
+    let Ok(out) = cmd.output() else {
+        return String::new();
+    };
+    format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+fn probe_llama_gpu_devices_checked(bin: &Path, lib_dir: Option<&Path>) -> Option<Vec<String>> {
+    let mut cmd = Command::new(bin);
+    cmd.arg("--list-devices").stdin(Stdio::null());
+    if let Some(dir) = lib_dir {
+        apply_library_path(&mut cmd, dir);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut in_section = false;
+    let mut devices = Vec::new();
+    for line in combined.lines() {
+        let trimmed = line.trim();
+        if trimmed.to_ascii_lowercase().starts_with("available devices:") {
+            in_section = true;
+            continue;
+        }
+        if !in_section || trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower == "(none)"
+            || lower == "none"
+            || lower.contains("llvmpipe")
+            || lower.contains("lavapipe")
+            || lower.contains("swiftshader")
+            || lower.contains("softpipe")
+            || lower.contains("microsoft basic render")
+        {
+            continue;
+        }
+        if lower.starts_with("cpu:") || lower.starts_with("blas:") {
+            continue;
+        }
+        if trimmed.contains(':') {
+            devices.push(trimmed.to_owned());
+        }
+    }
+    Some(devices)
+}
+
+/// Probe hardware GPU devices actually usable by a `llama-server` binary via `--list-devices`,
+/// filtering out `(none)` and software rasterizers such as `llvmpipe`.
+pub fn probe_llama_gpu_devices(bin: &Path, lib_dir: Option<&Path>) -> Vec<String> {
+    probe_llama_gpu_devices_checked(bin, lib_dir).unwrap_or_default()
+}
+
+fn load_install_meta(dir: &Path) -> Option<InstallMeta> {
+    let bytes = fs::read(dir.join("install-meta.json")).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn save_install_meta(dir: &Path, meta: &InstallMeta) {
+    if let Ok(bytes) = serde_json::to_vec_pretty(meta) {
+        let _ = fs::write(dir.join("install-meta.json"), bytes);
+    }
+}
+
+fn apply_library_path(cmd: &mut Command, lib_dir: &Path) {
+    #[cfg(target_os = "linux")]
+    {
+        let mut paths = vec![lib_dir.to_path_buf()];
+        if let Some(old) = std::env::var_os("LD_LIBRARY_PATH") {
+            paths.extend(std::env::split_paths(&old));
+        }
+        for extra in ["/usr/local/cuda/lib64", "/opt/rocm/lib"] {
+            let p = PathBuf::from(extra);
+            if p.is_dir() && !paths.contains(&p) {
+                paths.push(p);
+            }
+        }
+        if let Ok(joined) = std::env::join_paths(paths) {
+            cmd.env("LD_LIBRARY_PATH", joined);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut paths = vec![lib_dir.to_path_buf()];
+        if let Some(old) = std::env::var_os("DYLD_LIBRARY_PATH") {
+            paths.extend(std::env::split_paths(&old));
+        }
+        if let Ok(joined) = std::env::join_paths(paths) {
+            cmd.env("DYLD_LIBRARY_PATH", joined);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut paths = vec![lib_dir.to_path_buf()];
+        if let Some(old) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&old));
+        }
+        if let Ok(joined) = std::env::join_paths(paths) {
+            cmd.env("PATH", joined);
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (cmd, lib_dir);
+    }
+}
+
+struct ReleaseCandidate {
+    asset_name: String,
+    url: String,
+    is_gpu_build: bool,
+    cudart_asset: Option<(String, String)>,
+}
+
+fn release_url(tag: &str, name: &str) -> String {
+    format!("https://github.com/ggml-org/llama.cpp/releases/download/{tag}/{name}")
+}
+
+fn cuda_version_at_least(cuda_version: Option<&str>, req_major: u32, req_minor: u32) -> bool {
+    let Some(ver) = cuda_version else {
+        return false;
+    };
+    let mut parts = ver.trim().split('.');
+    let major = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    major > req_major || (major == req_major && minor >= req_minor)
+}
+
+fn release_asset_candidates(hw: &LocalHardwareProfile, tag: &str) -> Vec<ReleaseCandidate> {
+    let mut out: Vec<ReleaseCandidate> = Vec::new();
+    let arch = std::env::consts::ARCH;
+    let os = std::env::consts::OS;
+
+    let mut push = |name: String, is_gpu_build: bool, cudart_name: Option<String>| {
+        let url = release_url(tag, &name);
+        let cudart_asset = cudart_name.map(|c| {
+            let cu_url = release_url(tag, &c);
+            (c, cu_url)
+        });
+        out.push(ReleaseCandidate {
+            asset_name: name,
+            url,
+            is_gpu_build,
+            cudart_asset,
+        });
+    };
+
+    if os == "linux" && arch == "x86_64" {
+        match &hw.accelerator {
+            AcceleratorKind::Cuda { cuda_version } => {
+                let cuda_135 = (
+                    format!("llama-{tag}-bin-ubuntu-cuda-13.5-x64.tar.gz"),
+                    format!("cudart-llama-{tag}-bin-ubuntu-cuda-13.5-x64.tar.gz"),
+                );
+                let cuda_128 = (
+                    format!("llama-{tag}-bin-ubuntu-cuda-12.8-x64.tar.gz"),
+                    format!("cudart-llama-{tag}-bin-ubuntu-cuda-12.8-x64.tar.gz"),
+                );
+                if cuda_version_at_least(cuda_version.as_deref(), 13, 5) {
+                    push(cuda_135.0, true, Some(cuda_135.1));
+                    push(cuda_128.0, true, Some(cuda_128.1));
+                } else {
+                    push(cuda_128.0, true, Some(cuda_128.1));
+                    if cuda_version.is_none() {
+                        push(cuda_135.0, true, Some(cuda_135.1));
+                    }
+                }
+                push(format!("llama-{tag}-bin-ubuntu-vulkan-x64.tar.gz"), true, None);
+                push(format!("llama-{tag}-bin-ubuntu-x64.tar.gz"), false, None);
+            }
+            AcceleratorKind::Rocm => {
+                push(format!("llama-{tag}-bin-ubuntu-rocm-10.0-x64.tar.gz"), true, None);
+                push(format!("llama-{tag}-bin-ubuntu-vulkan-x64.tar.gz"), true, None);
+                push(format!("llama-{tag}-bin-ubuntu-x64.tar.gz"), false, None);
+            }
+            AcceleratorKind::Vulkan => {
+                push(format!("llama-{tag}-bin-ubuntu-vulkan-x64.tar.gz"), true, None);
+                push(format!("llama-{tag}-bin-ubuntu-x64.tar.gz"), false, None);
+            }
+            AcceleratorKind::Cpu | AcceleratorKind::Metal => {
+                push(format!("llama-{tag}-bin-ubuntu-x64.tar.gz"), false, None);
+            }
+        }
+    } else if os == "linux" && arch == "aarch64" {
+        if matches!(hw.accelerator, AcceleratorKind::Cuda { .. }) {
+            push(
+                format!("llama-{tag}-bin-ubuntu-cuda-13.5-arm64.tar.gz"),
+                true,
+                Some(format!("cudart-llama-{tag}-bin-ubuntu-cuda-13.5-arm64.tar.gz")),
+            );
+        }
+        if hw.has_gpu() {
+            push(format!("llama-{tag}-bin-ubuntu-vulkan-arm64.tar.gz"), true, None);
+        }
+        push(format!("llama-{tag}-bin-ubuntu-arm64.tar.gz"), false, None);
+    } else if os == "macos" && arch == "aarch64" {
+        push(
+            format!("llama-{tag}-bin-macos-arm64.tar.gz"),
+            hw.has_gpu(),
+            None,
+        );
+    } else if os == "macos" {
+        push(format!("llama-{tag}-bin-macos-x64.tar.gz"), false, None);
+    } else if os == "windows" && arch == "x86_64" {
+        match &hw.accelerator {
+            AcceleratorKind::Cuda { cuda_version } => {
+                // Note: Windows cudart companion zip filenames intentionally omit `{tag}`.
+                let cuda_135 = (
+                    format!("llama-{tag}-bin-win-cuda-13.5-x64.zip"),
+                    "cudart-llama-bin-win-cuda-13.5-x64.zip".to_owned(),
+                );
+                let cuda_124 = (
+                    format!("llama-{tag}-bin-win-cuda-12.4-x64.zip"),
+                    "cudart-llama-bin-win-cuda-12.4-x64.zip".to_owned(),
+                );
+                if cuda_version_at_least(cuda_version.as_deref(), 13, 5) {
+                    push(cuda_135.0, true, Some(cuda_135.1));
+                    push(cuda_124.0, true, Some(cuda_124.1));
+                } else {
+                    push(cuda_124.0, true, Some(cuda_124.1));
+                    if cuda_version.is_none() {
+                        push(cuda_135.0, true, Some(cuda_135.1));
+                    }
+                }
+                push(format!("llama-{tag}-bin-win-vulkan-x64.zip"), true, None);
+                push(format!("llama-{tag}-bin-win-cpu-x64.zip"), false, None);
+            }
+            AcceleratorKind::Rocm => {
+                push(format!("llama-{tag}-bin-win-rocm-10.0-x64.zip"), true, None);
+                push(format!("llama-{tag}-bin-win-vulkan-x64.zip"), true, None);
+                push(format!("llama-{tag}-bin-win-cpu-x64.zip"), false, None);
+            }
+            AcceleratorKind::Vulkan => {
+                push(format!("llama-{tag}-bin-win-vulkan-x64.zip"), true, None);
+                push(format!("llama-{tag}-bin-win-cpu-x64.zip"), false, None);
+            }
+            AcceleratorKind::Cpu | AcceleratorKind::Metal => {
+                push(format!("llama-{tag}-bin-win-cpu-x64.zip"), false, None);
+            }
+        }
+    } else if os == "windows" && arch == "aarch64" {
+        if matches!(hw.accelerator, AcceleratorKind::Cuda { .. }) {
+            push(
+                format!("llama-{tag}-bin-win-cuda-13.5-arm64.zip"),
+                true,
+                Some("cudart-llama-bin-win-cuda-13.5-arm64.zip".to_owned()),
+            );
+        }
+        if hw.has_gpu() {
+            push(format!("llama-{tag}-bin-win-vulkan-arm64.zip"), true, None);
+        }
+        push(format!("llama-{tag}-bin-win-cpu-arm64.zip"), false, None);
+    }
+
+    out
+}
+
+fn cleanup_download_artifacts(dest: &Path) {
+    let _ = fs::remove_file(dest);
+    let _ = fs::remove_file(PathBuf::from(format!("{}.part", dest.display())));
+    let _ = fs::remove_file(PathBuf::from(format!("{}.etag", dest.display())));
+}
+
+fn cleanup_stale_extract_dirs(bin_root: &Path) {
+    if let Ok(entries) = fs::read_dir(bin_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && entry.file_name().to_string_lossy().starts_with("extract-") {
+                let _ = fs::remove_dir_all(path);
+            }
+        }
+    }
+}
+
+fn extract_archive(archive_path: &Path, asset_name: &str, extract_dir: &Path) -> Result<(), String> {
+    let _ = fs::remove_dir_all(extract_dir);
+    fs::create_dir_all(extract_dir).map_err(|e| format!("Failed creating extract dir: {e}"))?;
+    if asset_name.ends_with(".tar.gz") {
+        let out = Command::new("tar")
+            .args(["-xzf"])
+            .arg(archive_path)
+            .arg("-C")
+            .arg(extract_dir)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("Failed executing tar: {e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            if stderr.is_empty() {
+                Err(format!("tar extraction failed ({})", out.status))
+            } else {
+                Err(format!("tar extraction failed: {stderr}"))
+            }
+        }
+    } else {
+        extract_zip_file(archive_path, extract_dir)
+    }
+}
+
+fn is_shared_lib_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".dll")
+        || lower.ends_with(".so")
+        || lower.contains(".so.")
+        || lower.ends_with(".dylib")
+}
+
+fn copy_shared_libs_recursive(src_dir: &Path, dst_dir: &Path) -> Result<usize, String> {
+    let mut copied = 0usize;
+    let entries = fs::read_dir(src_dir)
+        .map_err(|e| format!("Failed reading extracted cudart dir {}: {e}", src_dir.display()))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.is_dir() {
+            copied += copy_shared_libs_recursive(&path, dst_dir)?;
+            continue;
+        }
+        let fname = entry.file_name();
+        let fname_str = fname.to_string_lossy();
+        if !is_shared_lib_filename(&fname_str) {
+            continue;
+        }
+        let dst = dst_dir.join(&fname);
+        let _ = fs::remove_file(&dst);
+
+        #[cfg(unix)]
+        if meta.file_type().is_symlink() {
+            if let Ok(target) = fs::read_link(&path) {
+                if target.components().count() == 1 {
+                    std::os::unix::fs::symlink(&target, &dst).map_err(|e| {
+                        format!("Failed creating symlink {}: {e}", dst.display())
+                    })?;
+                    copied += 1;
+                    continue;
+                }
+            }
+        }
+
+        if path.is_file() {
+            fs::copy(&path, &dst).map_err(|e| {
+                format!(
+                    "Failed copying shared library {} -> {}: {e}",
+                    path.display(),
+                    dst.display()
+                )
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o755));
+            }
+            copied += 1;
+        }
+    }
+    Ok(copied)
+}
+
+/// Ensure `llama-server` is installed locally; downloads the appropriate GPU or CPU build
+/// from official `ggml-org/llama.cpp` releases if not yet present, upgrading cached
+/// builds when a GPU is present or the pinned tag changed.
+pub async fn ensure_llama_server(
+    hw: &LocalHardwareProfile,
+    on_progress: &(dyn Fn(PullProgress) + Send + Sync),
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<(PathBuf, Option<PathBuf>), String> {
+    // 1. Honor explicit user override immediately.
+    if let Ok(custom) = std::env::var("AI_PERSONAS_LLAMA_SERVER") {
+        let p = PathBuf::from(custom.trim());
+        if p.is_file() && verify_llama_binary(&p, p.parent()) {
+            let parent = p.parent().map(Path::to_path_buf);
+            return Ok((p, parent));
+        }
+    }
+
+    let tag = PINNED_LLAMA_CPP_TAG;
+    let bin_root = super::bin_dir().ok_or("Could not resolve local-llm binary directory.")?;
+    let current_dir = bin_root.join("current");
+    let current_bin = current_dir.join(llama_server_exe_name());
+
+    let mut existing_usable_fallback: Option<(PathBuf, Option<PathBuf>)> = None;
+
+    // 2. Inspect cached managed `bin/current/` installation.
+    if current_bin.is_file() && verify_llama_binary(&current_bin, Some(&current_dir)) {
+        let meta = load_install_meta(&current_dir);
+        let tag_matches = meta.as_ref().is_some_and(|m| m.tag == tag);
+        if hw.has_gpu() {
+            let gpu_devs = probe_llama_gpu_devices(&current_bin, Some(&current_dir));
+            if !gpu_devs.is_empty() && tag_matches {
+                return Ok((current_bin, Some(current_dir)));
+            }
+            on_progress(PullProgress {
+                phase: "runtime_install".into(),
+                message: format!(
+                    "Upgrading cached llama-server for {} GPU acceleration ({tag})…",
+                    hw.accelerator.short_tag()
+                ),
+                downloaded_bytes: 0,
+                total_bytes: None,
+                speed_bytes_per_sec: 0.0,
+            });
+            let _ = stop_managed_server();
+            existing_usable_fallback = Some((current_bin.clone(), Some(current_dir.clone())));
+        } else if meta.as_ref().is_none_or(|m| m.tag == tag) {
+            return Ok((current_bin, Some(current_dir)));
+        } else {
+            on_progress(PullProgress {
+                phase: "runtime_install".into(),
+                message: format!("Upgrading cached llama-server to {tag}…"),
+                downloaded_bytes: 0,
+                total_bytes: None,
+                speed_bytes_per_sec: 0.0,
+            });
+            let _ = stop_managed_server();
+            existing_usable_fallback = Some((current_bin.clone(), Some(current_dir.clone())));
+        }
+    } else if let Some((found_bin, found_lib)) = find_installed_llama_server() {
+        if !hw.has_gpu() || !probe_llama_gpu_devices(&found_bin, found_lib.as_deref()).is_empty() {
+            return Ok((found_bin, found_lib));
+        }
+        existing_usable_fallback = Some((found_bin, found_lib));
+    }
+
+    fs::create_dir_all(&bin_root).map_err(|e| format!("Failed creating bin dir: {e}"))?;
+    cleanup_stale_extract_dirs(&bin_root);
+
+    let candidates = release_asset_candidates(hw, tag);
+    if candidates.is_empty() {
+        if let Some(fallback) = existing_usable_fallback {
+            return Ok(fallback);
+        }
+        return Err(format!(
+            "No prebuilt llama.cpp release matched {}/{}. Install llama-server in PATH or set AI_PERSONAS_LLAMA_SERVER.",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ));
+    }
+
+    let mut last_err = String::new();
+    for candidate in candidates {
+        if cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err("Cancelled llama-server installation.".into());
+        }
+        let asset_name = candidate.asset_name;
+        on_progress(PullProgress {
+            phase: "runtime_install".into(),
+            message: format!("Downloading llama.cpp runtime ({asset_name})…"),
+            downloaded_bytes: 0,
+            total_bytes: None,
+            speed_bytes_per_sec: 0.0,
+        });
+
+        let archive_path = bin_root.join(&asset_name);
+        if let Err(e) = download_file_resumable(
+            &candidate.url,
+            &archive_path,
+            false,
+            "runtime_install",
+            &asset_name,
+            on_progress,
+            cancel.clone(),
+        )
+        .await
+        {
+            last_err = e;
+            cleanup_download_artifacts(&archive_path);
+            if cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err("Cancelled llama-server installation.".into());
+            }
+            continue;
+        }
+
+        on_progress(PullProgress {
+            phase: "runtime_install".into(),
+            message: format!("Extracting {asset_name}…"),
+            downloaded_bytes: 0,
+            total_bytes: None,
+            speed_bytes_per_sec: 0.0,
+        });
+
+        let extract_dir = bin_root.join(format!("extract-{tag}"));
+        let extracted = extract_archive(&archive_path, &asset_name, &extract_dir);
+        cleanup_download_artifacts(&archive_path);
+        if let Err(e) = extracted {
+            last_err = e;
+            let _ = fs::remove_dir_all(&extract_dir);
+            continue;
+        }
+
+        let Some((bin_path, lib_dir)) = locate_binary_in_dir(&extract_dir, llama_server_exe_name())
+        else {
+            last_err = format!("Archive {asset_name} did not contain llama-server.");
+            let _ = fs::remove_dir_all(&extract_dir);
+            continue;
+        };
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755));
+        }
+
+        let mut runnable = verify_llama_binary(&bin_path, Some(&lib_dir));
+        let mut gpu_devs = if runnable {
+            probe_llama_gpu_devices(&bin_path, Some(&lib_dir))
+        } else {
+            Vec::new()
+        };
+
+        // For CUDA archives, only download companion `cudart` runtime libraries if
+        // `llama-server --list-devices` did not expose any GPU devices with host libraries.
+        if candidate.is_gpu_build && gpu_devs.is_empty() {
+            if let Some((cudart_name, cudart_url)) = candidate.cudart_asset {
+                if cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
+                    let _ = fs::remove_dir_all(&extract_dir);
+                    return Err("Cancelled llama-server installation.".into());
+                }
+                on_progress(PullProgress {
+                    phase: "runtime_install".into(),
+                    message: format!("Downloading companion CUDA runtime ({cudart_name})…"),
+                    downloaded_bytes: 0,
+                    total_bytes: None,
+                    speed_bytes_per_sec: 0.0,
+                });
+                let cudart_archive = bin_root.join(&cudart_name);
+                let cudart_extract = bin_root.join(format!("extract-cudart-{tag}"));
+                let dl_res = download_file_resumable(
+                    &cudart_url,
+                    &cudart_archive,
+                    false,
+                    "runtime_install",
+                    &cudart_name,
+                    on_progress,
+                    cancel.clone(),
+                )
+                .await;
+                if dl_res.is_ok() {
+                    if extract_archive(&cudart_archive, &cudart_name, &cudart_extract).is_ok() {
+                        let _ = copy_shared_libs_recursive(&cudart_extract, &lib_dir);
+                    }
+                }
+                cleanup_download_artifacts(&cudart_archive);
+                let _ = fs::remove_dir_all(&cudart_extract);
+
+                runnable = verify_llama_binary(&bin_path, Some(&lib_dir));
+                gpu_devs = if runnable {
+                    probe_llama_gpu_devices(&bin_path, Some(&lib_dir))
+                } else {
+                    Vec::new()
+                };
+            }
+        }
+
+        if !runnable {
+            last_err = format!(
+                "Downloaded {asset_name} could not execute on this host (likely missing driver library); trying next fallback."
+            );
+            let _ = fs::remove_dir_all(&extract_dir);
+            continue;
+        }
+
+        if candidate.is_gpu_build && hw.has_gpu() && gpu_devs.is_empty() {
+            last_err = format!(
+                "Downloaded GPU build {asset_name} exposed no usable GPU devices via --list-devices; trying next fallback."
+            );
+            let _ = fs::remove_dir_all(&extract_dir);
+            continue;
+        }
+
+        let _ = stop_managed_server();
+        let target_dir = bin_root.join("current");
+        let _ = fs::remove_dir_all(&target_dir);
+        fs::rename(&lib_dir, &target_dir)
+            .map_err(|e| format!("Failed installing llama.cpp runtime: {e}"))?;
+        let _ = fs::remove_dir_all(&extract_dir);
+        save_install_meta(
+            &target_dir,
+            &InstallMeta {
+                tag: tag.to_owned(),
+                asset_name,
+                gpu_capable: !gpu_devs.is_empty(),
+            },
+        );
+        let final_bin = target_dir.join(llama_server_exe_name());
+        return Ok((final_bin, Some(target_dir)));
+    }
+
+    if let Some(fallback) = existing_usable_fallback {
+        return Ok(fallback);
+    }
+
+    Err(format!(
+        "Could not install a working llama-server binary: {last_err}"
+    ))
+}
+
+fn locate_binary_in_dir(root: &Path, name: &str) -> Option<(PathBuf, PathBuf)> {
+    let direct = root.join(name);
+    if direct.is_file() {
+        return Some((direct, root.to_path_buf()));
+    }
+    let entries = fs::read_dir(root).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = locate_binary_in_dir(&path, name) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn extract_zip_file(archive: &Path, dest: &Path) -> Result<(), String> {
+    let file = File::open(archive).map_err(|e| format!("Failed opening zip: {e}"))?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("Invalid zip archive: {e}"))?;
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
+        let Some(rel) = entry.enclosed_name() else {
+            continue;
+        };
+        let out = dest.join(rel);
+        if entry.is_dir() {
+            fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+        } else {
+            if let Some(parent) = out.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let mut writer = File::create(&out).map_err(|e| e.to_string())?;
+            std::io::copy(&mut entry, &mut writer).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn is_valid_gguf(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = f.metadata() else {
+        return false;
+    };
+    if meta.len() < 10_000_000 {
+        return false;
+    }
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).is_ok() && &magic == b"GGUF"
+}
+
+fn available_disk_bytes(dir: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let cpath = CString::new(dir.as_os_str().as_bytes()).ok()?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) };
+        if rc == 0 {
+            Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+        } else {
+            None
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
+fn format_byte_size(bytes: u64) -> String {
+    const GIB: f64 = 1_073_741_824.0;
+    const MIB: f64 = 1_048_576.0;
+    if bytes as f64 >= GIB {
+        format!("{:.2} GB", bytes as f64 / GIB)
+    } else {
+        format!("{:.1} MB", bytes as f64 / MIB)
+    }
+}
+
+fn http_error_hint(use_hf_auth: bool) -> &'static str {
+    if use_hf_auth {
+        " (check network or HF_TOKEN for gated repos)"
+    } else {
+        " (check network connectivity)"
+    }
+}
+
+/// Pull a GGUF model from Hugging Face into the local models directory
+/// with HTTP Range/ETag resume, disk-space check, live progress updates, and GGUF magic validation.
+pub async fn pull_model(
+    spec: &LocalModelSpec,
+    on_progress: &(dyn Fn(PullProgress) + Send + Sync),
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<PathBuf, String> {
+    let models_dir = super::models_dir().ok_or("Could not resolve local-llm models directory.")?;
+    fs::create_dir_all(&models_dir).map_err(|e| format!("Failed creating models dir: {e}"))?;
+
+    let target = models_dir.join(spec.local_filename());
+    if is_valid_gguf(&target) {
+        let size = fs::metadata(&target)
+            .map(|m| m.len())
+            .unwrap_or(spec.size_bytes);
+        on_progress(PullProgress {
+            phase: "model_pull".into(),
+            message: format!("Model {} already downloaded.", spec.display_name),
+            downloaded_bytes: size,
+            total_bytes: Some(size),
+            speed_bytes_per_sec: 0.0,
+        });
+        return Ok(target);
+    }
+    if target.exists() {
+        let _ = fs::remove_file(&target);
+    }
+
+    if spec.size_bytes > 0 {
+        let part = PathBuf::from(format!("{}.part", target.display()));
+        let existing_part = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        let needed = spec
+            .size_bytes
+            .saturating_sub(existing_part)
+            .saturating_add(256 * 1024 * 1024);
+        if let Some(avail) = available_disk_bytes(&models_dir) {
+            if avail < needed {
+                return Err(format!(
+                    "Insufficient disk space in {} to download {}: need {} free, only {} available.",
+                    models_dir.display(),
+                    spec.display_name,
+                    format_byte_size(needed),
+                    format_byte_size(avail),
+                ));
+            }
+        }
+    }
+
+    let url = spec.hf_download_url();
+    download_file_resumable(
+        &url,
+        &target,
+        true,
+        "model_pull",
+        &spec.display_name,
+        on_progress,
+        cancel,
+    )
+    .await?;
+
+    if !is_valid_gguf(&target) {
+        let _ = fs::remove_file(&target);
+        return Err(format!(
+            "Downloaded file for {} is not a valid GGUF model (missing GGUF header).",
+            spec.model_id
+        ));
+    }
+    Ok(target)
+}
+
+fn extract_etag(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    headers
+        .get(ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn parse_content_range(header: &str) -> Option<(u64, u64, Option<u64>)> {
+    let trimmed = header.trim();
+    let rest = trimmed
+        .strip_prefix("bytes ")
+        .or_else(|| trimmed.strip_prefix("BYTES "))?;
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (start_s, end_s) = range_part.split_once('-')?;
+    let start = start_s.trim().parse::<u64>().ok()?;
+    let end = end_s.trim().parse::<u64>().ok()?;
+    if start > end {
+        return None;
+    }
+    let total = if total_part.trim() == "*" {
+        None
+    } else {
+        Some(total_part.trim().parse::<u64>().ok()?)
+    };
+    Some((start, end, total))
+}
+
+async fn send_with_cancel(
+    req: reqwest::RequestBuilder,
+    cancel: Option<&Arc<AtomicBool>>,
+    label: &str,
+) -> Result<reqwest::Response, String> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(format!("Download cancelled for {label}."));
+    }
+    let send_fut = req.send();
+    tokio::pin!(send_fut);
+    let mut tick = tokio::time::interval(Duration::from_millis(200));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            biased;
+            res = &mut send_fut => {
+                return res.map_err(|e| format!("Download request failed for {label}: {e}"));
+            }
+            _ = tick.tick() => {
+                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    return Err(format!("Download cancelled for {label}."));
+                }
+            }
+        }
+    }
+}
+
+async fn download_file_resumable(
+    url: &str,
+    dest: &Path,
+    use_hf_auth: bool,
+    phase: &str,
+    label: &str,
+    on_progress: &(dyn Fn(PullProgress) + Send + Sync),
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<(), String> {
+    let part = PathBuf::from(format!("{}.part", dest.display()));
+    let etag_path = PathBuf::from(format!("{}.etag", dest.display()));
+
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(30))
+        .read_timeout(Duration::from_secs(120))
+        .user_agent("ai-personas/local-llm-v1")
+        .build()
+        .map_err(|e| format!("Failed initializing download client: {e}"))?;
+
+    for attempt in 0..2 {
+        let existing_bytes = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        let saved_etag = fs::read_to_string(&etag_path)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        let mut req = client.get(url);
+        if use_hf_auth {
+            req = add_hf_auth(req);
+        }
+        if existing_bytes > 0 {
+            req = req.header(RANGE, format!("bytes={existing_bytes}-"));
+            if let Some(etag) = &saved_etag {
+                req = req.header(IF_RANGE, etag);
+            }
+        }
+
+        let resp = send_with_cancel(req, cancel.as_ref(), label).await?;
+        let status = resp.status();
+
+        if status.as_u16() == 416 && existing_bytes > 0 {
+            // Check via HEAD whether `.part` is already the complete blob before wiping it.
+            let mut head_req = client.head(url);
+            if use_hf_auth {
+                head_req = add_hf_auth(head_req);
+            }
+            if let Ok(head_resp) = send_with_cancel(head_req, cancel.as_ref(), label).await {
+                if head_resp.status().is_success() {
+                    let head_len = head_resp.content_length().or_else(|| {
+                        head_resp
+                            .headers()
+                            .get(CONTENT_LENGTH)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.trim().parse::<u64>().ok())
+                    });
+                    let head_etag = extract_etag(head_resp.headers());
+                    let etag_ok = match (&saved_etag, &head_etag) {
+                        (Some(a), Some(b)) => a == b,
+                        _ => true,
+                    };
+                    if head_len == Some(existing_bytes) && etag_ok {
+                        fs::rename(&part, dest)
+                            .map_err(|e| format!("Failed finalizing {}: {e}", dest.display()))?;
+                        let _ = fs::remove_file(&etag_path);
+                        on_progress(PullProgress {
+                            phase: phase.into(),
+                            message: format!(
+                                "Downloaded {label} ({}).",
+                                format_byte_size(existing_bytes)
+                            ),
+                            downloaded_bytes: existing_bytes,
+                            total_bytes: Some(existing_bytes),
+                            speed_bytes_per_sec: 0.0,
+                        });
+                        return Ok(());
+                    }
+                }
+            }
+            let _ = fs::remove_file(&part);
+            let _ = fs::remove_file(&etag_path);
+            if attempt == 0 {
+                continue;
+            }
+            return Err(format!(
+                "Download for {label} returned HTTP 416 after restart{}.",
+                http_error_hint(use_hf_auth)
+            ));
+        }
+
+        if !status.is_success() {
+            return Err(format!(
+                "Download for {label} returned HTTP {}{}",
+                status.as_u16(),
+                http_error_hint(use_hf_auth)
+            ));
+        }
+
+        let resp_etag = extract_etag(resp.headers());
+
+        if status.as_u16() == 206 && existing_bytes > 0 {
+            let etag_changed = match (&saved_etag, &resp_etag) {
+                (Some(old), Some(new)) => old != new,
+                _ => false,
+            };
+            let range_parsed = resp
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range);
+            let range_valid = range_parsed
+                .is_some_and(|(start, _end, _total)| start == existing_bytes);
+
+            if etag_changed || !range_valid {
+                drop(resp);
+                let _ = fs::remove_file(&part);
+                let _ = fs::remove_file(&etag_path);
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(format!(
+                    "Upstream file or Content-Range changed while resuming {label}; restart failed."
+                ));
+            }
+
+            if saved_etag.is_none() {
+                if let Some(etag) = &resp_etag {
+                    let _ = fs::write(&etag_path, etag);
+                }
+            }
+
+            let expected_total = range_parsed
+                .and_then(|(_s, _e, total)| total)
+                .or_else(|| {
+                    resp.content_length()
+                        .map(|len| len.saturating_add(existing_bytes))
+                });
+            return stream_response_to_part(
+                resp,
+                &part,
+                &etag_path,
+                dest,
+                existing_bytes,
+                expected_total,
+                phase,
+                label,
+                on_progress,
+                cancel,
+            )
+            .await;
+        }
+
+        // Full 200 OK body from byte 0.
+        if let Some(etag) = &resp_etag {
+            let _ = fs::write(&etag_path, etag);
+        } else {
+            let _ = fs::remove_file(&etag_path);
+        }
+        let expected_total = resp.content_length();
+        return stream_response_to_part(
+            resp,
+            &part,
+            &etag_path,
+            dest,
+            0,
+            expected_total,
+            phase,
+            label,
+            on_progress,
+            cancel,
+        )
+        .await;
+    }
+
+    Err(format!("Failed downloading {label} after resume retry."))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_response_to_part(
+    resp: reqwest::Response,
+    part: &Path,
+    etag_path: &Path,
+    dest: &Path,
+    resume_offset: u64,
+    expected_total: Option<u64>,
+    phase: &str,
+    label: &str,
+    on_progress: &(dyn Fn(PullProgress) + Send + Sync),
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<(), String> {
+    if let (Some(total), Some(parent)) = (expected_total, dest.parent()) {
+        let remaining = total.saturating_sub(resume_offset);
+        if remaining > 50 * 1024 * 1024 {
+            let needed = remaining.saturating_add(128 * 1024 * 1024);
+            if let Some(avail) = available_disk_bytes(parent) {
+                if avail < needed {
+                    return Err(format!(
+                        "Insufficient disk space in {} for {label}: need {} more, only {} available.",
+                        parent.display(),
+                        format_byte_size(needed),
+                        format_byte_size(avail),
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut file = if resume_offset > 0 {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .open(part)
+            .map_err(|e| format!("Failed opening partial file: {e}"))?;
+        let actual_len = f
+            .metadata()
+            .map_err(|e| format!("Failed reading partial file metadata: {e}"))?
+            .len();
+        if actual_len != resume_offset {
+            return Err(format!(
+                "Partial download offset mismatch for {label} ({actual_len} != {resume_offset}); retry download."
+            ));
+        }
+        f.seek(SeekFrom::End(0))
+            .map_err(|e| format!("Failed seeking partial file: {e}"))?;
+        f
+    } else {
+        File::create(part).map_err(|e| format!("Failed creating partial file: {e}"))?
+    };
+
+    let mut downloaded = resume_offset;
+    let started = Instant::now();
+    let mut last_emit = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(Instant::now);
+    let mut emitted_any = false;
+    let mut stream = resp.bytes_stream();
+    let mut cancel_tick = tokio::time::interval(Duration::from_millis(200));
+    cancel_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        if cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
+            let _ = file.flush();
+            return Err(format!("Download cancelled for {label}."));
+        }
+        let next_chunk = tokio::select! {
+            biased;
+            chunk = stream.next() => chunk,
+            _ = cancel_tick.tick() => {
+                if cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
+                    let _ = file.flush();
+                    return Err(format!("Download cancelled for {label}."));
+                }
+                continue;
+            }
+        };
+        let Some(chunk) = next_chunk else {
+            break;
+        };
+        let bytes = chunk.map_err(|e| format!("Download stream error for {label}: {e}"))?;
+        file.write_all(&bytes)
+            .map_err(|e| format!("Disk write error for {label}: {e}"))?;
+        downloaded = downloaded.saturating_add(bytes.len() as u64);
+
+        if !emitted_any || last_emit.elapsed() >= Duration::from_millis(200) {
+            let elapsed = started.elapsed().as_secs_f64().max(0.05);
+            let session_bytes = downloaded.saturating_sub(resume_offset);
+            let speed = session_bytes as f64 / elapsed;
+            let pct_text = expected_total
+                .filter(|&t| t > 0)
+                .map(|t| format!("{:.1}%", (downloaded as f64 / t as f64) * 100.0))
+                .unwrap_or_else(|| format_byte_size(downloaded));
+            on_progress(PullProgress {
+                phase: phase.into(),
+                message: format!(
+                    "Pulling {label} · {pct_text} ({:.1} MB/s)",
+                    speed / 1_048_576.0
+                ),
+                downloaded_bytes: downloaded,
+                total_bytes: expected_total,
+                speed_bytes_per_sec: speed,
+            });
+            last_emit = Instant::now();
+            emitted_any = true;
+        }
+    }
+
+    file.flush().map_err(|e| format!("Flush error: {e}"))?;
+    drop(file);
+
+    if downloaded == 0 {
+        let _ = fs::remove_file(part);
+        let _ = fs::remove_file(etag_path);
+        return Err(format!("Download for {label} produced an empty file."));
+    }
+    if let Some(expected) = expected_total {
+        if downloaded != expected {
+            if downloaded > expected {
+                let _ = fs::remove_file(part);
+                let _ = fs::remove_file(etag_path);
+            }
+            return Err(format!(
+                "Incomplete download for {label}: received {} of {} bytes. Retry to resume.",
+                downloaded, expected
+            ));
+        }
+    }
+
+    fs::rename(part, dest).map_err(|e| format!("Failed finalizing {}: {e}", dest.display()))?;
+    let _ = fs::remove_file(etag_path);
+    on_progress(PullProgress {
+        phase: phase.into(),
+        message: format!("Downloaded {label} ({}).", format_byte_size(downloaded)),
+        downloaded_bytes: downloaded,
+        total_bytes: expected_total.or(Some(downloaded)),
+        speed_bytes_per_sec: 0.0,
+    });
+    Ok(())
+}
+
+struct CrossProcessLock {
+    _file: File,
+}
+
+impl CrossProcessLock {
+    async fn acquire(cancel: Option<&Arc<AtomicBool>>) -> Result<Option<Self>, String> {
+        let Some(dir) = super::state_dir() else {
+            return Ok(None);
+        };
+        ensure_private_state_dir(&dir)?;
+        let lock_path = dir.join("server.lock");
+        #[cfg(unix)]
+        {
+            use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
+            let file = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .mode(0o600)
+                .open(&lock_path)
+                .map_err(|e| format!("Failed opening local-llm lock file: {e}"))?;
+            loop {
+                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    return Err("Cancelled waiting for local LLM runtime lock.".into());
+                }
+                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+                if rc == 0 {
+                    return Ok(Some(Self { _file: file }));
+                }
+                let err = std::io::Error::last_os_error();
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+                return Err(format!("Failed locking {}: {err}", lock_path.display()));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = cancel;
+            let file = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .map_err(|e| format!("Failed opening local-llm lock file: {e}"))?;
+            Ok(Some(Self { _file: file }))
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum GpuLayersArg {
+    Zero,
+    All,
+    AutoFit,
+}
+
+#[derive(Clone, Debug)]
+struct LaunchConfig {
+    gpu_layers_arg: GpuLayersArg,
+    recorded_gpu_layers: i32,
+    threads: usize,
+    ctx_size: u32,
+    parallel_slots: u32,
+    kv_unified_per_slot: Option<u32>,
+    cache_type_k: &'static str,
+    cache_type_v: &'static str,
+    flash_attn: &'static str,
+    batch_size: u32,
+    ubatch_size: u32,
+    cache_ram_mib: u32,
+    use_numa_distribute: bool,
+    accel_label: String,
+}
+
+fn estimate_f16_kv_bytes_per_token(spec: &LocalModelSpec) -> f64 {
+    if spec.kv_bytes_per_token_f16 > 0 {
+        f64::from(spec.kv_bytes_per_token_f16)
+    } else {
+        (28_000.0 + spec.total_params_b.max(0.5).sqrt() * 38_000.0).clamp(28_672.0, 360_000.0)
+    }
+}
+
+fn compute_kv_gb(f16_bytes_per_tok: f64, ctx_tokens: u32, is_q8: bool) -> f64 {
+    let scale = if is_q8 { 34.0 / 64.0 } else { 1.0 };
+    (f16_bytes_per_tok * scale * ctx_tokens as f64) / 1_073_741_824.0
+}
+
+fn round_down_256(mib: f64) -> u32 {
+    ((mib / 256.0).floor().max(0.0) as u32) * 256
+}
+
+fn effective_available_ram_gb(hw: &LocalHardwareProfile) -> f64 {
+    if hw.ram_available_gb > 0.5 {
+        hw.ram_available_gb
+    } else {
+        hw.ram_total_gb * 0.75
+    }
+}
+
+fn compute_cache_ram_mib(
+    hw: &LocalHardwareProfile,
+    est: &ModelHardwareEstimate,
+    full_gpu_offload: bool,
+) -> u32 {
+    let avail_ram = effective_available_ram_gb(hw);
+    let is_unified_memory = !hw.gpus.is_empty() && hw.gpus.iter().all(|g| g.unified_memory);
+    if full_gpu_offload && !is_unified_memory {
+        let raw = (avail_ram * 0.45) * 1024.0;
+        let clamped = raw.clamp(1024.0, 8192.0);
+        (((clamped / 256.0).round() as u32) * 256).clamp(1024, 8192)
+    } else {
+        if hw.ram_total_gb <= 12.0 {
+            return 0;
+        }
+        let headroom_gb = (avail_ram - est.required_memory_gb - 2.5).max(0.0);
+        let raw = (headroom_gb * 0.45) * 1024.0;
+        let clamped = raw.clamp(0.0, 4096.0);
+        let rounded = round_down_256(clamped);
+        if rounded < 512 {
+            0
+        } else {
+            rounded.min(4096)
+        }
+    }
+}
+
+fn has_multi_numa_nodes() -> bool {
+    cfg!(target_os = "linux") && Path::new("/sys/devices/system/node/node1").exists()
+}
+
+fn build_cpu_launch_config(
+    spec: &LocalModelSpec,
+    model_path: &Path,
+    hw: &LocalHardwareProfile,
+    est: &ModelHardwareEstimate,
+) -> LaunchConfig {
+    let weights_gb = fs::metadata(model_path)
+        .ok()
+        .filter(|m| m.len() > 0)
+        .map(|m| m.len() as f64 / 1_073_741_824.0)
+        .unwrap_or_else(|| spec.size_gb());
+    let fit_ctx = est.recommended_ctx_size.clamp(4096, spec.context_length.max(4096));
+    let f16_bpt = estimate_f16_kv_bytes_per_token(spec);
+    let f16_kv_gb = compute_kv_gb(f16_bpt, fit_ctx, false);
+
+    // Prefer f16 KV + flash-attn on CPU whenever RAM comfortably allows it:
+    // avoids the 3.1x CPU prefill collapse from q8_0 KV dequantization kernels.
+    let avail_ram = effective_available_ram_gb(hw);
+    let use_f16_kv = (weights_gb + f16_kv_gb + 0.6) <= (avail_ram * 0.85);
+    let (cache_type_k, cache_type_v) = if use_f16_kv {
+        ("f16", "f16")
+    } else {
+        ("q8_0", "q8_0")
+    };
+    // Leave 2 cores of headroom on >=8-core CPUs so OS + Persona Studio UI never
+    // stall ggml thread barriers during local CPU inference.
+    let threads = if hw.physical_cores >= 8 {
+        (hw.physical_cores - 2).clamp(1, 30)
+    } else {
+        hw.physical_cores.clamp(1, 32)
+    };
+    let ubatch_size = if hw.ram_total_gb <= 12.0 { 256 } else { 512 };
+    let cache_ram_mib = compute_cache_ram_mib(hw, est, false);
+
+    LaunchConfig {
+        gpu_layers_arg: GpuLayersArg::Zero,
+        recorded_gpu_layers: 0,
+        threads,
+        ctx_size: fit_ctx,
+        parallel_slots: 1,
+        kv_unified_per_slot: None,
+        cache_type_k,
+        cache_type_v,
+        flash_attn: "on",
+        batch_size: 2048,
+        ubatch_size,
+        cache_ram_mib,
+        use_numa_distribute: has_multi_numa_nodes(),
+        accel_label: format!("CPU ({threads} threads, {cache_type_k} KV)"),
+    }
+}
+
+fn build_gpu_optimal_launch_config(
+    spec: &LocalModelSpec,
+    model_path: &Path,
+    hw: &LocalHardwareProfile,
+    est: &ModelHardwareEstimate,
+    use_f16_retry: bool,
+) -> LaunchConfig {
+    let weights_gb = fs::metadata(model_path)
+        .ok()
+        .filter(|m| m.len() > 0)
+        .map(|m| m.len() as f64 / 1_073_741_824.0)
+        .unwrap_or_else(|| spec.size_gb());
+    let f16_bpt = estimate_f16_kv_bytes_per_token(spec);
+    let is_q8 = !use_f16_retry;
+    let bytes_per_tok = f16_bpt * if is_q8 { 34.0 / 64.0 } else { 1.0 };
+
+    let is_unified = !hw.gpus.is_empty() && hw.gpus.iter().all(|g| g.unified_memory);
+    let usable_vram = if is_unified {
+        hw.total_vram_gb * 0.95
+    } else {
+        hw.total_vram_gb * 0.90
+    };
+    let base_vram = (weights_gb * 1.08) + 0.45;
+    let avail_kv_vram = (usable_vram - base_vram).max(0.0);
+    let max_kv_tokens = ((avail_kv_vram * 1_073_741_824.0) / bytes_per_tok.max(1024.0)) as u64;
+    let max_pool_ctx = ((max_kv_tokens / 4096) * 4096).min(u32::MAX as u64) as u32;
+
+    let per_slot_ctx = est
+        .recommended_ctx_size
+        .clamp(4096, spec.context_length.max(4096));
+
+    // Only enable 2 unified slots on >=20 GB GPUs when VRAM strictly fits the larger pool.
+    let (parallel_slots, ctx_size, kv_unified_per_slot) = if hw.total_vram_gb >= 20.0 {
+        let desired_pool = per_slot_ctx
+            .saturating_mul(2)
+            .min(spec.context_length.saturating_mul(2))
+            .min(131_072);
+        let verified_pool = desired_pool.min(max_pool_ctx);
+        let min_two_slot_pool = per_slot_ctx
+            .saturating_add((per_slot_ctx / 2).max(16_384))
+            .min(desired_pool);
+        if verified_pool >= min_two_slot_pool && verified_pool >= 32_768 {
+            (2, verified_pool, Some(per_slot_ctx.min(verified_pool)))
+        } else {
+            let single_ctx = if max_pool_ctx >= 16_384 {
+                per_slot_ctx.min(max_pool_ctx)
+            } else {
+                per_slot_ctx
+            };
+            (1, single_ctx, None)
+        }
+    } else {
+        let single_ctx = if max_pool_ctx >= 16_384 {
+            per_slot_ctx.min(max_pool_ctx)
+        } else {
+            per_slot_ctx
+        };
+        (1, single_ctx, None)
+    };
+
+    let threads = hw.physical_cores.clamp(1, 8);
+    let ubatch_size = if hw.ram_total_gb <= 12.0 { 256 } else { 512 };
+    let cache_ram_mib = compute_cache_ram_mib(hw, est, true);
+    let (cache_type_k, cache_type_v, flash_attn) = if use_f16_retry {
+        ("f16", "f16", "auto")
+    } else {
+        ("q8_0", "q8_0", "on")
+    };
+
+    let recorded_gpu_layers = if spec.num_layers > 0 {
+        i32::from(spec.num_layers)
+    } else {
+        99
+    };
+
+    LaunchConfig {
+        gpu_layers_arg: GpuLayersArg::All,
+        recorded_gpu_layers,
+        threads,
+        ctx_size,
+        parallel_slots,
+        kv_unified_per_slot,
+        cache_type_k,
+        cache_type_v,
+        flash_attn,
+        batch_size: 2048,
+        ubatch_size,
+        cache_ram_mib,
+        use_numa_distribute: false,
+        accel_label: hw.accelerator.label(),
+    }
+}
+
+fn build_gpu_partial_launch_config(
+    spec: &LocalModelSpec,
+    hw: &LocalHardwareProfile,
+    est: &ModelHardwareEstimate,
+) -> LaunchConfig {
+    // Leave 2 cores of headroom on >=8-core CPUs so OS + Persona Studio UI never
+    // stall ggml thread barriers during local CPU inference.
+    let threads = if hw.physical_cores >= 8 {
+        (hw.physical_cores - 2).clamp(1, 30)
+    } else {
+        hw.physical_cores.clamp(1, 32)
+    };
+    let ctx_size = est
+        .recommended_ctx_size
+        .clamp(4096, spec.context_length.max(4096));
+    let ubatch_size = if hw.ram_total_gb <= 12.0 { 256 } else { 512 };
+    let cache_ram_mib = compute_cache_ram_mib(hw, est, false);
+    let total_layers = if spec.num_layers > 0 {
+        f64::from(spec.num_layers)
+    } else {
+        40.0
+    };
+    let est_layers = ((f64::from(est.gpu_offload_pct) / 100.0) * total_layers)
+        .round()
+        .max(1.0) as i32;
+
+    LaunchConfig {
+        gpu_layers_arg: GpuLayersArg::AutoFit,
+        recorded_gpu_layers: est_layers,
+        threads,
+        ctx_size,
+        parallel_slots: 1,
+        kv_unified_per_slot: None,
+        cache_type_k: "f16",
+        cache_type_v: "f16",
+        flash_attn: "auto",
+        batch_size: 2048,
+        ubatch_size,
+        cache_ram_mib,
+        use_numa_distribute: false,
+        accel_label: format!("Hybrid {} + CPU", hw.accelerator.short_tag()),
+    }
+}
+
+/// Automatically install `llama-server` if needed, pull the GGUF model from Hugging Face if needed,
+/// and launch (or reuse) an authenticated `llama-server` on `127.0.0.1:<port>` tuned for the
+/// detected GPU or CPU.
+pub async fn ensure_model_running(
+    spec: &LocalModelSpec,
+    hw: &LocalHardwareProfile,
+    port: u16,
+    on_progress: &(dyn Fn(PullProgress) + Send + Sync),
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<ManagedServerState, String> {
+    let _in_proc_guard = RUNTIME_OP_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+    let _cross_proc_guard = CrossProcessLock::acquire(cancel.as_ref()).await?;
+
+    let endpoint_base = default_endpoint_base(port);
+    let current = probe_server(&endpoint_base).await;
+    if current.healthy
+        && current.managed
+        && current.active_model.as_deref() == Some(spec.model_id.as_str())
+        && current.state.as_ref().is_some_and(|s| s.auth_enabled)
+    {
+        if let Some(state) = current.state {
+            on_progress(PullProgress {
+                phase: "ready".into(),
+                message: format!(
+                    "Local LLM already running {} on port {port}.",
+                    spec.display_name
+                ),
+                downloaded_bytes: 1,
+                total_bytes: Some(1),
+                speed_bytes_per_sec: 0.0,
+            });
+            return Ok(state);
+        }
+    }
+
+    let (bin_path, lib_dir) = ensure_llama_server(hw, on_progress, cancel.clone()).await?;
+    let model_path = pull_model(spec, on_progress, cancel.clone()).await?;
+
+    if cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err("Cancelled starting local LLM server.".into());
+    }
+
+    if current.managed || load_server_state().is_some() {
+        on_progress(PullProgress {
+            phase: "server_start".into(),
+            message: "Stopping previous local LLM server instance…".into(),
+            downloaded_bytes: 0,
+            total_bytes: None,
+            speed_bytes_per_sec: 0.0,
+        });
+        let _ = stop_managed_server();
+    }
+
+    let est = hw.estimate_spec(spec);
+
+    let runtime_has_gpu = if hw.has_gpu() {
+        match probe_llama_gpu_devices_checked(&bin_path, lib_dir.as_deref()) {
+            Some(devs) => !devs.is_empty(),
+            None => true,
+        }
+    } else {
+        false
+    };
+
+    let primary = if runtime_has_gpu {
+        match est.fit {
+            ExecutionFit::GpuOptimal => {
+                build_gpu_optimal_launch_config(spec, &model_path, hw, &est, false)
+            }
+            ExecutionFit::GpuPartial => build_gpu_partial_launch_config(spec, hw, &est),
+            ExecutionFit::CpuOptimal | ExecutionFit::CpuTight | ExecutionFit::TooLarge => {
+                build_cpu_launch_config(spec, &model_path, hw, &est)
+            }
+        }
+    } else {
+        build_cpu_launch_config(spec, &model_path, hw, &est)
+    };
+
+    let primary_is_gpu = primary.recorded_gpu_layers > 0;
+    let primary_res = launch_llama_server(
+        &bin_path,
+        lib_dir.as_deref(),
+        spec,
+        &model_path,
+        port,
+        &primary,
+        false,
+        on_progress,
+        cancel.clone(),
+    )
+    .await;
+
+    let mut last_err = match primary_res {
+        Ok(state) => return Ok(state),
+        Err(err) => err,
+    };
+
+    let is_cancelled = || cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire));
+    if !primary_is_gpu || is_cancelled() {
+        return Err(last_err);
+    }
+
+    // On Vulkan / ROCm full-GPU launches, retry once with conservative f16 KV + flash-attn auto
+    // before falling all the way back to CPU.
+    if matches!(est.fit, ExecutionFit::GpuOptimal)
+        && matches!(hw.accelerator, AcceleratorKind::Vulkan | AcceleratorKind::Rocm)
+    {
+        on_progress(PullProgress {
+            phase: "server_start".into(),
+            message: format!(
+                "{} startup failed ({last_err}); retrying GPU with f16 KV + --flash-attn auto…",
+                hw.accelerator.short_tag()
+            ),
+            downloaded_bytes: 0,
+            total_bytes: None,
+            speed_bytes_per_sec: 0.0,
+        });
+        let _ = stop_managed_server();
+        let retry_cfg = build_gpu_optimal_launch_config(spec, &model_path, hw, &est, true);
+        match launch_llama_server(
+            &bin_path,
+            lib_dir.as_deref(),
+            spec,
+            &model_path,
+            port,
+            &retry_cfg,
+            true,
+            on_progress,
+            cancel.clone(),
+        )
+        .await
+        {
+            Ok(state) => return Ok(state),
+            Err(err2) => {
+                last_err = err2;
+                if is_cancelled() {
+                    return Err(last_err);
+                }
+            }
+        }
+    }
+
+    // Resilient CPU fallback (guarded on !cancelled and appending to log so GPU diagnostics stay intact).
+    on_progress(PullProgress {
+        phase: "server_start".into(),
+        message: format!("GPU startup failed ({last_err}); falling back to CPU mode…"),
+        downloaded_bytes: 0,
+        total_bytes: None,
+        speed_bytes_per_sec: 0.0,
+    });
+    let _ = stop_managed_server();
+    let cpu_cfg = build_cpu_launch_config(spec, &model_path, hw, &est);
+    launch_llama_server(
+        &bin_path,
+        lib_dir.as_deref(),
+        spec,
+        &model_path,
+        port,
+        &cpu_cfg,
+        true,
+        on_progress,
+        cancel,
+    )
+    .await
+}
+
+async fn wait_for_port_available(
+    port: u16,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err("Cancelled starting local LLM server.".into());
+        }
+        match TcpListener::bind(("127.0.0.1", port)) {
+            Ok(listener) => {
+                drop(listener);
+                return Ok(());
+            }
+            Err(_) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Port 127.0.0.1:{port} is already in use by another process ({e}). Stop the conflicting process or choose a different Local LLM port."
+                ));
+            }
+        }
+    }
+}
+
+fn open_server_log(log_path: &Path, append_log: bool, banner: Option<&str>) -> Result<File, String> {
+    if let Some(parent) = log_path.parent() {
+        ensure_private_state_dir(parent)?;
+    }
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true);
+    if append_log {
+        opts.append(true);
+    } else {
+        opts.truncate(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(log_path)
+        .map_err(|e| format!("Failed opening server log {}: {e}", log_path.display()))?;
+    if let Some(line) = banner {
+        let _ = writeln!(file, "\n=== {line} ===");
+    }
+    Ok(file)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn launch_llama_server(
+    bin_path: &Path,
+    lib_dir: Option<&Path>,
+    spec: &LocalModelSpec,
+    model_path: &Path,
+    port: u16,
+    cfg: &LaunchConfig,
+    append_log: bool,
+    on_progress: &(dyn Fn(PullProgress) + Send + Sync),
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<ManagedServerState, String> {
+    wait_for_port_available(port, cancel.as_ref()).await?;
+
+    let log_path = server_log_path().ok_or("Could not resolve local-llm log path.")?;
+    let banner = if append_log {
+        Some(format!("Fallback launch ({})", cfg.accel_label))
+    } else {
+        None
+    };
+    let log_file = open_server_log(&log_path, append_log, banner.as_deref())?;
+    let log_err = log_file
+        .try_clone()
+        .map_err(|e| format!("Failed cloning log handle: {e}"))?;
+
+    let api_key = generate_local_api_key()?;
+    let key_path = save_server_key(&api_key)?;
+
+    on_progress(PullProgress {
+        phase: "server_start".into(),
+        message: format!(
+            "Starting {} on 127.0.0.1:{port} ({}, {}K ctx)…",
+            spec.display_name,
+            cfg.accel_label,
+            cfg.ctx_size / 1024
+        ),
+        downloaded_bytes: 0,
+        total_bytes: None,
+        speed_bytes_per_sec: 0.0,
+    });
+
+    let mut cmd = Command::new(bin_path);
+    cmd.env_remove("LLAMA_API_KEY")
+        .env_remove("LLAMA_ARG_API_KEY_FILE")
+        .arg("--model")
+        .arg(model_path)
+        .arg("--alias")
+        .arg(&spec.model_id)
+        .arg("--host")
+        .arg("127.0.0.1")
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--ctx-size")
+        .arg(cfg.ctx_size.to_string())
+        .arg("--parallel")
+        .arg(cfg.parallel_slots.to_string())
+        .arg("--threads")
+        .arg(cfg.threads.to_string())
+        .arg("--threads-batch")
+        .arg(cfg.threads.to_string())
+        .arg("--batch-size")
+        .arg(cfg.batch_size.to_string())
+        .arg("--ubatch-size")
+        .arg(cfg.ubatch_size.to_string())
+        .arg("--cache-type-k")
+        .arg(cfg.cache_type_k)
+        .arg("--cache-type-v")
+        .arg(cfg.cache_type_v)
+        .arg("--flash-attn")
+        .arg(cfg.flash_attn)
+        .arg("--cache-ram")
+        .arg(cfg.cache_ram_mib.to_string())
+        .arg("--cache-prompt")
+        .arg("--cache-reuse")
+        .arg("256")
+        .arg("--slot-prompt-similarity")
+        .arg("0.10")
+        .arg("--checkpoint-min-step")
+        .arg("2048")
+        .arg("--ctx-checkpoints")
+        .arg("16")
+        .arg("--jinja")
+        .arg("--no-webui")
+        .arg("--reasoning-format")
+        .arg("auto")
+        .arg("--api-key-file")
+        .arg(&key_path);
+
+    if cfg.recorded_gpu_layers == 0 {
+        cmd.arg("--poll").arg("0");
+    }
+    match cfg.gpu_layers_arg {
+        GpuLayersArg::Zero => {
+            cmd.arg("--n-gpu-layers")
+                .arg("0")
+                .arg("--device")
+                .arg("none");
+        }
+        GpuLayersArg::All => {
+            cmd.arg("--n-gpu-layers").arg("all");
+        }
+        GpuLayersArg::AutoFit => {
+            cmd.arg("--n-gpu-layers")
+                .arg("auto")
+                .arg("--fit")
+                .arg("on");
+        }
+    }
+
+    if let Some(per_slot) = cfg.kv_unified_per_slot {
+        cmd.arg("--kv-unified")
+            .arg("--kv-unified-per-slot")
+            .arg(per_slot.to_string());
+    }
+
+    if cfg.use_numa_distribute {
+        cmd.arg("--numa").arg("distribute");
+    }
+
+    let help_text = binary_help_text(bin_path, lib_dir);
+    if cfg.cache_ram_mib > 0 && help_text.contains("--cache-idle-slots") {
+        cmd.arg("--cache-idle-slots");
+    }
+    if help_text.contains("--cors-origins") {
+        cmd.arg("--cors-origins").arg("localhost");
+    }
+
+    // Cap runaway thinking traces on CPU for thinking-capable models so structured persona turns stay fast.
+    if spec.supports_thinking && cfg.recorded_gpu_layers == 0 {
+        cmd.arg("--reasoning-budget").arg("512");
+    }
+
+    if let Some(dir) = lib_dir {
+        apply_library_path(&mut cmd, dir);
+    }
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_err));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            remove_server_key();
+            return Err(format!("Failed launching llama-server: {e}"));
+        }
+    };
+    let pid = child.id();
+
+    let endpoint_base = default_endpoint_base(port);
+    let started_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut state = ManagedServerState {
+        pid,
+        host: "127.0.0.1".into(),
+        port,
+        endpoint_base: endpoint_base.clone(),
+        chat_completions_url: chat_completions_url_from_base(&endpoint_base),
+        model_id: spec.model_id.clone(),
+        hf_repo: spec.hf_repo.clone(),
+        hf_file: spec.hf_file.clone(),
+        model_path: model_path.to_path_buf(),
+        accelerator: cfg.accel_label.clone(),
+        gpu_layers: cfg.recorded_gpu_layers,
+        threads: cfg.threads,
+        ctx_size: cfg.ctx_size,
+        parallel_slots: cfg.parallel_slots,
+        started_unix,
+        log_path: log_path.clone(),
+        auth_enabled: true,
+        status: "starting".into(),
+    };
+
+    // Persist `server.json` immediately after spawn so crashes/restarts can always clean up the PID.
+    if let Err(e) = save_server_state(&state) {
+        kill_and_reap_child(&mut child);
+        remove_server_state();
+        remove_server_key();
+        return Err(e);
+    }
+
+    let health_url = format!("http://127.0.0.1:{port}/health");
+    let models_url = format!("http://127.0.0.1:{port}/v1/models");
+    let client = match reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            kill_and_reap_child(&mut child);
+            remove_server_state();
+            remove_server_key();
+            return Err(format!("Failed initializing health check client: {e}"));
+        }
+    };
+
+    // Wait up to 180 seconds for large models to finish loading weights into RAM/VRAM.
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        if cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
+            kill_and_reap_child(&mut child);
+            remove_server_state();
+            remove_server_key();
+            return Err("Cancelled starting local LLM server.".into());
+        }
+        if let Ok(Some(exit)) = child.try_wait() {
+            remove_server_state();
+            remove_server_key();
+            let tail = read_log_tail(&log_path, 25);
+            return Err(format!(
+                "llama-server exited prematurely ({exit}). Log tail:\n{tail}"
+            ));
+        }
+        if let Ok(resp) = client.get(&health_url).send().await {
+            if resp.status().is_success() {
+                break;
+            }
+        }
+        if Instant::now() >= deadline {
+            kill_and_reap_child(&mut child);
+            remove_server_state();
+            remove_server_key();
+            let tail = read_log_tail(&log_path, 25);
+            return Err(format!(
+                "Timed out waiting for llama-server to load {}. Log tail:\n{tail}",
+                spec.display_name
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(350)).await;
+    }
+
+    // Verify our spawned child is STILL alive after /health returned 200.
+    if let Ok(Some(exit)) = child.try_wait() {
+        remove_server_state();
+        remove_server_key();
+        let tail = read_log_tail(&log_path, 25);
+        return Err(format!(
+            "llama-server exited during readiness check ({exit}); another process may have answered /health. Log tail:\n{tail}"
+        ));
+    }
+
+    // Verify authenticated `/v1/models` with our generated Bearer key serves `spec.model_id`.
+    let mut verified_model = false;
+    let mut verify_err = String::new();
+    for _ in 0..5 {
+        if let Ok(Some(exit)) = child.try_wait() {
+            remove_server_state();
+            remove_server_key();
+            let tail = read_log_tail(&log_path, 25);
+            return Err(format!(
+                "llama-server exited before /v1/models verification ({exit}). Log tail:\n{tail}"
+            ));
+        }
+        match client
+            .get(&models_url)
+            .bearer_auth(&api_key)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(bytes) = resp.bytes().await {
+                    if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                        if let Some(arr) = val["data"].as_array() {
+                            if arr
+                                .iter()
+                                .any(|item| item["id"].as_str() == Some(spec.model_id.as_str()))
+                            {
+                                verified_model = true;
+                                break;
+                            }
+                            let ids: Vec<&str> =
+                                arr.iter().filter_map(|i| i["id"].as_str()).collect();
+                            verify_err = format!(
+                                "/v1/models did not list expected model '{}' (got: {:?})",
+                                spec.model_id, ids
+                            );
+                        } else {
+                            verify_err = "/v1/models response missing data array".into();
+                        }
+                    } else {
+                        verify_err = "Invalid JSON from /v1/models".into();
+                    }
+                }
+            }
+            Ok(resp) if matches!(resp.status().as_u16(), 401 | 403) => {
+                verify_err = format!(
+                    "/v1/models rejected generated API key (HTTP {}); another server may be listening on port {port}",
+                    resp.status().as_u16()
+                );
+                break;
+            }
+            Ok(resp) => {
+                verify_err = format!("/v1/models returned HTTP {}", resp.status().as_u16());
+            }
+            Err(e) => {
+                verify_err = format!("/v1/models request failed: {e}");
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    if !verified_model {
+        kill_and_reap_child(&mut child);
+        remove_server_state();
+        remove_server_key();
+        let tail = read_log_tail(&log_path, 25);
+        return Err(format!(
+            "Failed verifying authenticated llama-server readiness ({verify_err}). Log tail:\n{tail}"
+        ));
+    }
+
+    state.status = "running".into();
+    if let Err(e) = save_server_state(&state) {
+        kill_and_reap_child(&mut child);
+        remove_server_state();
+        remove_server_key();
+        return Err(e);
+    }
+
+    // Reap the detached child when it eventually exits so it never becomes a zombie inside Studio.
+    let _ = std::thread::Builder::new()
+        .name("llama-server-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+
+    on_progress(PullProgress {
+        phase: "ready".into(),
+        message: format!(
+            "Local LLM ready · {} on http://127.0.0.1:{port}/v1",
+            spec.display_name
+        ),
+        downloaded_bytes: 1,
+        total_bytes: Some(1),
+        speed_bytes_per_sec: 0.0,
+    });
+    Ok(state)
+}
+
+fn read_log_tail(path: &Path, max_lines: usize) -> String {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return "(no log output)".into();
+    };
+    let lines: Vec<&str> = raw.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join("\n")
+}

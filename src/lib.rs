@@ -10,6 +10,7 @@ pub mod http_fetch;
 pub mod host_command;
 pub mod files;
 pub mod library_folders;
+pub mod local_llm;
 pub mod mock_effects;
 pub mod persona_model;
 pub mod pdf_preview;

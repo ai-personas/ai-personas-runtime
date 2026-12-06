@@ -94,6 +94,12 @@ impl Default for Layout {
     }
 }
 use dialogs::Dialog;
+pub(in crate::desktop::neural) struct PendingConnectionOverride {
+    pub personas: Vec<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub reason: String,
+}
 enum PollSignal {
     WakeNow,
     Prioritize(data::BackfillPriority),
@@ -249,6 +255,8 @@ pub struct App {
     dialog: Option<Dialog>,
     dialog_scroll_identity: Option<egui::Id>,
     submitting_dialog: bool,
+    submitting_dialog_variant: Option<std::mem::Discriminant<Dialog>>,
+    pub(in crate::desktop::neural) pending_connection_override: Option<PendingConnectionOverride>,
     asset_filter: String,
     asset_owner: String,
     asset_work: String,
@@ -303,6 +311,37 @@ pub struct App {
 fn operator_call(root:&std::path::Path,operator:&str,command:Command,request:Option<&str>)->Result<Value,String>{
     let runtime=tokio::runtime::Runtime::new().map_err(|e|e.to_string())?;
     runtime.block_on(cli::execute_with_request(root,operator,command,request)).map_err(|e|e.to_string())
+}
+fn workspace_has_unsettled_work(root: &std::path::Path) -> Result<bool, String> {
+    let db = data::open(root).map_err(|e| e.to_string())?;
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM invocations WHERE state IN
+         ('prepared','dispatched','responded','probe_prepared','probe_dispatched'))
+         OR EXISTS(SELECT 1 FROM outbox WHERE state IN ('pending','dispatched'))",
+        [],
+        |r| r.get::<_, bool>(0),
+    )
+    .map_err(|e| e.to_string())
+}
+fn apply_persona_overrides(
+    runtime: &tokio::runtime::Runtime,
+    root: &std::path::Path,
+    operator: &str,
+    overrides: &PendingConnectionOverride,
+) -> Result<(), String> {
+    for persona in &overrides.personas {
+        let cfg = Command::Configure {
+            persona: persona.clone(),
+            model: overrides.model.clone(),
+            effort: overrides.effort.clone(),
+            expected: None,
+            reason: overrides.reason.clone(),
+        };
+        runtime
+            .block_on(cli::execute_with_request(root, operator, cfg, None))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 impl App {
     pub fn new(
@@ -399,6 +438,8 @@ impl App {
             dialog: None,
             dialog_scroll_identity: None,
             submitting_dialog: false,
+            submitting_dialog_variant: None,
+            pending_connection_override: None,
             asset_filter: String::new(),
             asset_owner: String::new(),
             asset_work: String::new(),
@@ -863,6 +904,26 @@ impl App {
         let run = matches!(command, Command::Run { .. });
         let bench = matches!(&command,Command::InstallCommand{..}|Command::RunCommand{..}|Command::CommandHistory(_));
         let role = matches!(&command, Command::TaskRole { .. });
+        if self.submitting_dialog {
+            self.submitting_dialog_variant = self.dialog.as_ref().map(std::mem::discriminant);
+        }
+        let connection_override = if matches!(
+            &command,
+            Command::ConnectCodex(_)
+                | Command::ConnectPlatform { .. }
+                | Command::ConnectOpenRouter { .. }
+        ) {
+            self.pending_connection_override.take()
+        } else {
+            self.pending_connection_override = None;
+            None
+        };
+        let local_llm_allow_persona_api = match &command {
+            Command::ConnectLocalLlm {
+                allow_persona_api, ..
+            } => Some(*allow_persona_api),
+            _ => None,
+        };
         if run {
             self.notice.clear();
             self.running = true
@@ -872,7 +933,68 @@ impl App {
         self.error = None;
         let (root, tx, ctx) = (self.root.clone(), self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let result=operator_call(&root,&operator,command,request.as_deref());
+            let mut result = if let Some(overrides) = connection_override {
+                (|| -> Result<Value, String> {
+                    let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+                    if let Command::ConnectCodex(ref route) = command {
+                        if workspace_has_unsettled_work(&root)? {
+                            return Err(
+                                "The previous run has unsettled work. Settle it before switching connections."
+                                    .into(),
+                            );
+                        }
+                        #[cfg(unix)]
+                        {
+                            let probe_model = overrides.model.as_deref().unwrap_or("gpt-5.4");
+                            let probe_effort = overrides.effort.as_deref().unwrap_or("high");
+                            ai_personas::auth::configure_codex(
+                                &route.codex_executable,
+                                &route.host_home,
+                                &route.codex_home,
+                                probe_model,
+                                probe_effort,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        }
+                        apply_persona_overrides(&runtime, &root, &operator, &overrides)?;
+                        let mut value = runtime
+                            .block_on(cli::execute_with_request(
+                                &root,
+                                &operator,
+                                command,
+                                request.as_deref(),
+                            ))
+                            .map_err(|e| e.to_string())?;
+                        value["models_updated"] = serde_json::json!({
+                            "model": overrides.model,
+                            "effort": overrides.effort,
+                        });
+                        Ok(value)
+                    } else {
+                        let mut value = runtime
+                            .block_on(cli::execute_with_request(
+                                &root,
+                                &operator,
+                                command,
+                                request.as_deref(),
+                            ))
+                            .map_err(|e| e.to_string())?;
+                        apply_persona_overrides(&runtime, &root, &operator, &overrides)?;
+                        value["models_updated"] = serde_json::json!({
+                            "model": overrides.model,
+                            "effort": overrides.effort,
+                        });
+                        Ok(value)
+                    }
+                })()
+            } else {
+                operator_call(&root, &operator, command, request.as_deref())
+            };
+            if let (Ok(value), Some(allow)) = (&mut result, local_llm_allow_persona_api) {
+                if value["allow_persona_api"].is_null() {
+                    value["allow_persona_api"] = serde_json::json!(allow);
+                }
+            }
             let _ = tx.send(if run {
                 Update::RunDone(result)
             } else if bench {
@@ -1317,11 +1439,21 @@ impl App {
                         } => {
                             self.busy = false;
                             if self.submitting_dialog {
+                                let same_dialog = match (
+                                    self.submitting_dialog_variant.take(),
+                                    self.dialog.as_ref(),
+                                ) {
+                                    (Some(expected), Some(current)) => {
+                                        std::mem::discriminant(current) == expected
+                                    }
+                                    (None, Some(_)) => true,
+                                    _ => false,
+                                };
                                 let keep_project = matches!(self.dialog, Some(Dialog::Render(_)))
                                     && result
                                         .as_ref()
                                         .is_ok_and(|v| v["already_installed"].is_boolean());
-                                if result.is_ok() && !keep_project {
+                                if result.is_ok() && same_dialog && !keep_project {
                                     self.dialog = None;
                                 }
                                 self.submitting_dialog = false;
@@ -1467,11 +1599,48 @@ impl App {
                 } else if v["configuration"].is_string() {
                     format!("Saved reasoning settings · {} at {} effort", s(&v["selected"],"model"), s(&v["selected"],"effort"))
                 } else if v["workspace_connection"] == "codex_oauth" {
-                    "Codex account connected · each persona kept its model and reasoning effort".into()
+                    if let Some(m) = v["models_updated"]["model"].as_str().filter(|s| !s.is_empty()) {
+                        let e = v["models_updated"]["effort"].as_str().unwrap_or("");
+                        if e.is_empty() {
+                            format!("Codex account connected · updated personas to {m}")
+                        } else {
+                            format!("Codex account connected · updated personas to {m} ({e})")
+                        }
+                    } else if let Some(e) = v["models_updated"]["effort"].as_str().filter(|s| !s.is_empty()) {
+                        format!("Codex account connected · updated reasoning effort to {e}")
+                    } else {
+                        "Codex account connected · each persona kept its model and reasoning effort".into()
+                    }
                 } else if v["workspace_connection"] == "platform_key_file" {
-                    "OpenAI key file selected · each persona kept its model and reasoning effort".into()
+                    if let Some(m) = v["models_updated"]["model"].as_str().filter(|s| !s.is_empty()) {
+                        let e = v["models_updated"]["effort"].as_str().unwrap_or("");
+                        if e.is_empty() {
+                            format!("OpenAI key file selected · updated personas to {m}")
+                        } else {
+                            format!("OpenAI key file selected · updated personas to {m} ({e})")
+                        }
+                    } else {
+                        "OpenAI key file selected · each persona kept its model and reasoning effort".into()
+                    }
                 } else if v["workspace_connection"] == "openrouter_key_file" {
-                    "OpenRouter API key connected · each persona kept its model and reasoning effort".into()
+                    if let Some(m) = v["models_updated"]["model"].as_str().filter(|s| !s.is_empty()) {
+                        let e = v["models_updated"]["effort"].as_str().unwrap_or("");
+                        if e.is_empty() {
+                            format!("OpenRouter API key connected · updated personas to {m}")
+                        } else {
+                            format!("OpenRouter API key connected · updated personas to {m} ({e})")
+                        }
+                    } else {
+                        "OpenRouter API key connected · each persona kept its model and reasoning effort".into()
+                    }
+                } else if v["workspace_connection"] == "local_llm" {
+                    if v["changed"] == false {
+                        "Local LLM settings unchanged".into()
+                    } else if v["allow_persona_api"] == false {
+                        "Local LLM saved · persona API access is currently disabled".into()
+                    } else {
+                        "Local LLM connected · personas configured for local inference".into()
+                    }
                 } else if v["operator_receipt"].is_string() {
                     if v["success"]!=true {"Render failed · compiler receipt opened".into()}
                     else if v["warnings"].as_array().is_some_and(|w|!w.is_empty()) {"Mesh rendered with compiler warnings".into()}
@@ -1662,6 +1831,9 @@ impl App {
 }
 impl Drop for App {
     fn drop(&mut self) {
+        if let Some(Dialog::Settings(form)) = &mut self.dialog {
+            form.cancel_local_llm_pull();
+        }
         self.stop_monitor();
     }
 }
@@ -1694,22 +1866,53 @@ impl eframe::App for App {
             self.flow_details.insert(key, detail);
         }
         self.find_shortcut(ctx);
-        if ctx.input(|i| i.viewport().close_requested()) && (self.running || self.command_bench.executing()) {
+        if let Some(Dialog::Settings(form)) = &mut self.dialog {
+            form.poll_local_llm_if_pulling(ctx);
+        }
+        let local_llm_pulling = matches!(
+            &self.dialog,
+            Some(Dialog::Settings(form)) if form.is_pulling_local_llm()
+        );
+        let active_close_work =
+            self.running || self.command_bench.executing() || self.busy || local_llm_pulling;
+        if ctx.input(|i| i.viewport().close_requested()) && active_close_work {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if !self.closing {
                 self.closing = true;
-                self.finish_following();
-                if self.following.is_none() || self.command_bench.executing() { self.command(
-                    ctx,
-                    Command::Control {
-                        scope: "global".into(),
-                        state: "paused".into(),
-                        reason: "Desktop window closed by user".into(),
-                    },
-                ); }
+                if let Some(Dialog::Settings(form)) = &mut self.dialog {
+                    form.cancel_local_llm_pull();
+                }
+                if self.running || self.command_bench.executing() {
+                    self.finish_following();
+                    if self.following.is_none() || self.command_bench.executing() {
+                        self.command(
+                            ctx,
+                            Command::Control {
+                                scope: "global".into(),
+                                state: "paused".into(),
+                                reason: "Desktop window closed by user".into(),
+                            },
+                        );
+                    }
+                } else if local_llm_pulling {
+                    self.notice =
+                        "Closing… cancelling active Local LLM download / startup…".into();
+                } else if self.busy {
+                    self.notice =
+                        "Closing… waiting for the active workspace action to finish…".into();
+                }
             }
         }
-        if self.closing && !self.running && !self.command_bench.executing() {
+        let still_pulling = matches!(
+            &self.dialog,
+            Some(Dialog::Settings(form)) if form.is_pulling_local_llm()
+        );
+        if self.closing
+            && !self.running
+            && !self.command_bench.executing()
+            && !self.busy
+            && !still_pulling
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         self.stage_shell(ctx);
@@ -1719,6 +1922,10 @@ impl eframe::App for App {
         bench.window(ctx,self);
         self.command_bench = bench;
         self.dialogs(ctx);
+        if self.dialog.is_none() && self.submitting_dialog {
+            self.submitting_dialog = false;
+            self.submitting_dialog_variant = None;
+        }
         self.sources_window(ctx);
         self.intake_window(ctx);
         self.message_receipt_window(ctx);
@@ -1796,6 +2003,9 @@ impl eframe::App for App {
         self.nudge_monitor_if_requested();
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(Dialog::Settings(form)) = &mut self.dialog {
+            form.cancel_local_llm_pull();
+        }
         self.stop_monitor();
         self.delta_ledger_worker.shutdown();
         self.delta_service.shutdown();

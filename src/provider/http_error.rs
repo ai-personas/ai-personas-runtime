@@ -106,17 +106,22 @@ impl Capture {
             "not_found_error", "request_too_large", "billing_error",
             "rate_limit_error", "insufficient_quota", "server_error",
             "service_unavailable_error", "overloaded_error", "api_error",
+            "exceed_context_size_error",
         ]);
         result.error_code = known(error["code"].as_str(), &[
             "unsupported_parameter", "unknown_parameter", "invalid_value", "invalid_api_key",
-            "model_not_found", "context_length_exceeded", "rate_limit_exceeded",
-            "insufficient_quota", "server_error",
+            "model_not_found", "context_length_exceeded", "exceed_context_size_error",
+            "rate_limit_exceeded", "insufficient_quota", "server_error",
             "invalid_encrypted_content",
         ]);
+        if result.error_type == Some("exceed_context_size_error") && result.error_code.is_none() {
+            result.error_code = Some("context_length_exceeded");
+        }
         const PARAMETERS: &[&str] = &[
             "model", "store", "stream", "instructions", "input", "reasoning", "text",
             "prompt_cache_options", "prompt_cache_breakpoint", "prompt_cache_key",
-            "prompt_cache_retention", "max_output_tokens", "temperature", "top_p",
+            "prompt_cache_retention", "cache_control", "cache_prompt",
+            "max_output_tokens", "temperature", "top_p",
         ];
         if matches!(result.error_code, Some("unsupported_parameter" | "unknown_parameter")) {
             result.unsupported_parameter = known(error["param"].as_str(), PARAMETERS);
@@ -151,8 +156,15 @@ fn known(value: Option<&str>, labels: &[&'static str]) -> Option<&'static str> {
 /// not a guessed request ceiling or a substring in arbitrary provider output.
 /// The caller must still bind the HTTP failure to its exact admitted request.
 pub(crate) fn input_text_length_rejected(diagnostic: &Value) -> bool {
-    if diagnostic["body_complete"] != true || diagnostic["json_observed"] != true
-        || diagnostic["error_type"] != "invalid_request_error"
+    if diagnostic["body_complete"] != true || diagnostic["json_observed"] != true {
+        return false;
+    }
+    if diagnostic["error_type"] == "exceed_context_size_error"
+        || diagnostic["error_code"] == "exceed_context_size_error"
+    {
+        return true;
+    }
+    if diagnostic["error_type"] != "invalid_request_error"
         || diagnostic["message_redacted"] != false
     {
         return false;

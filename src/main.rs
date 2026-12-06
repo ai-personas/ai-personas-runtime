@@ -43,7 +43,75 @@ impl From<ProfileArg> for Profile {
     }
 }
 #[derive(Subcommand)]
+enum LocalLlmCommand {
+    /// Detect local GPU/VRAM, CPU cores/SIMD, RAM, and accelerator profile.
+    Hardware,
+    /// List Hugging Face GGUF models with hardware-estimated tok/s and best recommendation.
+    Models {
+        /// Optional live Hugging Face search query (e.g. "qwen3", "llama").
+        #[arg(long, conflicts_with = "repo")]
+        search: Option<String>,
+        /// Optional specific Hugging Face repo to inspect (e.g. "unsloth/Qwen3-4B-Instruct-2507-GGUF").
+        #[arg(long, conflicts_with = "search")]
+        repo: Option<String>,
+        /// Port to check for currently running local LLM server.
+        #[arg(
+            long,
+            default_value_t = ai_personas::local_llm::DEFAULT_LOCAL_LLM_PORT,
+            value_parser = clap::value_parser!(u16).range(1..=65535)
+        )]
+        port: u16,
+        /// Show only models that fit in this machine's detected memory/VRAM.
+        #[arg(long)]
+        runnable_only: bool,
+    },
+    /// Automatically install llama-server (GPU or CPU), pull the chosen (or best suggested) HF model, and start serving.
+    Start {
+        /// Model ID, HF repo[:QUANT], or "auto" (default: best hardware-suggested model).
+        #[arg(long)]
+        model: Option<String>,
+        /// Optional explicit HF repo ID (used with --hf-file for custom GGUF models).
+        #[arg(long, requires = "hf_file")]
+        hf_repo: Option<String>,
+        /// Optional explicit `.gguf` file inside `--hf-repo`.
+        #[arg(long, requires = "hf_repo")]
+        hf_file: Option<String>,
+        /// Loopback HTTP port (default 18080).
+        #[arg(
+            long,
+            default_value_t = ai_personas::local_llm::DEFAULT_LOCAL_LLM_PORT,
+            value_parser = clap::value_parser!(u16).range(1..=65535)
+        )]
+        port: u16,
+    },
+    /// Check local LLM server health, active model, and accelerator details.
+    Status {
+        /// Loopback HTTP port to probe (default 18080).
+        #[arg(
+            long,
+            default_value_t = ai_personas::local_llm::DEFAULT_LOCAL_LLM_PORT,
+            value_parser = clap::value_parser!(u16).range(1..=65535),
+            conflicts_with = "endpoint"
+        )]
+        port: u16,
+        /// Explicit loopback endpoint base URL to probe (e.g. http://127.0.0.1:18080/v1).
+        #[arg(long, conflicts_with = "port")]
+        endpoint: Option<String>,
+    },
+    /// Stop the managed local llama-server process.
+    Stop,
+}
+
+#[derive(Subcommand)]
 enum Command {
+    /// Detect hardware, browse/rank Hugging Face GGUF models by tok/s, pull and run a local LLM server.
+    LocalLlm {
+        /// Output structured JSON instead of formatted human-readable output.
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        command: LocalLlmCommand,
+    },
     /// Internal portable computation worker.
     #[command(hide = true)]
     ComputeWorker,
@@ -814,6 +882,528 @@ fn argument(name: &str) -> runtime::RuntimeError {
     runtime::RuntimeError::Invalid(format!("{name} is required for this command"))
 }
 
+fn local_llm_simd_label(hw: &ai_personas::local_llm::LocalHardwareProfile) -> &'static str {
+    if hw.has_avx512 {
+        "AVX-512"
+    } else if hw.has_avx2 {
+        "AVX2"
+    } else if hw.has_neon {
+        "NEON"
+    } else {
+        "scalar"
+    }
+}
+
+fn local_llm_tok_source_tag(m: &ai_personas::local_llm::RankedLocalModel) -> &'static str {
+    if m.measured_decode_tok_s.is_some() {
+        "meas"
+    } else if !m.estimate.matched_profile.is_empty() {
+        "bench"
+    } else {
+        "est"
+    }
+}
+
+fn local_llm_ctx_label(ctx: u32) -> String {
+    if ctx >= 1024 {
+        format!("{}K", ctx / 1024)
+    } else {
+        ctx.to_string()
+    }
+}
+
+fn local_llm_fit_short(m: &ai_personas::local_llm::RankedLocalModel) -> String {
+    match m.estimate.fit {
+        ai_personas::local_llm::ExecutionFit::GpuOptimal => "GPU 100%".into(),
+        ai_personas::local_llm::ExecutionFit::GpuPartial => {
+            format!("Hybrid {}%", m.estimate.gpu_offload_pct)
+        }
+        ai_personas::local_llm::ExecutionFit::CpuOptimal => "CPU RAM".into(),
+        ai_personas::local_llm::ExecutionFit::CpuTight => "CPU Tight".into(),
+        ai_personas::local_llm::ExecutionFit::TooLarge => "Too Large".into(),
+    }
+}
+
+fn local_llm_status_cell(m: &ai_personas::local_llm::RankedLocalModel) -> String {
+    let base = if m.running {
+        "RUNNING"
+    } else if !m.estimate.fit.runnable() {
+        "too large"
+    } else if m.downloaded {
+        "cached"
+    } else {
+        "remote"
+    };
+    let badge = match m.badge.as_deref() {
+        Some("SUGGESTED BEST") => Some("BEST"),
+        Some("FASTEST TOK/S") => Some("FAST"),
+        Some("HIGHEST QUALITY") => Some("QUAL"),
+        Some(other) => Some(other),
+        None => None,
+    };
+    match badge {
+        Some(tag) => format!("{base} [{tag}]"),
+        None => base.to_owned(),
+    }
+}
+
+fn local_llm_pick_callouts(
+    ranked: &[ai_personas::local_llm::RankedLocalModel],
+) -> (
+    Option<ai_personas::local_llm::RankedLocalModel>,
+    Option<ai_personas::local_llm::RankedLocalModel>,
+    Option<ai_personas::local_llm::RankedLocalModel>,
+) {
+    let suggested = ranked.iter().find(|m| m.is_suggested_best).cloned();
+    let fastest = ranked
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.estimate.fit.runnable() && m.spec.total_params_b >= 2.5)
+        .max_by(|(ia, a), (ib, b)| {
+            a.effective_tok_s()
+                .partial_cmp(&b.effective_tok_s())
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| ib.cmp(ia))
+        })
+        .or_else(|| {
+            ranked
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.estimate.fit.runnable())
+                .max_by(|(ia, a), (ib, b)| {
+                    a.effective_tok_s()
+                        .partial_cmp(&b.effective_tok_s())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| ib.cmp(ia))
+                })
+        })
+        .map(|(_, m)| m.clone());
+    let highest_quality = ranked
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.estimate.fit.runnable() && m.effective_tok_s() >= 6.0)
+        .max_by(|(ia, a), (ib, b)| {
+            a.spec
+                .supports_tools
+                .cmp(&b.spec.supports_tools)
+                .then_with(|| a.spec.quality_tier.cmp(&b.spec.quality_tier))
+                .then_with(|| {
+                    a.spec
+                        .total_params_b
+                        .partial_cmp(&b.spec.total_params_b)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| {
+                    a.estimate
+                        .recommendation_score
+                        .partial_cmp(&b.estimate.recommendation_score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| ib.cmp(ia))
+        })
+        .or_else(|| {
+            ranked
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.estimate.fit.runnable())
+                .max_by(|(ia, a), (ib, b)| {
+                    a.spec
+                        .quality_tier
+                        .cmp(&b.spec.quality_tier)
+                        .then_with(|| {
+                            a.spec
+                                .total_params_b
+                                .partial_cmp(&b.spec.total_params_b)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                        .then_with(|| ib.cmp(ia))
+                })
+        })
+        .map(|(_, m)| m.clone());
+    (suggested, fastest, highest_quality)
+}
+
+fn push_unexposed_gpu_banner(
+    lines: &mut Vec<String>,
+    hw: &ai_personas::local_llm::LocalHardwareProfile,
+) {
+    if !hw.unexposed_host_gpus.is_empty() {
+        lines.push(String::new());
+        lines.push("==============================================================================".into());
+        lines.push(
+            "WARNING: Unexposed host GPU(s) detected — currently falling back to CPU mode!".into(),
+        );
+        for gpu in &hw.unexposed_host_gpus {
+            lines.push(format!(
+                "  Host GPU: {} (~{:.0} GB VRAM, via {})",
+                gpu.name, gpu.vram_gb, gpu.detection_source
+            ));
+        }
+        if let Some(hint) = hw
+            .gpu_access_hint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            lines.push(format!("  Hint:     {hint}"));
+        }
+        lines.push("==============================================================================".into());
+    } else if let Some(hint) = hw
+        .gpu_access_hint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        lines.push(String::new());
+        lines.push(format!("NOTE (GPU access): {hint}"));
+    }
+}
+
+fn format_local_llm_hardware_human(
+    hw: &ai_personas::local_llm::LocalHardwareProfile,
+    llama_server_path: Option<&PathBuf>,
+    suggested: Option<&ai_personas::local_llm::RankedLocalModel>,
+    bench_ref: Option<&ai_personas::local_llm::ModelHardwareEstimate>,
+) -> String {
+    let mut lines = vec![
+        "Local LLM Hardware Profile".to_owned(),
+        format!(
+            "  CPU:          {} ({} physical cores / {} threads, {}, ~{:.0} GB/s)",
+            hw.cpu_model,
+            hw.physical_cores,
+            hw.logical_cores,
+            local_llm_simd_label(hw),
+            hw.cpu_bandwidth_gb_s
+        ),
+        format!(
+            "  RAM:          {:.1} GB available / {:.1} GB total",
+            hw.ram_available_gb, hw.ram_total_gb
+        ),
+        format!(
+            "  Accelerator:  {} — {}",
+            hw.accelerator.label(),
+            hw.gpu_headline()
+        ),
+    ];
+    for (i, gpu) in hw.gpus.iter().enumerate() {
+        let mem = if gpu.unified_memory { "unified" } else { "VRAM" };
+        lines.push(format!(
+            "  GPU #{}:       {} · {:.0} GB {} (~{:.0}W TDP, {})",
+            i + 1,
+            gpu.name,
+            gpu.vram_gb,
+            mem,
+            gpu.tdp_watts,
+            gpu.detection_source
+        ));
+    }
+    push_unexposed_gpu_banner(&mut lines, hw);
+    if let Some(est) = bench_ref.filter(|e| !e.matched_profile.is_empty()) {
+        lines.push(format!(
+            "  Benchmarks:   {} ({})",
+            est.matched_profile, est.confidence
+        ));
+        if !est.benchmark_source.is_empty() {
+            lines.push(format!("  Bench Source: {}", est.benchmark_source));
+        }
+    }
+    match llama_server_path {
+        Some(path) => lines.push(format!("  llama-server: installed ({})", path.display())),
+        None => lines.push(
+            "  llama-server: not installed yet (auto-installed on `ai-personas local-llm start`)"
+                .into(),
+        ),
+    }
+    if let Some(best) = suggested {
+        let tag = local_llm_tok_source_tag(best);
+        lines.push(format!(
+            "  Top Model:    {} ({:.1} GB · {} · {:.1}/{:.0} tok/s [{}] · {} ctx)",
+            best.spec.model_id,
+            best.spec.size_gb(),
+            local_llm_fit_short(best),
+            best.effective_tok_s(),
+            best.estimate.estimated_prefill_tok_s,
+            tag,
+            local_llm_ctx_label(best.estimate.recommended_ctx_size),
+        ));
+        lines.push(format!("                {}", best.estimate.fit_note));
+    } else {
+        lines.push("  Top Model:    no runnable catalog model fits detected memory".into());
+    }
+    lines.join("\n")
+}
+
+fn format_local_llm_models_human(
+    hw: &ai_personas::local_llm::LocalHardwareProfile,
+    status: &ai_personas::local_llm::LocalServerStatus,
+    suggested: Option<&ai_personas::local_llm::RankedLocalModel>,
+    fastest: Option<&ai_personas::local_llm::RankedLocalModel>,
+    highest_quality: Option<&ai_personas::local_llm::RankedLocalModel>,
+    models: &[ai_personas::local_llm::RankedLocalModel],
+) -> String {
+    let mut lines = vec![
+        format!("Hardware: {}", hw.summary_line()),
+        format!("Server:   {} — {}", status.endpoint_base, status.detail),
+    ];
+    push_unexposed_gpu_banner(&mut lines, hw);
+    if let Some(sample) = suggested
+        .or_else(|| models.iter().find(|m| !m.estimate.matched_profile.is_empty()))
+    {
+        if !sample.estimate.matched_profile.is_empty() {
+            lines.push(format!(
+                "Benchmarks: {} ({}) · {}",
+                sample.estimate.matched_profile,
+                sample.estimate.confidence,
+                sample.estimate.benchmark_source
+            ));
+        }
+    }
+    let fmt_callout = |label: &str, m: &ai_personas::local_llm::RankedLocalModel| -> String {
+        format!(
+            "  {:<16} {}  ({:.1} GB · {} · {:.1}/{:.0} tok/s [{}] · {} ctx)",
+            label,
+            m.spec.model_id,
+            m.spec.size_gb(),
+            local_llm_fit_short(m),
+            m.effective_tok_s(),
+            m.estimate.estimated_prefill_tok_s,
+            local_llm_tok_source_tag(m),
+            local_llm_ctx_label(m.estimate.recommended_ctx_size),
+        )
+    };
+    if suggested.is_some() || fastest.is_some() || highest_quality.is_some() {
+        lines.push(String::new());
+        if let Some(m) = suggested {
+            lines.push(fmt_callout("SUGGESTED BEST:", m));
+        }
+        if let Some(m) = fastest {
+            lines.push(fmt_callout("FASTEST TOK/S:", m));
+        }
+        if let Some(m) = highest_quality {
+            lines.push(fmt_callout("HIGHEST QUALITY:", m));
+        }
+    }
+    lines.push(String::new());
+    if models.is_empty() {
+        lines.push("No matching local LLM models found.".into());
+        return lines.join("\n");
+    }
+    let rows: Vec<[String; 6]> = models
+        .iter()
+        .map(|m| {
+            let speed = if m.estimate.fit.runnable() {
+                format!(
+                    "{:.1}/{:.0} tok/s [{}]",
+                    m.effective_tok_s(),
+                    m.estimate.estimated_prefill_tok_s,
+                    local_llm_tok_source_tag(m)
+                )
+            } else {
+                "-".into()
+            };
+            let ctx = if m.estimate.fit.runnable() {
+                local_llm_ctx_label(m.estimate.recommended_ctx_size)
+            } else {
+                "-".into()
+            };
+            [
+                m.spec.model_id.clone(),
+                format!("{:.1} GB", m.spec.size_gb()),
+                local_llm_fit_short(m),
+                speed,
+                ctx,
+                local_llm_status_cell(m),
+            ]
+        })
+        .collect();
+    let headers = [
+        "MODEL ID",
+        "SIZE",
+        "FIT",
+        "DECODE/PREFILL",
+        "CTX",
+        "STATUS",
+    ];
+    let mut widths = headers.map(str::len);
+    for row in &rows {
+        for (i, cell) in row.iter().enumerate() {
+            widths[i] = widths[i].max(cell.len());
+        }
+    }
+    lines.push(format!(
+        "{:<w0$}  {:>w1$}  {:<w2$}  {:<w3$}  {:>w4$}  {:<w5$}",
+        headers[0],
+        headers[1],
+        headers[2],
+        headers[3],
+        headers[4],
+        headers[5],
+        w0 = widths[0],
+        w1 = widths[1],
+        w2 = widths[2],
+        w3 = widths[3],
+        w4 = widths[4],
+        w5 = widths[5],
+    ));
+    lines.push(format!(
+        "{}  {}  {}  {}  {}  {}",
+        "-".repeat(widths[0]),
+        "-".repeat(widths[1]),
+        "-".repeat(widths[2]),
+        "-".repeat(widths[3]),
+        "-".repeat(widths[4]),
+        "-".repeat(widths[5]),
+    ));
+    for row in &rows {
+        lines.push(format!(
+            "{:<w0$}  {:>w1$}  {:<w2$}  {:<w3$}  {:>w4$}  {:<w5$}",
+            row[0],
+            row[1],
+            row[2],
+            row[3],
+            row[4],
+            row[5],
+            w0 = widths[0],
+            w1 = widths[1],
+            w2 = widths[2],
+            w3 = widths[3],
+            w4 = widths[4],
+            w5 = widths[5],
+        ));
+    }
+    lines.join("\n")
+}
+
+fn format_local_llm_start_ready_human(
+    hw: &ai_personas::local_llm::LocalHardwareProfile,
+    state: &ai_personas::local_llm::ManagedServerState,
+) -> String {
+    let mut lines = vec![
+        "Local LLM Ready".to_owned(),
+        format!("  Model:       {}", state.model_id),
+        format!("  Endpoint:    {}", state.endpoint_base),
+        format!(
+            "  Accelerator: {} (gpu_layers={}, threads={})",
+            state.accelerator, state.gpu_layers, state.threads
+        ),
+        format!(
+            "  Context:     {} ({} slot{})",
+            local_llm_ctx_label(state.ctx_size),
+            state.parallel_slots,
+            if state.parallel_slots == 1 { "" } else { "s" }
+        ),
+        format!(
+            "  Auth:        {}",
+            if state.auth_enabled {
+                "enabled (loopback API key)"
+            } else {
+                "disabled"
+            }
+        ),
+        format!("  PID:         {}", state.pid),
+        format!("  Log:         {}", state.log_path.display()),
+    ];
+    push_unexposed_gpu_banner(&mut lines, hw);
+    lines.join("\n")
+}
+
+fn format_local_llm_status_human(status: &ai_personas::local_llm::LocalServerStatus) -> String {
+    let mut lines = vec![
+        format!("Endpoint: {}", status.endpoint_base),
+        format!(
+            "State:    {} ({})",
+            if status.healthy {
+                "RUNNING"
+            } else {
+                "NOT RUNNING"
+            },
+            if status.managed {
+                "managed llama-server"
+            } else if status.healthy {
+                "external server"
+            } else {
+                "no active managed server"
+            }
+        ),
+        format!("Detail:   {}", status.detail),
+    ];
+    if let Some(active) = &status.active_model {
+        lines.push(format!("Model:    {active}"));
+    }
+    if !status.served_models.is_empty() {
+        lines.push(format!("Served:   {}", status.served_models.join(", ")));
+    }
+    if let Some(st) = &status.state {
+        lines.push(format!(
+            "Process:  PID {} · {} · {} ctx · {} slot{} · auth={}",
+            st.pid,
+            st.accelerator,
+            local_llm_ctx_label(st.ctx_size),
+            st.parallel_slots,
+            if st.parallel_slots == 1 { "" } else { "s" },
+            if st.auth_enabled { "on" } else { "off" }
+        ));
+        lines.push(format!("Log:      {}", st.log_path.display()));
+    }
+    lines.join("\n")
+}
+
+struct LocalLlmSignalCancelGuard {
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl LocalLlmSignalCancelGuard {
+    fn spawn() -> (std::sync::Arc<std::sync::atomic::AtomicBool>, Self) {
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            ai_personas::process_control::signal().is_some(),
+        ));
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_watch = cancel.clone();
+        let done_watch = done.clone();
+        let handle = tokio::spawn(async move {
+            while !done_watch.load(std::sync::atomic::Ordering::Acquire) {
+                if ai_personas::process_control::signal().is_some() {
+                    cancel_watch.store(true, std::sync::atomic::Ordering::Release);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        });
+        (
+            cancel,
+            Self {
+                done,
+                handle: Some(handle),
+            },
+        )
+    }
+
+    async fn finish(mut self) {
+        self.done
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for LocalLlmSignalCancelGuard {
+    fn drop(&mut self) {
+        self.done
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+fn local_llm_quant_matches(actual: &str, requested: &str) -> bool {
+    actual.eq_ignore_ascii_case(requested)
+        || actual.to_ascii_uppercase().replace('-', "_")
+            == requested.to_ascii_uppercase().replace('-', "_")
+}
+
 #[tokio::main]
 async fn main() {
     match run(Cli::parse()).await {
@@ -836,10 +1426,15 @@ async fn run(cli: Cli) -> runtime::Result<()> {
         &cli.command,
         Command::Run { .. }
             | Command::Step { .. }
+            | Command::LocalLlm {
+                command: LocalLlmCommand::Start { .. },
+                ..
+            }
             | Command::Neural {
                 command: ai_personas::neural::cli::Command::Run { .. }
                     | ai_personas::neural::cli::Command::Init { .. }
                     | ai_personas::neural::cli::Command::ConnectCodex(_)
+                    | ai_personas::neural::cli::Command::ConnectLocalLlm { .. }
                     | ai_personas::neural::cli::Command::InstallOpenscad { .. }
                     | ai_personas::neural::cli::Command::RenderScad { .. }
                     | ai_personas::neural::cli::Command::InstallCommand { .. }
@@ -851,6 +1446,284 @@ async fn run(cli: Cli) -> runtime::Result<()> {
     } else {
         None
     };
+    if let Command::LocalLlm { json, command } = cli.command {
+        use ai_personas::local_llm;
+        match command {
+            LocalLlmCommand::Hardware => {
+                let hw = local_llm::LocalHardwareProfile::detect();
+                let llama_server_path =
+                    local_llm::find_installed_llama_server().map(|(p, _)| p);
+                let ranked = local_llm::rank_models_for_hardware(&hw, &[], None);
+                let suggested = ranked.iter().find(|m| m.is_suggested_best).cloned();
+                let bench_ref = suggested
+                    .as_ref()
+                    .or_else(|| ranked.iter().find(|m| !m.estimate.matched_profile.is_empty()))
+                    .map(|m| &m.estimate);
+                if json {
+                    return emit(&serde_json::json!({
+                        "hardware": hw,
+                        "summary": hw.summary_line(),
+                        "gpu_headline": hw.gpu_headline(),
+                        "benchmark_profile": bench_ref.map(|e| serde_json::json!({
+                            "matched_profile": e.matched_profile,
+                            "source": e.benchmark_source,
+                            "confidence": e.confidence,
+                        })),
+                        "llama_server_installed": llama_server_path,
+                        "suggested_best": suggested,
+                    }));
+                }
+                println!(
+                    "{}",
+                    format_local_llm_hardware_human(
+                        &hw,
+                        llama_server_path.as_ref(),
+                        suggested.as_ref(),
+                        bench_ref,
+                    )
+                );
+                return Ok(());
+            }
+            LocalLlmCommand::Models {
+                search,
+                repo,
+                port,
+                runnable_only,
+            } => {
+                let hw = local_llm::LocalHardwareProfile::detect();
+                let status = local_llm::probe_server(&local_llm::default_endpoint_base(port)).await;
+                let extra = if let Some(r) = repo {
+                    local_llm::inspect_huggingface_repo(&r)
+                        .await
+                        .map_err(runtime::RuntimeError::Invalid)?
+                } else if let Some(q) = search {
+                    local_llm::search_huggingface_gguf(&q, 8)
+                        .await
+                        .map_err(runtime::RuntimeError::Invalid)?
+                } else {
+                    Vec::new()
+                };
+                let running_model = status.active_model.as_deref().filter(|_| status.healthy);
+                let mut ranked = local_llm::rank_models_for_hardware(&hw, &extra, running_model);
+                let (suggested, fastest, highest_quality) = local_llm_pick_callouts(&ranked);
+                if runnable_only {
+                    ranked.retain(|m| m.estimate.fit.runnable());
+                }
+                if json {
+                    return emit(&serde_json::json!({
+                        "hardware": {
+                            "summary": hw.summary_line(),
+                            "gpu_headline": hw.gpu_headline(),
+                            "cpu_model": hw.cpu_model,
+                            "physical_cores": hw.physical_cores,
+                            "logical_cores": hw.logical_cores,
+                            "has_avx2": hw.has_avx2,
+                            "has_avx512": hw.has_avx512,
+                            "has_neon": hw.has_neon,
+                            "ram_total_gb": hw.ram_total_gb,
+                            "ram_available_gb": hw.ram_available_gb,
+                            "accelerator": hw.accelerator,
+                            "has_gpu": hw.has_gpu(),
+                            "gpus": hw.gpus,
+                            "unexposed_host_gpus": hw.unexposed_host_gpus,
+                            "gpu_access_hint": hw.gpu_access_hint,
+                            "total_vram_gb": hw.total_vram_gb,
+                            "gpu_bandwidth_gb_s": hw.gpu_bandwidth_gb_s,
+                            "cpu_bandwidth_gb_s": hw.cpu_bandwidth_gb_s,
+                            "capability_tier": hw.capability_tier,
+                            "recommended_rig_label": hw.recommended_rig_label,
+                            "runnable_models_note": hw.runnable_models_note,
+                        },
+                        "server": status,
+                        "runnable_only": runnable_only,
+                        "suggested_best": suggested,
+                        "fastest": fastest,
+                        "highest_quality": highest_quality,
+                        "models": ranked,
+                    }));
+                }
+                println!(
+                    "{}",
+                    format_local_llm_models_human(
+                        &hw,
+                        &status,
+                        suggested.as_ref(),
+                        fastest.as_ref(),
+                        highest_quality.as_ref(),
+                        &ranked,
+                    )
+                );
+                return Ok(());
+            }
+            LocalLlmCommand::Start {
+                model,
+                hf_repo,
+                hf_file,
+                port,
+            } => {
+                let hw = local_llm::LocalHardwareProfile::detect();
+                let req_repo = hf_repo.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                let req_file = hf_file.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                if req_repo.is_some() != req_file.is_some() {
+                    return Err(runtime::RuntimeError::Invalid(
+                        "Supply both --hf-repo and --hf-file together.".into(),
+                    ));
+                }
+                let spec = if let (Some(r), Some(f)) = (req_repo, req_file) {
+                    let explicit_model = model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+                    local_llm::curated_catalog()
+                        .into_iter()
+                        .find(|m| m.hf_repo == r && m.hf_file == f)
+                        .filter(|c| {
+                            explicit_model
+                                .is_none_or(|m| m.eq_ignore_ascii_case(&c.model_id))
+                        })
+                        .unwrap_or_else(|| {
+                            local_llm::LocalModelSpec::custom_hf(
+                                explicit_model,
+                                r,
+                                f,
+                                "Custom Hugging Face GGUF",
+                            )
+                        })
+                } else if let Some(sel) = model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+                {
+                    let (repo_part, requested_quant) =
+                        local_llm::catalog::parse_hf_selector_quant(sel);
+                    let curated_match = local_llm::find_curated_model(sel).filter(|c| {
+                        !(requested_quant
+                            .is_some_and(|req| !local_llm_quant_matches(&c.quant, req))
+                            && repo_part.contains('/'))
+                    });
+                    if let Some(curated) = curated_match {
+                        curated
+                    } else if repo_part.contains('/') {
+                        let found = local_llm::inspect_huggingface_repo(sel)
+                            .await
+                            .map_err(runtime::RuntimeError::Invalid)?;
+                        if found.is_empty() {
+                            return Err(runtime::RuntimeError::Invalid(format!(
+                                "No single-file GGUF found in Hugging Face repo '{repo_part}'."
+                            )));
+                        }
+                        local_llm::catalog::select_repo_quant(&found, requested_quant).ok_or_else(
+                            || {
+                                let available = found
+                                    .iter()
+                                    .map(|s| s.quant.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                runtime::RuntimeError::Invalid(format!(
+                                    "Quantization '{}' not found in Hugging Face repo '{repo_part}'. Available quants: {available}.",
+                                    requested_quant.unwrap_or("GGUF")
+                                ))
+                            },
+                        )?
+                    } else {
+                        return Err(runtime::RuntimeError::Invalid(format!(
+                            "Unknown local model '{sel}'. Run `ai-personas local-llm models` to list available models or pass a Hugging Face owner/repo[:QUANT]."
+                        )));
+                    }
+                } else {
+                    let ranked = local_llm::rank_models_for_hardware(&hw, &[], None);
+                    ranked
+                        .iter()
+                        .find(|m| m.is_suggested_best)
+                        .or_else(|| ranked.iter().find(|m| m.estimate.fit.runnable()))
+                        .map(|m| m.spec.clone())
+                        .ok_or_else(|| {
+                            runtime::RuntimeError::Invalid(
+                                "No runnable model fits this machine's hardware profile".into(),
+                            )
+                        })?
+                };
+                let (cancel, cancel_guard) = LocalLlmSignalCancelGuard::spawn();
+                let state = local_llm::ensure_model_running(
+                    &spec,
+                    &hw,
+                    port,
+                    &|p| {
+                        if json {
+                            eprintln!(
+                                "{}",
+                                serde_json::json!({
+                                    "event": "local_llm_progress",
+                                    "phase": p.phase,
+                                    "message": p.message,
+                                    "downloaded_bytes": p.downloaded_bytes,
+                                    "total_bytes": p.total_bytes,
+                                    "speed_bytes_per_sec": p.speed_bytes_per_sec,
+                                })
+                            );
+                        } else if let Some(pct) = p.pct() {
+                            if p.speed_bytes_per_sec > 0.0 {
+                                eprintln!(
+                                    "[{}] {} ({:.1}%, {:.1} MB/s)",
+                                    p.phase,
+                                    p.message,
+                                    pct * 100.0,
+                                    p.speed_bytes_per_sec / (1024.0 * 1024.0)
+                                );
+                            } else {
+                                eprintln!("[{}] {} ({:.1}%)", p.phase, p.message, pct * 100.0);
+                            }
+                        } else {
+                            eprintln!("[{}] {}", p.phase, p.message);
+                        }
+                    },
+                    Some(cancel),
+                )
+                .await;
+                cancel_guard.finish().await;
+                let state = state.map_err(runtime::RuntimeError::Invalid)?;
+                if json {
+                    return emit(&serde_json::json!({
+                        "status": "running",
+                        "hardware": hw,
+                        "hardware_summary": hw.summary_line(),
+                        "server": state,
+                    }));
+                }
+                println!("{}", format_local_llm_start_ready_human(&hw, &state));
+                return Ok(());
+            }
+            LocalLlmCommand::Status { port, endpoint } => {
+                let target = match endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(ep) => local_llm::normalize_loopback_endpoint_base(ep)
+                        .map_err(runtime::RuntimeError::Invalid)?,
+                    None => local_llm::default_endpoint_base(port),
+                };
+                let status = local_llm::probe_server(&target).await;
+                if json {
+                    return emit(&serde_json::json!({
+                        "endpoint": target,
+                        "server": status,
+                    }));
+                }
+                println!("{}", format_local_llm_status_human(&status));
+                return Ok(());
+            }
+            LocalLlmCommand::Stop => {
+                let stopped = local_llm::stop_managed_server()
+                    .map_err(runtime::RuntimeError::Invalid)?;
+                if json {
+                    return emit(&serde_json::json!({"stopped": stopped}));
+                }
+                if stopped {
+                    println!("Stopped managed local LLM server.");
+                } else {
+                    println!("No managed local LLM server was running.");
+                }
+                return Ok(());
+            }
+        }
+    }
     if let Command::Neural { command, request_id } = cli.command {
         let root=cli.state_root.as_deref().ok_or_else(||argument("--state-root"))?;
         let result=ai_personas::neural::cli::execute_with_request(root,cli.operator.as_deref().unwrap_or("user"),command,request_id.as_deref()).await
@@ -1796,6 +2669,7 @@ async fn run(cli: Cli) -> runtime::Result<()> {
         | Command::ComputeWorker
         | Command::WasiWorker
         | Command::Character { .. }
+        | Command::LocalLlm { .. }
         | Command::Neural { .. }
         | Command::Setup { .. }
         | Command::Run { .. }

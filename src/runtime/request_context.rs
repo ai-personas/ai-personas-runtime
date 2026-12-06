@@ -7,15 +7,41 @@ use std::borrow::Cow;
 mod control_text;
 mod references;
 
-// Present the persona and current work before the detailed interface contract.
+// Order top-level CONTROL fields from most static to most volatile for prompt
+// prefix caching: runtime-constant capability contracts and rules first, then
+// work-level and persona-level identity/mandate/character, then semi-stable
+// work state, and per-turn volatile fields last.
 // This is ordering only: no summary, inferred task plan, or omitted field.
 const CONTROL_ORDER: &[&str] = &[
-    "profile", "actor", "persona_label", "lifecycle_role",
-    "current_character", "character_development", "seed", "transient_affect",
-    "work_id", "work_phase", "work_version", "task_amendment", "mandate",
-    "original_need", "requested_result_context", "requester", "own_acceptance", "arrangements", "own_pending_offers",
-    "last_attributed_work_judgment", "previous_authored_continuation", "context_accounting",
-    "actual_observations", "collaborators",
+    // Runtime-constant protocol metadata and capability rules (shared across launches/works/personas)
+    "profile", "mode", "reconsideration_interface", "history_records_interface",
+    "access_policy_enforced", "not_ready", "resource_use",
+    "persona_birth_proposal", "message_references", "file_import", "image_read",
+    "host_command_rules", "computation_rules", "http_fetch_rules", "need_proposal_rules",
+    // Launch/episode-constant capability definitions
+    "computation_capabilities", "http_fetch_capabilities",
+    "host_command_capability", "need_capability",
+    // Work-static identity, original request, mandate, and grants (shared across peers on this work)
+    "work_id", "work_phase", "original_need", "requester", "mandate",
+    "formal_review_readiness", "optional_activity", "task_amendment", "grants",
+    // Persona-static identity, character, and stable work-interface bindings
+    "actor", "persona_label", "lifecycle_role", "seed", "creation_origin",
+    "destination", "audience", "requested_model", "requested_effort", "model_confirmation",
+    "current_character", "history_retrieval", "work_capability", "work_guide_discovery",
+    // Semi-stable work and participation state (changes on work milestones, not every turn)
+    "own_acceptance", "own_pending_offers", "human_evidence",
+    "protected_maintenance", "semantic_warnings", "control_text_sharing",
+    "requested_result_context", "arrangements", "work_artifacts", "model_evidence",
+    "requested_work", "dependencies", "closure_readiness", "recorded_completion",
+    "work_version", "events", "shared_questions", "requester_feedback", "peer_feedback",
+    "computation_state", "http_fetch_state", "selected_image_context",
+    // Per-turn / frequently volatile state (changes every turn or nearly every turn)
+    "host_command_state", "file_mutation_metadata", "file_mutation_metadata_truncated",
+    "collaborators", "provider_continuation", "input_file_choices", "input_history_choices",
+    "image_inputs", "transient_affect", "last_attributed_work_judgment",
+    "previous_authored_continuation", "character_development", "selection_state",
+    "launch_step_allowance", "affect_interface", "actual_observations",
+    "context_accounting", "selection_repair",
     "invocation_id", "epoch", "owner_epoch", "context_at_unix",
 ];
 

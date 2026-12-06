@@ -27,6 +27,13 @@ fn main() -> eframe::Result {
             }
         }
     }
+    // On CPU-only / software-GL hosts, keep Mesa llvmpipe from spawning 16-32
+    // rasterizer threads that starve a local llama-server running on the same CPU.
+    if std::env::var_os("LP_NUM_THREADS").is_none()
+        && !ai_personas::local_llm::LocalHardwareProfile::detect_cached().has_gpu()
+    {
+        std::env::set_var("LP_NUM_THREADS", "2");
+    }
     desktop::run()
 }
 

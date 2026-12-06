@@ -503,7 +503,12 @@ impl App {
         if self.stage.stream.is_animating(&self.stage.model, ui_now)
             || self.stage.delta_view.playing
         {
-            ctx.request_repaint_after(Duration::from_millis(33));
+            let interval = if self.stage.delta_view.playing {
+                Duration::from_millis(33)
+            } else {
+                design::calm_animation_interval(33)
+            };
+            ctx.request_repaint_after(interval);
         }
         self.tool_sheet(ctx);
     }
@@ -667,7 +672,7 @@ impl App {
         }
     }
 
-    /// Monogram · Workspace · [Scope] | Pulse · Transport | ⌘K · + Brief · Theme.
+    /// Monogram · Workspace · [Scope] | Pulse · Transport · [Route] | ⌘K · + Brief · Theme.
     fn stage_top_bar(&mut self, ctx: &egui::Context, actions: &mut Actions) {
         let dark = self.layout.dark;
         let p = theme::Palette::new(dark);
@@ -914,6 +919,16 @@ impl App {
                             dark,
                         ) {
                             actions.push(Action::ToggleMindStream);
+                        }
+
+                        if let Some(route) = model
+                            .workspace_route_label
+                            .as_deref()
+                            .filter(|r| *r == "Local LLM")
+                        {
+                            if paint_route_pill(ui, route, model, p, dark) {
+                                actions.push(Action::Settings);
+                            }
                         }
 
                         let api_compact = ui.ctx().content_rect().width() < 1260.0_f32;
@@ -2699,6 +2714,87 @@ fn paint_minds_pill(
         "Switch Always-Live Dock to Live & Changes".to_owned()
     } else {
         "Collapse Always-Live Dock to 34px ticker".to_owned()
+    };
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tip)
+        .clicked()
+}
+
+fn paint_route_pill(
+    ui: &mut Ui,
+    route: &str,
+    model: &StageModel,
+    p: theme::Palette,
+    dark: bool,
+) -> bool {
+    let tone = theme::GREEN;
+    let galley = egui::WidgetText::from(
+        RichText::new(route)
+            .size(11.5_f32)
+            .strong()
+            .color(p.text),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Small,
+    );
+    let gsz = galley.size();
+    let dot_zone = 12.0_f32;
+    let pill_w = (dot_zone + gsz.x + 16.0_f32).ceil();
+    let pill_h = 24.0_f32;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(pill_w, pill_h), egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, route));
+    let hovered = resp.hovered() || resp.has_focus();
+    let mix = if hovered {
+        if dark { 0.21_f32 } else { 0.14_f32 }
+    } else if dark {
+        0.14_f32
+    } else {
+        0.09_f32
+    };
+    let fill = p.panel.lerp_to_gamma(tone, mix);
+    let ink = p.ink_on(tone, fill);
+    let border = ink.gamma_multiply(if hovered { 0.65_f32 } else { 0.42_f32 });
+
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        egui::CornerRadius::same(11),
+        fill,
+        Stroke::new(if hovered { 1.0_f32 } else { 0.85_f32 }, border),
+        egui::StrokeKind::Inside,
+    );
+    let cy = rect.center().y;
+    let dot_c = egui::pos2(rect.left() + 10.0_f32, cy);
+    painter.circle_filled(dot_c, 4.2_f32, ink.gamma_multiply(0.22_f32));
+    painter.circle_filled(dot_c, 2.4_f32, ink);
+    painter.galley(
+        egui::pos2(rect.left() + 7.5_f32 + dot_zone, cy - gsz.y * 0.5_f32),
+        galley,
+        ink,
+    );
+
+    let local_model = {
+        let mut models: Vec<&str> = model
+            .personas
+            .iter()
+            .filter(|pr| pr.provider_route == route)
+            .map(|pr| pr.model.trim())
+            .filter(|m| !m.is_empty())
+            .collect();
+        models.sort_unstable();
+        models.dedup();
+        match models.as_slice() {
+            [only] => Some((*only).to_owned()),
+            [first, rest @ ..] => Some(format!("{first} (+{})", rest.len())),
+            [] => None,
+        }
+    };
+    let tip = match local_model {
+        Some(m) => format!("Connected to {route} ({m}) — click to open Connection Settings"),
+        None => format!("Connected to {route} — click to open Connection Settings"),
     };
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(tip)

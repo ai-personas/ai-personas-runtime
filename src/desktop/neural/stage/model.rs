@@ -150,6 +150,8 @@ pub(crate) struct PersonaNow {
     pub epoch: u64,
     /// Provider model id (e.g. `gpt-6.1-sol`), empty when unknown.
     pub model: String,
+    /// Human-readable provider transport route (e.g. `"Local LLM"`, `"OpenRouter API key"`), empty when unknown.
+    pub provider_route: String,
     pub state: NowState,
     /// One line, present tense: the streaming draft tail, the tool, the intent or wait.
     pub doing: String,
@@ -157,6 +159,8 @@ pub(crate) struct PersonaNow {
     pub work: Option<String>,
     /// The persona's own stated reason for waiting.
     pub waiting_on: Option<String>,
+    /// Active pause reason (runtime failure summary or operator hold reason) when paused.
+    pub pause_reason: Option<String>,
     /// First remaining item from its last self-judgment.
     pub next_step: Option<String>,
     /// Full remaining list from its last self-judgment.
@@ -570,6 +574,8 @@ pub(crate) struct StageModel {
     #[allow(dead_code)]
     pub recent_by_outcome: Arc<BTreeMap<String, Vec<i64>>>,
     pub pulse: Pulse,
+    /// Active workspace connection route label when unanimous or primary (e.g. `"Local LLM"`).
+    pub workspace_route_label: Option<String>,
     /// Most recently exchanged peer-dialogue `(from_id, to_id, created_unix)`.
     pub hottest_peer_edge: Option<(String, String, i64)>,
     persona_idx: BTreeMap<String, usize>,
@@ -1038,6 +1044,107 @@ fn summarize_tool_result(body: &Value, outcome: &Value) -> String {
     }
 }
 
+fn provider_route_label(provider: &Value) -> String {
+    provider["evidence"]["transport_profile"]
+        .as_str()
+        .and_then(crate::desktop::providers::transport_label)
+        .or_else(|| {
+            serde_json::from_value::<ai_personas::provider::AccessMode>(provider["mode"].clone())
+                .ok()
+                .and_then(|mode| crate::desktop::providers::transport_label(mode.profile()))
+        })
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn connection_change_route(body: &Value) -> String {
+    if let Some(label) = body["transport_profile"]
+        .as_str()
+        .and_then(crate::desktop::providers::transport_label)
+        .or_else(|| {
+            serde_json::from_value::<ai_personas::provider::AccessMode>(body["mode"].clone())
+                .ok()
+                .and_then(|mode| crate::desktop::providers::transport_label(mode.profile()))
+        })
+    {
+        return label.to_owned();
+    }
+    match s(body, "workspace_connection") {
+        "local_llm" => "Local LLM".to_owned(),
+        "openrouter_key_file" => "OpenRouter API key".to_owned(),
+        "platform_key_file" => "OpenAI API key".to_owned(),
+        "codex_oauth" => "ChatGPT OAuth".to_owned(),
+        "" => String::new(),
+        other => other.replace('_', " "),
+    }
+}
+
+fn connection_change_models(body: &Value) -> Vec<&str> {
+    let mut models = Vec::new();
+    for ch in body["personas_changed"].as_array().into_iter().flatten() {
+        if let Some(m) = ch["model"].as_str().map(str::trim).filter(|m| !m.is_empty()) {
+            if !models.contains(&m) {
+                models.push(m);
+            }
+        }
+    }
+    models
+}
+
+fn summarize_connection_change(body: &Value) -> String {
+    let route = connection_change_route(body);
+    let models = connection_change_models(body);
+    let model_note = match models.as_slice() {
+        [] => String::new(),
+        [only] => format!(" ({only})"),
+        [first, rest @ ..] => format!(" ({first}, +{})", rest.len()),
+    };
+    if route.is_empty() && model_note.is_empty() {
+        "Connection changed".to_owned()
+    } else if route.is_empty() {
+        format!("Connection changed ·{}", model_note.trim_start())
+    } else {
+        format!("Connection changed · {route}{model_note}")
+    }
+}
+
+fn derive_workspace_route_label(personas: &[PersonaNow]) -> Option<String> {
+    let mut routes: Vec<(&str, bool)> = personas
+        .iter()
+        .filter(|p| (p.live || !p.works.is_empty()) && !p.provider_route.trim().is_empty())
+        .map(|p| (p.provider_route.as_str(), p.live))
+        .collect();
+    if routes.is_empty() {
+        routes = personas
+            .iter()
+            .filter(|p| !p.provider_route.trim().is_empty())
+            .map(|p| (p.provider_route.as_str(), p.live))
+            .collect();
+    }
+    let first = routes.first()?.0;
+    if routes.iter().all(|(r, _)| *r == first) {
+        return Some(first.to_owned());
+    }
+    let mut counts: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    for (route, is_live) in &routes {
+        let entry = counts.entry(*route).or_default();
+        entry.0 += 1;
+        if *is_live {
+            entry.1 += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .max_by_key(|(route, (total, live))| {
+            let first_pos = routes
+                .iter()
+                .position(|(r, _)| r == route)
+                .unwrap_or(usize::MAX);
+            (*total, *live, std::cmp::Reverse(first_pos))
+        })
+        .map(|(route, _)| route.to_owned())
+}
+
 fn format_status_token(raw: &str) -> String {
     match raw {
         "claimed_complete" => "complete".to_owned(),
@@ -1109,10 +1216,38 @@ fn summarize(event: &Value) -> String {
         "model_changed" => format!("Character changed · epoch {}", body["epoch"]),
         "appraisal_selected" => format!("Felt · {}", text(&["reason"])),
         "decision_rejected" => format!("Decision rejected · {}", text(&["reason"])),
-        "provider_failure" => format!("Provider failure · {}", text(&["summary", "reason", "error"])),
+        "provider_failure" => {
+            let detail = event["failed_call"]["summary"]
+                .as_str()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| text(&["summary", "reason", "error"]));
+            if detail.is_empty() {
+                "Provider failure".to_owned()
+            } else {
+                format!("Provider failure · {detail}")
+            }
+        }
+        "runner_failure" => {
+            let detail = text(&["error", "reason", "summary"]);
+            if detail.is_empty() {
+                "Runner failure".to_owned()
+            } else {
+                format!("Runner failure · {detail}")
+            }
+        }
+        "workspace_connection_changed" => summarize_connection_change(body),
         "explicit_resume" => "Resume requested".to_owned(),
         _ => {
-            let detail = text(&["text", "summary", "title", "reason", "description", "question"]);
+            let detail = text(&[
+                "text",
+                "summary",
+                "title",
+                "reason",
+                "description",
+                "question",
+                "error",
+            ]);
             let name = kind.replace('_', " ");
             if detail.is_empty() {
                 name
@@ -1275,6 +1410,55 @@ fn full_text(event: &Value) -> String {
             }
             if !detail.is_empty() && !parts.first().is_some_and(|h| h.contains(detail)) {
                 parts.push(detail.to_owned());
+            }
+            parts.join("\n\n")
+        }
+        "provider_failure" => {
+            let summary = event["failed_call"]["summary"]
+                .as_str()
+                .map(str::trim)
+                .filter(|t| !t.is_empty());
+            let raw_err = text(&["error", "reason", "summary"]).trim();
+            let mut parts = Vec::new();
+            if let Some(s) = summary {
+                parts.push(s.to_owned());
+            }
+            if !raw_err.is_empty() && summary.is_none_or(|s| !s.contains(raw_err)) {
+                parts.push(raw_err.to_owned());
+            }
+            parts.join("\n\n")
+        }
+        "runner_failure" => {
+            let detail = text(&["error", "reason", "summary"]).trim();
+            if detail.is_empty() {
+                "Runner failure".to_owned()
+            } else {
+                detail.to_owned()
+            }
+        }
+        "workspace_connection_changed" => {
+            let mut parts = vec![summarize_connection_change(body)];
+            let changed: Vec<String> = body["personas_changed"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|ch| {
+                    let who = s(ch, "persona").trim();
+                    let model = s(ch, "model").trim();
+                    let effort = s(ch, "effort").trim();
+                    if who.is_empty() && model.is_empty() {
+                        return None;
+                    }
+                    let effort_part = if effort.is_empty() || effort == "default" {
+                        String::new()
+                    } else {
+                        format!(" ({effort})")
+                    };
+                    Some(format!("{who}: {model}{effort_part}"))
+                })
+                .collect();
+            if !changed.is_empty() {
+                parts.push(changed.join("\n"));
             }
             parts.join("\n\n")
         }
@@ -1651,7 +1835,7 @@ pub(crate) struct Builder {
     recent_by_outcome_id_acc: BTreeMap<String, Vec<i64>>,
     recent_by_outcome: Arc<BTreeMap<String, Vec<i64>>>,
     // Record-derived, refreshed with each non-backfill snapshot.
-    people: Vec<(String, String, u64, String)>,
+    people: Vec<(String, String, u64, String, String)>,
     parts_by_persona: BTreeMap<String, Vec<Value>>,
     controls: Vec<Value>,
     recovery: BTreeMap<String, Value>,
@@ -1767,6 +1951,7 @@ impl Builder {
         for (i, p) in personas.iter().enumerate() {
             persona_idx.entry(p.id.clone()).or_insert(i);
         }
+        let workspace_route_label = derive_workspace_route_label(&personas);
         let model = Arc::new(StageModel {
             generation: self.generation,
             timeline_generation: self.timeline_generation,
@@ -1790,6 +1975,7 @@ impl Builder {
             recent_by_delivery: Arc::clone(&self.recent_by_delivery),
             recent_by_outcome: Arc::clone(&self.recent_by_outcome),
             pulse,
+            workspace_route_label,
             hottest_peer_edge: self
                 .hottest_peer_edge
                 .as_ref()
@@ -2342,13 +2528,15 @@ impl Builder {
                     .unwrap_or(id);
                 let model = b["provider"]["model"]
                     .as_str()
-                    .or(b["model"].as_str())
+                    .map(str::trim)
                     .unwrap_or("");
+                let provider_route = provider_route_label(&b["provider"]);
                 (
                     id.to_owned(),
                     label.to_owned(),
                     b["epoch"].as_u64().unwrap_or(0),
                     model.to_owned(),
+                    provider_route,
                 )
             })
             .collect();
@@ -2982,17 +3170,30 @@ impl Builder {
         };
         let runner_alive = workers.is_some();
         let has_worker = |work: &str, id: &str| workers.is_some_and(|w| w.get(id).is_some_and(|x| x == work));
-        let held = |id: &str, work: &str| {
-            self.controls.iter().any(|c| {
+        let held_control = |id: &str, work: &str| -> Option<&Value> {
+            let mut best: Option<(u8, &Value)> = None;
+            for c in &self.controls {
                 let scope = s(c, "scope");
-                matches!(scope, "global" | "admission")
-                    || scope.strip_prefix("persona:") == Some(id)
-                    || scope.strip_prefix("work:") == Some(work)
-            })
+                let rank = if scope.strip_prefix("persona:") == Some(id) {
+                    0
+                } else if !work.is_empty() && scope.strip_prefix("work:") == Some(work) {
+                    1
+                } else if scope == "global" {
+                    2
+                } else if scope == "admission" {
+                    3
+                } else {
+                    continue;
+                };
+                if best.is_none_or(|(best_rank, _)| rank < best_rank) {
+                    best = Some((rank, c));
+                }
+            }
+            best.map(|(_, c)| c)
         };
         self.people
             .iter()
-            .map(|(id, label, epoch, model)| {
+            .map(|(id, label, epoch, model, provider_route)| {
                 let mine: &[Value] = self
                     .parts_by_persona
                     .get(id)
@@ -3110,6 +3311,7 @@ impl Builder {
                     None
                 };
                 let mut waiting_on = None;
+                let mut pause_reason = None;
                 let mut draft = None;
                 let mut live_draft = None;
                 let mut draft_truncated = false;
@@ -3267,8 +3469,20 @@ impl Builder {
                         )
                     } else if p["accepted"] != true {
                         (NowState::Invited, "Invited, not yet answered".into())
-                    } else if held(id, s(p, "work")) {
-                        (NowState::Paused, "Scheduling paused".into())
+                    } else if let Some(ctrl) = held_control(id, s(p, "work")) {
+                        let reason_str = ctrl["last_failed_call"]["summary"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|r| !r.is_empty())
+                            .or_else(|| {
+                                let r = s(ctrl, "reason").trim();
+                                (!r.is_empty()).then_some(r)
+                            });
+                        pause_reason = reason_str.map(|r| clip(r, 200));
+                        let line = pause_reason
+                            .clone()
+                            .unwrap_or_else(|| "Scheduling paused".into());
+                        (NowState::Paused, line)
                     } else {
                         match s(&p["continuation"], "kind") {
                             "wait" | "waiting" => {
@@ -3303,13 +3517,69 @@ impl Builder {
                         },
                     )
                 };
-                let doing = match self
+                let doing = if let Some(r) = self
                     .recovery
                     .get(id)
                     .filter(|_| matches!(state, NowState::Ready | NowState::Waiting))
                 {
-                    Some(r) if r["cause"] == "provider_overload" => format!("Provider busy · {doing}"),
-                    _ => doing,
+                    let cause = s(r, "cause");
+                    let secs = r["not_before_unix"]
+                        .as_i64()
+                        .unwrap_or(0)
+                        .saturating_sub(ai_personas::neural::now());
+                    let is_local = provider_route == "Local LLM";
+                    let timing = (secs > 0).then(|| format!("{secs}s"));
+                    let prefix = match cause {
+                        "provider_overload" => {
+                            let base = if is_local {
+                                "Local server busy"
+                            } else {
+                                "Provider busy"
+                            };
+                            Some(match timing {
+                                Some(t) => format!("{base} · {t}"),
+                                None => base.to_owned(),
+                            })
+                        }
+                        "network" => {
+                            let base = if is_local {
+                                "Retrying local server"
+                            } else {
+                                "Reconnecting"
+                            };
+                            Some(match timing {
+                                Some(t) => format!("{base} · {t}"),
+                                None => base.to_owned(),
+                            })
+                        }
+                        "gateway_http" => {
+                            let status = r["http_status"]
+                                .as_u64()
+                                .map(|st| format!(" (HTTP {st})"))
+                                .unwrap_or_default();
+                            let base = if is_local {
+                                format!("Retrying local server{status}")
+                            } else {
+                                format!("Server error{status}")
+                            };
+                            Some(match timing {
+                                Some(t) => format!("{base} · {t}"),
+                                None => format!("{base} · retrying"),
+                            })
+                        }
+                        "rate_limit" => Some(match timing {
+                            Some(t) => format!("Rate limited · {t}"),
+                            None => "Rate limited · retrying".to_owned(),
+                        }),
+                        _ => None,
+                    };
+                    match prefix {
+                        Some(p) if doing.is_empty() || doing == "Ready to continue" => p,
+                        Some(p) => format!("{p} · {doing}"),
+                        None => doing,
+                    }
+                } else {
+                    doing
                 };
 
                 // Character / Mind projection (primary work first, then other open/recent works).
@@ -3448,11 +3718,13 @@ impl Builder {
                     label: label.clone(),
                     epoch: *epoch,
                     model: model.clone(),
+                    provider_route: provider_route.clone(),
                     live,
                     state,
                     doing,
                     work,
                     waiting_on,
+                    pause_reason,
                     next_step,
                     remaining,
                     draft,

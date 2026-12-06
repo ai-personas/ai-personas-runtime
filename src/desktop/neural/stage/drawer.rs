@@ -36,7 +36,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::{mpsc, Arc},
-    time::Duration,
 };
 
 const CORAL: Color32 = Color32::from_rgb(237, 133, 130);
@@ -574,7 +573,8 @@ fn paint_calm_spinner(ui: &mut Ui, size: f32, accent: Color32, track: Color32) {
     if !ui.is_rect_visible(rect) {
         return;
     }
-    ui.ctx().request_repaint_after(Duration::from_millis(83));
+    ui.ctx()
+        .request_repaint_after(super::super::super::design::calm_animation_interval(83));
     let painter = ui.painter();
     let center = rect.center();
     let radius = (size * 0.5_f32 - 1.5_f32).max(2.0_f32);
@@ -2190,9 +2190,10 @@ fn overview(
                 }
                 let tone = state_color(person.state, p);
                 let reason = person
-                    .waiting_on
+                    .pause_reason
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
+                    .or_else(|| person.waiting_on.as_deref().filter(|s| !s.trim().is_empty()))
                     .or_else(|| (!person.doing.trim().is_empty()).then_some(person.doing.as_str()))
                     .unwrap_or("Idle");
                 let inner = ui.horizontal(|ui| {
@@ -2767,16 +2768,31 @@ fn persona(
                 ui.label(RichText::new(&person.label).size(18.0_f32).strong().color(p.text));
                 mono_badge(ui, &format!("E{}", person.epoch), p.amber);
             });
-            if !person.model.trim().is_empty() {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(&person.model)
-                            .monospace()
-                            .size(10.5_f32)
-                            .color(p.muted),
-                    )
-                    .wrap(),
-                );
+            let route = person.provider_route.trim();
+            let model_id = person.model.trim();
+            if !route.is_empty() || !model_id.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0_f32, 2.0_f32);
+                    if !route.is_empty() {
+                        let route_tone = if route == "Local LLM" {
+                            theme::GREEN
+                        } else {
+                            TEAL
+                        };
+                        mono_badge(ui, route, route_tone);
+                    }
+                    if !model_id.is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(model_id)
+                                    .monospace()
+                                    .size(10.5_f32)
+                                    .color(p.muted),
+                            )
+                            .wrap(),
+                        );
+                    }
+                });
             }
             ui.add_space(3.0_f32);
             ui.horizontal_wrapped(|ui| {
@@ -2810,6 +2826,44 @@ fn persona(
             });
         });
     });
+    let shown_pause_reason = if person.state == NowState::Paused {
+        person
+            .pause_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+    } else {
+        None
+    };
+    if let Some(reason) = shown_pause_reason {
+        ui.add_space(6.0_f32);
+        let pause_fill = dual_wash(p, dark, CORAL);
+        let pause_border = dual_border(p, dark, CORAL);
+        let pause_ink = p.ink_on(CORAL, pause_fill);
+        egui::Frame::new()
+            .fill(pause_fill)
+            .stroke(Stroke::new(0.8_f32, pause_border))
+            .corner_radius(6)
+            .inner_margin(egui::Margin::symmetric(9, 6))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("PAUSED REASON")
+                            .monospace()
+                            .size(9.0_f32)
+                            .strong()
+                            .extra_letter_spacing(0.8_f32)
+                            .color(pause_ink.gamma_multiply(0.85_f32)),
+                    )
+                    .selectable(false),
+                );
+                ui.add_space(2.0_f32);
+                ui.add(
+                    egui::Label::new(RichText::new(reason).size(11.8_f32).color(pause_ink)).wrap(),
+                );
+            });
+    }
 
     // Doing Right Now card
     let doing_meta = if person.state.is_live() {
@@ -2827,7 +2881,11 @@ fn persona(
     };
     section_with_meta(ui, "Doing right now", doing_meta.as_deref());
     editorial_card(ui, Some(tone), |ui| {
-        let doing_text = if !person.doing.trim().is_empty() {
+        let doing_text = if shown_pause_reason
+            .is_some_and(|r| r.eq_ignore_ascii_case(person.doing.trim()))
+        {
+            "Paused — resume scheduling above to continue."
+        } else if !person.doing.trim().is_empty() {
             person.doing.as_str()
         } else if let Some(wait) = person.waiting_on.as_deref().filter(|s| !s.trim().is_empty()) {
             wait

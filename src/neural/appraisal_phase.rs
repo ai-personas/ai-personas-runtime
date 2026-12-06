@@ -192,6 +192,42 @@ pub(super) fn parse_response(bytes: &[u8]) -> Result<(Option<Appraisal>, String)
     }
 }
 
+fn local_llm_appraisal_schema(
+    contract: &FeatureContract,
+    supplied_refs: &BTreeSet<String>,
+) -> Value {
+    let mut schema = appraisal_schema(contract);
+    if let Some(features) = schema
+        .pointer_mut("/properties/features")
+        .and_then(Value::as_object_mut)
+    {
+        features.insert("maxItems".into(), json!(10));
+        if let Some(item_props) = features
+            .get_mut("items")
+            .and_then(|v| v.get_mut("properties"))
+            .and_then(Value::as_object_mut)
+        {
+            item_props.insert(
+                "value".into(),
+                json!({"type": "number", "minimum": -1.0, "maximum": 1.0}),
+            );
+            if !supplied_refs.is_empty() {
+                let refs: Vec<&String> = supplied_refs.iter().collect();
+                item_props.insert(
+                    "evidence".into(),
+                    json!({
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 2,
+                        "items": {"type": "string", "enum": refs}
+                    }),
+                );
+            }
+        }
+    }
+    schema
+}
+
 fn appraisal_schema(contract: &FeatureContract) -> Value {
     let axis_ids: Vec<&str> = contract.inputs.iter().map(|a| a.id.as_str()).collect();
     json!({
@@ -294,6 +330,8 @@ fn is_high_signal_tool_result(db: &Connection, event: &Value, actor: &str) -> bo
         "command.local"
             | "command.run"
             | "web.fetch"
+            | "web.search"
+            | "web.browse"
             | "compute.run"
             | "geometry.render"
             | "geometry.install"
@@ -778,7 +816,7 @@ fn recent_execution_stats(
         "SELECT e.seq, json_extract(CAST(eo.bytes AS TEXT), '$.tool'), json_extract(CAST(eo.bytes AS TEXT), '$.result')
          FROM events e JOIN objects eo ON eo.digest = e.digest
          WHERE e.work = ?1 AND e.actor = ?2 AND e.target = ?2 AND e.kind = 'tool_result'
-           AND json_extract(CAST(eo.bytes AS TEXT), '$.tool') IN ('command.local', 'command.run', 'web.fetch')
+           AND json_extract(CAST(eo.bytes AS TEXT), '$.tool') IN ('command.local', 'command.run', 'web.fetch', 'web.search', 'web.browse')
          ORDER BY e.seq DESC LIMIT 10",
     )?;
     let cmd_rows = cmd_stmt
@@ -1282,7 +1320,12 @@ fn already_attempted(
     let failed_receipts = stmt
         .query_map(params![work, actor, state_key], |r| r.get::<_, Option<String>>(0))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    if failed_receipts.len() >= 2 {
+    let max_failed_attempts = if base.mode == provider::AccessMode::LocalLlm {
+        1
+    } else {
+        2
+    };
+    if failed_receipts.len() >= max_failed_attempts {
         return Ok(PriorAttempt::Suppress);
     }
     if let Some(Some(rdig)) = failed_receipts.first() {
@@ -1374,12 +1417,12 @@ fn payload_order(payload: &Value) -> Result<Vec<String>> {
         "your_signed_model_weights",
     ];
     const LAST: &[&str] = &[
+        "earlier_operator_messages",
         "need_standing",
         "open_outcomes",
         "participation",
         "recent_prior_observations",
         "recent_observations",
-        "earlier_operator_messages",
         "previously_scored_axes",
         "available_evidence_handles",
         "now_unix",
@@ -1452,12 +1495,17 @@ struct PreparedAppraisal {
 
 impl PreparedAppraisal {
     fn request(&self) -> provider::ProviderRequest {
+        let output_schema = if self.settings.mode == provider::AccessMode::LocalLlm {
+            local_llm_appraisal_schema(&FeatureContract::standard(), &self.supplied_refs)
+        } else {
+            provider::json_object_schema()
+        };
         provider::ProviderRequest {
             prompt: self.prompt.clone(),
             reusable_prefix_bytes: self.reusable_prefix_bytes,
             input_history: None,
             images: vec![],
-            output_schema: provider::json_object_schema(),
+            output_schema,
             invocation_id: self.call_id.clone(),
         }
     }
@@ -2133,6 +2181,12 @@ fn mutable_heads_current(db: &Connection, appraisal: &Appraisal) -> Result<bool>
     Ok(true)
 }
 
+fn is_local_llm_permission_denied(err: &super::Error) -> bool {
+    let msg = err.to_string();
+    msg.contains("not allowed to use the Local LLM API")
+        || msg.contains("Local LLM API access is currently disabled")
+}
+
 /// Run a lightweight persona-authored pre-decision appraisal when a consequential
 /// situational change arrived and the persona's own model has contextual weights.
 pub(super) async fn maybe_appraise(
@@ -2149,6 +2203,7 @@ pub(super) async fn maybe_appraise(
         else {
             return Ok(());
         };
+        let is_local_llm = prepared.settings.mode == provider::AccessMode::LocalLlm;
         let output = match runner::invoke(
             root,
             work_id,
@@ -2168,6 +2223,19 @@ pub(super) async fn maybe_appraise(
                     )?;
                     Ok(())
                 });
+                if is_local_llm && is_local_llm_permission_denied(&err) {
+                    eprintln!(
+                        "{}",
+                        json!({
+                            "event": "pre_decision_appraisal_permission_denied",
+                            "actor": actor,
+                            "work": work_id,
+                            "invocation": prepared.call_id,
+                            "reason": err.to_string(),
+                        })
+                    );
+                    return Err(err);
+                }
                 let Some(fallback_settings) = prepared
                     .fallback_settings
                     .take()
@@ -2322,7 +2390,9 @@ pub(super) async fn maybe_appraise(
                         super::operations::check_references(db, &feature.evidence)?;
                     }
                     if !mutable_heads_current(db, &appraisal)? {
-                        return Ok(true);
+                        // On LocalLlm, cap at 1 attempt rather than doubling
+                        // local inference latency with a second full pass.
+                        return Ok(!is_local_llm);
                     }
                     let result =
                         super::operations::record_appraisal(db, &persona, &mut part, &appraisal)?;

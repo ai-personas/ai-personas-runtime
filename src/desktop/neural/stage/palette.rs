@@ -167,7 +167,11 @@ const COMMANDS: &[(&str, &str, &str)] = &[
         "tokens cost usage spend quota 429 cache cloud gpu credits oauth",
         "Live per-task & global tokens, cache hits, quotas, and hypothetical API/hosting economics",
     ),
-    ("Settings…", "provider model preferences config", "Workspace & model settings"),
+    (
+        "Settings…",
+        "provider model preferences config local llm connection openrouter huggingface",
+        "Workspace & model settings",
+    ),
     ("Switch workspace…", "library workspace switch open", "Open workspace library"),
     ("Operator desk…", "another desk operator window", "Open another operator desk"),
     ("Toggle theme", "dark light graphite paper appearance", "Switch Graphite / Paper"),

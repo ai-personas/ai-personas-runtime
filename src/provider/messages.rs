@@ -5,11 +5,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const TOOL: &str = "submit_decision";
 
-pub(super) fn current(prompt: &str, boundary: Option<usize>, images: &[ImageInput]) -> Result<Value, Failure> {
+fn validate_boundary(prompt: &str, boundary: Option<usize>) -> Result<(), Failure> {
     if boundary.is_some_and(|n| n == 0 || n >= prompt.len() || !prompt.is_char_boundary(n)) {
         return Err(Failure::Configuration);
     }
-    let mut content = vec![json!({"type":"text", "text":prompt})];
+    Ok(())
+}
+
+fn user_message(text: &str, images: &[ImageInput]) -> Result<Value, Failure> {
+    let mut content = vec![json!({"type":"text", "text":text})];
     for image in images {
         let (media_type, data) = image.image_url.strip_prefix("data:")
             .and_then(|url| url.split_once(";base64,")).ok_or(Failure::Configuration)?;
@@ -18,12 +22,55 @@ pub(super) fn current(prompt: &str, boundary: Option<usize>, images: &[ImageInpu
     Ok(json!({"role":"user","content":content}))
 }
 
+pub(super) fn current(prompt: &str, boundary: Option<usize>, images: &[ImageInput]) -> Result<Value, Failure> {
+    validate_boundary(prompt, boundary)?;
+    let changing = boundary.map(|n| &prompt[n..]).unwrap_or(prompt);
+    user_message(changing, images)
+}
+
 pub(super) fn body(profile: &WireProfile, model: &str, effort: &str, prompt: &str,
     boundary: Option<usize>, images: &[ImageInput], history: Option<&InputHistory>,
     schema: &Value, max_output_tokens: Option<u64>) -> Result<Value, Failure> {
     let max = max_output_tokens.filter(|n| *n > 0).ok_or(Failure::Configuration)?;
+    validate_boundary(prompt, boundary)?;
+    let system = if let Some(n) = boundary {
+        json!([
+            {"type": "text", "text": profile.instructions},
+            {"type": "text", "text": &prompt[..n], "cache_control": {"type": "ephemeral"}},
+        ])
+    } else {
+        json!([
+            {"type": "text", "text": profile.instructions, "cache_control": {"type": "ephemeral"}},
+        ])
+    };
     let mut messages = history.map(|h| h.items(model, profile)).transpose()?.unwrap_or_default();
+    if let Some(last_block) = messages
+        .last_mut()
+        .and_then(|msg| msg.get_mut("content"))
+        .and_then(Value::as_array_mut)
+        .and_then(|blocks| blocks.last_mut())
+        .and_then(Value::as_object_mut)
+    {
+        last_block.insert("cache_control".into(), json!({"type": "ephemeral"}));
+    }
     messages.push(current(prompt, boundary, images)?);
+    let mut body = json!({"model":model,"stream":true,"max_tokens":max,
+        "system":system,"messages":messages,
+        "tools":[{"name":TOOL,"description":"Return the complete decision JSON. This response carrier executes no operation.","input_schema":schema}],
+        "tool_choice":{"type":"tool","name":TOOL,"disable_parallel_tool_use":true}});
+    if effort != "default" { body["output_config"] = json!({"effort":effort}); }
+    Ok(body)
+}
+
+/// Historical pre-caching `anthropic_messages_v1` request format for audit verification
+/// of receipts recorded before prompt caching was enabled.
+pub(super) fn body_legacy_v1(profile: &WireProfile, model: &str, effort: &str, prompt: &str,
+    boundary: Option<usize>, images: &[ImageInput], history: Option<&InputHistory>,
+    schema: &Value, max_output_tokens: Option<u64>) -> Result<Value, Failure> {
+    let max = max_output_tokens.filter(|n| *n > 0).ok_or(Failure::Configuration)?;
+    validate_boundary(prompt, boundary)?;
+    let mut messages = history.map(|h| h.items(model, profile)).transpose()?.unwrap_or_default();
+    messages.push(user_message(prompt, images)?);
     let mut body = json!({"model":model,"stream":true,"max_tokens":max,
         "system":profile.instructions,"messages":messages,
         "tools":[{"name":TOOL,"description":"Return the complete decision JSON. This response carrier executes no operation.","input_schema":schema}],
@@ -53,6 +100,7 @@ pub(super) fn retained_decision_matches(items: &Value, expected: &[u8]) -> Optio
 pub(super) enum Stream {
     Responses { collector: sse::Collector, model: String },
     Messages(Messages),
+    ChatCompletions(chat_completions::ChatCompletions),
 }
 impl Stream {
     pub fn new(
@@ -65,6 +113,14 @@ impl Stream {
         if settings.mode == AccessMode::AnthropicApiKey {
             return Self::Messages(Messages::new(&settings.model));
         }
+        if settings.mode == AccessMode::LocalLlm {
+            return Self::ChatCompletions(chat_completions::ChatCompletions::new(
+                &settings.model,
+                cancellation,
+                invocation,
+                &settings.effort,
+            ));
+        }
         let collector = sse::Collector::new(&settings.model)
             .with_mode(settings.mode)
             .with_decision_carrier(carrier)
@@ -73,15 +129,24 @@ impl Stream {
         Self::Responses { collector, model: settings.model.clone() }
     }
     pub fn push(&mut self, bytes: &[u8]) -> Result<(), Failure> {
-        match self { Self::Responses { collector, .. } => collector.push(bytes), Self::Messages(c) => c.push(bytes) }
+        match self {
+            Self::Responses { collector, .. } => collector.push(bytes),
+            Self::Messages(c) => c.push(bytes),
+            Self::ChatCompletions(c) => c.push(bytes),
+        }
     }
     pub fn finish(&mut self) -> Result<String, Failure> {
-        match self { Self::Responses { collector, .. } => collector.finish(), Self::Messages(c) => c.finish() }
+        match self {
+            Self::Responses { collector, .. } => collector.finish(),
+            Self::Messages(c) => c.finish(),
+            Self::ChatCompletions(c) => c.finish(),
+        }
     }
     pub fn error_event(&self) -> Option<&[u8]> {
         match self {
             Self::Responses { collector, .. } => collector.error_event(),
             Self::Messages(c) => c.remote_error_event.as_deref(),
+            Self::ChatCompletions(c) => c.error_event(),
         }
     }
     pub fn receipt(&self, r: &mut AttemptReceipt, failed: bool) {
@@ -122,6 +187,7 @@ impl Stream {
                     ));
                 }
             }
+            Self::ChatCompletions(c) => c.receipt(r, failed),
         }
     }
 }
@@ -168,6 +234,10 @@ pub(super) struct Messages {
     closed: BTreeSet<u64>,
     stop_reason: Option<String>,
     stopped: bool,
+    raw_input_tokens: Option<u64>,
+    raw_output_tokens: Option<u64>,
+    raw_cache_read_tokens: Option<u64>,
+    raw_cache_write_tokens: Option<u64>,
     usage: Usage,
     diagnostic: Option<StreamDiagnostic>,
     remote_error_event: Option<Vec<u8>>,
@@ -197,7 +267,9 @@ impl Messages {
     fn new(model: &str) -> Self {
         Self { model:model.into(), reported_model:None, id:None, line:vec![], data:vec![], event:None,
             observed:0, events:0, frame_bytes:0, blocks:BTreeMap::new(), partial:BTreeMap::new(), raw_inputs:BTreeMap::new(), closed:BTreeSet::new(),
-            stop_reason:None, stopped:false, usage:Usage::default(),
+            stop_reason:None, stopped:false,
+            raw_input_tokens:None, raw_output_tokens:None, raw_cache_read_tokens:None, raw_cache_write_tokens:None,
+            usage:Usage::default(),
             diagnostic:None, remote_error_event:None }
     }
     fn limit(&mut self, stage: &'static str, event_type: Option<&'static str>, field: &'static str) -> Failure {
@@ -376,12 +448,48 @@ impl Messages {
         Ok(())
     }
     fn observe_usage(&mut self, usage: &Value) -> Result<(), Failure> {
-        for (name, slot) in [("input_tokens", &mut self.usage.input_tokens),
-            ("output_tokens", &mut self.usage.output_tokens), ("cache_read_input_tokens", &mut self.usage.cached_input_tokens),
-            ("cache_creation_input_tokens", &mut self.usage.cache_write_input_tokens)] {
-            if let Some(value) = usage.get(name) { *slot = Some(value.as_u64().ok_or(Failure::Protocol)?); }
+        if usage.is_null() {
+            return Ok(());
         }
-        // Native input/cache counters stay separate; do not invent a reported total or cost.
+        if !usage.is_object() {
+            return Err(Failure::Protocol);
+        }
+        for (name, slot) in [
+            ("input_tokens", &mut self.raw_input_tokens),
+            ("output_tokens", &mut self.raw_output_tokens),
+            ("cache_read_input_tokens", &mut self.raw_cache_read_tokens),
+            ("cache_creation_input_tokens", &mut self.raw_cache_write_tokens),
+        ] {
+            if let Some(value) = usage.get(name).filter(|v| !v.is_null()) {
+                *slot = Some(value.as_u64().ok_or(Failure::Protocol)?);
+            }
+        }
+        // Normalize Anthropic's disjoint input/cache counters into the canonical
+        // provider invariant: input_tokens includes cached and cache-write tokens,
+        // and total_tokens = input_tokens + output_tokens.
+        self.usage.cached_input_tokens = self.raw_cache_read_tokens;
+        self.usage.cache_write_input_tokens = self.raw_cache_write_tokens;
+        self.usage.output_tokens = self.raw_output_tokens;
+        self.usage.input_tokens = if self.raw_input_tokens.is_some()
+            || self.raw_cache_read_tokens.is_some()
+            || self.raw_cache_write_tokens.is_some()
+        {
+            let total_input = self
+                .raw_input_tokens
+                .unwrap_or(0)
+                .checked_add(self.raw_cache_read_tokens.unwrap_or(0))
+                .and_then(|sum| sum.checked_add(self.raw_cache_write_tokens.unwrap_or(0)))
+                .ok_or(Failure::Unrepresentable)?;
+            Some(total_input)
+        } else {
+            None
+        };
+        self.usage.total_tokens = match (self.usage.input_tokens, self.usage.output_tokens) {
+            (Some(input), Some(output)) => {
+                Some(input.checked_add(output).ok_or(Failure::Unrepresentable)?)
+            }
+            _ => None,
+        };
         Ok(())
     }
     fn finish(&mut self) -> Result<String, Failure> {

@@ -9,19 +9,67 @@ fn stream_label(diagnostic: &Value, field: &str, label: &str) -> bool {
                 == ai_personas::store::sha256_bytes(label.as_bytes()))
 }
 
+fn short_msg(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_owned()
+    } else {
+        let mut s: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    }
+}
+
 fn failed_attempt(db: &Connection, call: &str, digest: &str) -> neural::Result<Value> {
     let receipt: Value = store::object(db, digest)?;
+    if !receipt["audit"].is_object() {
+        if let Some(err_msg) = receipt["error"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(json!({
+                "receipt": format!("object:{digest}"),
+                "connection": "Model provider",
+                "http_status": Value::Null,
+                "quota": false,
+                "rate_limited": false,
+                "quota_kind": Value::Null,
+                "message": err_msg,
+                "rate_limit": Value::Null,
+                "summary": short_msg(err_msg, 160),
+            }));
+        }
+        return Ok(Value::Null);
+    }
     if receipt["audit"]["invocation_id"] != call || receipt["response_completed"] != false {
         return Ok(Value::Null);
     }
     let http = &receipt["http_diagnostic"];
     let stream = &receipt["stream_diagnostic"];
+    let stream_err = &receipt["stream_error_diagnostic"];
+    let net = &receipt["network_diagnostic"];
+    let transport_profile = receipt["audit"]["transport_profile"]
+        .as_str()
+        .unwrap_or("");
+    let is_local_llm = transport_profile == "local_llm_chat_v1";
+    let connection = (!transport_profile.is_empty())
+        .then_some(transport_profile)
+        .and_then(crate::desktop::providers::transport_label)
+        .unwrap_or("Model provider");
     let http_status = receipt["http_status"].as_u64();
     let http_msg = http["message"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let lower_msg = http_msg.map(str::to_ascii_lowercase).unwrap_or_default();
+    let stream_err_msg = stream_err["message"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let stream_err_lower = stream_err_msg
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
     let daily_free_quota = http_status == Some(429)
         && (lower_msg.contains("free-models-per-day")
             || lower_msg.contains("daily limit")
@@ -42,18 +90,29 @@ fn failed_attempt(db: &Connection, call: &str, digest: &str) -> neural::Result<V
             && matches!(stream["event_type"].as_str(), Some("error" | "response.error" | "response.failed"))
             && (stream_label(stream, "remote_error_type", "insufficient_quota")
                 || stream_label(stream, "remote_error_code", "insufficient_quota")));
-    let connection = receipt["audit"]["transport_profile"].as_str()
-        .and_then(crate::desktop::providers::transport_label).unwrap_or("Model provider");
+    let is_local_stream_error = stream["stage"] == "event"
+        && matches!(
+            stream["event_type"].as_str(),
+            Some("error" | "response.error" | "response.failed")
+        )
+        && (stream["rule"] == "local_llm_error" || is_local_llm);
+    let local_stream_overloaded = stream_err_lower.contains("overload")
+        || stream_err_lower.contains("busy")
+        || stream_err_lower.contains("loading");
     let overloaded_stream = receipt["http_status"] == 200
         && receipt["reported_terminal_status"].is_null()
         && stream["stage"] == "event"
         && matches!(stream["event_type"].as_str(), Some("error" | "response.error"))
-        && (stream_label(stream, "remote_error_type", "overloaded_error")
-            || stream_label(stream, "remote_error_type", "api_error")
-            || stream_label(stream, "remote_error_type", "service_unavailable_error")
-            || stream_label(stream, "remote_error_type", "server_error")
-            || stream_label(stream, "remote_error_code", "server_is_overloaded")
-            || stream_label(stream, "remote_error_code", "server_error"));
+        && if is_local_stream_error {
+            local_stream_overloaded
+        } else {
+            stream_label(stream, "remote_error_type", "overloaded_error")
+                || stream_label(stream, "remote_error_type", "api_error")
+                || stream_label(stream, "remote_error_type", "service_unavailable_error")
+                || stream_label(stream, "remote_error_type", "server_error")
+                || stream_label(stream, "remote_error_code", "server_is_overloaded")
+                || stream_label(stream, "remote_error_code", "server_error")
+        };
     let quota_kind = if daily_free_quota {
         Some("daily_free_limit")
     } else if quota {
@@ -65,6 +124,14 @@ fn failed_attempt(db: &Connection, call: &str, digest: &str) -> neural::Result<V
     } else {
         None
     };
+    let net_has_io_kind = |kind: &str| {
+        net["io_kind"].as_str() == Some(kind)
+            || net["causes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|c| c["io_kind"].as_str() == Some(kind))
+    };
     let summary = if daily_free_quota {
         Some(format!(
             "{connection}: daily free-model quota reached (HTTP 429)"
@@ -72,7 +139,7 @@ fn failed_attempt(db: &Connection, call: &str, digest: &str) -> neural::Result<V
     } else if quota {
         Some(match http_msg {
             Some(msg) => {
-                let short: String = msg.chars().take(120).collect();
+                let short = short_msg(msg, 120);
                 format!("{connection}: quota exhausted — {short}")
             }
             None => format!("{connection}: insufficient quota"),
@@ -80,13 +147,39 @@ fn failed_attempt(db: &Connection, call: &str, digest: &str) -> neural::Result<V
     } else if rate_limited {
         Some(match http_msg {
             Some(msg) => {
-                let short: String = msg.chars().take(120).collect();
+                let short = short_msg(msg, 120);
                 format!("{connection}: rate limited (HTTP 429) — {short}")
             }
             None => format!("{connection}: rate limited (HTTP 429)"),
         })
     } else if overloaded_stream {
-        Some(format!("{connection}: provider reported an overloaded server"))
+        Some(if is_local_stream_error {
+            match stream_err_msg {
+                Some(msg) => format!("Local LLM server overloaded: {}", short_msg(msg, 120)),
+                None => format!("{connection}: provider reported an overloaded server"),
+            }
+        } else {
+            format!("{connection}: provider reported an overloaded server")
+        })
+    } else if is_local_stream_error {
+        Some(match stream_err_msg {
+            Some(msg) => format!("Local LLM stream error: {}", short_msg(msg, 140)),
+            None => "Local LLM stream error".to_owned(),
+        })
+    } else if stream["rule"] == "finish_reason_length" {
+        Some(if is_local_llm {
+            "Local LLM hit output length limit".to_owned()
+        } else {
+            format!("{connection}: response hit output length limit")
+        })
+    } else if stream["rule"] == "empty_local_response" {
+        Some("Local LLM returned an empty response".to_owned())
+    } else if stream["rule"] == "eof_unfinished_or_uncompleted" {
+        Some(if is_local_llm {
+            "Local LLM closed stream before completing response".to_owned()
+        } else {
+            format!("{connection}: stream ended before completing response")
+        })
     } else if receipt["http_status"] == 200 && receipt["reported_terminal_status"].is_null()
         && stream["stage"] == "event" && stream["event_type"] == "response.output_item.added"
         && stream["rule"] == "message_added_shape"
@@ -104,6 +197,78 @@ fn failed_attempt(db: &Connection, call: &str, digest: &str) -> neural::Result<V
                 _ => format!("{connection}: {problem}"),
             }
         })
+    } else if let Some(status) = http_status.filter(|&s| s >= 400) {
+        let context_limit = http["error_code"] == "context_length_exceeded"
+            || (lower_msg.contains("context")
+                && (lower_msg.contains("size")
+                    || lower_msg.contains("length")
+                    || lower_msg.contains("limit")
+                    || lower_msg.contains("exceed")
+                    || lower_msg.contains("too long")
+                    || lower_msg.contains("n_ctx")));
+        let loading_model = lower_msg.contains("loading model")
+            || lower_msg.contains("loading")
+            || http["error_type"] == "unavailable_error";
+        Some(match status {
+            503 if is_local_llm && loading_model => {
+                "Local LLM server is still loading model (HTTP 503)".to_owned()
+            }
+            400 if context_limit => {
+                if is_local_llm {
+                    "Local LLM context limit exceeded (HTTP 400)".to_owned()
+                } else {
+                    format!("{connection}: context limit exceeded (HTTP 400)")
+                }
+            }
+            404 if http_msg.is_none() => {
+                if is_local_llm {
+                    "Local LLM model or endpoint not found (HTTP 404)".to_owned()
+                } else {
+                    format!("{connection}: model or endpoint not found (HTTP 404)")
+                }
+            }
+            _ => match http_msg {
+                Some(msg) => format!("{connection}: HTTP {status}: {}", short_msg(msg, 120)),
+                None => format!("{connection}: HTTP {status}"),
+            },
+        })
+    } else if net.is_object() {
+        let is_connect = net["is_connect"] == true;
+        let is_timeout = net["is_timeout"] == true;
+        let is_body = net["is_body"] == true;
+        let stage = net["stage"].as_str().unwrap_or("");
+        let conn_refused = net_has_io_kind("ConnectionRefused");
+        let timed_out_io = net_has_io_kind("TimedOut");
+        let conn_reset = net_has_io_kind("ConnectionReset")
+            || net_has_io_kind("BrokenPipe")
+            || net_has_io_kind("UnexpectedEof");
+        Some(if is_local_llm {
+            if is_connect || conn_refused {
+                "Local LLM server unreachable (connection refused) — start it in Connection Settings"
+                    .to_owned()
+            } else if is_timeout || timed_out_io {
+                "Local LLM timed out waiting for response (prompt prefill or model load took too long)"
+                    .to_owned()
+            } else if conn_reset || is_body || stage == "reading_response_body" {
+                "Local LLM connection dropped while reading response stream".to_owned()
+            } else {
+                "Local LLM network error while contacting local server".to_owned()
+            }
+        } else if is_timeout || timed_out_io {
+            if stage == "reading_response_body" {
+                format!("{connection}: timed out while reading response stream")
+            } else {
+                format!("{connection}: request timed out waiting for response")
+            }
+        } else if is_connect || conn_refused {
+            format!("{connection}: could not connect to provider (connection refused or unreachable)")
+        } else if conn_reset || is_body || stage == "reading_response_body" {
+            format!("{connection}: connection dropped while reading response stream")
+        } else {
+            format!("{connection}: network error while contacting provider")
+        })
+    } else if let Some(msg) = stream_err_msg {
+        Some(format!("{connection}: stream error: {}", short_msg(msg, 140)))
     } else {
         None
     };
@@ -114,7 +279,7 @@ fn failed_attempt(db: &Connection, call: &str, digest: &str) -> neural::Result<V
         "quota": quota,
         "rate_limited": rate_limited,
         "quota_kind": quota_kind,
-        "message": http_msg,
+        "message": http_msg.or(stream_err_msg),
         "rate_limit": receipt.get("rate_limit").cloned().unwrap_or(Value::Null),
         "summary": summary,
     }))

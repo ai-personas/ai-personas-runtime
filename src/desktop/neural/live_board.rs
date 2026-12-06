@@ -870,7 +870,7 @@ fn paint_pulse_beacon(
         );
         painter.circle_filled(center, base_radius + 1.4_f32, color.gamma_multiply(0.22_f32));
         ui.ctx()
-            .request_repaint_after(Duration::from_millis(80));
+            .request_repaint_after(super::super::design::calm_animation_interval(80));
     }
     painter.circle_filled(center, base_radius, color);
 }

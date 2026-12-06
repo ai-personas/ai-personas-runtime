@@ -251,8 +251,16 @@ pub(crate) fn command_environment() -> Vec<(OsString, OsString)> {
                     | "PERSONAS_ANTHROPIC_BINDING"
                     | "PERSONAS_OPENCODE_API_KEY"
                     | "PERSONAS_OPENCODE_BINDING"
+                    | "PERSONAS_LOCAL_LLM_API_KEY"
+                    | "PERSONAS_LOCAL_LLM_BINDING"
+                    | "AI_PERSONAS_LOCAL_LLM_URL"
+                    | "AI_PERSONAS_LOCAL_LLM_MODEL"
+                    | "AI_PERSONAS_LOCAL_LLM_API_KEY"
                     | "OPENAI_API_KEY"
+                    | "OPENAI_BASE_URL"
                     | "ANTHROPIC_API_KEY"
+                    | "LLAMA_API_KEY"
+                    | "LLAMA_ARG_API_KEY_FILE"
             )
         })
         .collect();

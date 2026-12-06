@@ -55,12 +55,197 @@ pub struct Config {
     pub platform_key_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub openrouter_key_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_llm: Option<crate::local_llm::WorkspaceLocalLlmConfig>,
+}
+
+fn local_llm_disallowed_reason(cfg: &Config, actor: &str) -> Option<String> {
+    let local = cfg.local_llm.as_ref()?;
+    let mut norm = local.clone();
+    norm.normalize();
+    if norm.persona_allowed(actor) {
+        None
+    } else {
+        Some(format!(
+            "Persona '{actor}' is not allowed to use the Local LLM API by workspace permission settings."
+        ))
+    }
+}
+
+static LOCAL_LLM_DISPATCH_SEMAPHORE: std::sync::OnceLock<tokio::sync::Semaphore> =
+    std::sync::OnceLock::new();
+
+fn local_llm_dispatch_semaphore() -> &'static tokio::sync::Semaphore {
+    LOCAL_LLM_DISPATCH_SEMAPHORE.get_or_init(|| {
+        let hw = crate::local_llm::LocalHardwareProfile::detect();
+        let permits = if hw.has_gpu() && hw.total_vram_gb >= 20.0 {
+            2
+        } else {
+            1
+        };
+        tokio::sync::Semaphore::new(permits)
+    })
+}
+
+struct CancelBridgeGuard(Arc<std::sync::atomic::AtomicBool>);
+impl Drop for CancelBridgeGuard {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+async fn ensure_local_llm_ready(
+    root: &Path,
+    work: &str,
+    actor: &str,
+    cfg: &Config,
+    settings: &provider::DirectSettings,
+) -> Result<()> {
+    if settings.mode != provider::AccessMode::LocalLlm {
+        return Ok(());
+    }
+    let Some(local) = &cfg.local_llm else {
+        return Ok(());
+    };
+    if cfg.auth_route.is_some()
+        || cfg.platform_key_file.is_some()
+        || cfg.openrouter_key_file.is_some()
+    {
+        return Err(failure(
+            "The saved Local LLM configuration does not match this provider configuration",
+        ));
+    }
+    let mut local_norm = local.clone();
+    local_norm.normalize();
+    if !local_norm.persona_allowed(actor) {
+        return Err(failure(format!(
+            "Persona '{actor}' is not allowed to use the Local LLM API by workspace permission settings."
+        )));
+    }
+    let base = crate::local_llm::normalize_loopback_endpoint_base(&local_norm.endpoint_base)
+        .map_err(failure)?;
+    let status = crate::local_llm::probe_server(&base).await;
+    let needs_start = !status.healthy
+        || (status.managed && status.state.as_ref().is_some_and(|s| !s.auth_enabled))
+        || (status.managed && status.active_model.as_deref() != Some(settings.model.as_str()));
+    if !needs_start {
+        return Ok(());
+    }
+    let (Some(hf_repo), Some(hf_file)) = (
+        local_norm
+            .hf_repo
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        local_norm
+            .hf_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) else {
+        return Ok(());
+    };
+    let spec = crate::local_llm::find_curated_model(&settings.model)
+        .filter(|s| s.hf_repo == hf_repo && s.hf_file == hf_file)
+        .unwrap_or_else(|| {
+            crate::local_llm::LocalModelSpec::custom_hf(
+                Some(&settings.model),
+                hf_repo,
+                hf_file,
+                "Configured workspace local model",
+            )
+        });
+    let port = url::Url::parse(&base)
+        .ok()
+        .and_then(|u| u.port_or_known_default())
+        .unwrap_or(crate::local_llm::DEFAULT_LOCAL_LLM_PORT);
+    let hw = tokio::task::spawn_blocking(crate::local_llm::LocalHardwareProfile::detect)
+        .await
+        .map_err(|e| failure(format!("hardware detection failed: {e}")))?;
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _done_guard = CancelBridgeGuard(done.clone());
+    let cancel_watch = cancel.clone();
+    let done_watch = done.clone();
+    let watch_root = root.to_owned();
+    let watch_work = work.to_owned();
+    let watch_actor = actor.to_owned();
+    let watcher = tokio::task::spawn_blocking(move || {
+        let watch_store = Store::open(&watch_root).ok();
+        while !done_watch.load(std::sync::atomic::Ordering::Acquire) {
+            if crate::process_control::signal().is_some()
+                || watch_store
+                    .as_ref()
+                    .is_some_and(|s| control_observation(s, &watch_work, &watch_actor).is_some())
+            {
+                cancel_watch.store(true, std::sync::atomic::Ordering::Release);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    });
+    let result = crate::local_llm::ensure_model_running(
+        &spec,
+        &hw,
+        port,
+        &|p| {
+            eprintln!(
+                "{}",
+                json!({"event":"local_llm_setup","phase":p.phase,"message":p.message})
+            );
+        },
+        Some(cancel),
+    )
+    .await;
+    done.store(true, std::sync::atomic::Ordering::Release);
+    let _ = watcher.await;
+    result.map_err(failure)?;
+    Ok(())
 }
 
 pub fn connect(
     settings: provider::DirectSettings,
     config: &Config,
 ) -> Result<provider::DirectProvider> {
+    connect_for_persona(settings, config, None)
+}
+
+pub fn connect_for_persona(
+    settings: provider::DirectSettings,
+    config: &Config,
+    persona_id: Option<&str>,
+) -> Result<provider::DirectProvider> {
+    if let Some(local) = &config.local_llm {
+        if config.auth_route.is_some()
+            || config.platform_key_file.is_some()
+            || config.openrouter_key_file.is_some()
+            || settings.mode != provider::AccessMode::LocalLlm
+        {
+            return Err(failure("The saved Local LLM configuration does not match this provider configuration"));
+        }
+        let mut local_norm = local.clone();
+        local_norm.normalize();
+        if let Some(actor) = persona_id {
+            if !local_norm.persona_allowed(actor) {
+                return Err(failure(format!(
+                    "Persona '{actor}' is not allowed to use the Local LLM API by workspace permission settings."
+                )));
+            }
+        } else if !local_norm.allow_persona_api || !local_norm.allowed_personas.is_empty() {
+            return Err(failure(
+                "Local LLM API access is restricted by workspace permission settings.",
+            ));
+        }
+        let endpoint_base =
+            crate::local_llm::normalize_loopback_endpoint_base(&local_norm.endpoint_base)
+                .map_err(failure)?;
+        return Ok(provider::DirectProvider::new(
+            settings,
+            Arc::new(provider::LocalLlmCredentialSource::new(&endpoint_base)),
+            Arc::new(provider::ReqwestTransport::new()?),
+            Arc::new(provider::SystemClock),
+        )?);
+    }
     if let Some(path) = &config.openrouter_key_file {
         if config.auth_route.is_some()
             || config.platform_key_file.is_some()
@@ -180,17 +365,54 @@ pub async fn invoke(
 ) -> Result<provider::ProviderOutput> {
     let mut store = Store::open(root)?;
     let cfg = config(&store)?;
+    let is_local_llm = settings.mode == provider::AccessMode::LocalLlm;
+    if is_local_llm {
+        if control_observation(&store, work, actor).is_some() {
+            return Err(failure("control stopped before provider dispatch"));
+        }
+        ensure_local_llm_ready(root, work, actor, &cfg, &settings).await?;
+    }
     let call_id = request.invocation_id.clone();
+    let actor_for_connect = actor.to_owned();
     let (prepared, intent) = tokio::time::timeout(
         std::time::Duration::from_secs(30),
         tokio::task::spawn_blocking(move || -> Result<_> {
-            let provider = connect(settings, &cfg)?;
+            let provider = connect_for_persona(settings, &cfg, Some(&actor_for_connect))?;
             let intent = provider.intent();
             Ok((provider.prepare(request)?, intent))
         }),
     )
     .await
-    .map_err(|_| failure("provider credential/request preparation timed out after 30s"))???;
+    .map_err(|_| failure("provider credential/request preparation timed out"))???;
+    let _local_llm_permit = if is_local_llm {
+        if control_observation(&store, work, actor).is_some() {
+            return Err(failure("control stopped before provider dispatch"));
+        }
+        let sem = if let Some(sem) = LOCAL_LLM_DISPATCH_SEMAPHORE.get() {
+            sem
+        } else {
+            tokio::task::spawn_blocking(local_llm_dispatch_semaphore)
+                .await
+                .map_err(|e| failure(format!("local LLM semaphore init failed: {e}")))?
+        };
+        let acquire = sem.acquire();
+        tokio::pin!(acquire);
+        let permit = loop {
+            tokio::select! {
+                permit = &mut acquire => {
+                    break permit.map_err(|_| failure("local LLM dispatch semaphore closed"))?;
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+                    if control_observation(&store, work, actor).is_some() {
+                        return Err(failure("control stopped before provider dispatch"));
+                    }
+                }
+            }
+        };
+        Some(permit)
+    } else {
+        None
+    };
     let audit = prepared.audit().clone();
     let is_appraisal = store.transaction(|db|{
         if store::stopped(db,work,actor)?.is_some()||crate::process_control::signal().is_some(){return Err(failure("control stopped before provider dispatch"));}
@@ -254,6 +476,7 @@ pub async fn invoke(
         }
     };
     drop(progress);
+    drop(_local_llm_permit);
     match response {
         Ok(mut output) => {
             output.attempt.reported_model.clone_from(&output.reported_model);
@@ -329,6 +552,13 @@ fn admission_paused(db: &rusqlite::Connection) -> Result<bool> {
 }
 
 async fn decision(root: &Path, work: &str, actor: &str, session: Option<&str>) -> Result<()> {
+    {
+        let store = Store::open(root)?;
+        let cfg = config(&store)?;
+        if let Some(reason) = local_llm_disallowed_reason(&cfg, actor) {
+            return Err(failure(reason));
+        }
+    }
     if let Err(error) = super::appraisal_phase::maybe_appraise(root, work, actor, session).await {
         let rate_limited = error
             .downcast_ref::<provider::ProviderError>()
@@ -347,7 +577,7 @@ async fn decision(root: &Path, work: &str, actor: &str, session: Option<&str>) -
             && !super::live::finish_requested(db,session)? && store::stopped(db,work,actor)?.is_none())
     })? else { return Ok(()); };
     let persona = source_persona(&store.db, &snapshot)?;
-    let request = context::request(&store.db, &snapshot)?;
+    let request = context::request_for_mode(&store.db, &snapshot, Some(persona.provider.mode))?;
     eprintln!(
         "{}",
         json!({"event":"decision_prepared","actor":actor,"work":work,"invocation":snapshot.invocation,"model":persona.provider.model,"effort":persona.provider.effort,"character_model":persona.model,"prompt_bytes":request.prompt.len()})
@@ -438,6 +668,9 @@ async fn assess(
     op: &Operation,
 ) -> Result<Value> {
     let mut store = Store::open(root)?;
+    if let Some(reason) = local_llm_disallowed_reason(&config(&store)?, actor) {
+        return Err(failure(reason));
+    }
     let source = super::assessment::dispatch_source(&store.db, actor, work, invocation, op)?;
     let input: tools::AssessModel = serde_json::from_value(op.input.clone())?;
     let operation = &op.id;
@@ -484,9 +717,13 @@ async fn assess(
             let numbers = case.numerics(condition, &contract, package)?;
             let model = package.map(|p| p.digest().map_err(failure)).transpose()?;
             let data = numbers.data(&fixed);
+            let data_order = super::assessment::arm_data_order(&data);
             let call = super::id("probe")?;
             let prefix = super::assessment::INSTRUCTIONS;
-            let prompt = format!("{prefix}{}", serde_json::to_string(&data)?);
+            let prompt = format!(
+                "{prefix}{}",
+                super::assessment::render_arm_data(&data, &data_order)?
+            );
             let expected_prompt = crate::store::sha256_bytes(prompt.as_bytes());
             let request = provider::ProviderRequest {
                 prompt,
@@ -500,6 +737,7 @@ async fn assess(
                 let snapshot=store::put(db,&json!({"purpose":"isolated_character_assessment","source_invocation":invocation,
                     "source_operation":operation,"comparison_kind":kind,"active_model":persona.model,
                     "candidate":input.candidate,"arm":name,"model":model,"prompt":request.prompt,"data":data,
+                    "data_order":data_order,
                     "matched_input":format!("object:{matched}"),"image_blobs":case.images,"origin":case.origin}))?;
                 db.execute("INSERT INTO invocations VALUES(?1,?2,?3,'probe_prepared',?4,NULL,NULL,?5,?5)",
                     params![call,work,actor,snapshot,now()])?;
@@ -1857,6 +2095,8 @@ async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_a
         finish_requested = finish_requested || super::live::finish_requested(&store.db,session)?;
         let shutting_down = released || finish_requested || crate::process_control::signal().is_some();
         let draining = admission_paused(&store.db)?;
+        let current_cfg = config(&store).ok();
+        let mut paused_disallowed = BTreeSet::new();
         let mut eligible = Vec::new();
         let mut next_wake = None::<i64>;
         for record in store::list(&store.db, "participation")? {
@@ -1892,6 +2132,29 @@ async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_a
                         ready = false;
                         next_wake = Some(next_wake.map_or(not_before, |prior| prior.min(not_before)));
                     }
+                }
+            }
+            if !shutting_down && pending == 0 && ready {
+                if let Some(reason) = current_cfg
+                    .as_ref()
+                    .and_then(|c| local_llm_disallowed_reason(c, &part.persona))
+                {
+                    if paused_disallowed.insert(part.persona.clone()) {
+                        let paused = store.transaction(|db| {
+                            if store::stopped(db, &part.work, &part.persona)?.is_none() {
+                                pause(db, &part.persona, &reason, None)?;
+                                return Ok(true);
+                            }
+                            Ok(false)
+                        })?;
+                        if paused {
+                            eprintln!(
+                                "{}",
+                                json!({"event":"persona_paused","work":part.work,"actor":part.persona,"reason":reason})
+                            );
+                        }
+                    }
+                    continue;
                 }
             }
             if !shutting_down && (pending > 0 || ready) {

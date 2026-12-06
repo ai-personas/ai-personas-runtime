@@ -165,7 +165,7 @@ impl Dialog {
                 category: "STUDIO",
                 icon: Some(Icon::Settings),
                 accent: theme::ACCENT,
-                default_w: 520.0_f32,
+                default_w: 700.0_f32,
                 default_h: 680.0_f32,
             },
             Self::Activity { social: true, .. } => ModalChrome {
@@ -311,6 +311,7 @@ fn request_key(
 
 const SUBMIT_SHORTCUT: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Enter);
+const SETTINGS_SUBMITTING_LABEL_ID: &str = "studio-settings-submitting-label";
 
 fn consume_submit_shortcut(ui: &Ui, app: &App, enabled: bool) -> bool {
     enabled
@@ -390,15 +391,20 @@ fn modal_pill(ui: &mut Ui, text: &str, tone: Color32) {
 fn modal_close_button(ui: &mut Ui, label: &str) -> bool {
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(28.0_f32, 28.0_f32), egui::Sense::click());
+    let enabled = ui.is_enabled();
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0_f32, 28.0_f32), sense);
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label)
     });
     if ui.is_rect_visible(rect) {
-        let hovered = response.hovered();
-        let pressed = response.is_pointer_button_down_on();
-        let focused = response.has_focus();
+        let hovered = enabled && response.hovered();
+        let pressed = enabled && response.is_pointer_button_down_on();
+        let focused = enabled && response.has_focus();
         let fill = if pressed {
             p.selection
         } else if hovered || focused {
@@ -417,15 +423,25 @@ fn modal_close_button(ui: &mut Ui, label: &str) -> bool {
                     .lerp_to_gamma(p.muted, if dark { 0.55_f32 } else { 0.65_f32 }),
             )
         };
+        let icon_color = if enabled {
+            p.text
+        } else {
+            p.muted.gamma_multiply(0.55_f32)
+        };
         ui.painter().rect_filled(rect, 5, fill);
         ui.painter()
             .rect_stroke(rect, 5, border, egui::StrokeKind::Inside);
-        theme::paint_icon(ui.painter(), rect.shrink(8.0_f32), Icon::Close, p.text);
+        theme::paint_icon(ui.painter(), rect.shrink(8.0_f32), Icon::Close, icon_color);
     }
-    response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(format!("{label} (Esc)"))
-        .clicked()
+    if enabled {
+        response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(format!("{label} (Esc)"))
+            .clicked()
+    } else {
+        response.on_hover_text("Please wait for the current operation to finish.");
+        false
+    }
 }
 
 /// Recessed Blender Studio section plate with subtle specular sheen and optional accent hairline.
@@ -637,6 +653,11 @@ impl App {
         if let Dialog::Activity { roster, .. } = &mut draft {
             roster.ensure_initialized(self);
         }
+        if !self.submitting_dialog {
+            ctx.data_mut(|d| {
+                d.remove_temp::<&'static str>(egui::Id::new(SETTINGS_SUBMITTING_LABEL_ID));
+            });
+        }
         let scroll_identity = draft.scroll_identity();
         let fresh = self.dialog_scroll_identity != Some(scroll_identity);
         self.dialog_scroll_identity = Some(scroll_identity);
@@ -786,9 +807,11 @@ impl App {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if modal_close_button(ui, &format!("Close {title}")) {
-                                        close_clicked = true;
-                                    }
+                                    ui.add_enabled_ui(!self.busy, |ui| {
+                                        if modal_close_button(ui, &format!("Close {title}")) {
+                                            close_clicked = true;
+                                        }
+                                    });
                                     if show_badge {
                                         modal_pill(ui, chrome.category, chrome.accent);
                                     }
@@ -1040,7 +1063,12 @@ impl App {
                                             modal_pill(ui, model, TEAL);
                                         }
                                         if !effort.is_empty() {
-                                            modal_pill(ui, &format!("{effort} reasoning"), p.amber);
+                                            let effort_label = if effort == "default" {
+                                                "default".to_owned()
+                                            } else {
+                                                format!("{effort} reasoning")
+                                            };
+                                            modal_pill(ui, &effort_label, p.amber);
                                         }
                                         if !route.is_empty() {
                                             ui.label(
@@ -1328,14 +1356,21 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 7.0_f32;
                         ui.add(egui::Spinner::new().size(13.0_f32));
+                        let submitting_text = match &draft {
+                            Dialog::Render(_) => "Running compiler…",
+                            Dialog::Settings(_) => ctx
+                                .data(|d| {
+                                    d.get_temp::<&'static str>(egui::Id::new(
+                                        SETTINGS_SUBMITTING_LABEL_ID,
+                                    ))
+                                })
+                                .unwrap_or("Applying connection…"),
+                            _ => "Saving…",
+                        };
                         ui.label(
-                            RichText::new(if matches!(draft, Dialog::Render(_)) {
-                                "Running compiler…"
-                            } else {
-                                "Saving…"
-                            })
-                            .size(theme::SMALL_TEXT)
-                            .color(p.muted),
+                            RichText::new(submitting_text)
+                                .size(theme::SMALL_TEXT)
+                                .color(p.muted),
                         );
                     });
                     ui.add_space(5.0_f32);
@@ -1372,9 +1407,16 @@ impl App {
                                 secondary_clicked = true;
                             }
                         }
-                        if theme::ghost_btn(ui, footer.cancel_label).clicked() {
-                            close_clicked = true;
-                        }
+                        ui.add_enabled_ui(!self.busy, |ui| {
+                            if theme::ghost_btn(ui, footer.cancel_label)
+                                .on_disabled_hover_text(
+                                    "Please wait for the current operation to finish.",
+                                )
+                                .clicked()
+                            {
+                                close_clicked = true;
+                            }
+                        });
                         if let Some(hint) = footer.shortcut_hint {
                             if ui.available_width() >= 90.0_f32 {
                                 ui.with_layout(
@@ -1507,13 +1549,12 @@ impl App {
                 }
             });
 
-        if close_clicked
-            || (!self.workspace_find.open
-                && !popup_open_before
-                && !egui::Popup::is_any_open(ctx)
-                && ctx.memory(|m| m.top_modal_layer().is_none())
-                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
-        {
+        let escape_pressed = !self.workspace_find.open
+            && !popup_open_before
+            && !egui::Popup::is_any_open(ctx)
+            && ctx.memory(|m| m.top_modal_layer().is_none())
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if !self.busy && (close_clicked || escape_pressed) {
             open = false;
         }
         if open {
@@ -1550,6 +1591,17 @@ impl App {
             } else {
                 None
             };
+            if matches!(draft, Dialog::Settings(_)) {
+                if let Some(cmd) = &command {
+                    let label = match cmd {
+                        Command::ConnectLocalLlm { .. } => "Starting Local LLM…",
+                        _ => "Applying connection…",
+                    };
+                    ctx.data_mut(|d| {
+                        d.insert_temp(egui::Id::new(SETTINGS_SUBMITTING_LABEL_ID), label);
+                    });
+                }
+            }
             self.dialog = Some(draft);
             if let Some(command) = command {
                 self.submitting_dialog = true;

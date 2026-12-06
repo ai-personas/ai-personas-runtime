@@ -8,8 +8,9 @@ use serde_json::{json, Value};
 use std::{path::Path, time::Duration};
 
 const WORKER: &str = include_str!("../web_browse.py");
-const INLINE_TEXT_EXCERPT_BYTES: usize = 12 * 1024;
-const INLINE_MAX_LINKS: usize = 40;
+const INLINE_TEXT_EXCERPT_BYTES: usize = 4 * 1024;
+const INLINE_MAX_LINKS: usize = 15;
+const MAX_ACTIONS: usize = 20;
 
 fn default_true() -> bool {
     true
@@ -49,7 +50,7 @@ pub struct Browse {
     /// Optional settle delay in milliseconds after load for JS/SPA hydration (default 1500, max 30000).
     #[serde(default)]
     pub wait_ms: Option<u64>,
-    /// Optional ordered browser interactions (click, fill, press, scroll, wait, select_option, goto).
+    /// Optional ordered browser interactions (up to 20: click, fill, press, scroll, wait, select_option, goto).
     #[serde(default)]
     pub actions: Vec<Action>,
     /// Extract deduplicated visible HTTP(S) links [{text, href}] from the rendered DOM (default true).
@@ -72,6 +73,12 @@ pub struct Browse {
 impl Browse {
     pub fn validate(&self) -> Result<()> {
         crate::http_fetch::parse_url(&self.url).map_err(failure)?;
+        if self.actions.len() > MAX_ACTIONS {
+            return Err(failure(format!(
+                "web.browse supports at most {MAX_ACTIONS} actions per call (got {})",
+                self.actions.len()
+            )));
+        }
         for act in &self.actions {
             if let Action::Goto { url } = act {
                 crate::http_fetch::parse_url(url).map_err(failure)?;

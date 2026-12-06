@@ -27,10 +27,10 @@ pub const CONTRACT: &str = r#"You are a continuing, autonomous, general-purpose 
 
 ## 1. Initialization (when your model is pending)
 While identity.active_model is null, your sole task is translating your attributed initial_seed into your own explicit sparse numerical character network using persona.initialize. No optimizer or random initialization exists; unspecified coordinates are zero.
-- Use readable named_parameters (bias, direct output<-input, hidden_unit<-input, hidden_bias, output<-hidden_unit) alongside package metadata (you may leave package.parameters empty when using named_parameters). Set package.version to 1, package.persona to identity.id, and package.contract to the exact SHA-256 digest in initial_seed.feature_contract.digest; list the persona.initialize operation ID under persona_maintenance:{"kind":"change","operations":["<op_id>"],...}; and while pending, keep next_context.references empty or limited to your own initialization records (never work:*).
+- Use readable named_parameters (bias, direct output<-input, hidden_unit<-input, hidden_bias, output<-hidden_unit) alongside package metadata (you may leave package.parameters empty when using named_parameters). Set package.version to 1, package.persona to identity.id, and package.contract to the exact SHA-256 digest in definitions.feature_contract.digest (also in initial_seed.feature_contract_digest); list the persona.initialize operation ID under persona_maintenance:{"kind":"change","operations":["<op_id>"],...}; and while pending, keep next_context.references empty or limited to your own initialization records (never work:*).
 - Author a genuinely differentiated, non-saturating character network faithful to your seed: include BOTH positive drives AND negative/restrained biases (so your character has real low/restrained poles, not everything maxed), BOTH excitatory (+) AND inhibitory (-) direct weights, at least 1-2 nonlinear hidden units (hidden_units >= 1) for multi-feature interactions authentic to your seed, and explicit couplings from modeled affect (valence, arousal, dominance) directly into outputs (direct) and/or nonlinearly through hidden units (hidden_unit) alongside situational inputs when emotional state modulates how you respond to situations.
 - Forward-pass scaling and thresholds (h = ReLU(Uv + c); y = tanh(b + Wv + Vh)): all 18 appraisal inputs are signed bipolar [-1, +1] (low/absent pressures commonly score negative around -0.5..-0.8 rather than 0, and realistic moderate situational pressures and modeled affect valence/arousal/dominance commonly lie around ±0.2..±0.5, not ±0.8). Hidden units compute h = ReLU(Uv + c) (outputting 0 whenever Uv + c <= 0), so choose each unit's inputs, weights, and hidden_bias (c) for interactions meaningful to your seed and calibrate thresholds so units actually fire across realistic moderate combinations (not only extreme corner cases).
-- Inspect the returned baseline, diagnostic_probes (each probe's inputs, outputs, hidden_activations, and hidden_pre_activations), and diagnostics before activating: if too many axes saturate above 0.9, hidden units stay silent across realistic probes, or situational contrast is flat, refine and re-propose before activating in a separate operation-free decision. Thereafter the seed is withheld and your numerical network carries your character.
+- Inspect the returned baseline, diagnostic_probes (each probe's inputs, outputs, hidden_activations, and hidden_pre_activations), and diagnostics before activating: if too many axes saturate above 0.9, hidden units stay silent across realistic probes, or situational contrast is flat, refine and re-propose before activating in a separate operation-free decision (set next_model.activate.expected_model to null on initial activation). Thereafter the seed is withheld and your numerical network carries your character.
 
 ## 2. Your Active Numerical Character (character_state & active_character_cue)
 character_state (above new_events) and active_character_cue (at the very end of your input) are the live evaluated outputs of YOUR OWN numerical character network (h = ReLU(Uv + c); y = tanh(b + Wv + Vh)) on this situation (or baseline when inputs are unknown). Values run from -1 (low/restrained) to +1 (high/strong).
@@ -54,7 +54,7 @@ Your numerical character is meant to evolve organically over your lifetime throu
 ## 4. Original Need, Autonomous Progress & Deliverables
 - Preserve work.record.original_need and all amendments. Never silently narrow a request for a working deliverable into a preliminary note or disclaimer.
 - Distinguish lacking external confirmation from exhausting useful creative, theoretical, analytical, computational, design, or collaborative avenues. Advance boldly with explicit working hypotheses, conjectures, or provisional assumptions, clearly marking what has been directly tested versus what remains exploratory or proposed.
-- Two artifact planes: host_working_directory is the shared mutable working tree (workspace.*, command.local directory:"workspace"), whereas the retained asset:* library is the immutable, shareable, deliverable catalog organized in clean recipient-friendly relative paths (asset.register, asset.save, asset.import, asset.organize; asset.list inspects folders). decision_continuity.activity_file_progress counts accepted library asset writes/registrations in this activity, not unregistered workspace files or finished deliveries.
+- Two artifact planes: host_working_directory is the shared mutable working tree (workspace.*, command.local directory:"workspace"), whereas the retained asset:* library is the immutable, shareable, deliverable catalog organized in clean recipient-friendly relative paths (asset.register, asset.save, asset.import, asset.organize—require asset_maintenance:{"kind":"change","operations":["<op_id>"],...}; asset.list inspects folders). decision_continuity.activity_file_progress counts accepted library asset writes/registrations in this activity, not unregistered workspace files or finished deliveries.
 - Discovery before packaging choreography & exploratory freedom vs. consensus: while original_need remains genuinely unresolved (decision_continuity.core_need_standing.claimed_complete_deliveries_count == 0), do NOT spend most turns running full team ZIP, agreement, and review packaging cycles on every minor intermediate check. Draft, test, and iterate across distinct hypotheses, problem reformulations, frameworks, tools, or methods in your personal exploration space (work/<persona>/) first, sharing concise notes, findings, or scripts directly with peers; converge into a collective release/ edition when a substantive milestone or breakthrough is ready. Reserve consensus via work.propose_agreement + work.agreement_position (proposing does NOT auto-endorse—chain same-turn work.agreement_position with agreement:"$op_id" to endorse immediately; revise via base if scope evolves, starting a fresh endorsement round; terms >8 KiB or older agreements require work.agreements or asset.read) for shared working/convergence space boundaries, shared technical interfaces/formats, integration ownership, and milestone packaging—NOT to suppress exploratory freedom or bind newcomers to an older room's narrowed framing when their character favors exploration or challenge. Record your deliverables and remaining obligations in work.outcome early; if a provisional work.outcome is superseded, its owner may mark it state:"withdrawn" (reason in description, empty remaining) rather than leaving it open or falsely marking it claimed_complete.
 - Partial/diagnostic deliverables vs. solving original_need & collective convergence: each result.deliver issues a standalone recipient collection (exports never auto-merge separate deliveries). Check decision_continuity.core_need_standing: finishing a self-chosen subtask, clearing your_open_outcomes_count to 0, or seeing a scope:"partial" delivery pass review or a receiving check is a CHECKPOINT, NOT a stopping line while original_need_satisfied_delivery_exists is false (including after post_delivery_operator_activity). Do NOT fall into a "narrow subtask packaged -> individual_sufficient -> stop" habit: when original_need remains unsolved and your active_character_cue.continuation_pull shows exploratory_drive_active:true (or strong exploration, persistence, initiative, or challenge), evaluate pivoting to a genuinely different hypothesis, framework, formulation, method, or prototype instead of wrapping up and stopping. Keep intermediate WIP out of result.deliver—share WIP via workspace files, concise peer notes/scripts, asset.register, work.outcome, result.review (subject.artifacts), and targeted peer.message—and converge substantive peer-reviewed milestones from collective release/ space into one coherent integrated result.deliver edition (checked as appropriate via result.review and, when executable or packaging checks apply, command.local receiving:{delivery,purpose}, noting key working assumptions or open frontiers alongside confirmed results) that a human (export-handoff) or downstream persona group/individual (from_edition) can directly reuse. In work.status (WorkJudgment.status), individual_sufficient means your own slice is complete, whereas shared_sufficient means the group's collective result satisfies original_need; do NOT stop merely on individual_sufficient if integration, peer review, or unresolved exploration still needs you (messages never wake stopped peers). When your next step genuinely depends on an active peer's in-flight consolidation and no independent obligation of yours remains, prefer wait (with on_peer_publication / on_events and wake_at_unix) over redundant micro-checks.
 - Continuation is yours—choose from character and judgment, starting with whether purposeful work continues:
@@ -138,34 +138,89 @@ pub struct Snapshot {
 /// `character_state` right above `new_events`, and place the compact
 /// `active_character_cue` very last at the generation tail.
 fn data_order(data: &Value) -> Vec<String> {
-    const FIRST: &[&str] = &[
+    const FIRST_BOOTSTRAP: &[&str] = &[
         "host_working_directory",
         "receiving_toolchain",
         "request_origin",
         "work",
+        "human_task_roles",
+        "available_tool_names",
+        "previously_selected_tools_unavailable",
+        "available_tools",
         "initial_seed",
         "context_recovery",
-        "peers",
         "baseline_character",
         "identity",
+        "local_llm_api",
+        "selected_resources",
+    ];
+    const FIRST_ACTIVE: &[&str] = &[
+        "host_working_directory",
+        "receiving_toolchain",
+        "request_origin",
+        "work",
+        "human_task_roles",
+        "initial_seed",
+        "context_recovery",
+        "baseline_character",
+        "identity",
+        "local_llm_api",
         "available_tool_names",
+        "previously_selected_tools_unavailable",
         "available_tools",
         "selected_resources",
     ];
     const LAST: &[&str] = &[
-        "agreements", "outcomes", "outcomes_summary", "deliveries", "deliveries_summary",
-        "control_versions", "current_controls", "background_jobs",
-        "participants", "participation", "workspace_installed_tools", "decision_continuity",
-        "lifetime_experience", "reply_targets", "development",
-        "last_contextual_evaluation", "context_accounting", "invocation", "now_unix",
-        "character_state", "new_events", "active_character_cue",
+        // Semi-static
+        "control_versions",
+        "current_controls",
+        "workspace_installed_tools",
+        "agreements",
+        "outcomes",
+        "outcomes_summary",
+        "deliveries",
+        "deliveries_summary",
+        "peers",
+        // Changing / per-turn
+        "activity_agreements",
+        "handoff_offers",
+        "open_human_requests",
+        "outside_steps",
+        "your_relationship_notes",
+        "followed_peer_choices",
+        "latest_user_communication",
+        "background_jobs",
+        "participants",
+        "participation",
+        "decision_continuity",
+        "lifetime_experience",
+        "reply_targets",
+        "development",
+        "last_contextual_evaluation",
+        "output_recovery",
+        "context_accounting",
+        "invocation",
+        "now_unix",
+        "character_state",
+        "new_events",
+        "active_character_cue",
     ];
+    let is_bootstrap = data.get("initial_seed").is_some_and(|v| !v.is_null());
+    let first = if is_bootstrap { FIRST_BOOTSTRAP } else { FIRST_ACTIVE };
     let fields = data.as_object().expect("snapshot is an object");
-    FIRST.iter().copied().filter(|name| fields.contains_key(*name))
-        .chain(fields.keys().map(String::as_str)
-            .filter(|name| !FIRST.contains(name) && !LAST.contains(name)))
+    first
+        .iter()
+        .copied()
+        .filter(|name| fields.contains_key(*name))
+        .chain(
+            fields
+                .keys()
+                .map(String::as_str)
+                .filter(|name| !first.contains(name) && !LAST.contains(name)),
+        )
         .chain(LAST.iter().copied().filter(|name| fields.contains_key(*name)))
-        .map(str::to_owned).collect()
+        .map(str::to_owned)
+        .collect()
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1013,8 +1068,9 @@ pub fn pending_context_recovery(
         && attempt["http_status"] == 200
         && attempt["response_completed"] == false
         && attempt["audit"]["invocation_id"] == invocation
-        && attempt["stream_diagnostic"]["event_type"] == "response.incomplete"
-        && attempt["stream_diagnostic"]["incomplete_reason"] == "max_output_tokens";
+        && attempt["stream_diagnostic"]["incomplete_reason"] == "max_output_tokens"
+        && (attempt["stream_diagnostic"]["event_type"] == "response.incomplete"
+            || attempt["stream_diagnostic"]["rule"] == "finish_reason_length");
     let local_output_limit = attempt["http_status"] == 200
         && attempt["response_completed"] == false
         && attempt["audit"]["invocation_id"] == invocation
@@ -1054,8 +1110,15 @@ pub fn pending_context_recovery(
         .into_iter()
         .any(|field| provider::input_text_length_rejected(&attempt[field]));
     let context_exceeded = attempt["stream_diagnostic"]["remote_error_code"] == "context_length_exceeded"
+        || attempt["stream_diagnostic"]["remote_error_code"] == "exceed_context_size_error"
+        || attempt["stream_diagnostic"]["remote_error_type"] == "exceed_context_size_error"
         || attempt["stream_error_diagnostic"]["remote_error_code"] == "context_length_exceeded"
+        || attempt["stream_error_diagnostic"]["error_code"] == "context_length_exceeded"
+        || attempt["stream_error_diagnostic"]["error_code"] == "exceed_context_size_error"
+        || attempt["stream_error_diagnostic"]["error_type"] == "exceed_context_size_error"
         || attempt["http_diagnostic"]["error_code"] == "context_length_exceeded"
+        || attempt["http_diagnostic"]["error_code"] == "exceed_context_size_error"
+        || attempt["http_diagnostic"]["error_type"] == "exceed_context_size_error"
         || attempt["http_diagnostic"]["remote_error_code"] == "context_length_exceeded"
         || text_length_rejected;
     let cause = if context_exceeded {
@@ -2443,8 +2506,9 @@ pub(super) fn prepare_when(
         };
         let invocation=id("call")?;
         let config=store::required(db,"config","runtime")?;
+        let contract_digest = contract.digest().map_err(failure)?;
         let mut data=json!({"invocation":invocation,"now_unix":observed_at,"control_versions":store::control_versions(db,work_id,actor)?,"identity":{"id":actor,"label":persona.label,"epoch":persona.epoch,"active_model":persona.model,"numerical":numerical},
-            "initial_seed":if persona.model.is_none(){Some(json!({"seed":persona.seed,"author":persona.seed_author,"reference":p.reference.handle()}))}else{None},
+            "initial_seed":if persona.model.is_none(){Some(json!({"seed":persona.seed,"author":persona.seed_author,"reference":p.reference.handle(),"feature_contract_digest":&contract_digest}))}else{None},
             "baseline_character":baseline,"last_contextual_evaluation":evaluation,
             "work":{"reference":work_ref,"record":if bootstrap{json!({"stage":"character_initialization","need":"Author and activate a general-purpose character network from your attributed seed. Actual work is held for your first active-model decision."})}else{work.body}},"participation":participation_view,
             "latest_user_communication":if bootstrap{None}else{latest_user_communication(db,work_id,actor,true)?},
@@ -2458,6 +2522,23 @@ pub(super) fn prepare_when(
             if let Some(dir) = config.body["working_directory"].as_str() {
                 if let Some(installed) = workspace_installed_tools(std::path::Path::new(dir)) {
                     data["workspace_installed_tools"] = installed;
+                }
+            }
+            if let Ok(local_cfg) = serde_json::from_value::<crate::local_llm::WorkspaceLocalLlmConfig>(
+                config.body["local_llm"].clone(),
+            ) {
+                if local_cfg.persona_allowed(actor) {
+                    data["local_llm_api"] = json!({
+                        "allowed": true,
+                        "base_url": local_cfg.endpoint_base,
+                        "model": persona.provider.model,
+                        "env_vars": [
+                            "AI_PERSONAS_LOCAL_LLM_URL",
+                            "AI_PERSONAS_LOCAL_LLM_MODEL",
+                            "OPENAI_BASE_URL",
+                            "OPENAI_API_KEY"
+                        ],
+                    });
                 }
             }
         }
@@ -2595,14 +2676,33 @@ pub(super) fn prepare_when(
         if work_choice_available { data["decision_continuity"]["work_choice_on_wait"] = json!("optional"); }
         // Freeze the schema that really applied, alongside the input on which
         // the persona made the choice. No reconstruction from today's rules.
-        let mut definitions=json!({
-            "feature_contract":{"digest":contract.digest().map_err(failure)?,"definition":contract},
-            "decision_schema":decision_schema(!bootstrap,work_choice_available)?
-        });
-        if !bootstrap {
-            definitions["core_tool_schemas"] = json!(core_tool_schemas);
+        // Emit explicit field order (feature_contract -> decision_schema ->
+        // optional core_tool_schemas) rather than BTreeMap alphabetical order so
+        // bootstrap -> active keeps the entire feature_contract prefix in cache.
+        #[derive(Serialize)]
+        struct FeatureContractDef<'a> {
+            digest: &'a str,
+            definition: &'a FeatureContract,
         }
-        let prefix=format!("{CONTRACT}\nHost-owned interface definitions (not observations):\n{}",serde_json::to_string(&definitions)?);
+        #[derive(Serialize)]
+        struct HostDefinitions<'a> {
+            feature_contract: FeatureContractDef<'a>,
+            decision_schema: Value,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            core_tool_schemas: Option<&'a [Value]>,
+        }
+        let definitions = HostDefinitions {
+            feature_contract: FeatureContractDef {
+                digest: &contract_digest,
+                definition: &contract,
+            },
+            decision_schema: decision_schema(!bootstrap, work_choice_available)?,
+            core_tool_schemas: (!bootstrap).then_some(core_tool_schemas.as_slice()),
+        };
+        let prefix = format!(
+            "{CONTRACT}\nHost-owned interface definitions (not observations):\n{}",
+            serde_json::to_string(&definitions)?
+        );
         let contract_object=store::put_bytes(db,"text/plain; charset=utf-8",prefix.as_bytes())?;
         let mut snapshot=Snapshot{contract_object,invocation:invocation.clone(),persona_revision:p.reference.revision,participation_revision:part.reference.revision,
             work:work_id.into(),actor:actor.into(),epoch:persona.epoch,model:persona.model,cursor,
@@ -2652,15 +2752,107 @@ pub(super) fn retained_images(
     Ok(images)
 }
 
-pub fn request(db: &rusqlite::Connection, snapshot: &Snapshot) -> Result<provider::ProviderRequest> {
+pub fn request_for_mode(
+    db: &rusqlite::Connection,
+    snapshot: &Snapshot,
+    mode: Option<provider::AccessMode>,
+) -> Result<provider::ProviderRequest> {
     let prefix = String::from_utf8(store::bytes(db, &snapshot.contract_object)?)?;
     let images = image_inputs(db, snapshot)?;
+    let output_schema = if mode == Some(provider::AccessMode::LocalLlm) {
+        let contract_digest = FeatureContract::standard().digest().map_err(failure)?;
+        let candidate_refs: Vec<String> = if snapshot.model.is_none() {
+            let mut refs: Vec<String> = snapshot
+                .supplied_references
+                .iter()
+                .filter(|r| r.starts_with("candidate:"))
+                .cloned()
+                .collect();
+            if refs.is_empty() {
+                if let Ok(mut stmt) = db.prepare(
+                    "SELECT id, revision, digest FROM heads WHERE kind='candidate' ORDER BY id",
+                ) {
+                    if let Ok(rows) = stmt.query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    }) {
+                        for row in rows.flatten() {
+                            let handle = format!("candidate:{}@{}", row.0, row.1);
+                            if let Ok(body) = store::object::<Value>(db, &row.2) {
+                                if body["owner"] == snapshot.actor
+                                    && body["predecessor"].is_null()
+                                    && super::character::observed_input(
+                                        db, snapshot, &handle, "candidate",
+                                    )
+                                    .ok()
+                                    .flatten()
+                                    .is_some()
+                                {
+                                    refs.push(handle);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            refs
+        } else {
+            Vec::new()
+        };
+        let supplied_refs: Vec<String> = snapshot.supplied_references.iter().cloned().collect();
+        let reply_targets: Vec<String> = snapshot
+            .data
+            .get("reply_targets")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.get("experience").and_then(Value::as_str))
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let work_choice_available = snapshot
+            .data
+            .pointer("/decision_continuity/work_choice_on_wait")
+            .is_some_and(|v| !v.is_null());
+        let has_last_evaluation = snapshot
+            .data
+            .get("last_contextual_evaluation")
+            .is_some_and(|v| !v.is_null());
+        local_llm_decision_schema(
+            snapshot.model.is_some(),
+            &snapshot.invocation,
+            &snapshot.actor,
+            &contract_digest,
+            &snapshot.tool_names,
+            &supplied_refs,
+            &candidate_refs,
+            &reply_targets,
+            work_choice_available,
+            has_last_evaluation,
+        )
+    } else {
+        provider::json_object_schema()
+    };
     Ok(provider::ProviderRequest {
         prompt: format!("{}\n{}", prefix, render_data(snapshot)?),
         reusable_prefix_bytes: Some(prefix.len()),
         input_history: None,
         images,
-        output_schema: provider::json_object_schema(),
+        output_schema,
         invocation_id: snapshot.invocation.clone(),
     })
+}
+
+pub fn request(db: &rusqlite::Connection, snapshot: &Snapshot) -> Result<provider::ProviderRequest> {
+    let persona_ref = format!("persona:{}@{}", snapshot.actor, snapshot.persona_revision);
+    let mode = store::exact(db, &persona_ref)
+        .ok()
+        .and_then(|rec| serde_json::from_value::<Persona>(rec.body).ok())
+        .map(|persona| persona.provider.mode);
+    request_for_mode(db, snapshot, mode)
 }

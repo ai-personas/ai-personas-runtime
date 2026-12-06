@@ -252,6 +252,7 @@ pub fn configure_codex_cancellable(
         }
         Ok(p::DirectSettings {
             max_output_tokens: None,
+            endpoint_url: None,
             mode: p::AccessMode::ChatgptOAuth,
             model: model.into(),
             effort: effort.into(),

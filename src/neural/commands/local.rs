@@ -1125,6 +1125,67 @@ pub(crate) fn run(
     // non-receiving `directory: "workspace"` runs. Both `receiving` checks and ordinary
     // `directory: "scratch"` runs stay isolated from mutable shared-workspace tool state.
     if input.receiving.is_none() && input.directory == Directory::Workspace {
+        // Expose local loopback LLM API environment variables ONLY when the workspace
+        // explicitly permits this persona to call the Local LLM API and the loopback
+        // endpoint and API key resolve cleanly. `host_command::command_environment()`
+        // already strips all Local LLM and llama-server env vars unconditionally.
+        let local_api_allowed = store::required(&db, "config", "runtime")
+            .ok()
+            .and_then(|rec| serde_json::from_value::<crate::neural::runner::Config>(rec.body).ok())
+            .and_then(|cfg| cfg.local_llm)
+            .filter(|local| local.persona_allowed(origin.actor));
+        if let Some(local) = local_api_allowed {
+            if let Ok(base) =
+                crate::local_llm::normalize_loopback_endpoint_base(&local.endpoint_base)
+            {
+                let resolved_key = match crate::local_llm::resolve_local_api_key(&base) {
+                    crate::local_llm::ResolvedLocalApiKey::Managed(k)
+                    | crate::local_llm::ResolvedLocalApiKey::EnvOverride(k) => Some(k),
+                    crate::local_llm::ResolvedLocalApiKey::UnauthenticatedDefault => {
+                        Some(crate::local_llm::DEFAULT_FALLBACK_LOCAL_API_KEY.to_owned())
+                    }
+                    crate::local_llm::ResolvedLocalApiKey::ManagedKeyUnavailable
+                    | crate::local_llm::ResolvedLocalApiKey::InvalidEnvKey => None,
+                };
+                if let Some(key) = resolved_key {
+                    set_env_var(
+                        &mut environment,
+                        "AI_PERSONAS_LOCAL_LLM_URL",
+                        OsString::from(&base),
+                    );
+                    set_env_var(
+                        &mut environment,
+                        "OPENAI_BASE_URL",
+                        OsString::from(&base),
+                    );
+                    set_env_var(&mut environment, "OPENAI_API_KEY", OsString::from(key));
+                    let actor_model = store::head(&db, "persona", origin.actor)
+                        .ok()
+                        .flatten()
+                        .and_then(|p| {
+                            p.body["provider"]["model"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|m| !m.is_empty())
+                                .map(ToOwned::to_owned)
+                        })
+                        .or_else(|| {
+                            crate::local_llm::load_live_server_state()
+                                .filter(|s| crate::local_llm::endpoint_matches_managed(s, &base))
+                                .map(|s| s.model_id)
+                                .map(|m| m.trim().to_owned())
+                                .filter(|m| !m.is_empty())
+                        });
+                    if let Some(model) = actor_model {
+                        set_env_var(
+                            &mut environment,
+                            "AI_PERSONAS_LOCAL_LLM_MODEL",
+                            OsString::from(model),
+                        );
+                    }
+                }
+            }
+        }
         set_env_var_default(
             &mut environment,
             "DEBIAN_FRONTEND",

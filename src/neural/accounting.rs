@@ -178,7 +178,8 @@ fn frozen_input(db: &Connection, call: &Call) -> Result<Input> {
         let prompt = value["prompt"]
             .as_str()
             .ok_or_else(|| failure("Assessment prompt is missing"))?;
-        if !prompt.ends_with(&serde_json::to_string(&value["data"])?) {
+        let rendered = render_ordered_data(&value["data"], value.get("data_order"))?;
+        if !prompt.ends_with(&rendered) {
             return Err(failure(
                 "Retained assessment data differs from its frozen prompt",
             ));

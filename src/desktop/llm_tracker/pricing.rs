@@ -121,7 +121,8 @@ pub fn compute_token_cost(
     rate: &RateCard,
 ) -> TokenCostBreakdown {
     let cached = cached_read_tokens.min(input_tokens);
-    let fresh_input = input_tokens.saturating_sub(cached);
+    let writes = cache_write_tokens.min(input_tokens.saturating_sub(cached));
+    let fresh_input = input_tokens.saturating_sub(cached).saturating_sub(writes);
     let write_rate = if rate.cache_write_per_m > 0.0 {
         rate.cache_write_per_m
     } else {
@@ -133,7 +134,7 @@ pub fn compute_token_cost(
         / 1_000_000.0;
     let market_equiv_usd = ((fresh_input as f64) * rate.input_per_m
         + (cached as f64) * rate.cached_read_per_m
-        + (cache_write_tokens as f64) * write_rate
+        + (writes as f64) * write_rate
         + (output_tokens as f64) * rate.output_per_m)
         / 1_000_000.0;
     let cache_savings_usd = (uncached_equiv_usd - market_equiv_usd).max(0.0);
@@ -369,8 +370,7 @@ fn default_kwh_rate() -> f64 {
 
 impl LocalHostingConfig {
     pub fn hourly_power_usd(&self) -> f64 {
-        let raw = (self.load_watts.max(0.0) / 1000.0) * self.electricity_usd_per_kwh.max(0.0);
-        ((raw * 100.0).round() / 100.0).max(0.0)
+        ((self.load_watts.max(0.0) / 1000.0) * self.electricity_usd_per_kwh.max(0.0)).max(0.0)
     }
 }
 
@@ -680,8 +680,10 @@ pub fn infer_billing_mode(
         || lower_prof.contains("ollama")
         || lower_prof.contains("vllm")
         || lower_prof.contains("llama")
+        || provider_label.eq_ignore_ascii_case("local llm")
         || lower_model.starts_with("local/")
         || lower_model.starts_with("ollama/")
+        || (lower_prof == "unknown" && lower_model.starts_with("hf/"))
     {
         return BillingMode::LocalSelfHosted;
     }
@@ -750,17 +752,60 @@ pub fn resolve_market_rate(
         }
     }
 
-    // 3. Bare model slug (e.g. "gpt-5.4" -> "openai/gpt-5.4", "claude-sonnet-4" -> "anthropic/...").
-    if !base_slug.contains('/') {
-        for prefix in ["openai/", "anthropic/", "google/", "deepseek/", "qwen/", "meta-llama/"] {
-            let candidate = format!("{prefix}{base_slug}");
-            if let Some(price) = catalog.models.get(&candidate) {
+    // 2b. Strip dated `-YYYYMMDD` suffix (e.g. `anthropic/claude-sonnet-4-20250514` -> `anthropic/claude-sonnet-4`).
+    let undated_slug = strip_yyyymmdd_suffix(base_slug);
+    if let Some(stripped) = undated_slug {
+        if let Some(price) = catalog.models.get(stripped) {
+            if !price.is_free && (price.input_per_m > 0.0 || price.output_per_m > 0.0) {
+                return ResolvedRate {
+                    rate: catalog_to_rate(stripped, price),
+                    source: RateSource::LiveCatalog,
+                    matched_id: stripped.to_owned(),
+                };
+            }
+        }
+        if let Some(dotted) = anthropic_hyphen_version_to_dot(stripped) {
+            if let Some(price) = catalog.models.get(&dotted) {
                 if !price.is_free && (price.input_per_m > 0.0 || price.output_per_m > 0.0) {
                     return ResolvedRate {
-                        rate: catalog_to_rate(&candidate, price),
+                        rate: catalog_to_rate(&dotted, price),
                         source: RateSource::LiveCatalog,
-                        matched_id: candidate,
+                        matched_id: dotted,
                     };
+                }
+            }
+        }
+    }
+
+    // 3. Bare model slug (e.g. "gpt-5.4" -> "openai/gpt-5.4", "claude-sonnet-4-20250514" -> "anthropic/claude-sonnet-4").
+    if !base_slug.contains('/') {
+        let mut slug_variants: Vec<String> = vec![base_slug.to_owned()];
+        if let Some(stripped) = undated_slug {
+            slug_variants.push(stripped.to_owned());
+            if let Some(dotted) = anthropic_hyphen_version_to_dot(stripped) {
+                slug_variants.push(dotted);
+            }
+        } else if let Some(dotted) = anthropic_hyphen_version_to_dot(base_slug) {
+            slug_variants.push(dotted);
+        }
+        for slug in &slug_variants {
+            for prefix in [
+                "openai/",
+                "anthropic/",
+                "google/",
+                "deepseek/",
+                "qwen/",
+                "meta-llama/",
+            ] {
+                let candidate = format!("{prefix}{slug}");
+                if let Some(price) = catalog.models.get(&candidate) {
+                    if !price.is_free && (price.input_per_m > 0.0 || price.output_per_m > 0.0) {
+                        return ResolvedRate {
+                            rate: catalog_to_rate(&candidate, price),
+                            source: RateSource::LiveCatalog,
+                            matched_id: candidate,
+                        };
+                    }
                 }
             }
         }
@@ -768,12 +813,12 @@ pub fn resolve_market_rate(
 
     // 4. Built-in reference market price family table (published commercial API tiers).
     let lower = base_slug.to_ascii_lowercase();
-    if let Some((family, inp, cached, out)) = match_builtin_family(&lower) {
+    if let Some((family, inp, cached, write, out)) = match_builtin_family(&lower) {
         return ResolvedRate {
             rate: RateCard {
                 input_per_m: inp,
                 cached_read_per_m: cached,
-                cache_write_per_m: inp,
+                cache_write_per_m: write,
                 output_per_m: out,
                 label: family.to_owned(),
             },
@@ -790,32 +835,375 @@ pub fn resolve_market_rate(
     }
 }
 
-fn match_builtin_family(lower: &str) -> Option<(&'static str, f64, f64, f64)> {
-    // Ordered most-specific first; prices in USD per 1M tokens (input, cached_read, output).
-    const FAMILIES: &[(&[&str], &str, f64, f64, f64)] = &[
-        (&["gpt-6", "gpt-5.4", "gpt-5.3", "gpt-5-pro"], "OpenAI Frontier (GPT-5.4/6 tier)", 2.50, 0.25, 15.00),
-        (&["gpt-5-mini", "gpt-5-nano", "o4-mini", "o3-mini"], "OpenAI Mini Reasoning tier", 0.50, 0.125, 2.00),
-        (&["gpt-5", "codex", "o3", "o1"], "OpenAI Frontier Reasoning tier", 2.00, 0.25, 10.00),
-        (&["gpt-4.1-mini", "gpt-4o-mini"], "OpenAI Mini tier", 0.40, 0.10, 1.60),
-        (&["gpt-4.1", "gpt-4o"], "OpenAI GPT-4.1/4o tier", 2.00, 0.50, 8.00),
-        (&["claude-opus", "opus-4"], "Anthropic Opus tier", 15.00, 1.50, 75.00),
-        (&["claude-sonnet", "sonnet-4", "claude-3.7"], "Anthropic Sonnet tier", 3.00, 0.30, 15.00),
-        (&["claude-haiku", "haiku"], "Anthropic Haiku tier", 0.80, 0.08, 4.00),
-        (&["gemini-2.5-pro", "gemini-3-pro", "gemini-pro"], "Google Gemini Pro tier", 1.25, 0.31, 10.00),
-        (&["gemini", "gemma"], "Google Flash/Gemma tier", 0.20, 0.05, 0.60),
-        (&["ernie-5.5-flash", "ernie"], "Flash-class API equiv", 0.25, 0.06, 1.00),
-        (&["particle-1", "particle"], "Reasoning-class API equiv", 0.60, 0.15, 2.40),
-        (&["nemotron"], "NVIDIA Nemotron API equiv", 0.35, 0.09, 1.20),
-        (&["deepseek-r1", "deepseek-reasoner"], "DeepSeek R1 tier", 0.55, 0.14, 2.19),
-        (&["deepseek"], "DeepSeek V3 tier", 0.27, 0.07, 1.10),
-        (&["qwen3-235", "qwen-235", "qwen3-max"], "Qwen Flagship tier", 0.45, 0.11, 1.80),
-        (&["qwen"], "Qwen Open-Weights API tier", 0.20, 0.05, 0.80),
-        (&["llama-4", "llama-3.3", "llama-3.1-405", "llama"], "Llama Open-Weights API tier", 0.25, 0.06, 0.90),
-        (&["mistral-large", "codestral", "mistral"], "Mistral API tier", 0.50, 0.125, 1.50),
+fn strip_yyyymmdd_suffix(slug: &str) -> Option<&str> {
+    let (head, tail) = slug.rsplit_once('-')?;
+    if !head.is_empty()
+        && tail.len() == 8
+        && tail.starts_with("20")
+        && tail.bytes().all(|b| b.is_ascii_digit())
+    {
+        Some(head)
+    } else {
+        None
+    }
+}
+
+/// Convert Anthropic hyphenated minor versions like `claude-sonnet-4-5` or
+/// `claude-3-7-sonnet` into OpenRouter's dotted style (`claude-sonnet-4.5`,
+/// `claude-3.7-sonnet`).
+fn anthropic_hyphen_version_to_dot(slug: &str) -> Option<String> {
+    let lower = slug.to_ascii_lowercase();
+    if !lower.contains("claude-") {
+        return None;
+    }
+    let bytes = slug.as_bytes();
+    let mut out = String::with_capacity(slug.len());
+    let mut changed = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'-'
+            && i > 0
+            && i + 1 < bytes.len()
+            && bytes[i - 1].is_ascii_digit()
+            && bytes[i + 1].is_ascii_digit()
+            && (i < 2 || !bytes[i - 2].is_ascii_digit())
+            && (i + 2 == bytes.len() || !bytes[i + 2].is_ascii_digit())
+        {
+            out.push('.');
+            changed = true;
+        } else {
+            out.push(bytes[i] as char);
+        }
+        i += 1;
+    }
+    changed.then_some(out)
+}
+
+fn contains_token(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn match_builtin_family(lower: &str) -> Option<(&'static str, f64, f64, f64, f64)> {
+    struct FamilySpec {
+        needles: &'static [&'static str],
+        token_boundary: bool,
+        closed_weights_only: bool,
+        label: &'static str,
+        input_per_m: f64,
+        cached_read_per_m: f64,
+        cache_write_per_m: f64,
+        output_per_m: f64,
+    }
+
+    // Ordered most-specific first; prices in USD per 1M tokens
+    // (input, cached_read, cache_write, output).
+    // Anthropic families use 1.25× input for 5m prompt-cache writes; all others use 1.0× input.
+    const FAMILIES: &[FamilySpec] = &[
+        FamilySpec {
+            needles: &["gpt-oss"],
+            token_boundary: false,
+            closed_weights_only: false,
+            label: "OpenAI gpt-oss Open-Weights API tier",
+            input_per_m: 0.15,
+            cached_read_per_m: 0.04,
+            cache_write_per_m: 0.15,
+            output_per_m: 0.60,
+        },
+        FamilySpec {
+            needles: &["gpt-6", "gpt-5.4", "gpt-5.3", "gpt-5-pro"],
+            token_boundary: false,
+            closed_weights_only: true,
+            label: "OpenAI Frontier (GPT-5.4/6 tier)",
+            input_per_m: 2.50,
+            cached_read_per_m: 0.25,
+            cache_write_per_m: 2.50,
+            output_per_m: 15.00,
+        },
+        FamilySpec {
+            needles: &["gpt-5-mini", "gpt-5-nano", "o4-mini", "o3-mini", "o1-mini"],
+            token_boundary: true,
+            closed_weights_only: true,
+            label: "OpenAI Mini Reasoning tier",
+            input_per_m: 0.50,
+            cached_read_per_m: 0.125,
+            cache_write_per_m: 0.50,
+            output_per_m: 2.00,
+        },
+        FamilySpec {
+            needles: &["gpt-5", "codex"],
+            token_boundary: false,
+            closed_weights_only: true,
+            label: "OpenAI Frontier Reasoning tier",
+            input_per_m: 2.00,
+            cached_read_per_m: 0.25,
+            cache_write_per_m: 2.00,
+            output_per_m: 10.00,
+        },
+        FamilySpec {
+            needles: &["o3", "o1"],
+            token_boundary: true,
+            closed_weights_only: true,
+            label: "OpenAI Frontier Reasoning tier",
+            input_per_m: 2.00,
+            cached_read_per_m: 0.25,
+            cache_write_per_m: 2.00,
+            output_per_m: 10.00,
+        },
+        FamilySpec {
+            needles: &["gpt-4.1-mini", "gpt-4o-mini"],
+            token_boundary: false,
+            closed_weights_only: true,
+            label: "OpenAI Mini tier",
+            input_per_m: 0.40,
+            cached_read_per_m: 0.10,
+            cache_write_per_m: 0.40,
+            output_per_m: 1.60,
+        },
+        FamilySpec {
+            needles: &["gpt-4.1", "gpt-4o"],
+            token_boundary: false,
+            closed_weights_only: true,
+            label: "OpenAI GPT-4.1/4o tier",
+            input_per_m: 2.00,
+            cached_read_per_m: 0.50,
+            cache_write_per_m: 2.00,
+            output_per_m: 8.00,
+        },
+        FamilySpec {
+            needles: &["claude-opus", "opus-4"],
+            token_boundary: false,
+            closed_weights_only: true,
+            label: "Anthropic Opus tier",
+            input_per_m: 15.00,
+            cached_read_per_m: 1.50,
+            cache_write_per_m: 18.75,
+            output_per_m: 75.00,
+        },
+        FamilySpec {
+            needles: &["claude-sonnet", "sonnet-4", "claude-3.7", "claude-3-7", "sonnet"],
+            token_boundary: false,
+            closed_weights_only: true,
+            label: "Anthropic Sonnet tier",
+            input_per_m: 3.00,
+            cached_read_per_m: 0.30,
+            cache_write_per_m: 3.75,
+            output_per_m: 15.00,
+        },
+        FamilySpec {
+            needles: &["claude-haiku", "haiku"],
+            token_boundary: false,
+            closed_weights_only: true,
+            label: "Anthropic Haiku tier",
+            input_per_m: 0.80,
+            cached_read_per_m: 0.08,
+            cache_write_per_m: 1.00,
+            output_per_m: 4.00,
+        },
+        FamilySpec {
+            needles: &["gemini-2.5-pro", "gemini-3-pro", "gemini-pro"],
+            token_boundary: false,
+            closed_weights_only: true,
+            label: "Google Gemini Pro tier",
+            input_per_m: 1.25,
+            cached_read_per_m: 0.31,
+            cache_write_per_m: 1.25,
+            output_per_m: 10.00,
+        },
+        FamilySpec {
+            needles: &["gemini", "gemma"],
+            token_boundary: false,
+            closed_weights_only: false,
+            label: "Google Flash/Gemma tier",
+            input_per_m: 0.20,
+            cached_read_per_m: 0.05,
+            cache_write_per_m: 0.20,
+            output_per_m: 0.60,
+        },
+        FamilySpec {
+            needles: &["ernie-5.5-flash", "ernie"],
+            token_boundary: false,
+            closed_weights_only: false,
+            label: "Flash-class API equiv",
+            input_per_m: 0.25,
+            cached_read_per_m: 0.06,
+            cache_write_per_m: 0.25,
+            output_per_m: 1.00,
+        },
+        FamilySpec {
+            needles: &["particle-1", "particle"],
+            token_boundary: false,
+            closed_weights_only: false,
+            label: "Reasoning-class API equiv",
+            input_per_m: 0.60,
+            cached_read_per_m: 0.15,
+            cache_write_per_m: 0.60,
+            output_per_m: 2.40,
+        },
+        FamilySpec {
+            needles: &["nemotron"],
+            token_boundary: false,
+            closed_weights_only: false,
+            label: "NVIDIA Nemotron API equiv",
+            input_per_m: 0.35,
+            cached_read_per_m: 0.09,
+            cache_write_per_m: 0.35,
+            output_per_m: 1.20,
+        },
+        FamilySpec {
+            needles: &["deepseek-r1", "deepseek-reasoner"],
+            token_boundary: false,
+            closed_weights_only: false,
+            label: "DeepSeek R1 tier",
+            input_per_m: 0.55,
+            cached_read_per_m: 0.14,
+            cache_write_per_m: 0.55,
+            output_per_m: 2.19,
+        },
+        FamilySpec {
+            needles: &["deepseek"],
+            token_boundary: false,
+            closed_weights_only: false,
+            label: "DeepSeek V3 tier",
+            input_per_m: 0.27,
+            cached_read_per_m: 0.07,
+            cache_write_per_m: 0.27,
+            output_per_m: 1.10,
+        },
+        FamilySpec {
+            needles: &["qwen3-235", "qwen-235", "qwen3-max"],
+            token_boundary: false,
+            closed_weights_only: false,
+            label: "Qwen Flagship tier",
+            input_per_m: 0.45,
+            cached_read_per_m: 0.11,
+            cache_write_per_m: 0.45,
+            output_per_m: 1.80,
+        },
+        FamilySpec {
+            needles: &["qwen"],
+            token_boundary: false,
+            closed_weights_only: false,
+            label: "Qwen Open-Weights API tier",
+            input_per_m: 0.20,
+            cached_read_per_m: 0.05,
+            cache_write_per_m: 0.20,
+            output_per_m: 0.80,
+        },
+        FamilySpec {
+            needles: &["llama-4", "llama-3.3", "llama-3.1-405", "llama"],
+            token_boundary: false,
+            closed_weights_only: false,
+            label: "Llama Open-Weights API tier",
+            input_per_m: 0.25,
+            cached_read_per_m: 0.06,
+            cache_write_per_m: 0.25,
+            output_per_m: 0.90,
+        },
+        FamilySpec {
+            needles: &["mistral-large", "codestral", "mistral"],
+            token_boundary: false,
+            closed_weights_only: false,
+            label: "Mistral API tier",
+            input_per_m: 0.50,
+            cached_read_per_m: 0.125,
+            cache_write_per_m: 0.50,
+            output_per_m: 1.50,
+        },
+        FamilySpec {
+            needles: &["phi-4", "phi-3", "phi4", "phi3", "phi"],
+            token_boundary: true,
+            closed_weights_only: false,
+            label: "Microsoft Phi Open-Weights API tier",
+            input_per_m: 0.15,
+            cached_read_per_m: 0.04,
+            cache_write_per_m: 0.15,
+            output_per_m: 0.60,
+        },
+        FamilySpec {
+            needles: &["glm", "glm4"],
+            token_boundary: true,
+            closed_weights_only: false,
+            label: "GLM Open-Weights API tier",
+            input_per_m: 0.25,
+            cached_read_per_m: 0.06,
+            cache_write_per_m: 0.25,
+            output_per_m: 1.00,
+        },
+        FamilySpec {
+            needles: &["granite"],
+            token_boundary: false,
+            closed_weights_only: false,
+            label: "IBM Granite Open-Weights API tier",
+            input_per_m: 0.15,
+            cached_read_per_m: 0.04,
+            cache_write_per_m: 0.15,
+            output_per_m: 0.50,
+        },
+        FamilySpec {
+            needles: &["olmo"],
+            token_boundary: false,
+            closed_weights_only: false,
+            label: "AI2 OLMo Open-Weights API tier",
+            input_per_m: 0.15,
+            cached_read_per_m: 0.04,
+            cache_write_per_m: 0.15,
+            output_per_m: 0.50,
+        },
     ];
-    for &(needles, label, inp, cac, out) in FAMILIES {
-        if needles.iter().any(|n| lower.contains(n)) {
-            return Some((label, inp, cac, out));
+
+    let is_hf_or_local =
+        lower.starts_with("hf/") || lower.starts_with("local/") || lower.starts_with("ollama/");
+    let model_segment = lower.rsplit('/').next().unwrap_or(lower);
+
+    let matches_spec = |spec: &FamilySpec, target: &str| -> bool {
+        if spec.closed_weights_only && is_hf_or_local {
+            return false;
+        }
+        spec.needles.iter().any(|n| {
+            if spec.token_boundary {
+                contains_token(target, n)
+            } else {
+                target.contains(n)
+            }
+        })
+    };
+
+    // Match the model segment first so Hugging Face owner slugs (e.g. `hf/studio1/qwen3-8b`)
+    // never shadow the actual model family.
+    for spec in FAMILIES {
+        if matches_spec(spec, model_segment) {
+            return Some((
+                spec.label,
+                spec.input_per_m,
+                spec.cached_read_per_m,
+                spec.cache_write_per_m,
+                spec.output_per_m,
+            ));
+        }
+    }
+    if model_segment != lower {
+        for spec in FAMILIES {
+            if matches_spec(spec, lower) {
+                return Some((
+                    spec.label,
+                    spec.input_per_m,
+                    spec.cached_read_per_m,
+                    spec.cache_write_per_m,
+                    spec.output_per_m,
+                ));
+            }
         }
     }
     None

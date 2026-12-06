@@ -14,6 +14,7 @@ use std::{
 
 const WORKER: &str = include_str!("../web_search.py");
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(45);
+const INLINE_MAX_RESULTS: usize = 10;
 
 fn default_max_results() -> usize {
     10
@@ -264,7 +265,12 @@ pub(super) fn search(
                 receipt["success"] = json!(success);
                 receipt["engine"] = parsed.get("engine").cloned().unwrap_or(Value::Null);
                 receipt["result_count"] = json!(count);
-                receipt["results"] = json!(results);
+                receipt["results"] = json!(results
+                    .iter()
+                    .take(INLINE_MAX_RESULTS)
+                    .cloned()
+                    .collect::<Vec<_>>());
+                receipt["results_truncated"] = json!(count > INLINE_MAX_RESULTS);
                 if parsed["bot_challenge_detected"] == true {
                     receipt["bot_challenge_detected"] = json!(true);
                 }
@@ -276,7 +282,7 @@ pub(super) fn search(
                     "query": input.query,
                     "engine": receipt["engine"],
                     "observed_at_unix": receipt["finished"],
-                    "results": receipt["results"],
+                    "results": results,
                 }))?;
                 Ok((receipt, Some(Output { results_json: retained })))
             }

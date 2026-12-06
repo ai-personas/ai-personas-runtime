@@ -695,7 +695,7 @@ pub fn persona_sigil(ui: &Ui, rect: Rect, _label: &str, color: Color32, spec: &P
         let t = ui.input(|i| i.time);
         let phase = ((t * 2.2_f64).sin() as f32) * 0.5_f32 + 0.5_f32;
         ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(83));
+            .request_repaint_after(calm_animation_interval(83));
         let aura_alpha = (0.12_f32 + 0.16_f32 * phase) * if dark { 1.0_f32 } else { 0.80_f32 };
         let aura_r = well_r * (0.94_f32 + 0.05_f32 * phase);
         painter.circle_stroke(
@@ -1685,6 +1685,18 @@ pub fn search_field(
 
 /// Calm 12 Hz rotating 270° minimalist arc spinner painted inside `rect`.
 ///
+/// Returns `default_ms` on hardware-GPU hosts, or throttles animations to at
+/// least 300ms (~3.3 Hz) on CPU-only software-GL hosts so UI redraws do not
+/// starve a local CPU LLM server.
+pub fn calm_animation_interval(default_ms: u64) -> std::time::Duration {
+    let ms = if ai_personas::local_llm::LocalHardwareProfile::detect_cached().has_gpu() {
+        default_ms
+    } else {
+        default_ms.max(300)
+    };
+    std::time::Duration::from_millis(ms)
+}
+
 /// Replaces `egui::Spinner` to avoid 60+ Hz VSync wakeups during in-flight reads.
 #[allow(dead_code)]
 pub fn calm_spinner(ui: &mut Ui, rect: Rect, color: Color32) {

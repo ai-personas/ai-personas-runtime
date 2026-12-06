@@ -167,6 +167,7 @@ pub(super) fn settings_for_mode(
     };
     let settings = provider::DirectSettings {
         max_output_tokens: None,
+        endpoint_url: None,
         mode,
         model: model.into(),
         effort: effort.into(),

@@ -1,7 +1,6 @@
 """General-purpose headless browser worker for AI Personas (stdin JSON -> stdout JSON)."""
 
 import base64
-import html as html_mod
 from html.parser import HTMLParser
 import json
 import os
@@ -10,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.parse
 
 
@@ -33,6 +33,36 @@ BOT_CHALLENGE_PATTERNS = (
 
 MAX_TEXT_CHARS = 512_000
 MAX_LINKS = 400
+MAX_LINK_TEXT_CHARS = 140
+MAX_LINK_HREF_CHARS = 300
+
+LINK_EXTRACTOR_JS = """(root) => {
+    if (!root) return [];
+    const seen = new Set();
+    const out = [];
+    const candidates = root.matches && root.matches('a[href]')
+        ? [root, ...root.querySelectorAll('a[href]')]
+        : root.querySelectorAll('a[href]');
+    for (const el of candidates) {
+        const rawHref = (el.getAttribute('href') || '').trim();
+        if (!rawHref || rawHref.startsWith('#') || rawHref.toLowerCase().startsWith('javascript:')) continue;
+        const href = (el.href || '').trim();
+        if (!href.startsWith('http://') && !href.startsWith('https://')) continue;
+        if (el.offsetParent === null) continue;
+        const label = (el.innerText || el.getAttribute('aria-label') || el.title || '').replace(/\\s+/g, ' ').trim();
+        if (!label) continue;
+        const cappedHref = href.slice(0, 300).replace(/%[0-9a-fA-F]?$/, '');
+        if (!cappedHref || seen.has(cappedHref)) continue;
+        seen.add(cappedHref);
+        out.push({text: label.slice(0, 140), href: cappedHref});
+        if (out.length >= 400) break;
+    }
+    return out;
+}"""
+
+
+class SelectorFailure(RuntimeError):
+    """Raised when an explicit selector or wait_selector check fails."""
 
 
 def find_system_browser():
@@ -86,7 +116,7 @@ def detect_bot_challenge(title, text, status):
     return False
 
 
-def browse_with_playwright(req):
+def browse_with_playwright(req, deadline=None):
     from playwright.sync_api import sync_playwright
 
     url = req["url"]
@@ -97,7 +127,15 @@ def browse_with_playwright(req):
     selector = req.get("selector")
     want_screenshot = bool(req.get("screenshot", False))
     full_page = bool(req.get("full_page", False))
-    timeout_ms = max(5_000, min(180_000, int((req.get("timeout_seconds") or 45) * 1000)))
+    timeout_secs = max(5, min(180, int(req.get("timeout_seconds") or 45)))
+    if deadline is None:
+        deadline = time.monotonic() + timeout_secs
+
+    def rem_ms(cap=None):
+        rem = int((deadline - time.monotonic()) * 1000)
+        if cap is not None:
+            rem = min(rem, cap)
+        return rem
 
     launch_args = ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]
     system_chrome = find_system_browser()
@@ -106,20 +144,38 @@ def browse_with_playwright(req):
         browser = None
         engine = "playwright-chromium"
         launch_errors = []
-        # Prefer Playwright bundled browser if installed, otherwise use system Chrome/Chromium.
+        # Check whether the bundled Playwright Chromium executable exists before attempting
+        # to launch it, avoiding guaranteed exception overhead when using system Chrome.
+        bundled_exec = None
         try:
-            browser = p.chromium.launch(headless=True, args=launch_args)
-        except Exception as exc:
-            launch_errors.append(f"bundled: {exc}")
+            bundled_exec = p.chromium.executable_path
+        except Exception:
+            bundled_exec = None
+
+        if bundled_exec and os.path.exists(bundled_exec):
+            try:
+                browser = p.chromium.launch(headless=True, args=launch_args)
+            except Exception as exc:
+                launch_errors.append(f"bundled: {exc}")
+
+        if browser is None:
             if system_chrome:
                 engine = f"playwright:{os.path.basename(system_chrome)}"
-                browser = p.chromium.launch(
-                    executable_path=system_chrome,
-                    headless=True,
-                    args=launch_args,
+                try:
+                    browser = p.chromium.launch(
+                        executable_path=system_chrome,
+                        headless=True,
+                        args=launch_args,
+                    )
+                except Exception as exc:
+                    launch_errors.append(f"system: {exc}")
+            elif not launch_errors:
+                launch_errors.append(
+                    "Bundled Playwright Chromium is not installed and no system Chrome/Chromium was found"
                 )
-            else:
-                raise RuntimeError("; ".join(launch_errors))
+
+        if browser is None:
+            raise RuntimeError("; ".join(launch_errors))
 
         try:
             context = browser.new_context(
@@ -128,47 +184,102 @@ def browse_with_playwright(req):
                 locale="en-US",
             )
             page = context.new_page()
-            page.set_default_timeout(timeout_ms)
+            page.set_default_timeout(max(1000, rem_ms()))
 
-            response = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+            goto_timeout = rem_ms()
+            if goto_timeout <= 0:
+                raise TimeoutError(f"Overall browse timeout ({timeout_secs}s) exceeded before navigation")
+            response = page.goto(url, wait_until="domcontentloaded", timeout=max(1000, goto_timeout))
             http_status = response.status if response is not None else None
             content_type = response.headers.get("content-type") if response is not None else None
 
             if wait_selector:
-                page.wait_for_selector(wait_selector, timeout=timeout_ms)
+                ws_timeout = rem_ms()
+                try:
+                    if ws_timeout <= 0:
+                        raise TimeoutError(f"overall timeout ({timeout_secs}s) exceeded")
+                    page.wait_for_selector(wait_selector, timeout=max(500, ws_timeout))
+                except Exception as exc:
+                    final_url = page.url
+                    title = ""
+                    try:
+                        title = page.title() or ""
+                    except Exception:
+                        pass
+                    sample_text = ""
+                    try:
+                        sample_text = page.evaluate(
+                            "() => document.body ? document.body.innerText.slice(0, 4000) : ''"
+                        ) or ""
+                    except Exception:
+                        pass
+                    bot_challenge = detect_bot_challenge(title, sample_text, http_status)
+                    return {
+                        "success": False,
+                        "engine": engine,
+                        "final_url": final_url,
+                        "http_status": http_status,
+                        "content_type": content_type,
+                        "title": title,
+                        "text": "",
+                        "links": [],
+                        "actions_executed": 0,
+                        "action_error": None,
+                        "bot_challenge_detected": bot_challenge,
+                        "screenshot_base64": None,
+                        "error": (
+                            "Page presented an anti-bot or CAPTCHA challenge; automated browsing stopped honestly."
+                            if bot_challenge
+                            else f"wait_selector {wait_selector!r} failed: {exc}"
+                        ),
+                    }
+
             if wait_ms > 0:
-                page.wait_for_timeout(wait_ms)
+                avail = rem_ms() - 1000
+                if avail > 0:
+                    page.wait_for_timeout(min(wait_ms, avail))
 
             actions_executed = 0
             action_error = None
             for idx, act in enumerate(actions):
+                step_timeout = rem_ms()
+                if step_timeout <= 500:
+                    action_error = (
+                        f"Action #{idx + 1} ({act.get('kind')}): "
+                        f"overall timeout ({timeout_secs}s) exceeded"
+                    )
+                    break
                 try:
                     kind = act.get("kind")
                     if kind == "click":
-                        page.locator(act["selector"]).first.click(timeout=timeout_ms)
+                        page.locator(act["selector"]).first.click(timeout=step_timeout)
                     elif kind == "fill":
-                        page.locator(act["selector"]).first.fill(act["text"], timeout=timeout_ms)
+                        page.locator(act["selector"]).first.fill(act["text"], timeout=step_timeout)
                     elif kind == "press":
                         if act.get("selector"):
-                            page.locator(act["selector"]).first.press(act["key"], timeout=timeout_ms)
+                            page.locator(act["selector"]).first.press(act["key"], timeout=step_timeout)
                         else:
                             page.keyboard.press(act["key"])
                     elif kind == "scroll":
                         page.mouse.wheel(0, int(act.get("delta_y", 800)))
                     elif kind == "wait":
                         ms = max(0, min(30_000, int(act.get("ms", 1000))))
-                        page.wait_for_timeout(ms)
+                        actual_ms = min(ms, max(0, rem_ms() - 500))
+                        if actual_ms > 0:
+                            page.wait_for_timeout(actual_ms)
                     elif kind == "select_option":
-                        page.locator(act["selector"]).first.select_option(act["value"], timeout=timeout_ms)
+                        page.locator(act["selector"]).first.select_option(act["value"], timeout=step_timeout)
                     elif kind == "goto":
-                        resp2 = page.goto(act["url"], wait_until="domcontentloaded", timeout=timeout_ms)
+                        resp2 = page.goto(act["url"], wait_until="domcontentloaded", timeout=step_timeout)
                         if resp2 is not None:
                             http_status = resp2.status
                             content_type = resp2.headers.get("content-type")
                     else:
                         raise ValueError(f"Unknown browser action kind: {kind!r}")
                     actions_executed += 1
-                    page.wait_for_timeout(400)
+                    settle_ms = min(400, max(0, rem_ms() - 500))
+                    if settle_ms > 0:
+                        page.wait_for_timeout(settle_ms)
                 except Exception as exc:
                     action_error = f"Action #{idx + 1} ({act.get('kind')}): {exc}"
                     break
@@ -180,44 +291,86 @@ def browse_with_playwright(req):
             except Exception:
                 pass
 
+            extraction_error = None
             if selector:
-                loc = page.locator(selector).first
-                raw_text = loc.inner_text(timeout=min(timeout_ms, 15_000))
+                sel_timeout = rem_ms(cap=15_000)
+                if sel_timeout <= 0:
+                    extraction_error = (
+                        f"selector {selector!r} timed out: overall timeout ({timeout_secs}s) exceeded"
+                    )
+                    raw_text = ""
+                else:
+                    try:
+                        loc = page.locator(selector).first
+                        raw_text = loc.inner_text(timeout=max(500, sel_timeout))
+                    except Exception as exc:
+                        extraction_error = f"selector {selector!r} failed: {exc}"
+                        raw_text = ""
             else:
-                raw_text = page.evaluate("() => document.body ? document.body.innerText : ''")
+                try:
+                    raw_text = page.evaluate("() => document.body ? document.body.innerText : ''")
+                except Exception as exc:
+                    extraction_error = f"Text extraction failed: {exc}"
+                    raw_text = ""
             text = clean_text(raw_text)
 
             links = []
-            if extract_links:
-                root_sel = selector or "body"
-                raw_links = page.evaluate(
-                    """(rootSel) => {
-                        const root = document.querySelector(rootSel) || document.body;
-                        if (!root) return [];
-                        const seen = new Set();
-                        const out = [];
-                        for (const a of root.querySelectorAll('a[href]')) {
-                            const href = a.href || '';
-                            if (!href.startsWith('http://') && !href.startsWith('https://')) continue;
-                            if (seen.has(href)) continue;
-                            seen.add(href);
-                            const label = (a.innerText || a.getAttribute('aria-label') || a.title || '').replace(/\\s+/g, ' ').trim();
-                            out.push({text: label.slice(0, 220), href});
-                            if (out.length >= 400) break;
-                        }
-                        return out;
-                    }""",
-                    root_sel,
-                )
+            if extract_links and not (selector and extraction_error):
+                if selector:
+                    link_timeout = max(500, rem_ms(cap=10_000))
+                    try:
+                        raw_links = page.locator(selector).first.evaluate(
+                            LINK_EXTRACTOR_JS,
+                            timeout=link_timeout,
+                        )
+                    except Exception:
+                        try:
+                            raw_links = page.evaluate(
+                                f"() => ({LINK_EXTRACTOR_JS})(document.body)"
+                            )
+                        except Exception:
+                            raw_links = []
+                else:
+                    try:
+                        raw_links = page.evaluate(
+                            f"() => ({LINK_EXTRACTOR_JS})(document.body)"
+                        )
+                    except Exception:
+                        raw_links = []
                 links = raw_links or []
 
             screenshot_b64 = None
             if want_screenshot:
-                png = page.screenshot(full_page=full_page, type="png")
-                screenshot_b64 = base64.b64encode(png).decode("ascii")
+                shot_timeout = max(2000, rem_ms(cap=15_000))
+                try:
+                    png = page.screenshot(full_page=full_page, type="png", timeout=shot_timeout)
+                    screenshot_b64 = base64.b64encode(png).decode("ascii")
+                except Exception as exc:
+                    if extraction_error is None:
+                        extraction_error = f"Screenshot failed: {exc}"
 
-            bot_challenge = detect_bot_challenge(title, text, http_status)
-            ok = (http_status is None or http_status < 400) and action_error is None and not bot_challenge
+            challenge_text = text
+            if not challenge_text:
+                try:
+                    challenge_text = page.evaluate(
+                        "() => document.body ? document.body.innerText.slice(0, 4000) : ''"
+                    ) or ""
+                except Exception:
+                    challenge_text = ""
+            bot_challenge = detect_bot_challenge(title, challenge_text, http_status)
+            error = (
+                "Page presented an anti-bot or CAPTCHA challenge; automated browsing stopped honestly."
+                if bot_challenge
+                else (action_error or extraction_error)
+            )
+            if http_status is not None and http_status >= 400 and error is None:
+                error = f"HTTP {http_status}"
+            ok = (
+                (http_status is None or http_status < 400)
+                and action_error is None
+                and extraction_error is None
+                and not bot_challenge
+            )
             return {
                 "success": ok,
                 "engine": engine,
@@ -231,11 +384,7 @@ def browse_with_playwright(req):
                 "action_error": action_error,
                 "bot_challenge_detected": bot_challenge,
                 "screenshot_base64": screenshot_b64,
-                "error": (
-                    "Page presented an anti-bot or CAPTCHA challenge; automated browsing stopped honestly."
-                    if bot_challenge
-                    else action_error
-                ),
+                "error": error,
             }
         finally:
             browser.close()
@@ -267,10 +416,14 @@ class SimpleHtmlExtractor(HTMLParser):
         elif t in ("p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "section", "article"):
             self.text_parts.append("\n")
         elif t == "a":
-            href = dict(attrs).get("href")
-            if href:
+            raw_href = (dict(attrs).get("href") or "").strip()
+            if (
+                raw_href
+                and not raw_href.startswith("#")
+                and not raw_href.lower().startswith("javascript:")
+            ):
                 self.in_a = True
-                self.a_href = urllib.parse.urljoin(self.base_url, href)
+                self.a_href = urllib.parse.urljoin(self.base_url, raw_href)
                 self.a_parts = []
 
     def handle_endtag(self, tag):
@@ -281,12 +434,13 @@ class SimpleHtmlExtractor(HTMLParser):
         if t == "title":
             self.in_title = False
         elif t == "a" and self.in_a:
-            href = self.a_href or ""
-            label = re.sub(r"\s+", " ", "".join(self.a_parts)).strip()[:220]
-            if (href.startswith("http://") or href.startswith("https://")) and href not in self.seen_links:
-                if len(self.links) < MAX_LINKS:
-                    self.seen_links.add(href)
-                    self.links.append({"text": label, "href": href})
+            href = (self.a_href or "").strip()
+            label = re.sub(r"\s+", " ", "".join(self.a_parts)).strip()[:MAX_LINK_TEXT_CHARS]
+            if label and (href.startswith("http://") or href.startswith("https://")):
+                capped_href = re.sub(r"%[0-9a-fA-F]?$", "", href[:MAX_LINK_HREF_CHARS])
+                if capped_href and capped_href not in self.seen_links and len(self.links) < MAX_LINKS:
+                    self.seen_links.add(capped_href)
+                    self.links.append({"text": label, "href": capped_href})
             self.in_a = False
             self.a_href = None
             self.a_parts = []
@@ -302,7 +456,7 @@ class SimpleHtmlExtractor(HTMLParser):
                 self.a_parts.append(data)
 
 
-def browse_with_chrome_cli(req, chrome_path):
+def browse_with_chrome_cli(req, chrome_path, deadline=None):
     url = req["url"]
     if req.get("actions"):
         return {
@@ -313,8 +467,11 @@ def browse_with_chrome_cli(req, chrome_path):
             "links": [],
         }
     timeout_s = max(5, min(180, int(req.get("timeout_seconds") or 45)))
+    if deadline is None:
+        deadline = time.monotonic() + timeout_s
     wait_ms = max(1000, min(30_000, int(req.get("wait_ms") if req.get("wait_ms") is not None else 2500)))
 
+    dom_timeout = max(3.0, deadline - time.monotonic())
     cmd = [
         chrome_path,
         "--headless=new",
@@ -326,7 +483,7 @@ def browse_with_chrome_cli(req, chrome_path):
         "--dump-dom",
         url,
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=dom_timeout)
     dom = proc.stdout or ""
     parser = SimpleHtmlExtractor(url)
     parser.feed(dom)
@@ -336,38 +493,40 @@ def browse_with_chrome_cli(req, chrome_path):
 
     screenshot_b64 = None
     if req.get("screenshot"):
-        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
-            shot_path = tf.name
-        try:
-            subprocess.run(
-                [
-                    chrome_path,
-                    "--headless=new",
-                    "--disable-gpu",
-                    "--no-sandbox",
-                    "--disable-dev-shm-usage",
-                    "--window-size=1440,900",
-                    f"--screenshot={shot_path}",
-                    url,
-                ],
-                capture_output=True,
-                timeout=timeout_s,
-            )
-            if os.path.isfile(shot_path) and os.path.getsize(shot_path) > 0:
-                with open(shot_path, "rb") as f:
-                    screenshot_b64 = base64.b64encode(f.read()).decode("ascii")
-        finally:
+        shot_timeout = deadline - time.monotonic()
+        if shot_timeout >= 2.0:
+            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+                shot_path = tf.name
             try:
-                os.unlink(shot_path)
-            except OSError:
-                pass
+                subprocess.run(
+                    [
+                        chrome_path,
+                        "--headless=new",
+                        "--disable-gpu",
+                        "--no-sandbox",
+                        "--disable-dev-shm-usage",
+                        "--window-size=1440,900",
+                        f"--screenshot={shot_path}",
+                        url,
+                    ],
+                    capture_output=True,
+                    timeout=shot_timeout,
+                )
+                if os.path.isfile(shot_path) and os.path.getsize(shot_path) > 0:
+                    with open(shot_path, "rb") as f:
+                        screenshot_b64 = base64.b64encode(f.read()).decode("ascii")
+            finally:
+                try:
+                    os.unlink(shot_path)
+                except OSError:
+                    pass
 
-    bot_challenge = detect_bot_challenge(title, text, 200 if proc.returncode == 0 else None)
+    bot_challenge = detect_bot_challenge(title, text, None)
     return {
         "success": proc.returncode == 0 and bool(text) and not bot_challenge,
         "engine": f"chrome-cli:{os.path.basename(chrome_path)}",
         "final_url": url,
-        "http_status": 200 if proc.returncode == 0 and dom else None,
+        "http_status": None,
         "content_type": "text/html",
         "title": title,
         "text": text,
@@ -396,6 +555,9 @@ def main():
         print(json.dumps({"success": False, "error": "An http:// or https:// URL is required"}))
         return 1
 
+    timeout_secs = max(5, min(180, int(req.get("timeout_seconds") or 45)))
+    deadline = time.monotonic() + timeout_secs
+
     try:
         import playwright  # noqa: F401
         has_playwright = True
@@ -404,14 +566,20 @@ def main():
 
     if has_playwright:
         try:
-            res = browse_with_playwright(req)
+            res = browse_with_playwright(req, deadline=deadline)
             print(json.dumps(res, ensure_ascii=False))
             return 0
         except Exception as exc:
             chrome_path = find_system_browser()
-            if chrome_path and not req.get("actions"):
+            can_fallback = (
+                chrome_path
+                and not req.get("actions")
+                and not isinstance(exc, SelectorFailure)
+                and (deadline - time.monotonic()) >= 5.0
+            )
+            if can_fallback:
                 try:
-                    res = browse_with_chrome_cli(req, chrome_path)
+                    res = browse_with_chrome_cli(req, chrome_path, deadline=deadline)
                     res["playwright_note"] = str(exc)[:240]
                     print(json.dumps(res, ensure_ascii=False))
                     return 0
@@ -430,7 +598,7 @@ def main():
     chrome_path = find_system_browser()
     if chrome_path:
         try:
-            res = browse_with_chrome_cli(req, chrome_path)
+            res = browse_with_chrome_cli(req, chrome_path, deadline=deadline)
             print(json.dumps(res, ensure_ascii=False))
             return 0
         except Exception as exc:
