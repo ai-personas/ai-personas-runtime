@@ -5,6 +5,7 @@
 //! diagnostics, actual spend, and transparent hypothetical market-equivalent
 //! economics across Pay-per-token, Free API, OAuth Subscription, Local LLM,
 //! and Cloud GPU self-hosted instances (hourly rate + claimed/purchased credits).
+pub mod hardware;
 pub mod pricing;
 pub mod store;
 pub mod ui;
@@ -39,6 +40,15 @@ pub enum TrackerTab {
     Economics,
     Calls,
     Audit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum EconomicsSubTab {
+    #[default]
+    Overview,
+    CloudCredits,
+    LocalRig,
+    MarketRates,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -92,6 +102,7 @@ pub struct TrackerController {
     pub scope: TrackerScope,
     pub window: TimeWindow,
     pub tab: TrackerTab,
+    pub econ_tab: EconomicsSubTab,
     pub breakdown: BreakdownKind,
     pub call_filter: CallFilter,
     pub call_search: String,
@@ -114,6 +125,14 @@ pub struct TrackerController {
     pub edit_out_str: String,
     pub renaming_account: Option<String>,
     pub rename_account_buf: String,
+    /// Detected local workstation CPU / RAM / GPU specs used to drive realistic Local Rig economics.
+    pub local_hw: hardware::LocalHardwareProfile,
+    /// Inline "Add Cloud Credit Source" form state inside Economics & Hosting.
+    pub adding_credit_source: bool,
+    pub new_credit_account: String,
+    pub new_credit_label: String,
+    pub new_credit_kind: pricing::CreditKind,
+    pub new_credit_amount_str: String,
 
     current_workspace: Option<PathBuf>,
     current_work: Option<String>,
@@ -137,7 +156,14 @@ impl Default for TrackerController {
 impl TrackerController {
     pub fn new(current_workspace: Option<PathBuf>, current_work: Option<String>) -> Self {
         let (tx, rx) = mpsc::channel();
-        let config = EconomicsConfig::load();
+        let mut config = EconomicsConfig::load();
+        let local_hw = hardware::LocalHardwareProfile::detect();
+        if !config.local_hosting.user_customized {
+            config.local_hosting.hardware_label = local_hw.recommended_rig_label.clone();
+            config.local_hosting.hourly_power_usd = local_hw.estimated_hourly_power_usd;
+            config.local_hosting.throughput_tok_per_sec = local_hw.estimated_decode_tok_s;
+            config.local_hosting.rig_purchase_usd = local_hw.estimated_rig_usd;
+        }
         let catalog = PricingCatalogCache::load();
         let canon_ws = current_workspace
             .as_deref()
@@ -154,6 +180,7 @@ impl TrackerController {
             scope,
             window: TimeWindow::AllTime,
             tab: TrackerTab::Overview,
+            econ_tab: EconomicsSubTab::Overview,
             breakdown: BreakdownKind::Tasks,
             call_filter: CallFilter::All,
             call_search: String::new(),
@@ -174,6 +201,12 @@ impl TrackerController {
             edit_out_str: String::new(),
             renaming_account: None,
             rename_account_buf: String::new(),
+            local_hw,
+            adding_credit_source: false,
+            new_credit_account: String::new(),
+            new_credit_label: String::new(),
+            new_credit_kind: pricing::CreditKind::ClaimedFree,
+            new_credit_amount_str: "100".to_owned(),
             current_workspace: canon_ws,
             current_work,
             scan_cache: Arc::new(Mutex::new(TelemetryCache::default())),

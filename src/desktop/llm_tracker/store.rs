@@ -2,8 +2,9 @@
 //! Workspace, and Global across all saved studios) with full Account,
 //! Purpose, Date/Time, and Flow-Ribbon attribution.
 use super::pricing::{
-    compute_cloud_economics, compute_token_cost, infer_billing_mode, now_unix, resolve_market_rate,
-    BillingMode, CloudEconomicsSummary, EconomicsConfig, PricingCatalogCache, RateCard, RateSource,
+    compute_cloud_economics, compute_token_cost, estimate_gpu_capacity_and_utilization,
+    infer_billing_mode, now_unix, resolve_market_rate, BillingMode, CloudEconomicsSummary,
+    EconomicsConfig, PricingCatalogCache, RateCard, RateSource,
 };
 use crate::desktop::providers::{transport_label, OpenRouterKeyQuota};
 use ai_personas::provider::RateLimitDiagnostic;
@@ -954,10 +955,8 @@ pub struct SubscriptionRoiRow {
     pub account_display: String,
     pub plan_label: String,
     pub monthly_usd: f64,
-    pub tokens: u64,
     pub market_equiv_usd: f64,
     pub value_multiplier: Option<f64>,
-    pub effective_usd_per_m: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -967,6 +966,8 @@ pub struct LocalEconomicsSummary {
     pub hypothetical_api_usd: f64,
     pub savings_vs_api_usd: f64,
     pub hypothetical_capacity_tokens: f64,
+    pub utilization_pct: f64,
+    pub runs_to_payback: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -1663,16 +1664,12 @@ pub fn compute_rollup(
             if plan.enabled {
                 let mult = (plan.monthly_usd > 0.0)
                     .then_some(acct.metrics.market_equiv_usd / plan.monthly_usd);
-                let eff_per_m = (acct.metrics.total_tokens > 0)
-                    .then_some(plan.monthly_usd * 1_000_000.0 / acct.metrics.total_tokens as f64);
                 subscription_roi.push(SubscriptionRoiRow {
                     account_display: acct.display_name.clone(),
                     plan_label: plan.label,
                     monthly_usd: plan.monthly_usd,
-                    tokens: acct.metrics.total_tokens,
                     market_equiv_usd: acct.metrics.market_equiv_usd,
                     value_multiplier: mult,
-                    effective_usd_per_m: eff_per_m,
                 });
             }
         }
@@ -1701,14 +1698,27 @@ pub fn compute_rollup(
         active_runtime_hours
     };
     let local_power_usd = local_hours * config.local_hosting.hourly_power_usd.max(0.0);
+    let (local_cap_tokens, local_util_pct, _) = estimate_gpu_capacity_and_utilization(
+        local_hours,
+        config.local_hosting.throughput_tok_per_sec,
+        local_src.fresh_input_tokens(),
+        local_src.output_tokens,
+        local_src.total_tokens,
+    );
+    let local_savings = local_src.market_equiv_usd - local_power_usd;
+    let runs_to_payback = if config.local_hosting.rig_purchase_usd > 0.0 && local_savings > 0.01 {
+        Some(config.local_hosting.rig_purchase_usd / local_savings)
+    } else {
+        None
+    };
     let local_summary = LocalEconomicsSummary {
         effective_hours: local_hours,
         estimated_power_usd: local_power_usd,
         hypothetical_api_usd: local_src.market_equiv_usd,
-        savings_vs_api_usd: local_src.market_equiv_usd - local_power_usd,
-        hypothetical_capacity_tokens: local_hours
-            * 3600.0
-            * config.local_hosting.throughput_tok_per_sec.max(0.0),
+        savings_vs_api_usd: local_savings,
+        hypothetical_capacity_tokens: local_cap_tokens,
+        utilization_pct: local_util_pct,
+        runs_to_payback,
     };
 
     enriched_calls.reverse();
