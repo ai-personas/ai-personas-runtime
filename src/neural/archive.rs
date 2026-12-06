@@ -131,6 +131,7 @@ fn select_project(db: &Connection, directory: &Path, root: &Path, archive: &Path
     let current = super::store::required(db, "config", "runtime")?;
     let mut cfg: super::runner::Config = serde_json::from_value(current.body)?;
     if cfg.platform_key_file.as_ref().is_some_and(|p| p.starts_with(&next))
+        || cfg.openrouter_key_file.as_ref().is_some_and(|p| p.starts_with(&next))
         || cfg.auth_route.as_ref().is_some_and(|r| r.codex_home.starts_with(&next) || next.starts_with(&r.codex_home))
     {
         return Err(failure("Keep the project folder separate from private provider files."));

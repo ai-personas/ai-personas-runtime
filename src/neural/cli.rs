@@ -45,13 +45,16 @@ pub enum Command {
         seeds: PathBuf,
         #[arg(long)]
         working_directory: PathBuf,
-        #[arg(long, required_unless_present_any = ["codex_executable","platform_key_file"], conflicts_with_all = ["codex_executable","platform_key_file"])]
+        #[arg(long, required_unless_present_any = ["codex_executable","platform_key_file","openrouter_key_file"], conflicts_with_all = ["codex_executable","platform_key_file","openrouter_key_file"])]
         provider_config: Option<PathBuf>,
         /// Private plain-text OpenAI key file or a saved Studio provider-credentials.json.
-        #[arg(long, required_unless_present_any = ["provider_config","codex_executable"], conflicts_with = "codex_executable")]
+        #[arg(long, required_unless_present_any = ["provider_config","codex_executable","openrouter_key_file"], conflicts_with_all = ["codex_executable","openrouter_key_file"])]
         platform_key_file: Option<PathBuf>,
+        /// Private plain-text OpenRouter key file or a saved Studio provider-credentials.json.
+        #[arg(long, required_unless_present_any = ["provider_config","codex_executable","platform_key_file"], conflicts_with_all = ["codex_executable","platform_key_file"])]
+        openrouter_key_file: Option<PathBuf>,
         /// Codex account connection for authentication only.
-        #[arg(long, required_unless_present_any = ["provider_config","platform_key_file"])]
+        #[arg(long, required_unless_present_any = ["provider_config","platform_key_file","openrouter_key_file"])]
         codex_executable: Option<PathBuf>,
         #[arg(long, requires = "codex_executable")]
         host_home: Option<PathBuf>,
@@ -123,6 +126,13 @@ pub enum Command {
         /// Private text key or Studio provider-credentials.json, outside the shared project.
         #[arg(long)]
         platform_key_file: PathBuf,
+    },
+    /// Use a private OpenRouter API key file for future calls in this saved workspace.
+    /// Keeps the personas' models and efforts. Finish the current run first.
+    ConnectOpenRouter {
+        /// Private text key or Studio provider-credentials.json, outside the shared project.
+        #[arg(long)]
+        openrouter_key_file: PathBuf,
     },
     /// Continue eligible decisions and accepted effects. Never resumes an explicit stop.
     Run {
@@ -567,6 +577,10 @@ struct Seed {
     id: String,
     label: String,
     seed: String,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
 }
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     let value = crate::files::parse_json_unique(&std::fs::read(path)?)
@@ -643,6 +657,8 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
             super::connection::change(root, operator, super::connection::Route::Codex(route)).await,
         Command::ConnectPlatform { platform_key_file } =>
             super::connection::change(root, operator, super::connection::Route::PlatformKeyFile(platform_key_file)).await,
+        Command::ConnectOpenRouter { openrouter_key_file } =>
+            super::connection::change(root, operator, super::connection::Route::OpenRouterKeyFile(openrouter_key_file)).await,
         Command::Export{directory,work}=>Ok(serde_json::to_value(super::delivery_export::collection(root,&directory,work.as_deref(),None)?)?),
         Command::ExportReviewFile{file,destination}=>file.save(&store::open_inspection(root)?,&destination),
         Command::AfterIssue(query)=>super::package_review::after_issue::inspect(&store::open_inspection(root)?, &query),
@@ -692,6 +708,7 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
             working_directory,
             provider_config,
             platform_key_file,
+            openrouter_key_file,
             codex_executable,
             host_home,
             codex_home,
@@ -713,7 +730,12 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
             if !working_directory.is_dir() {
                 return Err(failure("working directory must exist"));
             }
-            let platform_key_file=platform_key_file.map(|p|super::platform_key::canonical(&p,&working_directory)).transpose()?;
+            let platform_key_file = platform_key_file
+                .map(|p| super::platform_key::canonical(&p, &working_directory))
+                .transpose()?;
+            let openrouter_key_file = openrouter_key_file
+                .map(|p| super::platform_key::canonical(&p, &working_directory))
+                .transpose()?;
             let (provider, auth_route) = if let Some(executable) = codex_executable {
                 let route = AuthRoute {
                     codex_executable: executable,
@@ -724,10 +746,22 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
                 let effort = required(effort, "--effort")?;
                 let provider = route.settings(model.trim(), effort.trim())?;
                 (provider, Some(route))
-            } else if let Some(path)=&platform_key_file {
+            } else if let Some(path) = &openrouter_key_file {
+                let model = required(model, "--model")?;
+                let effort = effort.unwrap_or_else(|| "default".to_owned());
+                (
+                    super::platform_key::settings_for_mode(
+                        crate::provider::AccessMode::OpenRouterApiKey,
+                        path,
+                        model.trim(),
+                        effort.trim(),
+                    )?,
+                    None,
+                )
+            } else if let Some(path) = &platform_key_file {
                 let model = required(model, "--model")?;
                 let effort = required(effort, "--effort")?;
-                (super::platform_key::settings(path,model.trim(),effort.trim())?,None)
+                (super::platform_key::settings(path, model.trim(), effort.trim())?, None)
             } else {
                 (
                     read_json::<crate::provider::DirectSettings>(&required(
@@ -743,12 +777,23 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
                 working_directory,
                 auth_route,
                 platform_key_file,
+                openrouter_key_file,
             };
             let store = Store::create(root, |db| {
                 store::write(db, "config", "runtime", 0, &config, None)?;
                 store::write(db, "project_start", "working-directory", 0, &project_start, None)?;
                 for seed in seeds.personas {
-                    create_seed(db, seed, operator, &provider)?;
+                    let persona_provider = match (
+                        seed.model.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                        seed.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                    ) {
+                        (None, None) => provider.clone(),
+                        (m, e) => provider.selection(
+                            m.unwrap_or(&provider.model),
+                            e.unwrap_or(&provider.effort),
+                        )?,
+                    };
+                    create_seed(db, seed, operator, &persona_provider)?;
                 }
                 Ok(())
             })?;
@@ -895,7 +940,7 @@ fn operator_action(root: &Path, db: &rusqlite::Connection, operator: &str, comma
         Command::Social{topic,invite,files}=>operations::create_activity(db,ActivityKind::Social,topic,&invite,operator,None,files.retain(db)?,None),
         Command::AddPersona{id: requested,label,seed,provider_from}=>{
             let source:Persona=serde_json::from_value(store::required(db,"persona",&provider_from)?.body)?;
-            let seed=Seed{id:match requested{Some(id)=>id,None=>id("persona")?},label,seed};
+            let seed=Seed{id:match requested{Some(id)=>id,None=>id("persona")?},label,seed,model:None,effort:None};
             validate_seed(&seed)?;
             let reference=create_seed(db,seed,operator,&source.provider)?;
             Ok(json!({"persona":reference.id,"reference":reference.handle(),"provider_from":provider_from,"model":source.provider.model,"invited":false}))

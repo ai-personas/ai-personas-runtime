@@ -762,7 +762,7 @@ pub struct StreamDiagnostic {
 pub struct RetainedResponseId(String);
 impl RetainedResponseId {
     fn from_wire(value: &str) -> Option<Self> {
-        ((value.starts_with("resp_") || value.starts_with("msg_"))
+        ((value.starts_with("resp_") || value.starts_with("msg_") || value.starts_with("gen-"))
             && value.len() > 5
             && value
                 .bytes()

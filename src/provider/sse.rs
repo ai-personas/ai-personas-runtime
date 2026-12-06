@@ -339,6 +339,7 @@ pub(super) struct Collector {
     pub observed: usize,
     pub events: usize,
     pub completed: bool,
+    saw_done_sentinel: bool,
     pub reported_terminal_status: Option<ReportedTerminalStatus>,
     pub reported_effort: Option<String>,
     pub previous_reported_effort: Option<String>,
@@ -415,6 +416,7 @@ impl Collector {
             observed: 0,
             events: 0,
             completed: false,
+            saw_done_sentinel: false,
             reported_terminal_status: None,
             reported_effort: None,
             previous_reported_effort: None,
@@ -642,6 +644,16 @@ impl Collector {
     fn event(&mut self, bytes: &[u8]) -> Result<()> {
         self.stage = "event";
         self.last_item_status = None;
+        if self.saw_done_sentinel {
+            return Err(protocol("event_after_completion"));
+        }
+        if bytes == b"[DONE]" {
+            if !self.completed || self.event_name.is_some() {
+                return Err(protocol("event_json_invalid"));
+            }
+            self.saw_done_sentinel = true;
+            return Ok(());
+        }
         self.events += 1;
         self.event_index = Some(self.events as u64);
         let event = parse_json_unique(bytes).map_err(|error| {
@@ -1067,6 +1079,29 @@ impl Collector {
             | "response.output_text.delta"
             | "response.output_text.done"
             | "response.output_text.annotation.added" => {
+                // OpenRouter and other Responses providers emit content_part.added/done
+                // for reasoning items (part.type = "reasoning_text" or "summary_text").
+                if matches!(kind, "response.content_part.added" | "response.content_part.done")
+                    && matches!(
+                        event
+                            .get("part")
+                            .and_then(|p| p.get("type"))
+                            .and_then(Value::as_str),
+                        Some("reasoning_text" | "summary_text")
+                    )
+                {
+                    let _ = index(&event, "content_index")?;
+                    self.thin_lifecycle = false;
+                    let item = self.track(
+                        index(&event, "output_index")?,
+                        wire_id(&event, "item_id")?,
+                        Kind::Reasoning,
+                    )?;
+                    if item.done {
+                        return Err(protocol("reasoning_after_item_done"));
+                    }
+                    return Ok(());
+                }
                 if index(&event, "content_index")? != 0 {
                     return Err(protocol("message_content_index"));
                 }
@@ -1574,6 +1609,11 @@ fn usage(value: Option<&Value>) -> Result<Usage> {
     if output_details.is_some_and(|v| !v.is_object()) {
         return Err(protocol("usage_output_details_invalid"));
     }
+    let actual_cost_microusd = value
+        .get("cost")
+        .and_then(Value::as_f64)
+        .filter(|c| c.is_finite() && *c >= 0.0)
+        .map(|c| (c * 1_000_000.0).round() as u64);
     let result = Usage {
         input_tokens: counter(value.get("input_tokens"))?,
         cached_input_tokens: counter(details.and_then(|v| v.get("cached_tokens")))?,
@@ -1583,7 +1623,7 @@ fn usage(value: Option<&Value>) -> Result<Usage> {
         output_tokens: counter(value.get("output_tokens"))?,
         reasoning_tokens: counter(output_details.and_then(|v| v.get("reasoning_tokens")))?,
         total_tokens: counter(value.get("total_tokens"))?,
-        actual_cost_microusd: None,
+        actual_cost_microusd,
     };
     if let (Some(cached), Some(input)) = (result.cached_input_tokens, result.input_tokens) {
         if cached > input {
@@ -1659,5 +1699,47 @@ fn safe_event_type(name: &str) -> &'static str {
         "response.web_search_call.searching" => "response.web_search_call.searching",
         "response.web_search_call.completed" => "response.web_search_call.completed",
         _ => "unrecognized",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_openrouter_reasoning_content_parts_and_done_sentinel() {
+        let model = "nvidia/nemotron-3.5-super-vl:free";
+        let mut collector = Collector::new(model).with_mode(super::super::AccessMode::OpenRouterApiKey);
+        let stream = concat!(
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"gen-1796537801-abc\",\"object\":\"response\",\"model\":\"nvidia/nemotron-3.5-super-vl:free\",\"status\":\"in_progress\",\"output\":[],\"error\":null,\"incomplete_details\":null,\"reasoning\":null,\"usage\":null},\"sequence_number\":0}\n\n",
+            "data: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"gen-1796537801-abc\",\"object\":\"response\",\"model\":\"nvidia/nemotron-3.5-super-vl:free\",\"status\":\"in_progress\",\"output\":[],\"error\":null,\"incomplete_details\":null,\"reasoning\":null,\"usage\":null},\"sequence_number\":1}\n\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"rs_tmp_1\",\"type\":\"reasoning\",\"status\":\"in_progress\",\"summary\":[]},\"sequence_number\":2}\n\n",
+            "data: {\"type\":\"response.content_part.added\",\"output_index\":0,\"item_id\":\"rs_tmp_1\",\"content_index\":0,\"part\":{\"type\":\"reasoning_text\",\"text\":\"\"},\"sequence_number\":3}\n\n",
+            "data: {\"type\":\"response.reasoning_text.delta\",\"output_index\":0,\"item_id\":\"rs_tmp_1\",\"content_index\":0,\"delta\":\"think\",\"sequence_number\":4}\n\n",
+            "data: {\"type\":\"response.reasoning_text.done\",\"output_index\":0,\"item_id\":\"rs_tmp_1\",\"content_index\":0,\"text\":\"think\",\"sequence_number\":5}\n\n",
+            "data: {\"type\":\"response.content_part.done\",\"output_index\":0,\"item_id\":\"rs_tmp_1\",\"content_index\":0,\"part\":{\"type\":\"reasoning_text\",\"text\":\"think\"},\"sequence_number\":6}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"rs_tmp_1\",\"type\":\"reasoning\",\"status\":\"completed\",\"content\":[{\"type\":\"reasoning_text\",\"text\":\"think\"}],\"summary\":[]},\"sequence_number\":7}\n\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"id\":\"msg_tmp_1\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]},\"sequence_number\":8}\n\n",
+            "data: {\"type\":\"response.content_part.added\",\"output_index\":1,\"item_id\":\"msg_tmp_1\",\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]},\"sequence_number\":9}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"output_index\":1,\"item_id\":\"msg_tmp_1\",\"content_index\":0,\"delta\":\"{\\\"ok\\\":true}\",\"sequence_number\":10}\n\n",
+            "data: {\"type\":\"response.output_text.done\",\"output_index\":1,\"item_id\":\"msg_tmp_1\",\"content_index\":0,\"text\":\"{\\\"ok\\\":true}\",\"sequence_number\":11}\n\n",
+            "data: {\"type\":\"response.content_part.done\",\"output_index\":1,\"item_id\":\"msg_tmp_1\",\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"{\\\"ok\\\":true}\",\"annotations\":[]},\"sequence_number\":12}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"id\":\"msg_tmp_1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"{\\\"ok\\\":true}\",\"annotations\":[]}]},\"sequence_number\":13}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"gen-1796537801-abc\",\"object\":\"response\",\"model\":\"nvidia/nemotron-3.5-super-vl:free\",\"status\":\"completed\",\"output\":[{\"id\":\"rs_tmp_1\",\"type\":\"reasoning\",\"status\":\"completed\",\"content\":[{\"type\":\"reasoning_text\",\"text\":\"think\"}],\"summary\":[]},{\"id\":\"msg_tmp_1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"{\\\"ok\\\":true}\",\"annotations\":[]}]}],\"error\":null,\"incomplete_details\":null,\"usage\":{\"input_tokens\":54,\"output_tokens\":90,\"total_tokens\":144,\"cost\":0.0}},\"sequence_number\":14}\n\n",
+            "data: [DONE]\n\n"
+        );
+        collector.push(stream.as_bytes()).expect("OpenRouter stream should parse cleanly");
+        let body = collector.finish().expect("OpenRouter stream should finish cleanly");
+        assert_eq!(body, "{\"ok\":true}");
+        assert!(collector.retained_response_id().is_some());
+        assert_eq!(collector.usage.total_tokens, Some(144));
+        assert_eq!(collector.usage.actual_cost_microusd, Some(0));
+    }
+
+    #[test]
+    fn rejects_done_sentinel_before_completion() {
+        let mut collector = Collector::new("nvidia/nemotron-3.5-super-vl:free");
+        let err = collector.push(b"data: [DONE]\n\n").unwrap_err();
+        assert_eq!(err, Failure::Protocol);
     }
 }

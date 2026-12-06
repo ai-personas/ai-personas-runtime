@@ -154,9 +154,24 @@ pub fn catalogue(provider: ApiProvider, key: String, cancel: super::helpers::Can
             let data = value["data"].as_array().ok_or("The provider catalogue is missing its model list.")?;
             for m in data {
                 let id = m["id"].as_str().filter(|s| !s.is_empty() && !s.chars().any(char::is_whitespace)).ok_or("The provider returned an invalid model ID.")?;
-                models.push(json!({"slug":id,"display_name":m["display_name"].as_str().or(m["name"].as_str()).unwrap_or(id),
-                    "description":m["description"].as_str().unwrap_or("Listed by provider"),
-                    "default_effort":"default","efforts":[],"max_output_tokens":m["max_tokens"]}));
+                let is_free = provider == ApiProvider::OpenRouter
+                    && (id.ends_with(":free")
+                        || (m["pricing"]["prompt"]
+                            .as_str()
+                            .is_some_and(|v| v == "0" || v == "0.0")
+                            && m["pricing"]["completion"]
+                                .as_str()
+                                .is_some_and(|v| v == "0" || v == "0.0")));
+                models.push(json!({
+                    "slug": id,
+                    "display_name": m["display_name"].as_str().or(m["name"].as_str()).unwrap_or(id),
+                    "description": m["description"].as_str().unwrap_or("Listed by provider"),
+                    "default_effort": "default",
+                    "efforts": [],
+                    "max_output_tokens": m["max_tokens"],
+                    "context_length": m["context_length"],
+                    "is_free": is_free,
+                }));
             }
             if provider != ApiProvider::Anthropic || value["has_more"] != true { break; }
             let cursor = value["last_id"].as_str().ok_or("The provider catalogue omitted its next page cursor.")?.to_owned();

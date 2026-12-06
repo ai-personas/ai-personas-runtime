@@ -36,6 +36,8 @@ fn rule(tool: &str) -> Option<(Channel, OperationId)> {
         "result.review"
         | "asset.feedback"
         | "web.fetch"
+        | "web.search"
+        | "web.browse"
         | "image.read"
         | "image.render_svg"
         | "document.print_html"

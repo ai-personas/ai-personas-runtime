@@ -482,7 +482,9 @@ pub const NAMES: &[(&str,&str)] = &[
     ("workspace.write","Atomically create or overwrite a UTF-8 file in the shared project workspace (creating parent directories as needed; #! shebang scripts are automatically set executable 0o755). Unconditional writes (default overwrite=true, no expected_sha256) pre-store exact bytes as object:<sha256> at adoption, so later operations in the SAME decision (such as asset.register, command.local files/stdin, or document.print_html) can reference $op_id immediately; conditional writes (overwrite=false or expected_sha256 set) have no same-turn $op_id and return object:<sha256> on the NEXT decision. Use asset.save if you want a library asset directly without writing a host file."),
     ("workspace.edit","EXTERNAL effect (no same-turn $op_id): Apply an exact string replacement (unique by default, or replace_all) to an existing UTF-8 file in the shared project workspace (#! shebang scripts are ensured executable 0o755). Because resulting bytes depend on the live file on disk, object:<sha256> arrives on the NEXT decision; use unconditional workspace.write (overwrite=true, no expected_sha256) or asset.save when you need a same-turn $op_id."),
     ("workspace.find","Search UTF-8 files in the shared project workspace by literal substring or regex directly without spawning command.local grep/Python scripts, returning relative paths, line numbers, and compact excerpts."),
-    ("web.fetch","Retrieve an HTTP(S) source and retain its exact response bytes. Reports final URL, status, declared media type and observed file header. Optionally expect a PDF, HTML, ZIP or image header. Even an error page or unexpected format has its own byte reference when fully received. Read or render the returned object to inspect its contents."),
+    ("web.fetch","Retrieve an HTTP(S) source directly and retain its exact response bytes (best for APIs, JSON, PDFs, ZIPs, raw files, or static HTML). Reports final URL, status, declared media type, observed file header, and an inline UTF-8 text_excerpt for text/JSON bodies. Optionally expect a PDF, HTML, ZIP or image header. For JavaScript-rendered web pages or page interactions, use web.browse; for discovering URLs across the web, use web.search."),
+    ("web.search","Search the live web for a free-form query (supports quotes, site:, etc.) and return ranked results [{title, url, snippet}] plus a retained JSON object reference. No provider credentials are sent. Search results are untrusted external observations; verify live pages with web.browse or web.fetch."),
+    ("web.browse","Open an HTTP(S) URL in a real headless Chromium/Chrome browser (JavaScript-rendered), optionally execute ordered page actions (click, fill, press, scroll, wait, select_option, goto), extract cleaned visible text and deduplicated hyperlinks [{text, href}], and optionally capture a rendered PNG screenshot (screenshot:true). Returns final URL, HTTP status, title, an inline text_excerpt (up to 12 KiB), top inline links, and exact retained object references (reference for full text, links_reference, screenshot_reference). Reports anti-bot/CAPTCHA challenges honestly without bypassing them."),
     ("workspace.open","Keep the actual text of chosen shared project files or {path,start,end} UTF-8 byte ranges in your decisions directly without spawning command.local read scripts. One successful call replaces your open set with exact frozen editions; no automatic refresh or reread. Use paths:[] to close it. Failed opens preserve the prior set. This does not publish assets."),
     ("tools.search","Find tool names and purposes using literal or regex search; no execution."),
     ("tools.describe","Read exact input schemas for named tools."),
@@ -611,6 +613,8 @@ pub fn describe(name: &str) -> Result<Value> {
         "command.run" => schema::<super::commands::Run>()?,
         "command.local" => schema::<super::commands::local::Run>()?,
         "web.fetch" => schema::<super::web::Fetch>()?,
+        "web.search" => schema::<super::web_search::Search>()?,
+        "web.browse" => schema::<super::web_browse::Browse>()?,
         "workspace.open" => schema::<super::workspace::open::Open>()?,
         "workspace.bundle" => schema::<super::workspace::bundle::Bundle>()?,
         "command.history" => schema::<super::commands::History>()?,
@@ -742,6 +746,8 @@ fn validate_input(name: &str, value: &Value) -> Result<()> {
         "command.run" => parse::<super::commands::Run>(value),
         "command.local" => parse::<super::commands::local::Run>(value),
         "web.fetch" => serde_json::from_value::<super::web::Fetch>(value.clone())?.validate().map(|_| ()),
+        "web.search" => serde_json::from_value::<super::web_search::Search>(value.clone())?.validate(),
+        "web.browse" => serde_json::from_value::<super::web_browse::Browse>(value.clone())?.validate(),
         "workspace.open" => parse::<super::workspace::open::Open>(value),
         "workspace.bundle" => serde_json::from_value::<super::workspace::bundle::Bundle>(value.clone())?.validate(),
         "command.history" => parse::<super::commands::History>(value),
@@ -825,7 +831,7 @@ fn validate_input(name: &str, value: &Value) -> Result<()> {
 pub fn is_external(name: &str) -> bool {
     matches!(
         name,
-        "command.install" | "command.run" | "command.local" | "web.fetch" | "compute.inspect" | "compute.run" | "geometry.install" | "geometry.render" | "geometry.inspect_stl" | "geometry.profile_stl" | "workspace.list" | "workspace.write" | "workspace.edit" | "workspace.find" | "workspace.open" | "workspace.bundle" | "asset.import" | "image.read" | "image.render_svg" | "document.print_html" | "document.render_pdf" | "persona.assess"
+        "command.install" | "command.run" | "command.local" | "web.fetch" | "web.search" | "web.browse" | "compute.inspect" | "compute.run" | "geometry.install" | "geometry.render" | "geometry.inspect_stl" | "geometry.profile_stl" | "workspace.list" | "workspace.write" | "workspace.edit" | "workspace.find" | "workspace.open" | "workspace.bundle" | "asset.import" | "image.read" | "image.render_svg" | "document.print_html" | "document.render_pdf" | "persona.assess"
     )
 }
 

@@ -495,6 +495,11 @@ pub(super) fn open_activity(db: &Connection, work: &str) -> Result<Record> {
     Ok(activity)
 }
 pub fn exact(db: &Connection, handle: &str) -> Result<Record> {
+    if handle.starts_with("http://") || handle.starts_with("https://") {
+        return Err(failure(
+            "reference must be a retained handle (kind:id@revision), not a raw URL; cite the retained experience or record handle from web.search/web.browse/web.fetch instead",
+        ));
+    }
     let (kind, rest) = handle
         .split_once(':')
         .ok_or_else(|| failure("reference requires kind:id@revision"))?;

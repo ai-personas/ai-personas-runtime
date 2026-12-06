@@ -1339,7 +1339,7 @@ fn extract_effect_target(tool: &str, input: &Value) -> Option<String> {
                 .and_then(|s| clip_target(s, 96))
         }
         "command.local" | "command.run" | "host.start" => extract_command_target(input),
-        "web.fetch" | "web.search" => {
+        "web.fetch" | "web.search" | "web.browse" => {
             first_non_empty_str(input, &["url", "query"]).and_then(|s| clip_target(s, 96))
         }
         "message.send" | "peer.message" => {
@@ -5054,6 +5054,45 @@ fn tool_outcome(
             format!("{status} · {format}")
         };
         (label, result["success"] != true)
+    } else if body["tool"] == "web.search" {
+        let count = result["result_count"].as_u64().unwrap_or(0);
+        let query = result["query"]
+            .as_str()
+            .map(str::trim)
+            .filter(|q| !q.is_empty());
+        let label = if result["bot_challenge_detected"] == true {
+            "Search blocked by anti-bot challenge".to_owned()
+        } else if result["success"] == true {
+            let results_text = super::counted(count, "result", "results");
+            if let Some(q) = query {
+                let short: String = q.chars().take(48).collect();
+                let ellipsis = if q.chars().count() > 48 { "…" } else { "" };
+                format!("Search · \"{short}{ellipsis}\" ({results_text})")
+            } else {
+                format!("{results_text} returned")
+            }
+        } else {
+            "Search failed".to_owned()
+        };
+        (label, result["success"] != true)
+    } else if body["tool"] == "web.browse" {
+        let status = result["http_status"]
+            .as_u64()
+            .map_or_else(|| "Loaded".into(), |n| format!("HTTP {n}"));
+        let title = result["title"]
+            .as_str()
+            .map(str::trim)
+            .filter(|t| !t.is_empty());
+        let links = result["link_count"].as_u64().unwrap_or(0);
+        let label = if result["bot_challenge_detected"] == true {
+            format!("{status} · anti-bot challenge")
+        } else if let Some(title) = title {
+            let short: String = title.chars().take(48).collect();
+            format!("{status} · {short} ({links} links)")
+        } else {
+            format!("{status} · {links} links")
+        };
+        (label, result["success"] != true)
     } else if body["tool"] == "workspace.bundle" && result["reference"].is_string() {
         (format!("Captured ZIP · {}", super::counted(result["members"].as_u64().unwrap_or(0), "file", "files")), false)
     } else if body["tool"] == "workspace.open" && result["view"].is_string() {
@@ -5196,6 +5235,35 @@ fn tool_outcome(
             projection[key] = result[key].clone();
         }
         if result["body_complete"] == true {
+            projection["retrieved_object"] = result["reference"].clone();
+        }
+    }
+    if body["tool"] == "web.search" {
+        for key in ["query", "engine", "result_count", "bot_challenge_detected"] {
+            if !result[key].is_null() {
+                projection[key] = result[key].clone();
+            }
+        }
+        if result["reference"].is_string() {
+            projection["retrieved_object"] = result["reference"].clone();
+        }
+    }
+    if body["tool"] == "web.browse" {
+        for key in [
+            "requested_url",
+            "final_url",
+            "title",
+            "http_status",
+            "text_bytes",
+            "link_count",
+            "screenshot_reference",
+            "bot_challenge_detected",
+        ] {
+            if !result[key].is_null() {
+                projection[key] = result[key].clone();
+            }
+        }
+        if result["reference"].is_string() {
             projection["retrieved_object"] = result["reference"].clone();
         }
     }

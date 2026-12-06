@@ -22,6 +22,7 @@ use std::{
 struct PersonaDraft {
     name: String,
     profile: String,
+    model: String,
 }
 
 #[derive(Clone, Copy)]
@@ -178,6 +179,7 @@ fn drafts_from_preset(preset: &[PersonaPreset]) -> Vec<PersonaDraft> {
         .map(|entry| PersonaDraft {
             name: entry.name.to_owned(),
             profile: entry.profile.to_owned(),
+            model: String::new(),
         })
         .collect()
 }
@@ -296,6 +298,7 @@ enum Update {
     Opened(Result<PathBuf, String>),
     Created(Result<(PathBuf, Option<String>), String>),
     Models(Result<Value, String>),
+    OpenRouterModels(Result<Value, String>),
     Account(Result<Value, String>),
     LoginEvent(Value),
     Codex(journal::CodexPaths),
@@ -314,6 +317,7 @@ pub struct App {
     account: Value,
     login_event: Value,
     cancellation: Cancellation,
+    openrouter_cancel: helpers::Cancel,
     state_root: String,
     working_directory: String,
     default_workspace_id: String,
@@ -332,6 +336,11 @@ pub struct App {
     provider_file: String,
     provider_route: usize,
     platform_key: String,
+    openrouter_key_input: String,
+    openrouter_key_file: String,
+    openrouter_models: Value,
+    openrouter_free_only: bool,
+    openrouter_model_filter: String,
     personas: Vec<PersonaDraft>,
     initial_brief: String,
     auto_run_brief: bool,
@@ -774,6 +783,7 @@ impl App {
             account: Value::Null,
             login_event: Value::Null,
             cancellation: Cancellation::default(),
+            openrouter_cancel: helpers::cancel(),
             state_root: state_root.to_string_lossy().into_owned(),
             working_directory: working.to_string_lossy().into_owned(),
             default_workspace_id,
@@ -794,6 +804,19 @@ impl App {
             provider_file: String::new(),
             provider_route: 0,
             platform_key: String::new(),
+            openrouter_key_input: String::new(),
+            openrouter_key_file: {
+                let default_key = base_directory("XDG_STATE_HOME", ".local/state")
+                    .join("ai-personas/keys/openrouter.key");
+                if default_key.is_file() {
+                    default_key.to_string_lossy().into_owned()
+                } else {
+                    String::new()
+                }
+            },
+            openrouter_models: Value::Null,
+            openrouter_free_only: true,
+            openrouter_model_filter: String::new(),
             personas: drafts_from_preset(&PRESET_FOUR_DIVERSE),
             initial_brief: String::new(),
             auto_run_brief: true,
@@ -984,6 +1007,45 @@ impl App {
         });
     }
 
+    fn load_openrouter_models(&mut self, ctx: &egui::Context) {
+        let key_direct = self.openrouter_key_input.trim().to_owned();
+        let key_path = self.openrouter_key_file.trim().to_owned();
+        let key = if !key_direct.is_empty() {
+            key_direct
+        } else if !key_path.is_empty() {
+            match ai_personas::neural::platform_key::read_key_for_mode(
+                ai_personas::provider::AccessMode::OpenRouterApiKey,
+                &journal::expand(&PathBuf::from(&key_path)),
+            ) {
+                Ok(k) => k,
+                Err(e) => {
+                    self.error = Some(format!("OpenRouter key file: {e}"));
+                    return;
+                }
+            }
+        } else {
+            self.error = Some("Enter an OpenRouter API key or choose a private key file first.".into());
+            return;
+        };
+        self.busy = true;
+        self.cancellable = true;
+        self.error = None;
+        self.cancellation = Cancellation::default();
+        self.openrouter_cancel = helpers::cancel();
+        let cancel = self.openrouter_cancel.clone();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = super::providers::catalogue(
+                super::providers::ApiProvider::OpenRouter,
+                key,
+                cancel,
+            );
+            let _ = tx.send(Update::OpenRouterModels(result));
+            ctx.request_repaint();
+        });
+    }
+
     fn create(&mut self, ctx: &egui::Context) {
         self.busy = true;
         self.cancellable = false;
@@ -993,7 +1055,12 @@ impl App {
         let directory = journal::expand(&PathBuf::from(self.working_directory.trim()));
         let persona_ids = persona_slug_ids(&self.personas);
         let seeds = json!({"personas": self.personas.iter().zip(persona_ids.iter()).map(|(p, id)| {
-            json!({"id": id, "label": p.name.trim(), "seed": p.profile})
+            let mut obj = json!({"id": id, "label": p.name.trim(), "seed": p.profile});
+            let pm = p.model.trim();
+            if !pm.is_empty() {
+                obj["model"] = json!(pm);
+            }
+            obj
         }).collect::<Vec<_>>()});
         let initial_brief = self.initial_brief.trim().to_owned();
         let auto_run_brief = self.auto_run_brief;
@@ -1005,8 +1072,18 @@ impl App {
         let effort = self.effort.trim().to_owned();
         let platform_key_file = (self.provider_route == 1)
             .then(|| journal::expand(&PathBuf::from(self.platform_key.trim())));
+        let openrouter_key_input = (self.provider_route == 3)
+            .then(|| self.openrouter_key_input.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let openrouter_key_file_selected = (self.provider_route == 3)
+            .then(|| self.openrouter_key_file.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(|s| journal::expand(&PathBuf::from(s)));
+        let default_openrouter_key_path = base_directory("XDG_STATE_HOME", ".local/state")
+            .join("ai-personas/keys/openrouter.key");
         let provider = (self.provider_route == 2)
             .then(|| journal::expand(&PathBuf::from(self.provider_file.trim())));
+        let route_is_openrouter = self.provider_route == 3;
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -1023,16 +1100,34 @@ impl App {
                     );
                 }
                 std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+                let openrouter_key_file = if route_is_openrouter {
+                    if let Some(raw_key) = openrouter_key_input {
+                        let dest = openrouter_key_file_selected
+                            .unwrap_or(default_openrouter_key_path);
+                        let saved = ai_personas::neural::platform_key::save_private_key(
+                            &dest, &raw_key,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        Some(saved)
+                    } else {
+                        openrouter_key_file_selected
+                    }
+                } else {
+                    None
+                };
                 let mut file = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
                 serde_json::to_writer(file.as_file_mut(), &seeds).map_err(|e| e.to_string())?;
                 file.flush().map_err(|e| e.to_string())?;
-                let codex = provider.is_none() && platform_key_file.is_none();
+                let codex = provider.is_none()
+                    && platform_key_file.is_none()
+                    && openrouter_key_file.is_none();
                 let choose_model = provider.is_none();
                 let command = cli::Command::Init {
                     seeds: file.path().into(),
                     working_directory: directory,
                     provider_config: provider,
                     platform_key_file,
+                    openrouter_key_file,
                     codex_executable: codex.then(|| PathBuf::from(c.executable)),
                     host_home: codex.then(|| PathBuf::from(c.host_home)),
                     codex_home: codex.then(|| PathBuf::from(c.codex_home)),
@@ -1080,6 +1175,7 @@ impl App {
                 self.restore_desk = None;
                 if clear_brief {
                     self.initial_brief.clear();
+                    self.openrouter_key_input.clear();
                     self.working_dir_customized = false;
                     self.state_root_customized = false;
                     self.refresh_default_paths();
@@ -1123,6 +1219,18 @@ impl App {
                     self.busy = false;
                     match result {
                         Ok(value) => self.models = value,
+                        Err(error) => self.error = Some(error),
+                    }
+                }
+                Update::OpenRouterModels(result) => {
+                    self.busy = false;
+                    match result {
+                        Ok(value) => {
+                            self.openrouter_models = value;
+                            if self.effort.trim().is_empty() || self.effort == "high" {
+                                self.effort = "default".into();
+                            }
+                        }
                         Err(error) => self.error = Some(error),
                     }
                 }
@@ -1182,6 +1290,17 @@ impl App {
                     missing.push("provider configuration file");
                 }
                 !self.provider_file.trim().is_empty()
+            }
+            3 => {
+                let has_key = !self.openrouter_key_input.trim().is_empty()
+                    || !self.openrouter_key_file.trim().is_empty();
+                if !has_key {
+                    missing.push("OpenRouter API key");
+                }
+                if self.model.trim().is_empty() || self.effort.trim().is_empty() {
+                    missing.push("model and reasoning effort");
+                }
+                has_key && !self.model.trim().is_empty() && !self.effort.trim().is_empty()
             }
             _ => {
                 if self.codex.executable.trim().is_empty() {
@@ -1291,6 +1410,21 @@ impl App {
                     format!("Config · {name}")
                 } else {
                     "Choose provider configuration file".to_owned()
+                }
+            }
+            3 => {
+                if !self.model.trim().is_empty() {
+                    if self.effort.trim().is_empty() {
+                        format!("OpenRouter · {}", self.model.trim())
+                    } else {
+                        format!(
+                            "OpenRouter · {} ({})",
+                            self.model.trim(),
+                            self.effort.trim()
+                        )
+                    }
+                } else {
+                    "Enter OpenRouter API key and choose a model".to_owned()
                 }
             }
             _ => {
@@ -2029,6 +2163,58 @@ impl App {
                                 ),
                         )
                         .labelled_by(char_label.id);
+                        if self.provider_route == 3 || !persona.model.trim().is_empty() {
+                            ui.add_space(6.0_f32);
+                            let or_models = self.openrouter_models["models"].as_array();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new("Model (optional)")
+                                        .size(12.0_f32)
+                                        .color(p.muted),
+                                );
+                                if let Some(models) = or_models.filter(|m| !m.is_empty()) {
+                                    let selected = if persona.model.trim().is_empty() {
+                                        "Workspace default"
+                                    } else {
+                                        persona.model.trim()
+                                    };
+                                    egui::ComboBox::from_id_salt(("persona-model", i))
+                                        .selected_text(selected)
+                                        .width(260.0_f32)
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(
+                                                &mut persona.model,
+                                                String::new(),
+                                                "Workspace default",
+                                            );
+                                            for choice in models {
+                                                if self.openrouter_free_only
+                                                    && choice["is_free"] != true
+                                                {
+                                                    continue;
+                                                }
+                                                if let Some(slug) = choice["slug"].as_str() {
+                                                    let label = if choice["is_free"] == true {
+                                                        format!("[FREE] {slug}")
+                                                    } else {
+                                                        slug.to_owned()
+                                                    };
+                                                    ui.selectable_value(
+                                                        &mut persona.model,
+                                                        slug.to_owned(),
+                                                        label,
+                                                    );
+                                                }
+                                            }
+                                        });
+                                }
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut persona.model)
+                                        .hint_text("Inherit workspace default model")
+                                        .desired_width(220.0_f32),
+                                );
+                            });
+                        }
                     });
                 let rect = card.response.rect;
                 if rect.height() > 22.0_f32 {
@@ -2080,6 +2266,7 @@ impl App {
                         self.personas.push(PersonaDraft {
                             name: format!("Persona {}", self.personas.len() + 1),
                             profile: String::new(),
+                            model: String::new(),
                         });
                     }
                     ui.label(
@@ -2149,6 +2336,7 @@ impl App {
                             self.personas.push(PersonaDraft {
                                 name: preset.name.to_owned(),
                                 profile: preset.profile.to_owned(),
+                                model: String::new(),
                             });
                         }
                     }
@@ -2193,13 +2381,193 @@ impl App {
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
+                    let prev_route = self.provider_route;
                     ui.selectable_value(&mut self.provider_route, 0, "Codex account");
                     ui.selectable_value(&mut self.provider_route, 1, "OpenAI API key");
+                    if ui
+                        .selectable_value(&mut self.provider_route, 3, "OpenRouter")
+                        .clicked()
+                    {
+                        if self.effort == "high" || self.effort.trim().is_empty() {
+                            self.effort = "default".into();
+                        }
+                    }
                     ui.selectable_value(&mut self.provider_route, 2, "Configuration file");
+                    if self.provider_route != prev_route && self.busy && self.cancellable {
+                        self.cancellation.cancel();
+                        self.openrouter_cancel.store(true, Ordering::Release);
+                    }
                 });
             });
         ui.add_space(10.0_f32);
-        if self.provider_route == 1 {
+        if self.provider_route == 3 {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Connect directly to OpenRouter's Responses API. Paste an API key (saved privately with 0600 permissions outside the workspace) or select an existing key file.",
+                    )
+                    .size(12.5_f32)
+                    .color(p.muted),
+                )
+                .wrap(),
+            );
+            ui.add_space(6.0_f32);
+            let key_lbl = ui.label(
+                RichText::new("OpenRouter API key")
+                    .size(12.5_f32)
+                    .strong()
+                    .color(p.text),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.openrouter_key_input)
+                    .password(true)
+                    .hint_text("sk-or-v1-… (or leave blank to use the key file below)")
+                    .desired_width(f32::INFINITY),
+            )
+            .labelled_by(key_lbl.id);
+            ui.add_space(6.0_f32);
+            path_field(
+                ui,
+                "Private key file (optional / saved destination)",
+                &mut self.openrouter_key_file,
+                "~/.local/state/ai-personas/keys/openrouter.key",
+                "Choose key file…",
+                false,
+            );
+            ui.add_space(8.0_f32);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button("Load OpenRouter models")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    self.load_openrouter_models(ctx);
+                }
+                ui.checkbox(&mut self.openrouter_free_only, "Free models only");
+                if let Some(models) = self.openrouter_models["models"].as_array() {
+                    let free_count = models.iter().filter(|m| m["is_free"] == true).count();
+                    ui.label(
+                        RichText::new(format!(
+                            "{} total · {} free",
+                            models.len(),
+                            free_count
+                        ))
+                        .size(12.0_f32)
+                        .color(p.muted),
+                    );
+                }
+            });
+            if let Some(models) = self.openrouter_models["models"]
+                .as_array()
+                .filter(|m| !m.is_empty())
+            {
+                ui.add_space(6.0_f32);
+                field_with_hint(
+                    ui,
+                    "Filter models",
+                    &mut self.openrouter_model_filter,
+                    "Search by provider or name (e.g. nemotron, ernie, gemma)",
+                );
+                let needle = self.openrouter_model_filter.trim().to_ascii_lowercase();
+                let filtered: Vec<&Value> = models
+                    .iter()
+                    .filter(|m| !self.openrouter_free_only || m["is_free"] == true)
+                    .filter(|m| {
+                        needle.is_empty()
+                            || m["slug"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_ascii_lowercase()
+                                .contains(&needle)
+                            || m["display_name"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_ascii_lowercase()
+                                .contains(&needle)
+                    })
+                    .collect();
+                ui.add_space(6.0_f32);
+                let selected_label = if self.model.trim().is_empty() {
+                    format!("Choose a model ({} shown)", filtered.len())
+                } else {
+                    self.model.trim().to_owned()
+                };
+                egui::ComboBox::from_id_salt("openrouter-default-model")
+                    .selected_text(selected_label)
+                    .width(ui.available_width().min(480.0_f32))
+                    .show_ui(ui, |ui| {
+                        for choice in &filtered {
+                            if let Some(slug) = choice["slug"].as_str() {
+                                let name = choice["display_name"].as_str().unwrap_or(slug);
+                                let ctx_k = choice["context_length"]
+                                    .as_u64()
+                                    .map(|c| format!(" · {}k", c / 1000))
+                                    .unwrap_or_default();
+                                let tag = if choice["is_free"] == true {
+                                    "[FREE] "
+                                } else {
+                                    ""
+                                };
+                                let label = format!("{tag}{slug} ({name}{ctx_k})");
+                                if ui
+                                    .selectable_value(&mut self.model, slug.to_owned(), label)
+                                    .changed()
+                                {
+                                    if self.effort.trim().is_empty() {
+                                        self.effort = "default".into();
+                                    }
+                                }
+                            }
+                        }
+                    });
+            }
+            ui.add_space(8.0_f32);
+            if ui.available_width() >= 340.0_f32 {
+                let gap = ui.spacing().item_spacing.x;
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0_f32;
+                    ui.columns(2, |cols| {
+                        cols[0].spacing_mut().item_spacing.x = gap;
+                        cols[1].spacing_mut().item_spacing.x = gap;
+                        field_with_hint(
+                            &mut cols[0],
+                            "Default model slug",
+                            &mut self.model,
+                            "e.g. nvidia/nemotron-3.5-super-vl:free",
+                        );
+                        field_with_hint(
+                            &mut cols[1],
+                            "Reasoning effort",
+                            &mut self.effort,
+                            "default, low, medium, high",
+                        );
+                    });
+                });
+            } else {
+                field_with_hint(
+                    ui,
+                    "Default model slug",
+                    &mut self.model,
+                    "e.g. nvidia/nemotron-3.5-super-vl:free",
+                );
+                ui.add_space(6.0_f32);
+                field_with_hint(
+                    ui,
+                    "Reasoning effort",
+                    &mut self.effort,
+                    "default, low, medium, high",
+                );
+            }
+            ui.add_space(4.0_f32);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0_f32;
+                ui.label(RichText::new("Quick effort:").size(11.5_f32).color(p.muted));
+                for level in ["default", "low", "medium", "high"] {
+                    ui.selectable_value(&mut self.effort, level.into(), level)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                }
+            });
+        } else if self.provider_route == 1 {
             path_field(
                 ui,
                 "Private key file",
@@ -2996,6 +3364,7 @@ fn paint_onboarding_step_cell(ui: &mut egui::Ui, step: &OnboardingStepSpec<'_>) 
 impl Drop for App {
     fn drop(&mut self) {
         self.cancellation.cancel();
+        self.openrouter_cancel.store(true, Ordering::Release);
     }
 }
 
@@ -3008,6 +3377,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if self.signal_close.swap(false, Ordering::AcqRel) {
             self.cancellation.cancel();
+            self.openrouter_cancel.store(true, Ordering::Release);
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         self.drain(ctx);
@@ -3100,6 +3470,7 @@ impl App {
                             ui.label(RichText::new("Working…").strong().color(p.text));
                             if self.cancellable && ui.button("Cancel connection").clicked() {
                                 self.cancellation.cancel();
+                                self.openrouter_cancel.store(true, Ordering::Release);
                             }
                         });
                     }

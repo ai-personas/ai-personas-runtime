@@ -611,6 +611,25 @@ fn compact_tool_status(tool: &str, result: &Value) -> Option<Value> {
             "failure": result.get("failure").cloned().unwrap_or(Value::Null),
             "error": result.get("error").cloned().unwrap_or(Value::Null),
         }))
+    } else if tool == "web.search" {
+        Some(json!({
+            "success": result.get("success").cloned().unwrap_or(Value::Null),
+            "query": result.get("query").cloned().unwrap_or(Value::Null),
+            "result_count": result.get("result_count").cloned().unwrap_or(Value::Null),
+            "bot_challenge_detected": result.get("bot_challenge_detected").cloned().unwrap_or(Value::Null),
+            "error": result.get("error").cloned().unwrap_or(Value::Null),
+        }))
+    } else if tool == "web.browse" {
+        Some(json!({
+            "success": result.get("success").cloned().unwrap_or(Value::Null),
+            "final_url": result.get("final_url").cloned().unwrap_or(Value::Null),
+            "http_status": result.get("http_status").cloned().unwrap_or(Value::Null),
+            "title": result.get("title").cloned().unwrap_or(Value::Null),
+            "text_bytes": result.get("text_bytes").cloned().unwrap_or(Value::Null),
+            "link_count": result.get("link_count").cloned().unwrap_or(Value::Null),
+            "bot_challenge_detected": result.get("bot_challenge_detected").cloned().unwrap_or(Value::Null),
+            "error": result.get("error").cloned().unwrap_or(Value::Null),
+        }))
     } else if result_indicates_failure(result) {
         Some(json!({
             "success": result.get("success").cloned().unwrap_or(json!(false)),

@@ -93,6 +93,8 @@ impl Filter {
                             | "workspace.write"
                             | "workspace.edit"
                             | "web.fetch"
+                            | "web.search"
+                            | "web.browse"
                             | "compute.run"
                             | "document.render_pdf"
                             | "geometry.render"
@@ -4579,6 +4581,8 @@ impl App {
                     ("workspace.edit", _, "" | "Recorded") => "edited a workspace file".into(),
                     ("workspace.edit", _, label) => format!("edited a workspace file · {label}"),
                     ("web.fetch", _, label) => format!("requested a source · {label}"),
+                    ("web.search", _, label) => format!("searched the web · {label}"),
+                    ("web.browse", _, label) => format!("browsed a webpage · {label}"),
                     ("document.render_pdf", _, label) if result["page_image"].is_string() => {
                         label.replacen("Rendered", "rendered", 1)
                     }

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 pub(super) enum Route {
     Codex(AuthRoute),
     PlatformKeyFile(PathBuf),
+    OpenRouterKeyFile(PathBuf),
 }
 
 fn settled(db: &Connection) -> Result<()> {
@@ -43,21 +44,34 @@ fn bind(root: &Path, operator: &str, route: Route) -> Result<Value> {
     let (model, effort) = (&first.provider.model, &first.provider.effort);
     // Resolve and bind the chosen credential once. The database only receives
     // its route and account-bound settings, never key bytes or an OAuth bearer.
-    let (name, auth_route, key_file, bound) = match route {
+    let (name, auth_route, key_file, openrouter_file, bound) = match route {
         Route::Codex(route) => {
             let route = route.canonical()?;
             let bound = route.settings(model, effort)?;
-            ("codex_oauth", Some(route), None, bound)
+            ("codex_oauth", Some(route), None, None, bound)
         }
         Route::PlatformKeyFile(path) => {
             let path = platform_key::canonical(&path, &cfg.working_directory)?;
             let bound = platform_key::settings(&path, model, effort)?;
-            ("platform_key_file", None, Some(path), bound)
+            ("platform_key_file", None, Some(path), None, bound)
+        }
+        Route::OpenRouterKeyFile(path) => {
+            let path = platform_key::canonical(&path, &cfg.working_directory)?;
+            let bound = platform_key::settings_for_mode(
+                crate::provider::AccessMode::OpenRouterApiKey,
+                &path,
+                model,
+                effort,
+            )?;
+            ("openrouter_key_file", None, None, Some(path), bound)
         }
     };
-    let same_route = cfg.auth_route == auth_route && cfg.platform_key_file == key_file;
+    let same_route = cfg.auth_route == auth_route
+        && cfg.platform_key_file == key_file
+        && cfg.openrouter_key_file == openrouter_file;
     cfg.auth_route = auth_route;
     cfg.platform_key_file = key_file;
+    cfg.openrouter_key_file = openrouter_file;
     store.transaction(|db| {
         settled(db)?;
         let config = if same_route { prior.reference.clone() } else {

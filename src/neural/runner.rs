@@ -53,18 +53,44 @@ pub struct Config {
     pub auth_route: Option<AuthRoute>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform_key_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openrouter_key_file: Option<PathBuf>,
 }
 
 pub fn connect(
     settings: provider::DirectSettings,
     config: &Config,
 ) -> Result<provider::DirectProvider> {
+    if let Some(path) = &config.openrouter_key_file {
+        if config.auth_route.is_some()
+            || config.platform_key_file.is_some()
+            || settings.mode != provider::AccessMode::OpenRouterApiKey
+        {
+            return Err(failure("The saved OpenRouter key file does not match this provider configuration"));
+        }
+        return Ok(provider::DirectProvider::new(
+            settings,
+            Arc::new(super::platform_key::FileSource::for_mode(
+                path.clone(),
+                provider::AccessMode::OpenRouterApiKey,
+            )),
+            Arc::new(provider::ReqwestTransport::new()?),
+            Arc::new(provider::SystemClock),
+        )?);
+    }
     if let Some(path) = &config.platform_key_file {
         if config.auth_route.is_some() || settings.mode != provider::AccessMode::PlatformApiKey {
             return Err(failure("The saved key file does not match this provider configuration"));
         }
-        return Ok(provider::DirectProvider::new(settings,Arc::new(super::platform_key::FileSource(path.clone())),
-            Arc::new(provider::ReqwestTransport::new()?),Arc::new(provider::SystemClock))?);
+        return Ok(provider::DirectProvider::new(
+            settings,
+            Arc::new(super::platform_key::FileSource::for_mode(
+                path.clone(),
+                provider::AccessMode::PlatformApiKey,
+            )),
+            Arc::new(provider::ReqwestTransport::new()?),
+            Arc::new(provider::SystemClock),
+        )?);
     }
     if let Some(route) = &config.auth_route {
         let factory = crate::auth::codex_jsonrpc::ProcessJsonRpcPeerFactory::new(
@@ -304,10 +330,16 @@ fn admission_paused(db: &rusqlite::Connection) -> Result<bool> {
 
 async fn decision(root: &Path, work: &str, actor: &str, session: Option<&str>) -> Result<()> {
     if let Err(error) = super::appraisal_phase::maybe_appraise(root, work, actor, session).await {
+        let rate_limited = error
+            .downcast_ref::<provider::ProviderError>()
+            .is_some_and(|e| matches!(e, provider::ProviderError::Attempt { receipt, .. } if receipt.http_status == Some(429)));
         eprintln!(
             "{}",
             json!({"event":"pre_decision_appraisal_skipped","actor":actor,"work":work,"reason":error.to_string()})
         );
+        if rate_limited {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
     }
     let mut store = Store::open(root)?;
     let Some(snapshot) = context::prepare_when(&mut store, work, actor, |db| {
@@ -781,6 +813,34 @@ async fn fetch_source(root: &Path, work: &str, actor: &str, input: Value) -> Res
     Ok((receipt, body.map(ReturnedFile::Web)))
 }
 
+async fn search_web(root: &Path, work: &str, actor: &str, input: Value) -> Result<(Value, Option<ReturnedFile>)> {
+    let controls = Store::open(root)?;
+    let ws = config(&controls).ok().map(|c| c.working_directory);
+    let parsed: super::web_search::Search = serde_json::from_value(input)?;
+    let (work, actor) = (work.to_owned(), actor.to_owned());
+    let (receipt, output) = tokio::task::spawn_blocking(move || {
+        super::web_search::search(parsed, ws.as_deref(), || {
+            control_observation(&controls, &work, &actor).is_some()
+        })
+    })
+    .await??;
+    Ok((receipt, output.map(ReturnedFile::WebSearch)))
+}
+
+async fn browse_web(root: &Path, work: &str, actor: &str, input: Value) -> Result<(Value, Option<ReturnedFile>)> {
+    let controls = Store::open(root)?;
+    let ws = config(&controls).ok().map(|c| c.working_directory);
+    let parsed: super::web_browse::Browse = serde_json::from_value(input)?;
+    let (work, actor) = (work.to_owned(), actor.to_owned());
+    let (receipt, output) = tokio::task::spawn_blocking(move || {
+        super::web_browse::browse(parsed, ws.as_deref(), || {
+            control_observation(&controls, &work, &actor).is_some()
+        })
+    })
+    .await??;
+    Ok((receipt, output.map(ReturnedFile::WebBrowse)))
+}
+
 async fn effects(root: &Path, actor: &str, selected_work:&str) -> Result<()> {
     let mut store = Store::open(root)?;
     loop {
@@ -837,6 +897,8 @@ async fn effects(root: &Path, actor: &str, selected_work:&str) -> Result<()> {
         let result = match op.tool.as_str() {
             "document.print_html" | "document.render_pdf" => pdf::execute(root, &work, actor, op.clone()).await,
             "web.fetch" => fetch_source(root, &work, actor, op.input.clone()).await,
+            "web.search" => search_web(root, &work, actor, op.input.clone()).await,
+            "web.browse" => browse_web(root, &work, actor, op.input.clone()).await,
             "workspace.bundle" => bundle_project(root, &work, actor, &invocation, op.input.clone()).await,
             _ => external(root, &work, actor, &invocation, &op).await.map(|value| (value, None)),
         };

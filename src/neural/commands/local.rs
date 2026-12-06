@@ -1240,6 +1240,16 @@ pub(crate) fn run(
                         workspace_root.join(".cache/cargo").into_os_string(),
                     );
                 }
+                if let Some(home) = host_home_dir(&environment) {
+                    let host_pw = home.join(".cache/ms-playwright");
+                    if host_pw.is_dir() {
+                        set_env_var_default(
+                            &mut environment,
+                            "PLAYWRIGHT_BROWSERS_PATH",
+                            host_pw.into_os_string(),
+                        );
+                    }
+                }
                 set_env_var_default(
                     &mut environment,
                     "XDG_CACHE_HOME",

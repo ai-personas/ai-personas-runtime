@@ -277,6 +277,31 @@ fn recorded_tool_capture(
                     None
                 }
             }
+            "web.fetch" => {
+                if returned["reference"] == reference && returned["body_complete"] == true {
+                    Some(("reference", returned["final_url"].as_str()))
+                } else {
+                    None
+                }
+            }
+            "web.search" => {
+                if returned["reference"] == reference {
+                    Some(("reference", None))
+                } else {
+                    None
+                }
+            }
+            "web.browse" => {
+                if returned["reference"] == reference {
+                    Some(("reference", returned["final_url"].as_str()))
+                } else if returned["links_reference"] == reference {
+                    Some(("links_reference", returned["final_url"].as_str()))
+                } else if returned["screenshot_reference"] == reference {
+                    Some(("screenshot_reference", returned["final_url"].as_str()))
+                } else {
+                    None
+                }
+            }
             _ => None,
         };
         let Some((field, source_path)) = matched else {

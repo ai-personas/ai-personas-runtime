@@ -460,6 +460,8 @@ pub(super) fn operation_name(tool: &str) -> &str {
         "workspace.edit" => "Workspace file edit",
         "workspace.bundle" => "Project ZIP capture",
         "web.fetch" => "Web source fetch",
+        "web.search" => "Web search",
+        "web.browse" => "Web browser",
         "command.history" => "Command history",
         "command.install" => "Command installation",
         "command.run" | "host.command" => "Command run",

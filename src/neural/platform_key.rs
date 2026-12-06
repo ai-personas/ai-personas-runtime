@@ -1,16 +1,34 @@
-//! An operator-selected private OpenAI key file. Secrets never enter the SQLite
-//! store, the workspace environment or the persona's request.
+//! An operator-selected private API key file (OpenAI or OpenRouter).
+//! Secrets never enter the SQLite store, the workspace environment, or persona requests.
 use super::{failure, Result};
 use crate::provider::{
     self, AccessMode, CredentialReference, CredentialSource, Failure, Secret, SecretReference,
 };
 use std::{
-    io::Read,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    io::{Read, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
-const KEY: &str = "PERSONAS_OPENAI_API_KEY";
-const BINDING: &str = "PERSONAS_OPENAI_BINDING";
+
+fn mode_constants(mode: AccessMode) -> Result<(&'static str, &'static str, &'static str, &'static str, &'static str)> {
+    match mode {
+        AccessMode::PlatformApiKey => Ok((
+            "PERSONAS_OPENAI_API_KEY",
+            "PERSONAS_OPENAI_BINDING",
+            "open_ai",
+            "studio-openai-key",
+            "OpenAI",
+        )),
+        AccessMode::OpenRouterApiKey => Ok((
+            "PERSONAS_OPENROUTER_API_KEY",
+            "PERSONAS_OPENROUTER_BINDING",
+            "open_router",
+            "studio-openrouter-key",
+            "OpenRouter",
+        )),
+        _ => Err(failure("Unsupported API key provider mode")),
+    }
+}
 
 pub(super) fn canonical(path: &Path, working_directory: &Path) -> Result<PathBuf> {
     let path = path.canonicalize()?;
@@ -20,13 +38,56 @@ pub(super) fn canonical(path: &Path, working_directory: &Path) -> Result<PathBuf
     Ok(path)
 }
 
-pub(super) struct FileSource(pub PathBuf);
+/// Write a single API key atomically to a private file with 0600 permissions
+/// (creating parent directories with 0700 if needed).
+pub fn save_private_key(path: &Path, key: &str) -> Result<PathBuf> {
+    let key = key.trim();
+    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(failure("Enter a nonempty API key without spaces"));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| failure("Choose a valid path for the private key file"))?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)?;
+    let tmp = parent.join(format!(
+        ".key-tmp-{}-{}",
+        std::process::id(),
+        super::now()
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)?;
+    file.write_all(key.as_bytes())?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    std::fs::rename(&tmp, path)?;
+    Ok(path.canonicalize()?)
+}
+
+pub(super) struct FileSource {
+    pub path: PathBuf,
+    pub mode: AccessMode,
+}
+
 impl FileSource {
+    pub fn for_mode(path: PathBuf, mode: AccessMode) -> Self {
+        Self { path, mode }
+    }
+
     fn key(&self) -> Result<String> {
+        let (_, _, json_field, _, label) = mode_constants(self.mode)?;
         let mut file = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&self.0)?;
+            .open(&self.path)?;
         let meta = file.metadata()?;
         if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
             return Err(failure(
@@ -39,45 +100,50 @@ impl FileSource {
         let key = if value.starts_with('{') {
             let data: serde_json::Value =
                 serde_json::from_str(value).map_err(|_| failure("Invalid private key file"))?;
-            data["keys"]["open_ai"]
+            data["keys"][json_field]
                 .as_str()
-                .ok_or_else(|| failure("No OpenAI key in this credential file"))?
+                .ok_or_else(|| failure(format!("No {label} key in this credential file")))?
                 .to_owned()
         } else {
             value.to_owned()
         };
         if key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err(failure("Invalid OpenAI key file"));
+            return Err(failure(format!("Invalid {label} key file")));
         }
         Ok(key)
     }
 }
-fn binding(key: &str) -> String {
-    format!(
-        "studio-openai-key:{}",
-        crate::store::sha256_bytes(key.as_bytes())
-    )
+
+pub fn read_key_for_mode(mode: AccessMode, path: &Path) -> Result<String> {
+    FileSource::for_mode(path.into(), mode).key()
 }
+
+fn binding(prefix: &str, key: &str) -> String {
+    format!("{prefix}:{}", crate::store::sha256_bytes(key.as_bytes()))
+}
+
 impl CredentialSource for FileSource {
     fn load(
         &self,
         reference: &CredentialReference,
         evidence_account: &SecretReference,
     ) -> std::result::Result<provider::CredentialBundle, Failure> {
+        let (key_name, binding_name, _, prefix, _) =
+            mode_constants(self.mode).map_err(|_| Failure::Configuration)?;
         match reference {
             CredentialReference::ApiKey {
                 key_env,
                 account_env,
-            } if key_env.env == KEY
-                && account_env.env == BINDING
-                && evidence_account.env == BINDING =>
+            } if key_env.env == key_name
+                && account_env.env == binding_name
+                && evidence_account.env == binding_name =>
             {
                 ()
             }
             _ => return Err(Failure::Configuration),
         }
         let key = self.key().map_err(|_| Failure::CredentialMissing)?;
-        let account = binding(&key);
+        let account = binding(prefix, &key);
         Ok(provider::CredentialBundle {
             credential: provider::Credential::ApiKey {
                 key: Secret::new(key),
@@ -87,11 +153,17 @@ impl CredentialSource for FileSource {
         })
     }
 }
-pub(super) fn settings(path: &Path, model: &str, effort: &str) -> Result<provider::DirectSettings> {
-    let key = FileSource(path.into()).key()?;
-    let mode = AccessMode::PlatformApiKey;
+
+pub(super) fn settings_for_mode(
+    mode: AccessMode,
+    path: &Path,
+    model: &str,
+    effort: &str,
+) -> Result<provider::DirectSettings> {
+    let (key_name, binding_name, _, prefix, _) = mode_constants(mode)?;
+    let key = FileSource::for_mode(path.into(), mode).key()?;
     let account = SecretReference {
-        env: BINDING.into(),
+        env: binding_name.into(),
     };
     let settings = provider::DirectSettings {
         max_output_tokens: None,
@@ -99,7 +171,9 @@ pub(super) fn settings(path: &Path, model: &str, effort: &str) -> Result<provide
         model: model.into(),
         effort: effort.into(),
         credentials: CredentialReference::ApiKey {
-            key_env: SecretReference { env: KEY.into() },
+            key_env: SecretReference {
+                env: key_name.into(),
+            },
             account_env: account.clone(),
         },
         evidence: provider::CapabilityEvidence {
@@ -107,7 +181,7 @@ pub(super) fn settings(path: &Path, model: &str, effort: &str) -> Result<provide
             model: model.into(),
             efforts: Default::default(),
             account_env: provider::AccountBindingReference::Environment(account),
-            account_sha256: crate::store::sha256_bytes(binding(&key).as_bytes()),
+            account_sha256: crate::store::sha256_bytes(binding(prefix, &key).as_bytes()),
             transport_profile: mode.profile().into(),
             catalog_evidence_sha256: None,
             structured_output_evidence_sha256: None,
@@ -115,4 +189,8 @@ pub(super) fn settings(path: &Path, model: &str, effort: &str) -> Result<provide
     };
     settings.validate()?;
     Ok(settings)
+}
+
+pub(super) fn settings(path: &Path, model: &str, effort: &str) -> Result<provider::DirectSettings> {
+    settings_for_mode(AccessMode::PlatformApiKey, path, model, effort)
 }

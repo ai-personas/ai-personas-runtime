@@ -188,6 +188,17 @@ pub(super) async fn fetch(
                 "application/octet-stream"
             }
         });
+        if identity {
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                const INLINE_FETCH_EXCERPT_BYTES: usize = 4096;
+                let mut end = text.len().min(INLINE_FETCH_EXCERPT_BYTES);
+                while end > 0 && !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                receipt["text_excerpt"] = json!(&text[..end]);
+                receipt["text_truncated"] = json!(end < text.len());
+            }
+        }
         Ok::<_, super::Error>(Body { media, bytes })
     };
     let cancellation = async {
