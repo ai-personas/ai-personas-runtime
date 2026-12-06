@@ -1,13 +1,10 @@
 //! Live LLM API Tracker & Multi-Billing Economics Engine for Persona Studio.
 //!
-//! Tracks real token volumes, prompt cache hit rates & savings, HTTP 429 /
-//! provider quota exhaustion, live provider credit/tier status, actual spend,
-//! and transparent hypothetical market-equivalent economics across:
-//! - Pay-per-token APIs
-//! - Free API tiers (e.g., OpenRouter `:free`)
-//! - Subscription / OAuth accounts (e.g., ChatGPT / Codex OAuth)
-//! - Local self-hosted LLMs
-//! - Cloud GPU self-hosted instances (hourly rate + claimed/purchased credits + capacity modeling)
+//! Tracks real token volumes, prompt cache hit rates & savings, exact account
+//! & purpose attribution, calendar/time provenance, HTTP 429 / provider quota
+//! diagnostics, actual spend, and transparent hypothetical market-equivalent
+//! economics across Pay-per-token, Free API, OAuth Subscription, Local LLM,
+//! and Cloud GPU self-hosted instances (hourly rate + claimed/purchased credits).
 pub mod pricing;
 pub mod store;
 pub mod ui;
@@ -37,6 +34,7 @@ const QUOTA_REFRESH_TTL: Duration = Duration::from_secs(90);
 pub enum TrackerTab {
     #[default]
     Overview,
+    Accounts,
     Breakdown,
     Economics,
     Calls,
@@ -98,10 +96,13 @@ pub struct TrackerController {
     pub call_filter: CallFilter,
     pub call_search: String,
     pub model_search: String,
+    /// Interactive cross-filter set by clicking an Account node in the Flow Ribbon or Accounts tab.
+    pub filter_account: Option<String>,
+    /// Interactive day filter (UTC midnight unix) set by clicking a Day cell in the Activity Strip.
+    pub filter_day_utc: Option<u64>,
     pub config: EconomicsConfig,
     pub catalog: PricingCatalogCache,
     pub openrouter_quota: Option<OpenRouterKeyQuota>,
-    pub openrouter_quota_error: Option<String>,
     pub workspaces: Vec<WorkspaceTelemetry>,
     pub rollup: Option<TrackerRollup>,
     pub workspace_summary: TopBarSummary,
@@ -111,6 +112,8 @@ pub struct TrackerController {
     pub edit_in_str: String,
     pub edit_cached_str: String,
     pub edit_out_str: String,
+    pub renaming_account: Option<String>,
+    pub rename_account_buf: String,
 
     current_workspace: Option<PathBuf>,
     current_work: Option<String>,
@@ -155,10 +158,11 @@ impl TrackerController {
             call_filter: CallFilter::All,
             call_search: String::new(),
             model_search: String::new(),
+            filter_account: None,
+            filter_day_utc: None,
             config,
             catalog,
             openrouter_quota: None,
-            openrouter_quota_error: None,
             workspaces: Vec::new(),
             rollup: None,
             workspace_summary: TopBarSummary::default(),
@@ -168,6 +172,8 @@ impl TrackerController {
             edit_in_str: String::new(),
             edit_cached_str: String::new(),
             edit_out_str: String::new(),
+            renaming_account: None,
+            rename_account_buf: String::new(),
             current_workspace: canon_ws,
             current_work,
             scan_cache: Arc::new(Mutex::new(TelemetryCache::default())),
@@ -205,7 +211,6 @@ impl TrackerController {
         }
         if self.current_work != work {
             self.current_work = work;
-            // If currently scoped to a task that is empty/unset, adopt the newly focused work.
             if let TrackerScope::Task {
                 workspace: ref ws,
                 work_id: ref mut wid,
@@ -231,7 +236,6 @@ impl TrackerController {
         self.current_work.as_deref()
     }
 
-    /// Force an immediate background reload of SQLite telemetry, market pricing, and provider quota.
     pub fn force_refresh(&mut self) {
         self.last_scan = None;
         self.last_quota_fetch = None;
@@ -240,8 +244,6 @@ impl TrackerController {
         self.trigger_quota_fetch(true);
     }
 
-    /// Poll background channels and schedule lightweight refreshes. Call once per frame
-    /// (cheap: only spawns work when stale or live activity is running).
     pub fn poll(&mut self, live_activity: bool, console_open: bool) -> bool {
         let mut changed = false;
         while let Ok(ev) = self.rx.try_recv() {
@@ -262,14 +264,8 @@ impl TrackerController {
                 }
                 WorkerEvent::QuotaLoaded(res) => {
                     self.quota_in_flight = false;
-                    match res {
-                        Ok(q) => {
-                            self.openrouter_quota = Some(q);
-                            self.openrouter_quota_error = None;
-                        }
-                        Err(e) => {
-                            self.openrouter_quota_error = Some(e);
-                        }
+                    if let Ok(q) = res {
+                        self.openrouter_quota = Some(q);
                     }
                     self.dirty_rollup = true;
                     changed = true;
@@ -282,9 +278,7 @@ impl TrackerController {
         } else {
             POLL_INTERVAL_IDLE
         };
-        let scan_due = self
-            .last_scan
-            .is_none_or(|t| t.elapsed() >= interval);
+        let scan_due = self.last_scan.is_none_or(|t| t.elapsed() >= interval);
         if scan_due && !self.scan_in_flight {
             self.trigger_scan();
         }
@@ -315,7 +309,6 @@ impl TrackerController {
 
     pub fn recompute(&mut self) {
         self.dirty_rollup = false;
-        // Ensure Task scope points to a real work if one exists in the current workspace.
         if let TrackerScope::Task {
             ref workspace,
             ref mut work_id,
@@ -340,16 +333,19 @@ impl TrackerController {
             &self.workspaces,
             &self.scope,
             self.window,
+            self.filter_account.as_deref(),
+            self.filter_day_utc,
             &self.catalog,
             &self.config,
             self.openrouter_quota.as_ref(),
         );
         self.rollup = Some(rollup);
 
-        // Compute compact top-bar summaries (current workspace + global) cleanly.
         if let Some(ws) = &self.current_workspace {
             let ws_rollup = if self.scope == TrackerScope::Workspace(ws.clone())
                 && self.window == TimeWindow::AllTime
+                && self.filter_account.is_none()
+                && self.filter_day_utc.is_none()
             {
                 self.rollup.clone()
             } else {
@@ -357,6 +353,8 @@ impl TrackerController {
                     &self.workspaces,
                     &TrackerScope::Workspace(ws.clone()),
                     TimeWindow::AllTime,
+                    None,
+                    None,
                     &self.catalog,
                     &self.config,
                     self.openrouter_quota.as_ref(),
@@ -366,7 +364,10 @@ impl TrackerController {
                 self.workspace_summary = summary_from_rollup(&r);
             }
         }
-        let gl_rollup = if self.scope == TrackerScope::Global && self.window == TimeWindow::AllTime
+        let gl_rollup = if self.scope == TrackerScope::Global
+            && self.window == TimeWindow::AllTime
+            && self.filter_account.is_none()
+            && self.filter_day_utc.is_none()
         {
             self.rollup.clone()
         } else {
@@ -374,6 +375,8 @@ impl TrackerController {
                 &self.workspaces,
                 &TrackerScope::Global,
                 TimeWindow::AllTime,
+                None,
+                None,
                 &self.catalog,
                 &self.config,
                 self.openrouter_quota.as_ref(),
@@ -387,7 +390,7 @@ impl TrackerController {
     pub fn save_config(&mut self) {
         self.dirty_rollup = true;
         match self.config.save() {
-            Ok(()) => self.status_notice = Some("Economics settings saved.".to_owned()),
+            Ok(()) => self.status_notice = Some("Economics & account settings saved.".to_owned()),
             Err(e) => self.status_notice = Some(format!("Save error: {e}")),
         }
     }
@@ -452,7 +455,7 @@ fn summary_from_rollup(r: &TrackerRollup) -> TopBarSummary {
         actual_usd: r.total.actual_billed_usd,
         market_equiv_usd: r.total.market_equiv_usd,
         active_quota_alert: active_alert.map(|a| a.message.clone()),
-        active_quota_provider: active_alert.map(|a| a.provider_label.clone()),
+        active_quota_provider: active_alert.map(|a| a.account_display.clone()),
         free_reqs_today: r.openrouter_free.as_ref().map(|f| {
             (
                 f.requests_today_utc,

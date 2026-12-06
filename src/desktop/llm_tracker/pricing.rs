@@ -371,6 +371,9 @@ pub struct EconomicsConfig {
     pub custom_model_rates: BTreeMap<String, RateCard>,
     #[serde(default)]
     pub billing_overrides: BTreeMap<String, BillingMode>,
+    /// Friendly user-assigned nicknames keyed by canonical account_key (e.g., "open_router_api_key:a9c58675").
+    #[serde(default)]
+    pub account_nicknames: BTreeMap<String, String>,
     #[serde(default)]
     pub subscription_plans: BTreeMap<String, SubscriptionPlan>,
     #[serde(default)]
@@ -402,6 +405,7 @@ impl Default for EconomicsConfig {
             default_fallback_rate: RateCard::default(),
             custom_model_rates: BTreeMap::new(),
             billing_overrides: BTreeMap::new(),
+            account_nicknames: BTreeMap::new(),
             subscription_plans,
             local_hosting: LocalHostingConfig::default(),
             cloud_hosting: CloudHostingConfig::default(),

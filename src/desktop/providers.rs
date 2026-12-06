@@ -213,6 +213,9 @@ pub struct OpenRouterKeyQuota {
     pub limit_remaining_usd: Option<f64>,
     /// OpenRouter documents 50 free requests/day on free-tier accounts and 1,000/day with >=10 credits.
     pub free_daily_cap: Option<u64>,
+    /// One-way SHA-256 account binding hashes for this local key (never contains the secret).
+    #[serde(default)]
+    pub matched_account_hashes: Vec<String>,
     pub fetched_at_unix: u64,
 }
 
@@ -354,6 +357,11 @@ pub fn fetch_openrouter_key_quota(key: &str) -> Result<OpenRouterKeyQuota> {
         let limit_usd = d["limit"].as_f64();
         let limit_remaining_usd = d["limit_remaining"].as_f64();
         let free_daily_cap = if is_free_tier { Some(50) } else { Some(1000) };
+        let key_sha = hex::encode(Sha256::digest(key.as_bytes()));
+        let matched_account_hashes = vec![
+            hex::encode(Sha256::digest(format!("openrouter-key:{key_sha}").as_bytes())),
+            hex::encode(Sha256::digest(format!("desktop-key:openrouter:{key_sha}").as_bytes())),
+        ];
         let fetched_at_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|dur| dur.as_secs())
@@ -368,6 +376,7 @@ pub fn fetch_openrouter_key_quota(key: &str) -> Result<OpenRouterKeyQuota> {
             limit_usd,
             limit_remaining_usd,
             free_daily_cap,
+            matched_account_hashes,
             fetched_at_unix,
         })
     })

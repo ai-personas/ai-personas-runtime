@@ -1,19 +1,27 @@
-//! Visual components for the Live LLM API Tracker & Multi-Billing Economics Console.
+//! Creative Studio Observatory UI for the Live LLM API Tracker & Multi-Billing Economics Console.
+//!
+//! Signature visual instruments:
+//! 1. Radial Instrument Cluster (Token Observatory + 240° Prompt Cache Arc Dial + Spend/Value Bridge)
+//! 2. Interactive 3-Column Sankey Flow Ribbon (`Account → Model → Purpose / Task`) with cubic Bézier curves
+//! 3. Clickable Daily Activity Strip + Real-Date Chronological Usage & Cache Efficiency Timeline
+//! 4. Dedicated `Accounts & Purposes` Ledger with inline account nicknaming and per-account purpose history
+//! 5. Cloud GPU Cost-Crossover & Credit Runway Simulator (`Economics & Hosting`)
 use super::{
-    pricing::{
-        BillingMode, RateCard, BENCHMARK_RATE_PRESETS, CLOUD_GPU_PRESETS,
+    pricing::{BillingMode, RateCard, BENCHMARK_RATE_PRESETS, CLOUD_GPU_PRESETS},
+    store::{
+        fmt_relative_age, fmt_span, fmt_utc_date, fmt_utc_datetime, fmt_utc_datetime_sec,
+        EnrichedCall, FlowGraph, FlowNode, MetricBucket, TimeWindow, TrackerRollup, TrackerScope,
     },
-    store::{EnrichedCall, MetricBucket, TimeWindow, TrackerRollup, TrackerScope},
     BreakdownKind, CallFilter, TopBarSummary, TrackerAction, TrackerController, TrackerTab,
 };
 use crate::desktop::theme;
 use eframe::egui::{
-    self, pos2, vec2, Align, Color32, CornerRadius, FontId, Layout, Pos2, Rect, RichText, Sense,
-    Stroke, StrokeKind, TextWrapMode, Ui,
+    self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Pos2, Rect, RichText,
+    Sense, Shape, Stroke, StrokeKind, TextWrapMode, Ui,
 };
 use std::path::PathBuf;
 
-// ───────────────────────────── Formatting helpers ─────────────────────────────
+// ───────────────────────────── Formatting Helpers ─────────────────────────────
 
 pub fn compact_tokens(n: u64) -> String {
     if n >= 1_000_000_000 {
@@ -62,8 +70,6 @@ pub fn fmt_usd_short(usd: f64) -> String {
     let sign = if usd < -1e-9 { "-" } else { "" };
     if abs >= 1000.0 {
         format!("{sign}${:.1}K", abs / 1000.0)
-    } else if abs >= 1.0 {
-        format!("{sign}${abs:.2}")
     } else if abs >= 0.01 {
         format!("{sign}${abs:.2}")
     } else if abs > 0.0001 {
@@ -92,6 +98,16 @@ pub fn fmt_duration_ms(ms: u64) -> String {
         format!("{:.1}s", ms as f64 / 1_000.0)
     } else {
         format!("{ms}ms")
+    }
+}
+
+pub fn fmt_hours_human(hours: f64) -> String {
+    if hours < 1.0 / 60.0 {
+        format!("{:.0}s", (hours * 3600.0).max(0.0))
+    } else if hours < 1.0 {
+        format!("{:.0}m", hours * 60.0)
+    } else {
+        format!("{hours:.1}h")
     }
 }
 
@@ -143,7 +159,7 @@ fn badge(ui: &mut Ui, text: &str, tone: Color32, p: theme::Palette) -> egui::Res
         .response
 }
 
-fn section_card(_ui: &mut Ui, p: theme::Palette) -> egui::Frame {
+fn section_card(p: theme::Palette) -> egui::Frame {
     egui::Frame::new()
         .fill(p.panel)
         .stroke(Stroke::new(1.0, p.border))
@@ -160,10 +176,24 @@ fn clip_str(s: &str, max_chars: usize) -> String {
     }
 }
 
-// ───────────────────────────── Always-visible Top Bar Pill ─────────────────────────────
+fn legend_dot(ui: &mut Ui, label: &str, col: Color32, p: theme::Palette) {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), FontId::proportional(10.0), p.muted);
+    let w = (12.0 + galley.size().x).ceil();
+    let h = galley.size().y.max(12.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+    ui.painter()
+        .circle_filled(pos2(rect.left() + 3.5, rect.center().y), 3.0, col);
+    ui.painter().galley(
+        pos2(rect.left() + 11.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        p.muted,
+    );
+}
 
-/// Compact live telemetry + quota status pill for the Stage top bar or Workspace Library bar.
-/// Returns `true` when clicked to open the LLM API Tracker console.
+// ───────────────────────────── Always-Visible Top Bar Pill ─────────────────────────────
+
 pub fn paint_topbar_pill(
     ui: &mut Ui,
     summary: &TopBarSummary,
@@ -228,9 +258,11 @@ pub fn paint_topbar_pill(
     };
 
     let fill = if has_alert {
-        p.panel.lerp_to_gamma(p.coral, if dark { 0.22 } else { 0.14 })
+        p.panel
+            .lerp_to_gamma(p.coral, if dark { 0.22 } else { 0.14 })
     } else if summary.has_data {
-        p.panel.lerp_to_gamma(p.teal, if dark { 0.10 } else { 0.07 })
+        p.panel
+            .lerp_to_gamma(p.teal, if dark { 0.10 } else { 0.07 })
     } else {
         p.field
     };
@@ -249,11 +281,9 @@ pub fn paint_topbar_pill(
         p.border
     };
 
-    let galley = ui.painter().layout_no_wrap(
-        text,
-        FontId::monospace(11.0),
-        ink,
-    );
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text, FontId::monospace(11.0), ink);
     let w = (galley.size().x + 28.0).ceil();
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 24.0), Sense::click());
     let bg = if resp.hovered() {
@@ -269,8 +299,8 @@ pub fn paint_topbar_pill(
         StrokeKind::Inside,
     );
     let dot_c = pos2(rect.left() + 11.0, rect.center().y);
-    let dot_col = if has_alert { p.coral } else { tone };
-    ui.painter().circle_filled(dot_c, 3.5, dot_col);
+    ui.painter()
+        .circle_filled(dot_c, 3.5, if has_alert { p.coral } else { tone });
     ui.painter().galley(
         pos2(rect.left() + 20.0, rect.center().y - galley.size().y * 0.5),
         galley,
@@ -278,7 +308,7 @@ pub fn paint_topbar_pill(
     );
 
     let mut tip = format!(
-        "Live LLM API Tracker ({} calls)\nTokens: {}\nActual billed: {}\nMarket API equivalent: ~{}",
+        "Live LLM API Tracker ({} calls)\nTokens: {}\nActual paid: {}\nCommercial API market value: ~{}",
         fmt_int(summary.calls),
         fmt_int(summary.total_tokens),
         fmt_usd(summary.actual_usd),
@@ -288,30 +318,31 @@ pub fn paint_topbar_pill(
         tip.push_str(&format!("\nPrompt cache hit: {pct:.1}%"));
     }
     if let Some((used, cap, hit)) = summary.free_reqs_today {
-        tip.push_str(&format!(
-            "\nOpenRouter free tier today (UTC): {used}/{cap}{}",
-            if hit { " — DAILY LIMIT REACHED" } else { "" }
-        ));
+        let note = if hit && used < cap {
+            format!("{cap}/{cap} DAILY CAP REACHED ({used} logged here · resets 00:00 UTC)")
+        } else if hit {
+            format!("{cap}+/{cap} DAILY CAP REACHED (resets 00:00 UTC)")
+        } else {
+            format!("{used}/{cap}")
+        };
+        tip.push_str(&format!("\nOpenRouter free tier today (UTC): {note}"));
     }
     if let Some(alert) = &summary.active_quota_alert {
         let prov = summary
             .active_quota_provider
             .as_deref()
-            .unwrap_or("Provider");
-        tip.push_str(&format!("\n\n⚠ ACTIVE QUOTA ALERT ({prov}):\n{alert}"));
+            .unwrap_or("Account");
+        tip.push_str(&format!("\n\nACTIVE QUOTA ALERT ({prov}):\n{alert}"));
     }
-    tip.push_str("\n\nClick to open LLM API Tracker & Economics Console");
+    tip.push_str("\n\nClick to inspect Accounts, Purposes, Timelines & Economics");
 
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(tip)
         .clicked()
 }
 
-// ───────────────────────────── Full Console UI ─────────────────────────────
+// ───────────────────────────── Full Observatory Console ─────────────────────────────
 
-/// Render the full LLM API Tracker & Economics Console inside a sheet, window, or central panel.
-/// Returns `(actions, show_audit_tab)`. When `show_audit_tab` is true, the caller should render
-/// the workspace's deep receipt audit / storage panel immediately below.
 pub fn show_console(
     ui: &mut Ui,
     ctrl: &mut TrackerController,
@@ -321,15 +352,26 @@ pub fn show_console(
     let p = theme::palette(ui);
     let mut actions = Vec::new();
 
-    // 1. Top Control Ribbon: Scope + Time Window + Catalog status + Refresh
+    // 1. Top Control Ribbon
     show_control_ribbon(ui, ctrl, has_workspace_context, p, &mut actions);
     ui.add_space(6.0);
 
-    // 2. Navigation Tabs
+    // 2. Active Context & Cross-Filter Strip (answers WHEN / WHICH ACCOUNT at the very top!)
+    if let Some(r) = ctrl.rollup.clone() {
+        show_context_provenance_strip(ui, ctrl, &r, p);
+        ui.add_space(6.0);
+    }
+
+    // 3. Navigation Tabs
     let quota_incident_count = ctrl
         .rollup
         .as_ref()
         .map(|r| r.total.rate_limited_429.max(r.total.quota_hits))
+        .unwrap_or(0);
+    let acct_count = ctrl
+        .rollup
+        .as_ref()
+        .map(|r| r.accounts.len())
         .unwrap_or(0);
     let active_quota_now = ctrl
         .rollup
@@ -340,15 +382,17 @@ pub fn show_console(
         ui.spacing_mut().item_spacing.x = 6.0;
         let tabs: &[(TrackerTab, &str)] = if has_workspace_context && has_audit_tab {
             &[
-                (TrackerTab::Overview, "Overview"),
+                (TrackerTab::Overview, "Observatory"),
+                (TrackerTab::Accounts, "Accounts & Purposes"),
                 (TrackerTab::Breakdown, "Breakdown"),
                 (TrackerTab::Economics, "Economics & Hosting"),
                 (TrackerTab::Calls, "Calls & Quotas"),
-                (TrackerTab::Audit, "Receipt Audit & Storage"),
+                (TrackerTab::Audit, "Receipt Audit"),
             ]
         } else {
             &[
-                (TrackerTab::Overview, "Overview"),
+                (TrackerTab::Overview, "Observatory"),
+                (TrackerTab::Accounts, "Accounts & Purposes"),
                 (TrackerTab::Breakdown, "Breakdown"),
                 (TrackerTab::Economics, "Economics & Hosting"),
                 (TrackerTab::Calls, "Calls & Quotas"),
@@ -360,7 +404,8 @@ pub fn show_console(
         for &(tab_id, label) in tabs {
             let selected = ctrl.tab == tab_id;
             let fill = if selected {
-                p.panel.lerp_to_gamma(p.accent, if p.dark { 0.22 } else { 0.14 })
+                p.panel
+                    .lerp_to_gamma(p.accent, if p.dark { 0.22 } else { 0.14 })
             } else {
                 p.field
             };
@@ -370,10 +415,12 @@ pub fn show_console(
             } else {
                 p.muted
             };
-            let full_label = if tab_id == TrackerTab::Calls && quota_incident_count > 0 {
-                format!("{label} ({quota_incident_count} · 429)")
-            } else {
-                label.to_owned()
+            let full_label = match tab_id {
+                TrackerTab::Accounts if acct_count > 0 => format!("{label} ({acct_count})"),
+                TrackerTab::Calls if quota_incident_count > 0 => {
+                    format!("{label} ({quota_incident_count} · 429)")
+                }
+                _ => label.to_owned(),
             };
             let btn = egui::Button::new(
                 RichText::new(full_label)
@@ -407,8 +454,31 @@ pub fn show_console(
     );
     ui.add_space(8.0);
 
-    // 3. Body
     if ctrl.tab == TrackerTab::Audit {
+        if matches!(ctrl.scope, TrackerScope::Global) {
+            if let Some(ws) = ctrl.current_workspace() {
+                let ws_name = ws
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("active workspace");
+                egui::Frame::new()
+                    .fill(p.field)
+                    .stroke(Stroke::new(0.8, p.border))
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(egui::Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(format!(
+                                "Scope note: Verified reasoning receipts below audit the active workspace ({ws_name}). Use Observatory, Accounts & Purposes, or Breakdown for multi-studio Global totals."
+                            ))
+                            .size(10.5)
+                            .color(p.muted),
+                        );
+                    });
+                ui.add_space(6.0);
+            }
+        }
         return (actions, true);
     }
 
@@ -431,7 +501,10 @@ pub fn show_console(
             ui.set_width(ui.available_width());
             match ctrl.tab {
                 TrackerTab::Overview => {
-                    show_overview_tab(ui, ctrl, &rollup, has_workspace_context, p, &mut actions);
+                    show_observatory_tab(ui, ctrl, &rollup, has_workspace_context, p, &mut actions);
+                }
+                TrackerTab::Accounts => {
+                    show_accounts_and_purposes_tab(ui, ctrl, &rollup, p);
                 }
                 TrackerTab::Breakdown => {
                     show_breakdown_tab(ui, ctrl, &rollup, p, &mut actions);
@@ -460,7 +533,6 @@ fn show_control_ribbon(
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
 
-        // Scope selector
         if let Some(cur_ws) = ctrl.current_workspace().map(PathBuf::from) {
             let is_task = matches!(ctrl.scope, TrackerScope::Task { .. });
             let is_ws = matches!(ctrl.scope, TrackerScope::Workspace(_));
@@ -498,7 +570,6 @@ fn show_control_ribbon(
                 ctrl.recompute();
             }
 
-            // Inline task picker when in Task scope and workspace has multiple tasks
             if let TrackerScope::Task {
                 workspace: ref ws_dir,
                 work_id: ref mut selected_wid,
@@ -546,10 +617,10 @@ fn show_control_ribbon(
 
         ui.separator();
 
-        // Time window chips
         for &w in &TimeWindow::ALL {
             if scope_chip(ui, w.label(), ctrl.window == w, p) && ctrl.window != w {
                 ctrl.window = w;
+                ctrl.filter_day_utc = None;
                 ctrl.recompute();
             }
         }
@@ -571,12 +642,15 @@ fn show_control_ribbon(
             }
 
             if has_workspace_context {
-                let conn_btn =
-                    egui::Button::new(RichText::new("Provider settings").size(11.5).color(p.accent))
-                        .fill(p.panel.lerp_to_gamma(p.accent, 0.10))
-                        .stroke(Stroke::new(0.85, p.accent.gamma_multiply(0.5)))
-                        .corner_radius(CornerRadius::same(7))
-                        .min_size(vec2(0.0, 24.0));
+                let conn_btn = egui::Button::new(
+                    RichText::new("Provider settings")
+                        .size(11.5)
+                        .color(p.accent),
+                )
+                .fill(p.panel.lerp_to_gamma(p.accent, 0.10))
+                .stroke(Stroke::new(0.85, p.accent.gamma_multiply(0.5)))
+                .corner_radius(CornerRadius::same(7))
+                .min_size(vec2(0.0, 24.0));
                 if ui
                     .add(conn_btn)
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -593,18 +667,103 @@ fn show_control_ribbon(
             } else {
                 "Built-in rates".to_owned()
             };
-            badge(ui, &cat_text, if cat_count > 0 { p.teal } else { p.muted }, p)
-                .on_hover_text("Market API pricing source used for hypothetical / inferred API equivalent cost.");
+            badge(
+                ui,
+                &cat_text,
+                if cat_count > 0 { p.teal } else { p.muted },
+                p,
+            )
+            .on_hover_text("Live commercial API pricing catalogue used for market-equivalent value.");
         });
     });
 }
 
-fn scope_chip(ui: &mut Ui, label: &str, selected: bool, p: theme::Palette) -> bool {
-    let fill = if selected {
-        p.selection
+fn show_context_provenance_strip(
+    ui: &mut Ui,
+    ctrl: &mut TrackerController,
+    r: &TrackerRollup,
+    p: theme::Palette,
+) {
+    let now = super::pricing::now_unix();
+    let span = fmt_span(r.first_call_unix, r.last_call_unix);
+    let last_age = if r.last_call_unix > 0 {
+        format!(" · last {}", fmt_relative_age(r.last_call_unix, now))
     } else {
-        p.field
+        String::new()
     };
+    let accts_n = r.accounts.len();
+    let tasks_n = r.tasks.len();
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.label(
+            RichText::new(format!(
+                "WHEN: {span}{last_age}   ·   {} active compute   ·   {} {}   ·   {} {}",
+                fmt_hours_human(r.active_runtime_hours),
+                accts_n,
+                if accts_n == 1 { "account" } else { "accounts" },
+                tasks_n,
+                if tasks_n == 1 { "purpose" } else { "purposes" },
+            ))
+            .monospace()
+            .size(10.5)
+            .color(p.muted),
+        );
+
+        // Removable active filter chips (set by clicking Sankey nodes or Daily tiles)
+        if let Some(fa) = ctrl.filter_account.clone() {
+            let label = r
+                .accounts
+                .iter()
+                .find(|a| a.account_key == fa)
+                .map(|a| a.display_name.clone())
+                .unwrap_or(fa);
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(format!("Account: {}  ×", clip_str(&label, 28)))
+                            .monospace()
+                            .size(10.0)
+                            .color(p.text),
+                    )
+                    .fill(p.panel.lerp_to_gamma(p.purple, 0.22))
+                    .stroke(Stroke::new(0.85, p.purple))
+                    .corner_radius(CornerRadius::same(8)),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Click to clear account filter")
+                .clicked()
+            {
+                ctrl.filter_account = None;
+                ctrl.recompute();
+            }
+        }
+        if let Some(day_u) = ctrl.filter_day_utc {
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(format!("Day: {} UTC  ×", fmt_utc_date(day_u)))
+                            .monospace()
+                            .size(10.0)
+                            .color(p.text),
+                    )
+                    .fill(p.panel.lerp_to_gamma(p.teal, 0.22))
+                    .stroke(Stroke::new(0.85, p.teal))
+                    .corner_radius(CornerRadius::same(8)),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Click to clear calendar day filter")
+                .clicked()
+            {
+                ctrl.filter_day_utc = None;
+                ctrl.recompute();
+            }
+        }
+    });
+}
+
+fn scope_chip(ui: &mut Ui, label: &str, selected: bool, p: theme::Palette) -> bool {
+    let fill = if selected { p.selection } else { p.field };
     let ink = if selected { p.text } else { p.muted };
     let border = if selected { p.accent } else { p.border };
     ui.add(
@@ -618,9 +777,9 @@ fn scope_chip(ui: &mut Ui, label: &str, selected: bool, p: theme::Palette) -> bo
     .clicked()
 }
 
-// ───────────────────────────── Tab 1: Overview ─────────────────────────────
+// ───────────────────────────── Tab 1: Observatory (Creative Centerpiece!) ─────────────────────────────
 
-fn show_overview_tab(
+fn show_observatory_tab(
     ui: &mut Ui,
     ctrl: &mut TrackerController,
     r: &TrackerRollup,
@@ -628,37 +787,37 @@ fn show_overview_tab(
     p: theme::Palette,
     actions: &mut Vec<TrackerAction>,
 ) {
-    // A. Live Provider Quota / Rate-Limit Banner & OpenRouter Free-Tier Gauge
+    // 1. Live Provider Quota / Account Alert Strip (with clear Free-tier vs Credits wording!)
     let active_alerts: Vec<_> = r.quota_alerts.iter().filter(|a| a.active_now).collect();
     if !active_alerts.is_empty() || r.openrouter_free.is_some() {
         show_quota_strip(ui, r, &active_alerts, has_workspace_context, p, actions);
         ui.add_space(10.0);
     }
 
-    // B. 5 Hero KPI Cards
-    show_hero_kpis(ui, ctrl, r, p);
+    // 2. SIGNATURE VISUAL #1: Radial Instrument Cluster (Token Observatory + 240° Cache Dial + Value Bridge)
+    show_radial_instrument_cluster(ui, ctrl, r, p);
     ui.add_space(10.0);
 
-    // C. Dual Visual Analytics Row: Token Composition + Actual vs Hypothetical Economics
+    // 3. SIGNATURE VISUAL #2: Interactive 3-Column Sankey Flow Ribbon (`ACCOUNT → MODEL → PURPOSE`)
+    show_sankey_flow_ribbon_card(ui, ctrl, &r.flow, p);
+    ui.add_space(10.0);
+
+    // 4. SIGNATURE VISUAL #3: Clickable Daily Calendar Strip + Real-Date Chronological Timeline
+    show_daily_and_timeline_card(ui, ctrl, r, p);
+    ui.add_space(10.0);
+
+    // 5. Spend vs. Market API Equivalent Comparison & Call Composition
     let wide = ui.available_width() >= 820.0;
     if wide {
         ui.columns(2, |cols| {
-            show_token_composition_card(&mut cols[0], &r.total, r.active_runtime_hours, p);
-            show_economics_comparison_card(&mut cols[1], ctrl, r, p);
+            show_economics_comparison_card(&mut cols[0], ctrl, r, p);
+            show_billing_mix_compact_card(&mut cols[1], ctrl, r, p);
         });
     } else {
-        show_token_composition_card(ui, &r.total, r.active_runtime_hours, p);
-        ui.add_space(8.0);
         show_economics_comparison_card(ui, ctrl, r, p);
+        ui.add_space(8.0);
+        show_billing_mix_compact_card(ui, ctrl, r, p);
     }
-    ui.add_space(10.0);
-
-    // D. Chronological Volume & Cache-Efficiency Timeline Chart
-    show_activity_timeline_card(ui, r, p);
-    ui.add_space(10.0);
-
-    // E. Billing Mode Breakdown Strip
-    show_billing_mix_card(ui, ctrl, r, p);
 }
 
 fn show_quota_strip(
@@ -671,12 +830,14 @@ fn show_quota_strip(
 ) {
     let has_active = !active_alerts.is_empty();
     let bg = if has_active {
-        p.panel.lerp_to_gamma(p.coral, if p.dark { 0.14 } else { 0.09 })
+        p.panel
+            .lerp_to_gamma(p.coral, if p.dark { 0.13 } else { 0.08 })
     } else {
-        p.panel.lerp_to_gamma(p.teal, if p.dark { 0.07 } else { 0.05 })
+        p.panel
+            .lerp_to_gamma(p.teal, if p.dark { 0.07 } else { 0.05 })
     };
     let border = if has_active {
-        p.coral.gamma_multiply(0.65)
+        p.coral.gamma_multiply(0.60)
     } else {
         p.border
     };
@@ -685,41 +846,43 @@ fn show_quota_strip(
         .fill(bg)
         .stroke(Stroke::new(1.0, border))
         .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::symmetric(14, 11))
+        .inner_margin(egui::Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             for alert in active_alerts {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    badge(
-                        ui,
-                        if alert.is_daily_free_limit {
-                            "DAILY FREE QUOTA HIT · HTTP 429"
-                        } else if alert.is_quota_exhausted {
-                            "QUOTA EXHAUSTED"
-                        } else {
-                            "RATE LIMITED · HTTP 429"
-                        },
-                        p.coral,
-                        p,
-                    );
+                    let alert_badge = if alert.is_daily_free_limit {
+                        format!("DAILY FREE QUOTA HIT · HTTP {}", alert.http_status)
+                    } else if alert.is_quota_exhausted {
+                        format!("QUOTA EXHAUSTED · HTTP {}", alert.http_status)
+                    } else {
+                        format!("RATE LIMITED · HTTP {}", alert.http_status)
+                    };
+                    badge(ui, &alert_badge, p.coral, p);
+                    let hits_str = if alert.models_count > 1 {
+                        format!("{}× across {} models", alert.total_hits, alert.models_count)
+                    } else {
+                        format!("{}×", alert.total_hits)
+                    };
                     ui.label(
                         RichText::new(format!(
-                            "{} · {} ({}× in {} · HTTP {})",
-                            alert.provider_label,
+                            "{}  ·  {}  ·  on {} ({hits_str})",
+                            alert.account_display,
                             alert.model,
-                            alert.consecutive_failures,
-                            alert.workspace_name,
-                            alert.http_status
+                            fmt_utc_datetime(alert.last_seen_unix),
                         ))
                         .strong()
-                        .size(12.5)
+                        .size(12.0)
                         .color(p.text),
                     );
                     if has_workspace_context {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
-                                .add(theme::primary("Switch provider / model →").min_size(vec2(0.0, 24.0)))
+                                .add(
+                                    theme::primary("Switch provider / model →")
+                                        .min_size(vec2(0.0, 24.0)),
+                                )
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .clicked()
                             {
@@ -728,18 +891,19 @@ fn show_quota_strip(
                         });
                     }
                 });
-                ui.add_space(3.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(&alert.message)
-                            .monospace()
-                            .size(11.0)
-                            .color(p.ink_on(p.coral, bg)),
-                    )
-                    .wrap(),
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Purpose: {}  —  {}",
+                        clip_str(&alert.work_title, 48),
+                        clip_str(&alert.message, 140)
+                    ))
+                    .monospace()
+                    .size(10.5)
+                    .color(p.ink_on(p.coral, bg)),
                 );
                 if let Some(rl) = &alert.rate_limit {
-                    ui.add_space(4.0);
+                    ui.add_space(3.0);
                     ui.horizontal_wrapped(|ui| {
                         if let Some(rem) = &rl.remaining_requests {
                             let lim = rl.limit_requests.as_deref().unwrap_or("?");
@@ -757,19 +921,18 @@ fn show_quota_strip(
                         }
                     });
                 }
-                ui.add_space(6.0);
+                ui.add_space(5.0);
             }
 
-            // OpenRouter Free-Tier & Live Key Credits Meter
             if let Some(or) = &r.openrouter_free {
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let hit = or.daily_limit_hit_today || or.requests_today_utc >= or.daily_cap;
                     let ratio = if or.daily_cap > 0 {
                         (or.requests_today_utc as f32 / or.daily_cap as f32).clamp(0.0, 1.0)
                     } else {
                         0.0
                     };
-                    let hit = or.daily_limit_hit_today || or.requests_today_utc >= or.daily_cap;
                     let bar_tone = if hit {
                         p.coral
                     } else if ratio >= 0.80 {
@@ -777,60 +940,72 @@ fn show_quota_strip(
                     } else {
                         p.green
                     };
+                    let key_tag = or
+                        .key_quota
+                        .as_ref()
+                        .and_then(|k| k.label.as_deref())
+                        .map(|l| format!("OpenRouter ({l})"))
+                        .unwrap_or_else(|| "OpenRouter".to_owned());
                     ui.label(
-                        RichText::new("OpenRouter Quota (Global Today UTC)")
+                        RichText::new(format!("{key_tag} · Today UTC"))
                             .strong()
-                            .size(12.0)
+                            .size(11.5)
                             .color(p.text),
                     );
-                    badge(
-                        ui,
-                        &format!(
-                            "{} / {} free reqs{}",
-                            or.requests_today_utc,
-                            or.daily_cap,
-                            if hit { " · LIMIT REACHED" } else { "" }
-                        ),
-                        bar_tone,
-                        p,
-                    );
+                    let display_reqs = if hit && or.requests_today_utc > or.daily_cap {
+                        format!(
+                            "{0}+ / {0} free reqs · EXHAUSTED (resets 00:00 UTC)",
+                            or.daily_cap
+                        )
+                    } else if hit && or.requests_today_utc < or.daily_cap {
+                        format!(
+                            "{0} / {0} daily cap EXHAUSTED ({1} logged here · resets 00:00 UTC)",
+                            or.daily_cap, or.requests_today_utc
+                        )
+                    } else if hit {
+                        format!(
+                            "{0} / {0} free reqs · EXHAUSTED (resets 00:00 UTC)",
+                            or.daily_cap
+                        )
+                    } else {
+                        format!(
+                            "{} / {} free reqs used today",
+                            or.requests_today_utc, or.daily_cap
+                        )
+                    };
+                    badge(ui, &display_reqs, bar_tone, p);
+
                     if let Some(kq) = &or.key_quota {
-                        badge(
-                            ui,
-                            if kq.is_free_tier {
-                                "FREE TIER KEY"
-                            } else {
-                                "CREDITED KEY"
-                            },
-                            if kq.is_free_tier { p.amber } else { p.teal },
-                            p,
-                        );
-                        if let Some(rem) = kq.limit_remaining_usd {
-                            badge(
-                                ui,
-                                &format!("Key remaining: {}", fmt_usd(rem)),
-                                p.teal,
-                                p,
+                        if kq.is_free_tier {
+                            let cap_note = kq
+                                .limit_usd
+                                .map(|lim| format!("Free tier ($0 credits · {} key spend cap)", fmt_usd_short(lim)))
+                                .unwrap_or_else(|| "Free tier ($0 deposited credits)".to_owned());
+                            badge(ui, &cap_note, p.amber, p).on_hover_text(
+                                "OpenRouter free-tier accounts have $0 deposited credits (50 free-model requests/day). Any key limit shown is a safety spend cap, not cash credit.",
                             );
-                        }
-                        if kq.usage_usd > 0.0 || kq.usage_daily_usd > 0.0 {
-                            badge(
-                                ui,
-                                &format!(
-                                    "Key billed: {} total ({} today)",
-                                    fmt_usd(kq.usage_usd),
-                                    fmt_usd(kq.usage_daily_usd)
-                                ),
-                                p.muted,
-                                p,
-                            );
+                        } else {
+                            if let Some(rem) = kq.limit_remaining_usd {
+                                badge(ui, &format!("Credits left: {}", fmt_usd(rem)), p.teal, p);
+                            }
+                            if kq.usage_usd > 0.0 {
+                                badge(
+                                    ui,
+                                    &format!(
+                                        "Billed: {} ({} today)",
+                                        fmt_usd(kq.usage_usd),
+                                        fmt_usd(kq.usage_daily_usd)
+                                    ),
+                                    p.muted,
+                                    p,
+                                );
+                            }
                         }
                     }
                 });
-                ui.add_space(5.0);
-                // Painted quota progress bar
+                ui.add_space(4.0);
                 let bar_w = ui.available_width().max(60.0);
-                let (rect, _) = ui.allocate_exact_size(vec2(bar_w, 7.0), Sense::hover());
+                let (rect, _) = ui.allocate_exact_size(vec2(bar_w, 6.0), Sense::hover());
                 let fill_ratio = if or.daily_limit_hit_today {
                     1.0
                 } else if or.daily_cap > 0 {
@@ -846,303 +1021,1307 @@ fn show_quota_strip(
                     p.green
                 };
                 ui.painter()
-                    .rect_filled(rect, CornerRadius::same(4), p.plinth);
+                    .rect_filled(rect, CornerRadius::same(3), p.plinth);
                 if fill_ratio > 0.0 {
-                    let fg_rect =
-                        Rect::from_min_size(rect.min, vec2(rect.width() * fill_ratio, rect.height()));
-                    ui.painter()
-                        .rect_filled(fg_rect, CornerRadius::same(4), bar_tone);
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(rect.min, vec2(rect.width() * fill_ratio, rect.height())),
+                        CornerRadius::same(3),
+                        bar_tone,
+                    );
                 }
             }
         });
 }
 
-fn show_hero_kpis(ui: &mut Ui, ctrl: &TrackerController, r: &TrackerRollup, p: theme::Palette) {
-    let t = &r.total;
-    let cache_pct_str = t
-        .cache_hit_ratio()
-        .map(|v| format!("{:.1}%", v * 100.0))
-        .unwrap_or_else(|| "—".to_owned());
-    let cache_tone = t
-        .cache_hit_ratio()
-        .map(|v| cache_color(v, p))
-        .unwrap_or(p.muted);
+// ───────────────────────────── SIGNATURE VISUAL #1: Radial Instrument Cluster ─────────────────────────────
 
-    let eff_per_m = if t.total_tokens > 0 {
-        format!(
-            "{}/1M tok equiv",
-            fmt_usd(t.market_equiv_usd * 1e6 / t.total_tokens as f64)
-        )
+fn show_radial_instrument_cluster(
+    ui: &mut Ui,
+    ctrl: &TrackerController,
+    r: &TrackerRollup,
+    p: theme::Palette,
+) {
+    let t = &r.total;
+    let wide = ui.available_width() >= 900.0;
+
+    if wide {
+        ui.columns(3, |cols| {
+            paint_token_observatory_instrument(&mut cols[0], t, r, p);
+            paint_cache_arc_dial_instrument(&mut cols[1], t, p);
+            paint_spend_value_bridge_instrument(&mut cols[2], ctrl, r, p);
+        });
     } else {
-        "No tokens yet".to_owned()
+        paint_token_observatory_instrument(ui, t, r, p);
+        ui.add_space(8.0);
+        ui.columns(2, |cols| {
+            paint_cache_arc_dial_instrument(&mut cols[0], t, p);
+            paint_spend_value_bridge_instrument(&mut cols[1], ctrl, r, p);
+        });
+    }
+}
+
+fn paint_token_observatory_instrument(
+    ui: &mut Ui,
+    t: &MetricBucket,
+    r: &TrackerRollup,
+    p: theme::Palette,
+) {
+    section_card(p)
+        .inner_margin(egui::Margin::symmetric(14, 11))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.set_min_height(114.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("TOKEN VOLUME")
+                        .monospace()
+                        .size(9.5)
+                        .extra_letter_spacing(1.0)
+                        .color(p.muted),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let lat = t
+                        .avg_latency_ms()
+                        .map(fmt_duration_ms)
+                        .unwrap_or_else(|| "—".into());
+                    ui.label(
+                        RichText::new(format!("{} calls · avg {lat}", fmt_int(t.calls)))
+                            .monospace()
+                            .size(9.5)
+                            .color(p.muted),
+                    );
+                });
+            });
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(compact_tokens(t.total_tokens))
+                        .size(26.0)
+                        .strong()
+                        .color(p.text),
+                );
+                ui.add_space(4.0);
+                ui.vertical(|ui| {
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{} prompt · {} reply",
+                            compact_tokens(t.input_tokens),
+                            compact_tokens(t.output_tokens)
+                        ))
+                        .size(10.5)
+                        .color(p.muted),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "{} thinking · {} active",
+                            compact_tokens(t.reasoning_tokens),
+                            fmt_hours_human(r.active_runtime_hours)
+                        ))
+                        .size(10.0)
+                        .color(p.purple),
+                    );
+                });
+            });
+            ui.add_space(7.0);
+
+            // Micro stacked token bar
+            let segs = [
+                ("Fresh prompt", t.fresh_input_tokens(), p.teal),
+                ("Cached prompt", t.cached_input_tokens, p.green),
+                ("Cache write", t.cache_write_tokens, p.blue),
+                ("Direct reply", t.direct_output_tokens(), p.amber),
+                ("Thinking", t.reasoning_tokens, p.purple),
+            ];
+            let sum: u64 = segs.iter().map(|s| s.1).sum();
+            let bw = ui.available_width().max(60.0);
+            let (rect, resp) = ui.allocate_exact_size(vec2(bw, 9.0), Sense::hover());
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(4), p.plinth);
+            if sum > 0 {
+                let mut x = rect.left();
+                for &(_l, val, col) in &segs {
+                    if val == 0 {
+                        continue;
+                    }
+                    let sw = ((val as f64 / sum as f64) * rect.width() as f64).max(2.0) as f32;
+                    let ex = (x + sw).min(rect.right());
+                    ui.painter().rect_filled(
+                        Rect::from_min_max(pos2(x, rect.top()), pos2(ex, rect.bottom())),
+                        CornerRadius::same(2),
+                        col,
+                    );
+                    x = ex;
+                }
+                let tip = segs
+                    .iter()
+                    .filter(|s| s.1 > 0)
+                    .map(|(l, v, _)| {
+                        format!("{l}: {} ({:.1}%)", fmt_int(*v), *v as f64 / sum as f64 * 100.0)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                resp.on_hover_text(tip);
+            }
+            ui.add_space(5.0);
+            ui.label(
+                RichText::new(format!(
+                    "{} accepted · {} character appraisals · {} retries/rejected · {} failed",
+                    t.accepted, t.appraisals, t.rejected, t.provider_failed
+                ))
+                .size(10.0)
+                .color(p.muted),
+            );
+        });
+}
+
+fn paint_cache_arc_dial_instrument(ui: &mut Ui, t: &MetricBucket, p: theme::Palette) {
+    let ratio = t.cache_hit_ratio().unwrap_or(0.0);
+    let tone = t.cache_hit_ratio().map(|v| cache_color(v, p)).unwrap_or(p.muted);
+    let fresh = t.fresh_input_tokens();
+    let reuse_str = if t.cached_input_tokens > 0 && fresh > 0 {
+        format!("{:.2}× input reuse", t.input_tokens as f64 / fresh as f64)
+    } else {
+        "Prompt prefix reuse".to_owned()
     };
 
-    // Card 5 dynamically highlights the most relevant economic insight!
-    let (card5_title, card5_val, card5_sub, card5_tone) = if ctrl.config.cloud_hosting.enabled {
+    section_card(p)
+        .inner_margin(egui::Margin::symmetric(14, 11))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.set_min_height(114.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("PROMPT CACHE DIAL")
+                        .monospace()
+                        .size(9.5)
+                        .extra_letter_spacing(1.0)
+                        .color(p.muted),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    badge(ui, &reuse_str, tone, p);
+                });
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                // Custom 240° painted radial arc dial
+                let dial_sz = 76.0_f32;
+                let (rect, resp) = ui.allocate_exact_size(vec2(dial_sz, dial_sz), Sense::hover());
+                let center = pos2(rect.center().x, rect.center().y + 3.0);
+                let radius = 31.0_f32;
+                let start_deg = 150.0_f32; // bottom-left
+                let sweep_deg = 240.0_f32; // clockwise to bottom-right
+
+                // Recessed aperture background
+                ui.painter().circle_filled(center, radius + 5.0, p.plinth);
+                ui.painter()
+                    .circle_stroke(center, radius + 5.0, Stroke::new(0.8, p.hairline));
+
+                // Background track arc
+                paint_arc(
+                    ui.painter(),
+                    center,
+                    radius,
+                    start_deg,
+                    sweep_deg,
+                    36,
+                    Stroke::new(6.0, p.border.gamma_multiply(0.7)),
+                );
+                // Active luminous progress arc
+                if ratio > 0.002 {
+                    paint_arc(
+                        ui.painter(),
+                        center,
+                        radius,
+                        start_deg,
+                        sweep_deg * (ratio as f32).clamp(0.0, 1.0),
+                        36,
+                        Stroke::new(6.0, tone),
+                    );
+                }
+                // Center percentage readout
+                let pct_txt = if t.input_tokens > 0 {
+                    format!("{:.1}%", ratio * 100.0)
+                } else {
+                    "—".to_owned()
+                };
+                ui.painter().text(
+                    pos2(center.x, center.y - 2.0),
+                    Align2::CENTER_CENTER,
+                    pct_txt,
+                    FontId::monospace(13.5),
+                    tone,
+                );
+                ui.painter().text(
+                    pos2(center.x, center.y + 13.0),
+                    Align2::CENTER_CENTER,
+                    "HIT",
+                    FontId::monospace(8.5),
+                    p.muted,
+                );
+                resp.on_hover_text(format!(
+                    "Prompt cache hit rate: {:.1}%\n{} cached tokens served out of {} total prompt tokens.\nEstimated commercial API savings from caching: {}",
+                    ratio * 100.0,
+                    fmt_int(t.cached_input_tokens),
+                    fmt_int(t.input_tokens),
+                    fmt_usd(t.cache_savings_usd),
+                ));
+
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!("{} reused", compact_tokens(t.cached_input_tokens)))
+                            .strong()
+                            .size(14.5)
+                            .color(p.text),
+                    );
+                    ui.label(
+                        RichText::new(format!("~{} saved via cache", fmt_usd(t.cache_savings_usd)))
+                            .monospace()
+                            .size(11.0)
+                            .color(p.green),
+                    );
+                    ui.add_space(3.0);
+                    if t.wasted_rejected_tokens > 0 {
+                        ui.label(
+                            RichText::new(format!(
+                                "Schema retries: {} (~{})",
+                                compact_tokens(t.wasted_rejected_tokens),
+                                fmt_usd(t.wasted_rejected_market_usd)
+                            ))
+                            .size(10.0)
+                            .color(p.coral),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new("Zero schema-retry token waste")
+                                .size(10.0)
+                                .color(p.muted),
+                        );
+                    }
+                });
+            });
+        });
+}
+
+fn paint_arc(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    start_deg: f32,
+    sweep_deg: f32,
+    steps: usize,
+    stroke: Stroke,
+) {
+    let n = steps.max(4);
+    let mut pts = Vec::with_capacity(n + 1);
+    for i in 0..=n {
+        let deg = start_deg + sweep_deg * (i as f32 / n as f32);
+        let rad = deg.to_radians();
+        pts.push(pos2(center.x + radius * rad.cos(), center.y + radius * rad.sin()));
+    }
+    painter.add(Shape::line(pts, stroke));
+}
+
+fn paint_spend_value_bridge_instrument(
+    ui: &mut Ui,
+    ctrl: &TrackerController,
+    r: &TrackerRollup,
+    p: theme::Palette,
+) {
+    let t = &r.total;
+    let has_real_cloud = r
+        .by_billing
+        .get(&BillingMode::CloudSelfHosted)
+        .is_some_and(|b| b.calls > 0);
+    let (pill_text, pill_tone, footer_text) = if ctrl.config.cloud_hosting.enabled && has_real_cloud
+    {
         let cs = &r.cloud_summary;
-        let sub = match cs.runway_hours {
-            Some(hrs) => format!(
-                "Gross {} · {} credits ({:.1}h left)",
-                fmt_usd(cs.gross_compute_usd),
-                fmt_usd(cs.total_credits_remaining_usd),
-                hrs
-            ),
-            None => format!("Gross {} · {:.1}h", fmt_usd(cs.gross_compute_usd), cs.effective_hours),
-        };
+        let net_txt = format!("CLOUD NET {}", fmt_usd(cs.net_out_of_pocket_usd));
+        let foot = format!(
+            "Cloud GPU gross {} · {} credits left ({:.1}h runway)",
+            fmt_usd(cs.gross_compute_usd),
+            fmt_usd(cs.total_credits_remaining_usd),
+            cs.runway_hours.unwrap_or(0.0)
+        );
         (
-            "CLOUD NET OUT-OF-POCKET",
-            fmt_usd(cs.net_out_of_pocket_usd),
-            sub,
+            net_txt,
             if cs.net_out_of_pocket_usd <= 0.001 {
                 p.green
             } else {
                 p.blue
             },
+            foot,
         )
-    } else if let Some(sub_row) = r.subscription_roi.first() {
-        let mult_str = sub_row
+    } else if let Some(sub) = r.subscription_roi.first() {
+        let m_str = sub
             .value_multiplier
-            .map(|m| format!("{m:.1}× plan value"))
-            .unwrap_or_else(|| fmt_usd(sub_row.market_equiv_usd));
-        (
-            "SUBSCRIPTION VALUE",
-            mult_str,
+            .map(|m| format!("{m:.1}× ON {}/MO", fmt_usd_short(sub.monthly_usd)))
+            .unwrap_or_else(|| "OAUTH PLAN".to_owned());
+        let cloud_note = if ctrl.config.cloud_hosting.enabled {
             format!(
-                "{} API value on {}/mo plan",
-                fmt_usd(sub_row.market_equiv_usd),
-                fmt_usd_short(sub_row.monthly_usd)
-            ),
-            p.purple,
+                " · Cloud sim {} gross ({} net)",
+                fmt_usd(r.cloud_summary.gross_compute_usd),
+                fmt_usd(r.cloud_summary.net_out_of_pocket_usd)
+            )
+        } else {
+            String::new()
+        };
+        let foot = format!(
+            "{} API value on {} ({}/mo){cloud_note}",
+            fmt_usd(sub.market_equiv_usd),
+            sub.account_display,
+            fmt_usd_short(sub.monthly_usd)
+        );
+        (m_str, p.purple, foot)
+    } else if ctrl.config.cloud_hosting.enabled {
+        let cs = &r.cloud_summary;
+        let net_txt = format!("CLOUD SIM {}", fmt_usd(cs.net_out_of_pocket_usd));
+        let foot = format!(
+            "What-if Cloud GPU gross {} · {} credits left ({:.1}h runway)",
+            fmt_usd(cs.gross_compute_usd),
+            fmt_usd(cs.total_credits_remaining_usd),
+            cs.runway_hours.unwrap_or(0.0)
+        );
+        (
+            net_txt,
+            if cs.net_out_of_pocket_usd <= 0.001 {
+                p.green
+            } else {
+                p.blue
+            },
+            foot,
         )
     } else {
         let saved = t.saved_vs_market_usd();
-        (
-            "SAVED VS PAID API",
-            fmt_usd(saved),
+        let foot = if t.total_tokens > 0 {
             format!(
-                "Cache saved {} · {} calls ({} 429)",
-                fmt_usd(t.cache_savings_usd),
-                fmt_int(t.calls),
-                t.rate_limited_429
-            ),
-            if saved > 0.0 { p.green } else { p.muted },
+                "Market benchmark rate: {}/1M tokens · {} {}",
+                fmt_usd(t.market_equiv_usd * 1e6 / t.total_tokens as f64),
+                r.accounts.len(),
+                if r.accounts.len() == 1 {
+                    "account"
+                } else {
+                    "accounts"
+                }
+            )
+        } else {
+            "No billed or inferred tokens yet".to_owned()
+        };
+        (
+            if saved > 0.0001 {
+                format!("SAVED {}", fmt_usd(saved))
+            } else {
+                "DIRECT BILLED".to_owned()
+            },
+            if saved > 0.0001 { p.green } else { p.amber },
+            foot,
         )
     };
 
-    let billing_summary = if r.by_billing.is_empty() {
-        "No calls in window".to_owned()
-    } else {
-        r.by_billing
-            .keys()
-            .map(|m| m.short_badge())
-            .collect::<Vec<_>>()
-            .join(" · ")
-    };
-
-    let cards = [
-        (
-            "TOKEN VOLUME",
-            compact_tokens(t.total_tokens),
-            format!(
-                "{} in · {} out ({} reas)",
-                compact_tokens(t.input_tokens),
-                compact_tokens(t.output_tokens),
-                compact_tokens(t.reasoning_tokens)
-            ),
-            p.text,
-        ),
-        (
-            "PROMPT CACHE HIT",
-            cache_pct_str,
-            format!(
-                "{} cached · ~{} saved",
-                compact_tokens(t.cached_input_tokens),
-                fmt_usd(t.cache_savings_usd)
-            ),
-            cache_tone,
-        ),
-        (
-            "ACTUAL BILLED",
-            fmt_usd(t.actual_billed_usd),
-            billing_summary,
-            if t.actual_billed_usd > 0.0 {
-                p.amber
-            } else {
-                p.green
-            },
-        ),
-        (
-            "MARKET API EQUIV",
-            format!("~{}", fmt_usd(t.market_equiv_usd)),
-            eff_per_m,
-            p.accent,
-        ),
-        (card5_title, card5_val, card5_sub, card5_tone),
-    ];
-
-    let cols = if ui.available_width() >= 960.0 {
-        5
-    } else if ui.available_width() >= 640.0 {
-        3
-    } else {
-        2
-    };
-
-    for (chunk_idx, chunk) in cards.chunks(cols).enumerate() {
-        if chunk_idx > 0 {
+    section_card(p)
+        .inner_margin(egui::Margin::symmetric(14, 11))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.set_min_height(114.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("ACTUAL PAID  →  MARKET API VALUE")
+                        .monospace()
+                        .size(9.5)
+                        .extra_letter_spacing(0.9)
+                        .color(p.muted),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    badge(ui, &pill_text, pill_tone, p);
+                });
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(fmt_usd(t.actual_billed_usd))
+                            .size(23.0)
+                            .strong()
+                            .color(if t.actual_billed_usd > 0.0 {
+                                p.amber
+                            } else {
+                                p.green
+                            }),
+                    );
+                    ui.label(RichText::new("Actual API billed").size(10.0).color(p.muted));
+                });
+                ui.add_space(10.0);
+                // Painted directional bridge line
+                let bridge_w = (ui.available_width() - 125.0).clamp(24.0, 90.0);
+                let (brect, _) = ui.allocate_exact_size(vec2(bridge_w, 30.0), Sense::hover());
+                let y = brect.center().y - 4.0;
+                ui.painter().line_segment(
+                    [pos2(brect.left(), y), pos2(brect.right() - 5.0, y)],
+                    Stroke::new(1.5, p.accent.gamma_multiply(0.75)),
+                );
+                ui.painter().add(Shape::convex_polygon(
+                    vec![
+                        pos2(brect.right(), y),
+                        pos2(brect.right() - 6.0, y - 3.5),
+                        pos2(brect.right() - 6.0, y + 3.5),
+                    ],
+                    p.accent,
+                    Stroke::NONE,
+                ));
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(format!("~{}", fmt_usd(t.market_equiv_usd)))
+                            .size(23.0)
+                            .strong()
+                            .color(p.accent),
+                    );
+                    ui.label(
+                        RichText::new("Commercial API equiv.")
+                            .size(10.0)
+                            .color(p.muted),
+                    );
+                });
+            });
             ui.add_space(7.0);
-        }
-        ui.columns(chunk.len(), |ui_cols| {
-            for (col, (title, big, sub, tone)) in ui_cols.iter_mut().zip(chunk) {
-                section_card(col, p)
-                    .inner_margin(egui::Margin::symmetric(12, 10))
-                    .show(col, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(
-                            RichText::new(*title)
-                                .monospace()
-                                .size(9.5)
-                                .extra_letter_spacing(0.8)
-                                .color(p.muted),
-                        );
-                        ui.add_space(3.0);
-                        ui.label(RichText::new(big).size(20.0).strong().color(*tone));
-                        ui.add_space(2.0);
-                        ui.add(
-                            egui::Label::new(RichText::new(sub).size(10.5).color(p.muted))
-                                .truncate(),
-                        );
-                    });
-            }
+            ui.add(egui::Label::new(RichText::new(footer_text).size(10.0).color(p.muted)).truncate());
         });
-    }
 }
 
-fn show_token_composition_card(
+// ───────────────────────────── SIGNATURE VISUAL #2: Sankey Flow Ribbon ─────────────────────────────
+
+fn show_sankey_flow_ribbon_card(
     ui: &mut Ui,
-    t: &MetricBucket,
-    active_hours: f64,
+    ctrl: &mut TrackerController,
+    flow: &FlowGraph,
     p: theme::Palette,
 ) {
-    section_card(ui, p).show(ui, |ui| {
+    section_card(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(
-                RichText::new("Token Composition & Prompt Cache")
+                RichText::new("Attribution Flow  ·  Which Account → Which Model → What Purpose")
                     .strong()
                     .size(13.0)
                     .color(p.text),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let fresh = t.fresh_input_tokens();
-                if t.cached_input_tokens > 0 && fresh > 0 {
-                    let reuse = t.input_tokens as f64 / fresh as f64;
-                    badge(ui, &format!("{reuse:.2}× input reuse"), p.green, p);
-                }
+                ui.label(
+                    RichText::new("Hover any node to trace path · Click Account or Purpose to filter")
+                        .size(10.5)
+                        .color(p.muted),
+                );
             });
         });
         ui.add_space(8.0);
 
-        let segments: [(&str, u64, Color32); 5] = [
-            ("Fresh input", t.fresh_input_tokens(), p.teal),
-            ("Cached read", t.cached_input_tokens, p.green),
-            ("Cache write", t.cache_write_tokens, p.blue),
-            ("Direct output", t.direct_output_tokens(), p.amber),
-            ("Reasoning", t.reasoning_tokens, p.purple),
-        ];
-        let denom: u64 = segments.iter().map(|s| s.1).sum();
+        if flow.accounts.is_empty() || flow.models.is_empty() || flow.purposes.is_empty() {
+            ui.label(
+                RichText::new("No API flow recorded in this scope and time window yet.")
+                    .size(12.0)
+                    .color(p.muted),
+            );
+            return;
+        }
 
-        let bar_w = ui.available_width().max(80.0);
-        let (rect, resp) = ui.allocate_exact_size(vec2(bar_w, 16.0), Sense::hover());
+        let max_nodes = flow
+            .accounts
+            .len()
+            .max(flow.models.len())
+            .max(flow.purposes.len())
+            .clamp(1, 6);
+        let node_h = 44.0_f32;
+        let node_gap = 8.0_f32;
+        let top_header_h = 18.0_f32;
+        let canvas_h = top_header_h + (max_nodes as f32) * (node_h + node_gap) + 8.0;
+        let canvas_w = ui.available_width().max(520.0);
+
+        let (rect, _) = ui.allocate_exact_size(vec2(canvas_w, canvas_h), Sense::hover());
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(8), p.plinth);
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(8),
+            Stroke::new(0.8, p.hairline),
+            StrokeKind::Inside,
+        );
+
+        let pad_x = 12.0_f32;
+        let inner_w = (rect.width() - pad_x * 2.0).max(200.0);
+        let col_w = (inner_w * 0.275).clamp(145.0, 290.0);
+        let gap_w = ((inner_w - col_w * 3.0) * 0.5).max(26.0);
+
+        let x_acct = rect.left() + pad_x;
+        let x_mod = x_acct + col_w + gap_w;
+        let x_purp = x_mod + col_w + gap_w;
+
+        // Column micro-headers
+        let hdr_y = rect.top() + 10.0;
+        for (x, title) in [
+            (x_acct, "ACCOUNTS & BILLING"),
+            (x_mod, "MODELS"),
+            (x_purp, "PURPOSES / TASKS (WHEN USED)"),
+        ] {
+            ui.painter().text(
+                pos2(x + 4.0, hdr_y),
+                Align2::LEFT_CENTER,
+                title,
+                FontId::monospace(9.0),
+                p.muted,
+            );
+        }
+
+        let body_top = rect.top() + top_header_h + 4.0;
+        let body_h = (rect.bottom() - body_top - 6.0).max(node_h);
+
+        let layout_col = |nodes: &[FlowNode], col_x: f32| -> Vec<Rect> {
+            let n = nodes.len();
+            let total_h = (n as f32) * node_h + ((n.saturating_sub(1)) as f32) * node_gap;
+            let start_y = body_top + ((body_h - total_h) * 0.5).max(0.0);
+            (0..n)
+                .map(|i| {
+                    let y = start_y + (i as f32) * (node_h + node_gap);
+                    Rect::from_min_size(pos2(col_x, y), vec2(col_w, node_h))
+                })
+                .collect()
+        };
+
+        let acct_rects = layout_col(&flow.accounts, x_acct);
+        let mod_rects = layout_col(&flow.models, x_mod);
+        let purp_rects = layout_col(&flow.purposes, x_purp);
+
+        // Detect hover across all 3 columns first so ribbons highlight cleanly!
+        let pointer = ui.ctx().pointer_hover_pos();
+        let hovered_acct = pointer.and_then(|pos| acct_rects.iter().position(|r| r.contains(pos)));
+        let hovered_mod = pointer.and_then(|pos| mod_rects.iter().position(|r| r.contains(pos)));
+        let hovered_purp = pointer.and_then(|pos| purp_rects.iter().position(|r| r.contains(pos)));
+        let any_hover = hovered_acct.is_some() || hovered_mod.is_some() || hovered_purp.is_some();
+
+        // Compute connected set when hovering
+        let mut lit_accts = vec![false; flow.accounts.len()];
+        let mut lit_mods = vec![false; flow.models.len()];
+        let mut lit_purps = vec![false; flow.purposes.len()];
+
+        if let Some(ai) = hovered_acct {
+            lit_accts[ai] = true;
+            for l in &flow.acct_to_model {
+                if l.from_idx == ai {
+                    lit_mods[l.to_idx] = true;
+                }
+            }
+            for l in &flow.model_to_purpose {
+                if lit_mods[l.from_idx] {
+                    lit_purps[l.to_idx] = true;
+                }
+            }
+        } else if let Some(mi) = hovered_mod {
+            lit_mods[mi] = true;
+            for l in &flow.acct_to_model {
+                if l.to_idx == mi {
+                    lit_accts[l.from_idx] = true;
+                }
+            }
+            for l in &flow.model_to_purpose {
+                if l.from_idx == mi {
+                    lit_purps[l.to_idx] = true;
+                }
+            }
+        } else if let Some(pi) = hovered_purp {
+            lit_purps[pi] = true;
+            for l in &flow.model_to_purpose {
+                if l.to_idx == pi {
+                    lit_mods[l.from_idx] = true;
+                }
+            }
+            for l in &flow.acct_to_model {
+                if lit_mods[l.to_idx] {
+                    lit_accts[l.from_idx] = true;
+                }
+            }
+        }
+
+        // Paint luminous Bézier ribbons: Account → Model and Model → Purpose
+        let max_link_tok = flow
+            .acct_to_model
+            .iter()
+            .chain(flow.model_to_purpose.iter())
+            .map(|l| l.tokens.max(1))
+            .max()
+            .unwrap_or(1) as f64;
+
+        for l in &flow.acct_to_model {
+            let from_r = acct_rects[l.from_idx];
+            let to_r = mod_rects[l.to_idx];
+            let lit = !any_hover || (lit_accts[l.from_idx] && lit_mods[l.to_idx]);
+            let mode = flow.accounts[l.from_idx]
+                .billing_mode
+                .unwrap_or(BillingMode::PayPerToken);
+            let base_col = billing_color(mode, p);
+            let thickness =
+                (((l.tokens.max(1) as f64 / max_link_tok).sqrt()) * 14.0).clamp(2.5, 16.0) as f32;
+            let cache_frac = if l.tokens > 0 {
+                (l.cached_tokens as f32 / l.tokens as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            paint_bezier_ribbon(
+                ui.painter(),
+                pos2(from_r.right(), from_r.center().y),
+                pos2(to_r.left(), to_r.center().y),
+                thickness,
+                base_col,
+                p.green,
+                cache_frac,
+                lit,
+                p.dark,
+            );
+        }
+
+        for l in &flow.model_to_purpose {
+            let from_r = mod_rects[l.from_idx];
+            let to_r = purp_rects[l.to_idx];
+            let lit = !any_hover || (lit_mods[l.from_idx] && lit_purps[l.to_idx]);
+            let mode = flow.models[l.from_idx]
+                .billing_mode
+                .unwrap_or(BillingMode::PayPerToken);
+            let base_col = billing_color(mode, p);
+            let thickness =
+                (((l.tokens.max(1) as f64 / max_link_tok).sqrt()) * 14.0).clamp(2.5, 16.0) as f32;
+            let cache_frac = if l.tokens > 0 {
+                (l.cached_tokens as f32 / l.tokens as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            paint_bezier_ribbon(
+                ui.painter(),
+                pos2(from_r.right(), from_r.center().y),
+                pos2(to_r.left(), to_r.center().y),
+                thickness,
+                base_col,
+                p.green,
+                cache_frac,
+                lit,
+                p.dark,
+            );
+        }
+
+        // Paint interactive node cards across all 3 columns
+        let mut clicked_account: Option<String> = None;
+        let mut clicked_task: Option<(PathBuf, String)> = None;
+
+        for (i, node) in flow.accounts.iter().enumerate() {
+            let r = acct_rects[i];
+            let lit = !any_hover || lit_accts[i];
+            let tone = node
+                .billing_mode
+                .map(|m| billing_color(m, p))
+                .unwrap_or(p.accent);
+            let active_filter = ctrl.filter_account.as_deref() == Some(node.id.as_str());
+            let resp = paint_flow_node(
+                ui,
+                ("flow-acct", i),
+                r,
+                node,
+                tone,
+                lit,
+                active_filter,
+                true,
+                p,
+            );
+            if resp.clicked() {
+                clicked_account = Some(node.id.clone());
+            }
+        }
+
+        for (i, node) in flow.models.iter().enumerate() {
+            let r = mod_rects[i];
+            let lit = !any_hover || lit_mods[i];
+            let tone = node
+                .billing_mode
+                .map(|m| billing_color(m, p))
+                .unwrap_or(p.teal);
+            let _ = paint_flow_node(ui, ("flow-mod", i), r, node, tone, lit, false, false, p);
+        }
+
+        for (i, node) in flow.purposes.iter().enumerate() {
+            let r = purp_rects[i];
+            let lit = !any_hover || lit_purps[i];
+            let tone = if node.quota_blocked { p.coral } else { p.accent };
+            let resp = paint_flow_node(
+                ui,
+                ("flow-purp", i),
+                r,
+                node,
+                tone,
+                lit,
+                false,
+                true,
+                p,
+            );
+            if resp.clicked() {
+                if let (Some(ws), Some(wid)) = (&node.workspace_dir, &node.work_id) {
+                    clicked_task = Some((ws.clone(), wid.clone()));
+                }
+            }
+        }
+
+        // Plain-English live hover callout bar right underneath the Sankey canvas!
+        ui.add_space(6.0);
+        let fmt_cache_share = |node: &FlowNode| -> String {
+            if node.tokens > 0 && node.cached_tokens > 0 {
+                format!(
+                    " ({:.0}% cached)",
+                    (node.cached_tokens as f64 / node.tokens as f64) * 100.0
+                )
+            } else {
+                String::new()
+            }
+        };
+        let story = if let Some(ai) = hovered_acct {
+            let a = &flow.accounts[ai];
+            format!(
+                "ACCOUNT: {} ({})  ·  Used {}  ·  {} calls  ·  {} tok{}  ·  Actual {} / Market ~{}  ·  Click to filter",
+                a.title,
+                a.subtitle,
+                a.span_label,
+                fmt_int(a.calls),
+                compact_tokens(a.tokens),
+                fmt_cache_share(a),
+                fmt_usd(a.actual_usd),
+                fmt_usd(a.market_usd)
+            )
+        } else if let Some(mi) = hovered_mod {
+            let m = &flow.models[mi];
+            format!(
+                "MODEL: {} ({})  ·  Used {}  ·  {} calls  ·  {} tok{}  ·  Actual {} / Market ~{}",
+                m.title,
+                m.subtitle,
+                m.span_label,
+                fmt_int(m.calls),
+                compact_tokens(m.tokens),
+                fmt_cache_share(m),
+                fmt_usd(m.actual_usd),
+                fmt_usd(m.market_usd)
+            )
+        } else if let Some(pi) = hovered_purp {
+            let t = &flow.purposes[pi];
+            format!(
+                "PURPOSE: \"{}\" ({})  ·  When: {}  ·  {} calls  ·  {} tok{}  ·  Market ~{}  ·  Click to open task scope",
+                clip_str(&t.title, 48),
+                t.subtitle,
+                t.span_label,
+                fmt_int(t.calls),
+                compact_tokens(t.tokens),
+                fmt_cache_share(t),
+                fmt_usd(t.market_usd)
+            )
+        } else {
+            let total_links = flow.acct_to_model.len() + flow.model_to_purpose.len();
+            format!(
+                "Ribbon thickness = token volume · Green core thread = prompt cache reuse · {} accounts → {} models → {} purposes ({} active paths)",
+                flow.accounts.len(),
+                flow.models.len(),
+                flow.purposes.len(),
+                total_links
+            )
+        };
+        ui.label(
+            RichText::new(story)
+                .monospace()
+                .size(10.0)
+                .color(if any_hover { p.text } else { p.muted }),
+        );
+
+        if let Some(ak) = clicked_account {
+            if ctrl.filter_account.as_deref() == Some(ak.as_str()) {
+                ctrl.filter_account = None;
+            } else {
+                ctrl.filter_account = Some(ak);
+            }
+            ctrl.recompute();
+        }
+        if let Some((ws, wid)) = clicked_task {
+            ctrl.scope = TrackerScope::Task {
+                workspace: ws,
+                work_id: wid,
+            };
+            ctrl.recompute();
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_bezier_ribbon(
+    painter: &egui::Painter,
+    p0: Pos2,
+    p3: Pos2,
+    thickness: f32,
+    color: Color32,
+    cache_color: Color32,
+    cache_frac: f32,
+    lit: bool,
+    dark: bool,
+) {
+    let dx = (p3.x - p0.x) * 0.48;
+    let p1 = pos2(p0.x + dx, p0.y);
+    let p2 = pos2(p3.x - dx, p3.y);
+    let steps = 22usize;
+    let mut center_pts = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let omt = 1.0 - t;
+        let x = omt * omt * omt * p0.x
+            + 3.0 * omt * omt * t * p1.x
+            + 3.0 * omt * t * t * p2.x
+            + t * t * t * p3.x;
+        let y = omt * omt * omt * p0.y
+            + 3.0 * omt * omt * t * p1.y
+            + 3.0 * omt * t * t * p2.y
+            + t * t * t * p3.y;
+        center_pts.push(pos2(x, y));
+    }
+
+    let alpha = if lit {
+        if dark { 0.34 } else { 0.28 }
+    } else if dark {
+        0.07
+    } else {
+        0.06
+    };
+    painter.add(Shape::line(
+        center_pts.clone(),
+        Stroke::new(thickness, color.gamma_multiply(alpha)),
+    ));
+    // Crisp luminous center spine (green-tinted proportionally to cache hit!)
+    let spine_col = if cache_frac > 0.10 {
+        color.lerp_to_gamma(cache_color, (cache_frac * 0.85).clamp(0.0, 0.85))
+    } else {
+        color
+    };
+    let spine_alpha = if lit { 0.82 } else { 0.14 };
+    painter.add(Shape::line(
+        center_pts,
+        Stroke::new(
+            if lit { 1.6 } else { 0.9 },
+            spine_col.gamma_multiply(spine_alpha),
+        ),
+    ));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_flow_node(
+    ui: &mut Ui,
+    id_salt: (&str, usize),
+    rect: Rect,
+    node: &FlowNode,
+    tone: Color32,
+    lit: bool,
+    selected: bool,
+    clickable: bool,
+    p: theme::Palette,
+) -> egui::Response {
+    let sense = if clickable {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let resp = ui.interact(rect, ui.id().with(id_salt), sense);
+    let hovered = resp.hovered();
+
+    let fill = if selected {
+        p.panel.lerp_to_gamma(tone, if p.dark { 0.26 } else { 0.16 })
+    } else if hovered {
+        p.hover
+    } else {
+        p.panel
+    };
+    let alpha_mul = if lit { 1.0 } else { 0.38 };
+    let border_col = if selected || hovered {
+        tone
+    } else if node.quota_blocked {
+        p.coral.gamma_multiply(0.75)
+    } else {
+        p.border
+    };
+
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(7),
+        fill,
+        Stroke::new(
+            if selected || hovered { 1.25 } else { 0.85 },
+            border_col.gamma_multiply(alpha_mul),
+        ),
+        StrokeKind::Inside,
+    );
+    // Left accent spine
+    ui.painter().rect_filled(
+        Rect::from_min_max(
+            pos2(rect.left() + 1.0, rect.top() + 5.0),
+            pos2(rect.left() + 4.0, rect.bottom() - 5.0),
+        ),
+        CornerRadius::same(2),
+        tone.gamma_multiply(alpha_mul),
+    );
+
+    let inner_x = rect.left() + 10.0;
+    let max_chars = ((rect.width() - 22.0) / 6.3).max(12.0) as usize;
+    let title_str = clip_str(&node.title, max_chars);
+    ui.painter().text(
+        pos2(inner_x, rect.top() + 12.0),
+        Align2::LEFT_CENTER,
+        title_str,
+        FontId::proportional(11.0),
+        p.text.gamma_multiply(alpha_mul),
+    );
+
+    let right_stat = format!(
+        "{} · ~{}",
+        compact_tokens(node.tokens),
+        fmt_usd_short(node.market_usd)
+    );
+    ui.painter().text(
+        pos2(rect.right() - 8.0, rect.bottom() - 12.0),
+        Align2::RIGHT_CENTER,
+        right_stat,
+        FontId::monospace(9.5),
+        tone.gamma_multiply(alpha_mul),
+    );
+
+    let sub_max = max_chars.saturating_sub(14).max(8);
+    let sub_str = clip_str(&node.span_label, sub_max);
+    ui.painter().text(
+        pos2(inner_x, rect.bottom() - 12.0),
+        Align2::LEFT_CENTER,
+        sub_str,
+        FontId::monospace(9.0),
+        p.muted.gamma_multiply(alpha_mul),
+    );
+
+    if clickable {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+// ───────────────────────────── SIGNATURE VISUAL #3: Daily Strip + Real-Date Timeline ─────────────────────────────
+
+fn show_daily_and_timeline_card(
+    ui: &mut Ui,
+    ctrl: &mut TrackerController,
+    r: &TrackerRollup,
+    p: theme::Palette,
+) {
+    section_card(p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("When It Was Used  ·  Daily Usage Calendar & Chronological Timeline")
+                    .strong()
+                    .size(13.0)
+                    .color(p.text),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                legend_dot(ui, "429 / Quota", p.coral, p);
+                legend_dot(ui, "Cache % curve", p.green, p);
+                legend_dot(ui, "Output", p.amber, p);
+                legend_dot(ui, "Cached in", p.green.gamma_multiply(0.75), p);
+                legend_dot(ui, "Fresh in", p.teal, p);
+            });
+        });
+        ui.add_space(6.0);
+
+        // Clickable Daily Calendar Cards (2-line structured tiles: exact date, volume, 429s, account & purpose!)
+        if !r.daily.is_empty() {
+            let max_day_tok = r
+                .daily
+                .iter()
+                .map(|d| d.tokens)
+                .max()
+                .unwrap_or(1)
+                .max(1);
+            let mut toggled_day: Option<u64> = None;
+            let per_row = r.daily.len().clamp(1, 3);
+            for chunk in r.daily.chunks(per_row) {
+                ui.columns(per_row, |cols| {
+                    for (col_ui, d) in cols.iter_mut().zip(chunk.iter()) {
+                        let selected = ctrl.filter_day_utc == Some(d.day_start_unix);
+                        let intensity = (d.tokens as f32 / max_day_tok as f32).clamp(0.18, 1.0);
+                        let tint = if d.rate_limited > 0 { p.coral } else { p.teal };
+                        let fill = if selected {
+                            p.panel
+                                .lerp_to_gamma(p.accent, if p.dark { 0.24 } else { 0.15 })
+                        } else {
+                            p.field
+                                .lerp_to_gamma(tint, intensity * if p.dark { 0.12 } else { 0.07 })
+                        };
+                        let stroke = if selected {
+                            Stroke::new(1.25, p.accent)
+                        } else if d.rate_limited > 0 {
+                            Stroke::new(0.9, p.coral.gamma_multiply(0.55))
+                        } else {
+                            Stroke::new(0.8, p.border)
+                        };
+                        let inner = egui::Frame::new()
+                            .fill(fill)
+                            .stroke(stroke)
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(11, 7))
+                            .show(col_ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 7.0;
+                                    ui.label(
+                                        RichText::new(&d.day_label)
+                                            .monospace()
+                                            .strong()
+                                            .size(12.0)
+                                            .color(p.text),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} · ~{}",
+                                            compact_tokens(d.tokens),
+                                            fmt_usd_short(d.market_usd)
+                                        ))
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(p.accent),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if d.rate_limited > 0 {
+                                            badge(
+                                                ui,
+                                                &format!("{}× 429", d.rate_limited),
+                                                p.coral,
+                                                p,
+                                            );
+                                        } else {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} calls",
+                                                    fmt_int(d.calls)
+                                                ))
+                                                .monospace()
+                                                .size(9.5)
+                                                .color(p.muted),
+                                            );
+                                        }
+                                    });
+                                });
+                                ui.add_space(3.0);
+                                let accts = d.accounts.join(", ");
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "{}  ·  {}",
+                                            clip_str(&accts, 34),
+                                            clip_str(&d.primary_purpose, 42)
+                                        ))
+                                        .size(10.0)
+                                        .color(p.muted),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        let tr = inner.response.rect;
+                        col_ui.painter().rect_filled(
+                            Rect::from_min_max(
+                                pos2(tr.left() + 1.0, tr.top() + 5.0),
+                                pos2(tr.left() + 4.0, tr.bottom() - 5.0),
+                            ),
+                            CornerRadius::same(2),
+                            if selected { p.accent } else { tint },
+                        );
+                        let resp = inner
+                            .response
+                            .interact(Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!(
+                                "{} ({})\nAccounts: {}\nPrimary purpose: {} ({} tasks)\nCalls: {} · Tokens: {} ({} cached)\nActual billed: {} · Market API equiv: ~{}\n\nClick to filter Observatory to this day",
+                                d.day_label,
+                                fmt_span(d.first_unix, d.last_unix),
+                                d.accounts.join(", "),
+                                d.primary_purpose,
+                                d.purposes_count,
+                                fmt_int(d.calls),
+                                fmt_int(d.tokens),
+                                fmt_int(d.cached_tokens),
+                                fmt_usd(d.actual_usd),
+                                fmt_usd(d.market_usd),
+                            ));
+                        if resp.clicked() {
+                            toggled_day = Some(d.day_start_unix);
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+            }
+            if let Some(day_u) = toggled_day {
+                if ctrl.filter_day_utc == Some(day_u) {
+                    ctrl.filter_day_utc = None;
+                } else {
+                    ctrl.filter_day_utc = Some(day_u);
+                }
+                ctrl.recompute();
+            }
+            ui.add_space(8.0);
+        }
+
+        if r.series.is_empty() {
+            ui.label(
+                RichText::new("No invocations recorded in this scope and time window.")
+                    .size(12.0)
+                    .color(p.muted),
+            );
+            return;
+        }
+
+        let chart_w = ui.available_width().max(140.0);
+        let chart_h = 148.0;
+        let (rect, _) = ui.allocate_exact_size(vec2(chart_w, chart_h), Sense::hover());
+
         ui.painter()
             .rect_filled(rect, CornerRadius::same(6), p.plinth);
-        if denom > 0 {
-            let mut x = rect.left();
-            for &(_lbl, val, col) in &segments {
+        let pad_x = 12.0_f32;
+        let pad_top = 14.0_f32;
+        let pad_bot = 22.0_f32; // room for real date/time X-axis labels!
+        let usable_w = (rect.width() - pad_x * 2.0).max(1.0);
+        let usable_h = (rect.height() - pad_top - pad_bot).max(1.0);
+        let base_y = rect.bottom() - pad_bot;
+
+        for frac in [0.25_f32, 0.50, 0.75] {
+            let y = base_y - usable_h * frac;
+            ui.painter().hline(
+                rect.x_range(),
+                y,
+                Stroke::new(0.6, p.hairline.gamma_multiply(0.75)),
+            );
+        }
+        ui.painter().hline(
+            rect.x_range(),
+            base_y,
+            Stroke::new(0.8, p.border.gamma_multiply(0.7)),
+        );
+
+        let max_tok = r
+            .series
+            .iter()
+            .map(|pt| pt.input_fresh + pt.input_cached + pt.output_tokens)
+            .max()
+            .unwrap_or(1)
+            .max(1);
+
+        let n = r.series.len();
+        let slot_w = usable_w / (n as f32);
+        let bar_w = (slot_w * 0.68).clamp(4.0, 26.0);
+        let mut cache_pts: Vec<Pos2> = Vec::with_capacity(n);
+
+        // Pick 5 evenly spaced real date/time tick indices along the X-axis
+        let label_step = (n / 5).max(1);
+
+        for (i, pt) in r.series.iter().enumerate() {
+            let cx = rect.left() + pad_x + (i as f32 + 0.5) * slot_w;
+            let total_pt = pt.input_fresh + pt.input_cached + pt.output_tokens;
+            let mut cur_y = base_y;
+
+            let stacks = [
+                (pt.input_cached, p.green.gamma_multiply(0.78)),
+                (pt.input_fresh, p.teal.gamma_multiply(0.85)),
+                (pt.output_tokens, p.amber.gamma_multiply(0.90)),
+            ];
+            for (val, col) in stacks {
                 if val == 0 {
                     continue;
                 }
-                let seg_w = ((val as f64 / denom as f64) * rect.width() as f64).max(2.0) as f32;
-                let end_x = (x + seg_w).min(rect.right());
-                let seg_rect = Rect::from_min_max(pos2(x, rect.top()), pos2(end_x, rect.bottom()));
+                let h = ((val as f64 / max_tok as f64) * usable_h as f64).max(1.5) as f32;
+                let top_y = (cur_y - h).max(rect.top() + pad_top);
+                let b_rect = Rect::from_min_max(
+                    pos2(cx - bar_w * 0.5, top_y),
+                    pos2(cx + bar_w * 0.5, cur_y),
+                );
                 ui.painter()
-                    .rect_filled(seg_rect, CornerRadius::same(3), col);
-                x = end_x;
+                    .rect_filled(b_rect, CornerRadius::same(2), col);
+                cur_y = top_y;
             }
-        }
-        if denom > 0 {
-            let tip = segments
-                .iter()
-                .filter(|s| s.1 > 0)
-                .map(|(l, v, _)| {
-                    format!(
-                        "{l}: {} ({:.1}%)",
-                        fmt_int(*v),
-                        (*v as f64 / denom as f64) * 100.0
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            resp.on_hover_text(tip);
-        }
 
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(10.0, 4.0);
-            for (lbl, val, col) in segments {
-                if val == 0 && lbl == "Cache write" {
-                    continue;
-                }
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    let (drect, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-                    ui.painter().circle_filled(drect.center(), 3.5, col);
-                    ui.label(
-                        RichText::new(format!("{lbl} {}", compact_tokens(val)))
-                            .monospace()
-                            .size(10.5)
-                            .color(p.text),
-                    );
-                });
+            if pt.rate_limited > 0 {
+                ui.painter()
+                    .circle_filled(pos2(cx, rect.top() + 7.0), 3.6, p.coral);
             }
-        });
 
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
-            ui.label(
-                RichText::new(format!(
-                    "Calls: {} ok · {} appr · {} rejected · {} failed",
-                    t.accepted, t.appraisals, t.rejected, t.provider_failed
-                ))
-                .size(11.0)
-                .color(p.muted),
-            );
-            if t.wasted_rejected_tokens > 0 {
-                ui.label(
-                    RichText::new(format!(
-                        "Rejected overhead: {} (~{})",
-                        compact_tokens(t.wasted_rejected_tokens),
-                        fmt_usd(t.wasted_rejected_market_usd)
-                    ))
-                    .size(11.0)
-                    .color(p.coral),
+            let cache_y = base_y - pt.cache_ratio * usable_h;
+            cache_pts.push(pos2(cx, cache_y));
+
+            if i == 0 || i + 1 == n || (i % label_step == 0 && i + label_step / 2 < n) {
+                let align = if i == 0 {
+                    Align2::LEFT_CENTER
+                } else if i + 1 == n {
+                    Align2::RIGHT_CENTER
+                } else {
+                    Align2::CENTER_CENTER
+                };
+                let lx = if i == 0 {
+                    rect.left() + pad_x
+                } else if i + 1 == n {
+                    rect.right() - pad_x
+                } else {
+                    cx
+                };
+                ui.painter().text(
+                    pos2(lx, rect.bottom() - 10.0),
+                    align,
+                    &pt.axis_label,
+                    FontId::monospace(9.0),
+                    p.muted,
                 );
             }
-        });
-        ui.add_space(4.0);
-        let lat_str = t
-            .avg_latency_ms()
-            .map(fmt_duration_ms)
-            .unwrap_or_else(|| "—".to_owned());
-        ui.label(
-            RichText::new(format!(
-                "Avg call latency: {lat_str} · Active inference span: {active_hours:.2}h"
-            ))
-            .monospace()
-            .size(10.5)
-            .color(p.muted),
-        );
+
+            let slot_rect = Rect::from_min_max(
+                pos2(cx - slot_w * 0.5, rect.top()),
+                pos2(cx + slot_w * 0.5, base_y),
+            );
+            let slot_resp = ui.interact(
+                slot_rect,
+                ui.id().with(("llm-bar", i, pt.start_unix)),
+                Sense::hover(),
+            );
+            if slot_resp.hovered() {
+                ui.painter().rect_stroke(
+                    slot_rect,
+                    CornerRadius::same(3),
+                    Stroke::new(1.0, p.accent.gamma_multiply(0.65)),
+                    StrokeKind::Inside,
+                );
+                slot_resp.on_hover_text(format!(
+                    "When: {}\nAccount(s): {}\nPurpose(s): {}\nCalls: {}  ·  Total: {} tok\nFresh in: {} · Cached in: {} ({:.1}%)\nOutput: {}\nMarket API equiv: ~{}{}",
+                    pt.span_label,
+                    pt.accounts_summary,
+                    pt.purposes_summary,
+                    pt.calls,
+                    fmt_int(total_pt),
+                    fmt_int(pt.input_fresh),
+                    fmt_int(pt.input_cached),
+                    pt.cache_ratio * 100.0,
+                    fmt_int(pt.output_tokens),
+                    fmt_usd(pt.market_usd),
+                    if pt.rate_limited > 0 {
+                        format!("\n{} rate-limit / quota hit(s) in this window", pt.rate_limited)
+                    } else {
+                        String::new()
+                    }
+                ));
+            }
+        }
+
+        if cache_pts.len() >= 2 {
+            ui.painter()
+                .add(Shape::line(cache_pts, Stroke::new(1.75, p.green)));
+        }
     });
 }
 
@@ -1152,7 +2331,7 @@ fn show_economics_comparison_card(
     r: &TrackerRollup,
     p: theme::Palette,
 ) {
-    section_card(ui, p).show(ui, |ui| {
+    section_card(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             ui.label(
@@ -1179,19 +2358,19 @@ fn show_economics_comparison_card(
                 "Uncached API baseline",
                 r.total.uncached_equiv_usd,
                 p.muted,
-                "If all input tokens were uncached at commercial API prices".to_owned(),
+                "Commercial API cost if zero prompt tokens were cached".to_owned(),
             ),
             (
                 "Market API equivalent",
                 r.total.market_equiv_usd,
                 p.accent,
-                "Inferred commercial API price with observed prompt cache discount".to_owned(),
+                "Inferred commercial API price with observed prompt caching".to_owned(),
             ),
             (
                 "Actual billed API",
                 r.total.actual_billed_usd,
                 p.green,
-                "Measured provider API charges ($0.00 for Free API / OAuth / Self-hosted)".to_owned(),
+                "Measured token charges ($0.00 for Free API / OAuth / Self-hosted)".to_owned(),
             ),
         ];
 
@@ -1279,175 +2458,17 @@ fn show_economics_comparison_card(
     });
 }
 
-fn show_activity_timeline_card(ui: &mut Ui, r: &TrackerRollup, p: theme::Palette) {
-    section_card(ui, p).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new("Token Volume, Cache Efficiency & Quota Incidents Over Time")
-                    .strong()
-                    .size(13.0)
-                    .color(p.text),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                legend_dot(ui, "429 / Quota", p.coral, p);
-                legend_dot(ui, "Cache % curve", p.green, p);
-                legend_dot(ui, "Output", p.amber, p);
-                legend_dot(ui, "Cached in", p.green.gamma_multiply(0.7), p);
-                legend_dot(ui, "Fresh in", p.teal, p);
-            });
-        });
-        ui.add_space(8.0);
-
-        if r.series.is_empty() {
-            ui.label(
-                RichText::new("No invocations recorded in this scope and time window.")
-                    .size(12.0)
-                    .color(p.muted),
-            );
-            return;
-        }
-
-        let chart_w = ui.available_width().max(120.0);
-        let chart_h = 136.0;
-        let (rect, _) = ui.allocate_exact_size(vec2(chart_w, chart_h), Sense::hover());
-
-        // Subtle recessed plinth & horizontal guide lines
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(6), p.plinth);
-        for frac in [0.25_f32, 0.50, 0.75] {
-            let y = rect.bottom() - rect.height() * frac;
-            ui.painter().hline(
-                rect.x_range(),
-                y,
-                Stroke::new(0.6, p.hairline.gamma_multiply(0.75)),
-            );
-        }
-
-        let max_tok = r
-            .series
-            .iter()
-            .map(|pt| pt.input_fresh + pt.input_cached + pt.output_tokens)
-            .max()
-            .unwrap_or(1)
-            .max(1);
-
-        let pad_x = 10.0_f32;
-        let pad_top = 14.0_f32;
-        let pad_bot = 8.0_f32;
-        let usable_w = (rect.width() - pad_x * 2.0).max(1.0);
-        let usable_h = (rect.height() - pad_top - pad_bot).max(1.0);
-        let n = r.series.len();
-        let slot_w = usable_w / (n as f32);
-        let bar_w = (slot_w * 0.68).clamp(4.0, 26.0);
-
-        let mut cache_pts: Vec<Pos2> = Vec::with_capacity(n);
-
-        for (i, pt) in r.series.iter().enumerate() {
-            let cx = rect.left() + pad_x + (i as f32 + 0.5) * slot_w;
-            let base_y = rect.bottom() - pad_bot;
-            let total_pt = pt.input_fresh + pt.input_cached + pt.output_tokens;
-            let mut cur_y = base_y;
-
-            let stacks = [
-                (pt.input_cached, p.green.gamma_multiply(0.78)),
-                (pt.input_fresh, p.teal.gamma_multiply(0.85)),
-                (pt.output_tokens, p.amber.gamma_multiply(0.9)),
-            ];
-            for (val, col) in stacks {
-                if val == 0 {
-                    continue;
-                }
-                let h = ((val as f64 / max_tok as f64) * usable_h as f64).max(1.5) as f32;
-                let top_y = (cur_y - h).max(rect.top() + pad_top);
-                let b_rect = Rect::from_min_max(
-                    pos2(cx - bar_w * 0.5, top_y),
-                    pos2(cx + bar_w * 0.5, cur_y),
-                );
-                ui.painter()
-                    .rect_filled(b_rect, CornerRadius::same(2), col);
-                cur_y = top_y;
-            }
-
-            if pt.rate_limited > 0 {
-                ui.painter()
-                    .circle_filled(pos2(cx, rect.top() + 7.0), 3.6, p.coral);
-            }
-
-            let cache_y = base_y - pt.cache_ratio * usable_h;
-            cache_pts.push(pos2(cx, cache_y));
-
-            // Interactive hover region for each bar
-            let slot_rect = Rect::from_min_max(
-                pos2(cx - slot_w * 0.5, rect.top()),
-                pos2(cx + slot_w * 0.5, rect.bottom()),
-            );
-            let slot_resp = ui.interact(
-                slot_rect,
-                ui.id().with(("llm-bar", i, pt.calls)),
-                Sense::hover(),
-            );
-            if slot_resp.hovered() {
-                ui.painter().rect_stroke(
-                    slot_rect,
-                    CornerRadius::same(3),
-                    Stroke::new(1.0, p.accent.gamma_multiply(0.65)),
-                    StrokeKind::Inside,
-                );
-                slot_resp.on_hover_text(format!(
-                    "Calls {} ({} invocations)\nTotal: {} tok\nFresh in: {} · Cached in: {} ({:.1}%)\nOutput: {}\nMarket API equiv: ~{}{}",
-                    pt.label,
-                    pt.calls,
-                    fmt_int(total_pt),
-                    fmt_int(pt.input_fresh),
-                    fmt_int(pt.input_cached),
-                    pt.cache_ratio * 100.0,
-                    fmt_int(pt.output_tokens),
-                    fmt_usd(pt.market_usd),
-                    if pt.rate_limited > 0 {
-                        format!("\n⚠ {} rate-limit / quota hit(s)", pt.rate_limited)
-                    } else {
-                        String::new()
-                    }
-                ));
-            }
-        }
-
-        if cache_pts.len() >= 2 {
-            ui.painter()
-                .add(egui::Shape::line(cache_pts, Stroke::new(1.75, p.green)));
-        }
-    });
-}
-
-fn legend_dot(ui: &mut Ui, label: &str, col: Color32, p: theme::Palette) {
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), FontId::proportional(10.0), p.muted);
-    let w = (12.0 + galley.size().x).ceil();
-    let h = galley.size().y.max(12.0);
-    let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
-    ui.painter()
-        .circle_filled(pos2(rect.left() + 3.5, rect.center().y), 3.0, col);
-    ui.painter().galley(
-        pos2(rect.left() + 11.0, rect.center().y - galley.size().y * 0.5),
-        galley,
-        p.muted,
-    );
-}
-
-fn show_billing_mix_card(
+fn show_billing_mix_compact_card(
     ui: &mut Ui,
     ctrl: &mut TrackerController,
     r: &TrackerRollup,
     p: theme::Palette,
 ) {
-    section_card(ui, p).show(ui, |ui| {
+    section_card(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("Billing Modes Observed & Hypothetical Value")
+                RichText::new("Billing Modes & Hosting Controls")
                     .strong()
                     .size(13.0)
                     .color(p.text),
@@ -1456,7 +2477,7 @@ fn show_billing_mix_card(
                 if ui
                     .add(
                         egui::Button::new(
-                            RichText::new("Configure Hosting, Credits & Rates →")
+                            RichText::new("Configure Cloud / Credits / Rates →")
                                 .size(11.0)
                                 .color(p.accent),
                         )
@@ -1470,58 +2491,389 @@ fn show_billing_mix_card(
             });
         });
         ui.add_space(8.0);
-
         if r.by_billing.is_empty() {
             ui.label(RichText::new("No calls recorded yet.").color(p.muted));
             return;
         }
-
-        let entries: Vec<_> = r.by_billing.iter().collect();
-        let cols = entries.len().clamp(1, 4);
-        ui.columns(cols, |ui_cols| {
-            for (col, (&mode, bucket)) in ui_cols.iter_mut().zip(entries.iter()) {
-                let tone = billing_color(mode, p);
-                egui::Frame::new()
-                    .fill(p.field)
-                    .stroke(Stroke::new(0.85, tone.gamma_multiply(0.4)))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(egui::Margin::symmetric(10, 8))
-                    .show(col, |ui| {
-                        ui.set_width(ui.available_width());
-                        badge(ui, mode.short_badge(), tone, p);
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(format!("{} tok", compact_tokens(bucket.total_tokens)))
-                                .strong()
-                                .size(14.5)
-                                .color(p.text),
-                        );
-                        ui.label(
-                            RichText::new(format!(
-                                "Billed {} · Market ~{}",
-                                fmt_usd(bucket.actual_billed_usd),
-                                fmt_usd(bucket.market_equiv_usd)
-                            ))
-                            .monospace()
-                            .size(10.5)
-                            .color(p.muted),
-                        );
-                        let cache_s = bucket
-                            .cache_hit_ratio()
-                            .map(|v| format!("{:.0}% cache", v * 100.0))
-                            .unwrap_or_else(|| "— cache".to_owned());
-                        ui.label(
-                            RichText::new(format!("{} calls · {cache_s}", fmt_int(bucket.calls)))
-                                .size(10.5)
-                                .color(p.muted),
-                        );
-                    });
-            }
-        });
+        for (&mode, bucket) in &r.by_billing {
+            let tone = billing_color(mode, p);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                badge(ui, mode.short_badge(), tone, p);
+                ui.label(
+                    RichText::new(format!(
+                        "{} tok · {} calls",
+                        compact_tokens(bucket.total_tokens),
+                        fmt_int(bucket.calls)
+                    ))
+                    .strong()
+                    .size(11.5)
+                    .color(p.text),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Billed {} · Market ~{}",
+                            fmt_usd(bucket.actual_billed_usd),
+                            fmt_usd(bucket.market_equiv_usd)
+                        ))
+                        .monospace()
+                        .size(11.0)
+                        .color(tone),
+                    );
+                });
+            });
+            ui.add_space(4.0);
+        }
+        ui.add_space(4.0);
+        // Active Subscription / Hosting configuration digest for balance & instant clarity
+        if let Some(sub) = r.subscription_roi.first() {
+            let m_txt = sub
+                .value_multiplier
+                .map(|m| format!("{m:.1}× market value"))
+                .unwrap_or_else(|| "active".to_owned());
+            ui.label(
+                RichText::new(format!(
+                    "OAuth plan: {} ({}/mo) · {m_txt}",
+                    sub.plan_label,
+                    fmt_usd_short(sub.monthly_usd)
+                ))
+                .size(10.5)
+                .color(p.purple),
+            );
+        }
+        if ctrl.config.cloud_hosting.enabled {
+            ui.label(
+                RichText::new(format!(
+                    "Cloud GPU simulator: {} ({}/hr · {} credits left)",
+                    ctrl.config.cloud_hosting.instance_label,
+                    fmt_usd(ctrl.config.cloud_hosting.hourly_usd),
+                    fmt_usd(r.cloud_summary.total_credits_remaining_usd)
+                ))
+                .size(10.5)
+                .color(p.blue),
+            );
+        } else if ctrl.config.local_hosting.enabled {
+            ui.label(
+                RichText::new(format!(
+                    "Local rig: {} ({}/hr · est. power {})",
+                    ctrl.config.local_hosting.hardware_label,
+                    fmt_usd(ctrl.config.local_hosting.hourly_power_usd),
+                    fmt_usd(r.local_summary.estimated_power_usd)
+                ))
+                .size(10.5)
+                .color(p.teal),
+            );
+        }
+        ui.add_space(4.0);
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new(format!(
+                        "Inspect all {} accounts & their exact task purposes →",
+                        r.accounts.len()
+                    ))
+                    .size(11.0)
+                    .color(p.teal),
+                )
+                .frame(false),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            ctrl.tab = TrackerTab::Accounts;
+        }
     });
 }
 
-// ───────────────────────────── Tab 2: Breakdown ─────────────────────────────
+// ───────────────────────────── Tab 2: Accounts & Purposes Ledger ─────────────────────────────
+
+fn show_accounts_and_purposes_tab(
+    ui: &mut Ui,
+    ctrl: &mut TrackerController,
+    r: &TrackerRollup,
+    p: theme::Palette,
+) {
+    let now = super::pricing::now_unix();
+    let mut config_changed = false;
+
+    ui.label(
+        RichText::new(
+            "Every distinct API key or OAuth account detected across your studios, when it was used, which models it ran, and every concrete purpose/task it served. Give any account a friendly name to track personal vs. team/work credentials cleanly.",
+        )
+        .size(11.5)
+        .color(p.muted),
+    );
+    ui.add_space(8.0);
+
+    if r.accounts.is_empty() {
+        section_card(p).show(ui, |ui| {
+            ui.label(
+                RichText::new("No accounts observed in this scope and time window.")
+                    .color(p.muted),
+            );
+        });
+        return;
+    }
+
+    let mut select_account_filter: Option<String> = None;
+    let mut select_task_scope: Option<(PathBuf, String)> = None;
+
+    for acct in &r.accounts {
+        let tone = billing_color(acct.billing_mode, p);
+        let is_filtered = ctrl.filter_account.as_deref() == Some(acct.account_key.as_str());
+        section_card(p)
+            .stroke(Stroke::new(
+                if is_filtered { 1.3 } else { 1.0 },
+                if acct.quota_blocked_now {
+                    p.coral.gamma_multiply(0.65)
+                } else if is_filtered {
+                    p.accent
+                } else {
+                    p.border
+                },
+            ))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    badge(ui, acct.billing_mode.short_badge(), tone, p);
+                    ui.label(
+                        RichText::new(&acct.display_name)
+                            .strong()
+                            .size(14.0)
+                            .color(p.text),
+                    );
+                    badge(ui, &format!("acct:{}", acct.short_hash), p.muted, p)
+                        .on_hover_text("Safe one-way credential fingerprint (never stores raw API keys or tokens).");
+                    if let Some(sk) = &acct.safe_key_label {
+                        if !acct.display_name.contains(sk.as_str()) {
+                            badge(ui, sk, p.teal, p);
+                        }
+                    }
+                    if acct.quota_blocked_now {
+                        badge(ui, "QUOTA BLOCKED NOW", p.coral, p);
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(if is_filtered {
+                                        "Clear filter"
+                                    } else {
+                                        "Filter Observatory →"
+                                    })
+                                    .size(11.0)
+                                    .color(p.accent),
+                                )
+                                .fill(p.field)
+                                .stroke(Stroke::new(0.8, p.border))
+                                .corner_radius(CornerRadius::same(6)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            select_account_filter = Some(acct.account_key.clone());
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("Rename").size(11.0).color(p.muted))
+                                    .fill(p.field)
+                                    .stroke(Stroke::new(0.8, p.border))
+                                    .corner_radius(CornerRadius::same(6)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            ctrl.renaming_account = Some(acct.account_key.clone());
+                            ctrl.rename_account_buf = acct.display_name.clone();
+                        }
+                    });
+                });
+
+                // Inline nickname editor for this account
+                if ctrl.renaming_account.as_deref() == Some(acct.account_key.as_str()) {
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Account nickname:").size(11.0).color(p.muted));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut ctrl.rename_account_buf)
+                                .hint_text("e.g. Personal Free Key, Work ChatGPT Plus…")
+                                .desired_width(240.0),
+                        );
+                        if ui.add(theme::primary("Save name")).clicked() {
+                            let clean = ctrl.rename_account_buf.trim().to_owned();
+                            if clean.is_empty() {
+                                ctrl.config.account_nicknames.remove(&acct.account_key);
+                            } else {
+                                ctrl.config
+                                    .account_nicknames
+                                    .insert(acct.account_key.clone(), clean);
+                            }
+                            ctrl.renaming_account = None;
+                            config_changed = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            ctrl.renaming_account = None;
+                        }
+                    });
+                }
+
+                ui.add_space(5.0);
+                // When & Volumes summary line
+                let cache_str = acct
+                    .metrics
+                    .cache_hit_ratio()
+                    .map(|v| format!("{:.1}% cache", v * 100.0))
+                    .unwrap_or_else(|| "— cache".into());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    ui.label(
+                        RichText::new(format!(
+                            "WHEN USED: {}  (last {})",
+                            fmt_span(acct.first_used_unix, acct.last_used_unix),
+                            fmt_relative_age(acct.last_used_unix, now)
+                        ))
+                        .monospace()
+                        .size(10.5)
+                        .color(p.text),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "{} calls · {} tok · {cache_str} · Actual {} · Market ~{}",
+                            fmt_int(acct.metrics.calls),
+                            compact_tokens(acct.metrics.total_tokens),
+                            fmt_usd(acct.metrics.actual_billed_usd),
+                            fmt_usd(acct.metrics.market_equiv_usd)
+                        ))
+                        .monospace()
+                        .size(10.5)
+                        .color(tone),
+                    );
+                });
+
+                ui.add_space(3.0);
+                ui.label(
+                    RichText::new(format!("Models run on this account: {}", acct.models.join(", ")))
+                        .size(10.5)
+                        .color(p.muted),
+                );
+                if let Some(err) = &acct.last_error {
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new(format!("Latest provider error: {}", clip_str(err, 140)))
+                            .monospace()
+                            .size(10.0)
+                            .color(p.coral),
+                    );
+                }
+
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!(
+                        "PURPOSES / TASKS SERVED BY THIS ACCOUNT ({})",
+                        acct.purposes.len()
+                    ))
+                    .monospace()
+                    .size(9.5)
+                    .extra_letter_spacing(0.8)
+                    .color(p.muted),
+                );
+                ui.add_space(4.0);
+
+                let max_p_tok = acct
+                    .purposes
+                    .iter()
+                    .map(|x| x.metrics.total_tokens)
+                    .max()
+                    .unwrap_or(1)
+                    .max(1);
+                for purp in &acct.purposes {
+                    let row_resp = egui::Frame::new()
+                        .fill(p.field)
+                        .stroke(Stroke::new(0.8, p.hairline))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(clip_str(&purp.work_title, 96))
+                                        .strong()
+                                        .size(11.5)
+                                        .color(p.text),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} · Billed {} · Market ~{}",
+                                            compact_tokens(purp.metrics.total_tokens),
+                                            fmt_usd(purp.metrics.actual_billed_usd),
+                                            fmt_usd(purp.metrics.market_equiv_usd)
+                                        ))
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(p.accent),
+                                    );
+                                });
+                            });
+                            ui.add_space(3.0);
+                            mini_metric_bar(
+                                ui,
+                                purp.metrics.total_tokens,
+                                max_p_tok,
+                                purp.metrics.cache_hit_ratio(),
+                                &format!(
+                                    "When: {}  ·  Studio: {}  ·  {} calls  ·  {} cache",
+                                    fmt_span(purp.first_unix, purp.last_unix),
+                                    purp.workspace_name,
+                                    fmt_int(purp.metrics.calls),
+                                    purp.metrics
+                                        .cache_hit_ratio()
+                                        .map(|v| format!("{:.1}%", v * 100.0))
+                                        .unwrap_or_else(|| "—".into())
+                                ),
+                                p,
+                            );
+                        })
+                        .response
+                        .interact(Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Click to inspect this exact task in Observatory");
+                    if row_resp.clicked() {
+                        select_task_scope = Some((purp.workspace_dir.clone(), purp.work_id.clone()));
+                    }
+                    ui.add_space(4.0);
+                }
+            });
+        ui.add_space(8.0);
+    }
+
+    if config_changed {
+        ctrl.save_config();
+        ctrl.recompute();
+    }
+    if let Some(ak) = select_account_filter {
+        if ctrl.filter_account.as_deref() == Some(ak.as_str()) {
+            ctrl.filter_account = None;
+        } else {
+            ctrl.filter_account = Some(ak);
+            ctrl.tab = TrackerTab::Overview;
+        }
+        ctrl.recompute();
+    }
+    if let Some((ws, wid)) = select_task_scope {
+        ctrl.scope = TrackerScope::Task {
+            workspace: ws,
+            work_id: wid,
+        };
+        ctrl.tab = TrackerTab::Overview;
+        ctrl.recompute();
+    }
+}
+
+// ───────────────────────────── Tab 3: Breakdown ─────────────────────────────
 
 fn show_breakdown_tab(
     ui: &mut Ui,
@@ -1533,7 +2885,7 @@ fn show_breakdown_tab(
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let opts = [
-            (BreakdownKind::Tasks, format!("Tasks ({})", r.tasks.len())),
+            (BreakdownKind::Tasks, format!("Tasks / Purposes ({})", r.tasks.len())),
             (BreakdownKind::Models, format!("Models & Rates ({})", r.models.len())),
             (BreakdownKind::Personas, format!("Personas ({})", r.personas.len())),
             (BreakdownKind::Workspaces, format!("Workspaces ({})", r.workspaces.len())),
@@ -1549,10 +2901,10 @@ fn show_breakdown_tab(
 
     match ctrl.breakdown {
         BreakdownKind::Tasks => {
-            section_card(ui, p).show(ui, |ui| {
+            section_card(p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
-                    RichText::new("Per-Task Token Volume & Economics (click any task to scope)")
+                    RichText::new("Per-Task Token Volume, Account Used & Dates (click any task to scope)")
                         .strong()
                         .size(13.0)
                         .color(p.text),
@@ -1591,7 +2943,7 @@ fn show_breakdown_tab(
                                     badge(ui, "429 QUOTA", p.coral, p);
                                 }
                                 ui.label(
-                                    RichText::new(clip_str(&task.work_title, 58))
+                                    RichText::new(clip_str(&task.work_title, 56))
                                         .strong()
                                         .size(12.0)
                                         .color(p.text),
@@ -1616,7 +2968,9 @@ fn show_breakdown_tab(
                                 max_tok,
                                 task.metrics.cache_hit_ratio(),
                                 &format!(
-                                    "{} · {} calls · {} tok · {} cache",
+                                    "When: {}  ·  Account: {}  ·  Studio: {}  ·  {} calls · {} tok · {} cache",
+                                    fmt_span(task.first_call_unix, task.last_call_unix),
+                                    task.accounts_used.join(", "),
                                     task.workspace_name,
                                     task.metrics.calls,
                                     compact_tokens(task.metrics.total_tokens),
@@ -1646,7 +3000,7 @@ fn show_breakdown_tab(
         }
 
         BreakdownKind::Models => {
-            section_card(ui, p).show(ui, |ui| {
+            section_card(p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
                     RichText::new("Models, Billing Modes & Resolved Market Rates")
@@ -1671,7 +3025,12 @@ fn show_breakdown_tab(
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal_wrapped(|ui| {
-                                badge(ui, m.billing_mode.short_badge(), billing_color(m.billing_mode, p), p);
+                                badge(
+                                    ui,
+                                    m.billing_mode.short_badge(),
+                                    billing_color(m.billing_mode, p),
+                                    p,
+                                );
                                 ui.label(
                                     RichText::new(&m.model)
                                         .monospace()
@@ -1679,14 +3038,18 @@ fn show_breakdown_tab(
                                         .size(12.0)
                                         .color(p.text),
                                 );
-                                badge(ui, m.rate_source.label(), p.muted, p).on_hover_text(
-                                    format!("Resolved market rate via {} → {}", m.rate_source.label(), m.matched_id),
-                                );
+                                badge(ui, m.rate_source.label(), p.muted, p).on_hover_text(format!(
+                                    "Resolved market rate via {} → {}",
+                                    m.rate_source.label(),
+                                    m.matched_id
+                                ));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if ui
                                         .add(
                                             egui::Button::new(
-                                                RichText::new("Edit rate / mode").size(10.5).color(p.accent),
+                                                RichText::new("Edit rate / mode")
+                                                    .size(10.5)
+                                                    .color(p.accent),
                                             )
                                             .frame(false),
                                         )
@@ -1720,7 +3083,8 @@ fn show_breakdown_tab(
                                 max_tok,
                                 m.metrics.cache_hit_ratio(),
                                 &format!(
-                                    "{} · {} calls · {} tok · Rate: ${:.2} in / ${:.2} cache / ${:.2} out per 1M",
+                                    "When: {} · {} · {} calls · {} tok · Rate: ${:.2} in / ${:.2} cache / ${:.2} out per 1M",
+                                    fmt_span(m.first_unix, m.last_unix),
                                     m.provider_label,
                                     m.metrics.calls,
                                     compact_tokens(m.metrics.total_tokens),
@@ -1737,7 +3101,7 @@ fn show_breakdown_tab(
         }
 
         BreakdownKind::Personas => {
-            section_card(ui, p).show(ui, |ui| {
+            section_card(p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
                     RichText::new("Per-Persona Token & Cache Breakdown")
@@ -1769,6 +3133,7 @@ fn show_breakdown_tab(
                                         .color(p.text),
                                 );
                                 badge(ui, &per.primary_model, p.teal, p);
+                                badge(ui, &per.account_display, p.muted, p);
                                 if per.metrics.rate_limited_429 > 0 {
                                     badge(
                                         ui,
@@ -1797,7 +3162,8 @@ fn show_breakdown_tab(
                                 max_tok,
                                 per.metrics.cache_hit_ratio(),
                                 &format!(
-                                    "{} · {} calls ({} ok, {} rej, {} fail) · {} cache",
+                                    "When: {} · Studio: {} · {} calls ({} ok, {} rej, {} fail) · {} cache",
+                                    fmt_span(per.first_unix, per.last_unix),
                                     per.workspace_name,
                                     per.metrics.calls,
                                     per.metrics.accepted,
@@ -1817,10 +3183,10 @@ fn show_breakdown_tab(
         }
 
         BreakdownKind::Workspaces => {
-            section_card(ui, p).show(ui, |ui| {
+            section_card(p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
-                    RichText::new("Global Workspaces on This Machine (click to inspect)")
+                    RichText::new("Global Workspaces on This Machine")
                         .strong()
                         .size(13.0)
                         .color(p.text),
@@ -1863,7 +3229,9 @@ fn show_breakdown_tab(
                                     if ui
                                         .add(
                                             egui::Button::new(
-                                                RichText::new("Open studio →").size(10.5).color(p.teal),
+                                                RichText::new("Open studio →")
+                                                    .size(10.5)
+                                                    .color(p.teal),
                                             )
                                             .frame(false),
                                         )
@@ -1875,7 +3243,9 @@ fn show_breakdown_tab(
                                     if ui
                                         .add(
                                             egui::Button::new(
-                                                RichText::new("Filter scope").size(10.5).color(p.accent),
+                                                RichText::new("Filter scope")
+                                                    .size(10.5)
+                                                    .color(p.accent),
                                             )
                                             .frame(false),
                                         )
@@ -1905,7 +3275,9 @@ fn show_breakdown_tab(
                                 max_tok,
                                 ws.metrics.cache_hit_ratio(),
                                 &format!(
-                                    "{} calls · {} tok · {} cache",
+                                    "When: {}  ·  Account: {}  ·  {} calls · {} tok · {} cache",
+                                    fmt_span(ws.first_call_unix, ws.last_call_unix),
+                                    ws.accounts_used.join(", "),
                                     fmt_int(ws.metrics.calls),
                                     compact_tokens(ws.metrics.total_tokens),
                                     ws.metrics
@@ -1922,7 +3294,7 @@ fn show_breakdown_tab(
         }
 
         BreakdownKind::Providers => {
-            section_card(ui, p).show(ui, |ui| {
+            section_card(p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
                     RichText::new("Providers & Health Status")
@@ -1959,6 +3331,7 @@ fn show_breakdown_tab(
                                     billing_color(prov.billing_mode, p),
                                     p,
                                 );
+                                badge(ui, &fmt_utc_datetime(prov.last_call_unix), p.muted, p);
                                 if prov.quota_blocked_now {
                                     badge(ui, "QUOTA BLOCKED", p.coral, p);
                                 } else if let Some(code) = prov.last_status {
@@ -2031,7 +3404,7 @@ fn mini_metric_bar(
     ui.label(RichText::new(caption).size(10.5).color(p.muted));
 }
 
-// ───────────────────────────── Tab 3: Economics & Hosting ─────────────────────────────
+// ───────────────────────────── Tab 4: Economics & Hosting (+ Cost-Crossover Curve!) ─────────────────────────────
 
 fn show_economics_tab(
     ui: &mut Ui,
@@ -2051,19 +3424,22 @@ fn show_economics_tab(
         ui.add_space(6.0);
     }
 
-    // ── Section 1: Cloud Self-Hosted GPU Instance & Credits Ledger ──
-    section_card(ui, p).show(ui, |ui| {
+    // ── Section 1: Cloud Self-Hosted GPU Instance, Credits & Cost-Crossover Curve ──
+    section_card(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                RichText::new("Cloud Self-Hosted LLM — Instance Hours, Credits & Capacity Model")
+                RichText::new("Cloud Self-Hosted LLM — Instance Hours, Credits & Break-Even Curve")
                     .strong()
                     .size(13.5)
                     .color(p.text),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
-                    .checkbox(&mut ctrl.config.cloud_hosting.enabled, "Include in Overview KPIs")
+                    .checkbox(
+                        &mut ctrl.config.cloud_hosting.enabled,
+                        "Include in Observatory KPIs",
+                    )
                     .changed()
                 {
                     changed = true;
@@ -2072,14 +3448,13 @@ fn show_economics_tab(
         });
         ui.label(
             RichText::new(
-                "Model renting your own cloud GPU instance (e.g., RunPod, Lambda, AWS, GCP): actual compute hours × hourly rate, claimed grant credits vs. purchased credits, credit runway, break-even utilization, and hypothetical commercial API value.",
+                "Model renting your own cloud GPU instance (RunPod, Lambda, AWS, GCP): actual compute hours × hourly rate, claimed free credits vs. purchased credits, credit runway, and a live break-even curve vs. commercial token-billed APIs.",
             )
             .size(11.0)
             .color(p.muted),
         );
         ui.add_space(8.0);
 
-        // GPU Presets
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
             ui.label(RichText::new("Presets:").size(11.0).color(p.muted));
@@ -2106,7 +3481,6 @@ fn show_economics_tab(
         });
         ui.add_space(8.0);
 
-        // Editable cloud parameters grid
         egui::Grid::new("cloud-econ-grid")
             .num_columns(4)
             .spacing(vec2(14.0, 6.0))
@@ -2115,7 +3489,7 @@ fn show_economics_tab(
                 if ui
                     .add(
                         egui::TextEdit::singleline(&mut ctrl.config.cloud_hosting.instance_label)
-                            .desired_width(230.0),
+                            .desired_width(248.0),
                     )
                     .changed()
                 {
@@ -2181,7 +3555,9 @@ fn show_economics_tab(
                         .suffix(" out/s")
                         .fixed_decimals(0),
                     )
-                    .on_hover_text("Sustained output decode tokens/sec (prefill modeled at ~20× decode speed)")
+                    .on_hover_text(
+                        "Sustained output decode tokens/sec (prefill modeled at ~20× decode speed)",
+                    )
                     .changed()
                 {
                     changed = true;
@@ -2219,7 +3595,7 @@ fn show_economics_tab(
 
         ui.add_space(10.0);
 
-        // Visual Credit Burn & Runway Bar
+        // Credit Burn & Runway Bar
         let cs = &r.cloud_summary;
         let total_pool = (ctrl.config.cloud_hosting.claimed_credits_usd.max(0.0)
             + ctrl.config.cloud_hosting.purchased_credits_usd.max(0.0))
@@ -2258,6 +3634,31 @@ fn show_economics_tab(
         let (bar_rect, _) = ui.allocate_exact_size(vec2(bw, 14.0), Sense::hover());
         ui.painter()
             .rect_filled(bar_rect, CornerRadius::same(5), p.plinth);
+        // Subtle background zones showing Claimed Free pool vs Purchased pool capacity
+        let claimed_pool = ctrl.config.cloud_hosting.claimed_credits_usd.max(0.0);
+        let purchased_pool = ctrl.config.cloud_hosting.purchased_credits_usd.max(0.0);
+        let claimed_end_x = bar_rect.left()
+            + ((claimed_pool / total_pool).clamp(0.0, 1.0) as f32) * bar_rect.width();
+        let purch_end_x = bar_rect.left()
+            + (((claimed_pool + purchased_pool) / total_pool).clamp(0.0, 1.0) as f32)
+                * bar_rect.width();
+        if claimed_pool > 0.0 {
+            ui.painter().rect_filled(
+                Rect::from_min_max(bar_rect.min, pos2(claimed_end_x, bar_rect.bottom())),
+                CornerRadius::same(4),
+                p.green.gamma_multiply(if p.dark { 0.14 } else { 0.12 }),
+            );
+        }
+        if purchased_pool > 0.0 {
+            ui.painter().rect_filled(
+                Rect::from_min_max(
+                    pos2(claimed_end_x, bar_rect.top()),
+                    pos2(purch_end_x, bar_rect.bottom()),
+                ),
+                CornerRadius::same(4),
+                p.blue.gamma_multiply(if p.dark { 0.14 } else { 0.12 }),
+            );
+        }
         let mut x = bar_rect.left();
         for (amount, col) in [
             (cs.claimed_credits_used_usd, p.green),
@@ -2275,6 +3676,22 @@ fn show_economics_tab(
                 x = end_x;
             }
         }
+        // Crisp divider tick between Claimed Free credits and Purchased credits
+        if claimed_pool > 0.0 && purchased_pool > 0.0 {
+            ui.painter().line_segment(
+                [
+                    pos2(claimed_end_x, bar_rect.top() - 1.0),
+                    pos2(claimed_end_x, bar_rect.bottom() + 1.0),
+                ],
+                Stroke::new(1.2, p.border),
+            );
+        }
+        ui.painter().rect_stroke(
+            bar_rect,
+            CornerRadius::same(5),
+            Stroke::new(0.8, p.hairline),
+            StrokeKind::Inside,
+        );
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
@@ -2307,7 +3724,11 @@ fn show_economics_tab(
         });
 
         ui.add_space(10.0);
-        // 4 Computed Decision Tiles
+
+        // SIGNATURE VISUAL #5: Live Cloud GPU vs Commercial API Cost-Crossover Curve!
+        paint_cost_crossover_curve(ui, cs, p);
+
+        ui.add_space(10.0);
         let verdict_good = cs.self_host_vs_api_delta_usd >= 0.0;
         let verdict_title = if verdict_good {
             "SELF-HOSTING ADVANTAGE"
@@ -2373,12 +3794,7 @@ fn show_economics_tab(
                     .inner_margin(egui::Margin::symmetric(9, 7))
                     .show(col, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(
-                            RichText::new(k)
-                                .monospace()
-                                .size(9.0)
-                                .color(p.muted),
-                        );
+                        ui.label(RichText::new(k).monospace().size(9.0).color(p.muted));
                         ui.label(RichText::new(v).strong().size(15.0).color(tone));
                         ui.add(
                             egui::Label::new(RichText::new(sub).size(10.0).color(p.muted)).wrap(),
@@ -2424,6 +3840,188 @@ fn show_economics_tab(
     }
 }
 
+fn paint_cost_crossover_curve(
+    ui: &mut Ui,
+    cs: &super::pricing::CloudEconomicsSummary,
+    p: theme::Palette,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new("Cost-Crossover Curve  ·  Cloud GPU vs. Commercial Token API (0% → 100% GPU Utilization)")
+                .strong()
+                .size(11.5)
+                .color(p.text),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            legend_dot(ui, "Current workload", p.green, p);
+            legend_dot(ui, "Cloud GPU gross", p.blue, p);
+            legend_dot(ui, "Commercial API", p.accent, p);
+        });
+    });
+    ui.add_space(4.0);
+
+    let cw = ui.available_width().max(200.0);
+    let ch = 104.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(cw, ch), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(6), p.plinth);
+
+    let pad_l = 48.0_f32;
+    let pad_r = 16.0_f32;
+    let pad_t = 12.0_f32;
+    let pad_b = 20.0_f32;
+    let plot = Rect::from_min_max(
+        pos2(rect.left() + pad_l, rect.top() + pad_t),
+        pos2(rect.right() - pad_r, rect.bottom() - pad_b),
+    );
+    let max_y = cs
+        .hypothetical_capacity_api_value_usd
+        .max(cs.gross_compute_usd * 1.25)
+        .max(1.0);
+
+    let y_of = |usd: f64| -> f32 {
+        let frac = (usd / max_y).clamp(0.0, 1.0) as f32;
+        plot.bottom() - frac * plot.height()
+    };
+    let x_of = |pct: f64| -> f32 {
+        let frac = (pct / 100.0).clamp(0.0, 1.0) as f32;
+        plot.left() + frac * plot.width()
+    };
+
+    // Grid & Y labels
+    ui.painter().hline(
+        plot.x_range(),
+        plot.bottom(),
+        Stroke::new(0.8, p.border),
+    );
+    ui.painter().hline(
+        plot.x_range(),
+        plot.center().y,
+        Stroke::new(0.6, p.hairline),
+    );
+    ui.painter().text(
+        pos2(plot.left() - 6.0, plot.top()),
+        Align2::RIGHT_CENTER,
+        fmt_usd_short(max_y),
+        FontId::monospace(9.0),
+        p.muted,
+    );
+    ui.painter().text(
+        pos2(plot.left() - 6.0, plot.bottom()),
+        Align2::RIGHT_CENTER,
+        "$0",
+        FontId::monospace(9.0),
+        p.muted,
+    );
+    for pct in [0, 25, 50, 75, 100] {
+        ui.painter().text(
+            pos2(x_of(pct as f64), rect.bottom() - 9.0),
+            Align2::CENTER_CENTER,
+            format!("{pct}%"),
+            FontId::monospace(9.0),
+            p.muted,
+        );
+    }
+
+    // Shaded translucent emerald "Self-hosting savings zone" to the right of Break-even!
+    let gpu_y = y_of(cs.gross_compute_usd);
+    let api_100_y = y_of(cs.hypothetical_capacity_api_value_usd);
+    if let Some(be) = cs.breakeven_utilization_pct.filter(|&b| b > 0.0 && b < 100.0) {
+        let bx = x_of(be);
+        if cs.hypothetical_capacity_api_value_usd > cs.gross_compute_usd {
+            ui.painter().add(Shape::convex_polygon(
+                vec![
+                    pos2(bx, gpu_y),
+                    pos2(plot.right(), api_100_y),
+                    pos2(plot.right(), gpu_y),
+                ],
+                p.green.gamma_multiply(if p.dark { 0.11 } else { 0.10 }),
+                Stroke::NONE,
+            ));
+        }
+    }
+
+    // Commercial API sloping line: $0 at 0% -> hypothetical_capacity_api_value_usd at 100%
+    ui.painter().line_segment(
+        [pos2(x_of(0.0), y_of(0.0)), pos2(x_of(100.0), api_100_y)],
+        Stroke::new(2.0, p.accent),
+    );
+
+    // Cloud GPU flat gross line + crisp right-edge readout
+    ui.painter().line_segment(
+        [pos2(plot.left(), gpu_y), pos2(plot.right(), gpu_y)],
+        Stroke::new(2.0, p.blue),
+    );
+    ui.painter().text(
+        pos2(plot.right() - 4.0, (gpu_y - 8.0).max(plot.top() + 8.0)),
+        Align2::RIGHT_CENTER,
+        format!("{} GPU", fmt_usd_short(cs.gross_compute_usd)),
+        FontId::monospace(8.5),
+        p.blue,
+    );
+
+    // Break-even vertical marker
+    if let Some(be) = cs.breakeven_utilization_pct.filter(|&b| b > 0.0 && b <= 100.0) {
+        let bx = x_of(be);
+        ui.painter().line_segment(
+            [pos2(bx, plot.top()), pos2(bx, plot.bottom())],
+            Stroke::new(1.0, p.amber.gamma_multiply(0.8)),
+        );
+        ui.painter().text(
+            pos2((bx + 4.0).min(plot.right() - 78.0), plot.top() + 7.0),
+            Align2::LEFT_CENTER,
+            format!("Break-even {be:.1}%"),
+            FontId::monospace(9.0),
+            p.amber,
+        );
+    }
+
+    // Current workload glowing marker + non-overlapping pill callout cleanly offset above/below the line
+    let cur_x = x_of(cs.utilization_pct.clamp(0.0, 100.0));
+    let cur_api_usd = (cs.utilization_pct.clamp(0.0, 100.0) / 100.0)
+        * cs.hypothetical_capacity_api_value_usd;
+    let cur_y = y_of(cur_api_usd);
+    ui.painter()
+        .circle_filled(pos2(cur_x, cur_y), 7.5, p.green.gamma_multiply(0.25));
+    ui.painter()
+        .circle_filled(pos2(cur_x, cur_y), 4.0, p.green);
+
+    let now_txt = format!("Now ({:.1}%)", cs.utilization_pct);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(now_txt, FontId::monospace(9.5), p.green);
+    let pill_pad = vec2(6.0, 2.0);
+    let pill_sz = galley.size() + pill_pad * 2.0;
+    let pill_cx = if cs.utilization_pct > 75.0 {
+        (cur_x - pill_sz.x * 0.5 - 6.0).max(plot.left() + pill_sz.x * 0.5 + 4.0)
+    } else {
+        (cur_x + pill_sz.x * 0.5 + 6.0).min(plot.right() - pill_sz.x * 0.5 - 4.0)
+    };
+    // Place pill cleanly below the API line when near the top of the plot so it never overlaps the slope!
+    let pill_cy = if cur_y < plot.top() + 26.0 {
+        (cur_y + 15.0).min(gpu_y - 12.0).max(cur_y + 12.0)
+    } else {
+        (cur_y - 15.0).max(plot.top() + 9.0)
+    };
+    let pill_rect = Rect::from_center_size(pos2(pill_cx, pill_cy), pill_sz);
+    ui.painter().rect(
+        pill_rect,
+        CornerRadius::same(5),
+        p.panel.lerp_to_gamma(p.green, if p.dark { 0.16 } else { 0.10 }),
+        Stroke::new(0.8, p.green.gamma_multiply(0.65)),
+        StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        pos2(
+            pill_rect.left() + pill_pad.x,
+            pill_rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        p.green,
+    );
+}
+
 fn show_subscription_card(
     ui: &mut Ui,
     ctrl: &mut TrackerController,
@@ -2431,7 +4029,7 @@ fn show_subscription_card(
     p: theme::Palette,
 ) -> bool {
     let mut changed = false;
-    section_card(ui, p).show(ui, |ui| {
+    section_card(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.label(
             RichText::new("Subscription / OAuth API Value")
@@ -2499,7 +4097,7 @@ fn show_subscription_card(
                         ui.set_width(ui.available_width());
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
-                                RichText::new(&row.provider_label)
+                                RichText::new(&row.account_display)
                                     .strong()
                                     .size(12.0)
                                     .color(p.text),
@@ -2537,7 +4135,7 @@ fn show_local_hosting_card(
     p: theme::Palette,
 ) -> bool {
     let mut changed = false;
-    section_card(ui, p).show(ui, |ui| {
+    section_card(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             ui.label(
@@ -2557,7 +4155,7 @@ fn show_local_hosting_card(
         });
         ui.label(
             RichText::new(
-                "Track local machine inference (Ollama / vLLM / llama.cpp): optional electricity & hardware amortization vs. hypothetical cloud API spend.",
+                "Track local machine inference (Ollama / vLLM / llama.cpp): electricity & hardware amortization vs. hypothetical cloud API spend.",
             )
             .size(11.0)
             .color(p.muted),
@@ -2637,7 +4235,7 @@ fn show_rate_cards_section(
     p: theme::Palette,
 ) -> bool {
     let mut changed = false;
-    section_card(ui, p).show(ui, |ui| {
+    section_card(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.label(
             RichText::new("Market Benchmark & Per-Model Billing / Rate Overrides")
@@ -2654,16 +4252,17 @@ fn show_rate_cards_section(
         );
         ui.add_space(6.0);
 
-        // Fallback benchmark presets
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Fallback benchmark:").size(11.0).color(p.muted));
             for &(label, inp, cac, out) in BENCHMARK_RATE_PRESETS {
                 if ui
                     .add(
-                        egui::Button::new(RichText::new(format!("{label} (${inp:.2}/${out:.2})")).size(10.5))
-                            .fill(p.field)
-                            .stroke(Stroke::new(0.75, p.border))
-                            .corner_radius(CornerRadius::same(6)),
+                        egui::Button::new(
+                            RichText::new(format!("{label} (${inp:.2}/${out:.2})")).size(10.5),
+                        )
+                        .fill(p.field)
+                        .stroke(Stroke::new(0.75, p.border))
+                        .corner_radius(CornerRadius::same(6)),
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
@@ -2681,7 +4280,6 @@ fn show_rate_cards_section(
         });
         ui.add_space(6.0);
 
-        // Active custom model editor (when user clicks "Edit rate" on any model)
         if let Some(editing) = ctrl.editing_model.clone() {
             egui::Frame::new()
                 .fill(p.field)
@@ -2698,16 +4296,25 @@ fn show_rate_cards_section(
                                 .color(p.text),
                         );
                         ui.label("In $:");
-                        ui.add(egui::TextEdit::singleline(&mut ctrl.edit_in_str).desired_width(60.0));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut ctrl.edit_in_str).desired_width(60.0),
+                        );
                         ui.label("Cached $:");
                         ui.add(
-                            egui::TextEdit::singleline(&mut ctrl.edit_cached_str).desired_width(60.0),
+                            egui::TextEdit::singleline(&mut ctrl.edit_cached_str)
+                                .desired_width(60.0),
                         );
                         ui.label("Out $:");
-                        ui.add(egui::TextEdit::singleline(&mut ctrl.edit_out_str).desired_width(60.0));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut ctrl.edit_out_str).desired_width(60.0),
+                        );
                         if ui.add(theme::primary("Save rate")).clicked() {
                             let inp = ctrl.edit_in_str.trim().parse::<f64>().unwrap_or(0.5);
-                            let cac = ctrl.edit_cached_str.trim().parse::<f64>().unwrap_or(inp * 0.25);
+                            let cac = ctrl
+                                .edit_cached_str
+                                .trim()
+                                .parse::<f64>()
+                                .unwrap_or(inp * 0.25);
                             let out = ctrl.edit_out_str.trim().parse::<f64>().unwrap_or(2.0);
                             ctrl.config.custom_model_rates.insert(
                                 editing.clone(),
@@ -2737,7 +4344,6 @@ fn show_rate_cards_section(
             ui.add_space(6.0);
         }
 
-        // Search filter for observed models
         if r.models.len() > 3 {
             ui.add(
                 egui::TextEdit::singleline(&mut ctrl.model_search)
@@ -2748,7 +4354,6 @@ fn show_rate_cards_section(
         }
         let mq = ctrl.model_search.trim().to_ascii_lowercase();
 
-        // Observed models override table
         for m in &r.models {
             if !mq.is_empty() && !m.model.to_ascii_lowercase().contains(&mq) {
                 continue;
@@ -2813,7 +4418,7 @@ fn show_rate_cards_section(
     changed
 }
 
-// ───────────────────────────── Tab 4: Calls & Quotas ─────────────────────────────
+// ───────────────────────────── Tab 5: Calls & Quotas (With Exact Date, Account & Purpose!) ─────────────────────────────
 
 fn show_calls_tab(
     ui: &mut Ui,
@@ -2837,8 +4442,8 @@ fn show_calls_tab(
         ui.add_space(8.0);
         ui.add(
             egui::TextEdit::singleline(&mut ctrl.call_search)
-                .hint_text("Filter by persona, model, task, error…")
-                .desired_width(275.0),
+                .hint_text("Search account, model, purpose, error…")
+                .desired_width(335.0),
         );
     });
     ui.add_space(8.0);
@@ -2858,7 +4463,8 @@ fn show_calls_tab(
             if q.is_empty() {
                 return true;
             }
-            c.raw.actor_label.to_ascii_lowercase().contains(&q)
+            c.account_display.to_ascii_lowercase().contains(&q)
+                || c.raw.actor_label.to_ascii_lowercase().contains(&q)
                 || c.raw.model.to_ascii_lowercase().contains(&q)
                 || c.raw.work_title.to_ascii_lowercase().contains(&q)
                 || c.raw.workspace_name.to_ascii_lowercase().contains(&q)
@@ -2872,7 +4478,7 @@ fn show_calls_tab(
 
     ui.label(
         RichText::new(format!(
-            "Showing {} of {} matching invocations (newest first)",
+            "Showing {} of {} matching invocations (newest first · UTC timestamps)",
             filtered.len().min(120),
             filtered.len()
         ))
@@ -2916,6 +4522,12 @@ fn show_calls_tab(
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(fmt_utc_datetime_sec(c.created_unix))
+                            .monospace()
+                            .size(10.0)
+                            .color(p.muted),
+                    );
                     badge(ui, st_label, st_tone, p);
                     badge(
                         ui,
@@ -2924,13 +4536,13 @@ fn show_calls_tab(
                         p,
                     );
                     ui.label(
-                        RichText::new(&c.actor_label)
+                        RichText::new(&item.account_display)
                             .strong()
-                            .size(11.5)
+                            .size(11.0)
                             .color(p.text),
                     );
                     ui.label(
-                        RichText::new(&c.model)
+                        RichText::new(format!("· {} · {}", c.actor_label, c.model))
                             .monospace()
                             .size(10.5)
                             .color(p.muted),
@@ -2947,7 +4559,7 @@ fn show_calls_tab(
                             fmt_duration_ms(c.elapsed_ms)
                         ))
                         .monospace()
-                        .size(10.5)
+                        .size(10.0)
                         .color(p.muted),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2963,6 +4575,15 @@ fn show_calls_tab(
                         );
                     });
                 });
+                ui.label(
+                    RichText::new(format!(
+                        "Purpose: {} ({})",
+                        clip_str(&c.work_title, 72),
+                        c.workspace_name
+                    ))
+                    .size(10.5)
+                    .color(p.text.gamma_multiply(0.85)),
+                );
                 if c.tokens_reported {
                     let cache_pct = if c.input_tokens > 0 {
                         (c.cached_input_tokens as f64 / c.input_tokens as f64) * 100.0
@@ -2971,7 +4592,7 @@ fn show_calls_tab(
                     };
                     ui.label(
                         RichText::new(format!(
-                            "Tokens: {} total ({} in · {} cached [{:.0}%, saved {}] · {} out · {} reas) · {} · {} [{}]",
+                            "Tokens: {} total ({} in · {} cached [{:.0}%, saved {}] · {} out · {} reas)  [{}]",
                             fmt_int(c.total_tokens),
                             fmt_int(c.input_tokens),
                             fmt_int(c.cached_input_tokens),
@@ -2979,8 +4600,6 @@ fn show_calls_tab(
                             fmt_usd(item.cache_savings_usd),
                             fmt_int(c.output_tokens),
                             fmt_int(c.reasoning_tokens),
-                            c.workspace_name,
-                            clip_str(&c.work_title, 38),
                             item.rate_source.label()
                         ))
                         .monospace()

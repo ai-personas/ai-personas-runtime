@@ -1198,7 +1198,15 @@ impl App {
                                 .llm_tracker
                                 .workspace_summary
                                 .free_reqs_today
-                                .map(|(used, cap, _)| format!(" ({used}/{cap} free reqs today UTC)"))
+                                .map(|(used, cap, hit)| {
+                                    if hit && used < cap {
+                                        format!(" ({cap}/{cap} daily cap hit · {used} logged here)")
+                                    } else if hit {
+                                        format!(" ({cap}/{cap} daily cap hit · UTC)")
+                                    } else {
+                                        format!(" ({used}/{cap} free reqs today UTC)")
+                                    }
+                                })
                                 .unwrap_or_default();
                             ui.add(
                                 egui::Label::new(

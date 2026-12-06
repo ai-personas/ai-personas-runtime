@@ -1,5 +1,6 @@
 //! Fast incremental SQLite scanner & multi-scope aggregator (Per-Task,
-//! Workspace, and Global across all saved studios on the machine).
+//! Workspace, and Global across all saved studios) with full Account,
+//! Purpose, Date/Time, and Flow-Ribbon attribution.
 use super::pricing::{
     compute_cloud_economics, compute_token_cost, infer_billing_mode, now_unix, resolve_market_rate,
     BillingMode, CloudEconomicsSummary, EconomicsConfig, PricingCatalogCache, RateCard, RateSource,
@@ -14,6 +15,114 @@ use std::{
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
+
+// ───────────────────────────── Pure-Rust UTC Date/Time Formatting ─────────────────────────────
+
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// Howard Hinnant's civil-from-days algorithm (UTC). Returns `(year, month 1..=12, day 1..=31)`.
+pub fn utc_ymd(unix_secs: u64) -> (i64, u32, u32) {
+    let z = (unix_secs / 86_400) as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year, m as u32, d as u32)
+}
+
+pub fn utc_hms(unix_secs: u64) -> (u32, u32, u32) {
+    let rem = unix_secs % 86_400;
+    ((rem / 3600) as u32, ((rem % 3600) / 60) as u32, (rem % 60) as u32)
+}
+
+pub fn fmt_utc_date(unix_secs: u64) -> String {
+    if unix_secs == 0 {
+        return "—".to_owned();
+    }
+    let (_y, m, d) = utc_ymd(unix_secs);
+    let mon = MONTHS.get(m.saturating_sub(1) as usize).copied().unwrap_or("?");
+    format!("{mon} {d}")
+}
+
+pub fn fmt_utc_date_year(unix_secs: u64) -> String {
+    if unix_secs == 0 {
+        return "—".to_owned();
+    }
+    let (y, m, d) = utc_ymd(unix_secs);
+    let mon = MONTHS.get(m.saturating_sub(1) as usize).copied().unwrap_or("?");
+    format!("{mon} {d}, {y}")
+}
+
+pub fn fmt_utc_datetime(unix_secs: u64) -> String {
+    if unix_secs == 0 {
+        return "—".to_owned();
+    }
+    let (h, min, _s) = utc_hms(unix_secs);
+    format!("{} · {:02}:{:02} UTC", fmt_utc_date(unix_secs), h, min)
+}
+
+pub fn fmt_utc_datetime_sec(unix_secs: u64) -> String {
+    if unix_secs == 0 {
+        return "—".to_owned();
+    }
+    let (h, min, s) = utc_hms(unix_secs);
+    format!("{} {:02}:{:02}:{:02}", fmt_utc_date(unix_secs), h, min, s)
+}
+
+pub fn fmt_span(first_unix: u64, last_unix: u64) -> String {
+    if first_unix == 0 && last_unix == 0 {
+        return "No activity yet".to_owned();
+    }
+    let a = first_unix.min(last_unix);
+    let b = first_unix.max(last_unix);
+    let (ay, am, ad) = utc_ymd(a);
+    let (by, bm, bd) = utc_ymd(b);
+    let (ah, amin, _) = utc_hms(a);
+    let (bh, bmin, _) = utc_hms(b);
+    if (ay, am, ad) == (by, bm, bd) {
+        if a + 60 >= b {
+            format!("{} · {:02}:{:02} UTC", fmt_utc_date(a), ah, amin)
+        } else {
+            format!(
+                "{} · {:02}:{:02}–{:02}:{:02} UTC",
+                fmt_utc_date(a),
+                ah,
+                amin,
+                bh,
+                bmin
+            )
+        }
+    } else if ay == by {
+        format!("{} – {} ({by})", fmt_utc_date(a), fmt_utc_date(b))
+    } else {
+        format!("{} – {}", fmt_utc_date_year(a), fmt_utc_date_year(b))
+    }
+}
+
+pub fn fmt_relative_age(unix_secs: u64, now: u64) -> String {
+    if unix_secs == 0 {
+        return "—".to_owned();
+    }
+    let diff = now.saturating_sub(unix_secs);
+    if diff < 60 {
+        "just now".to_owned()
+    } else if diff < 3600 {
+        format!("{}m ago", diff / 60)
+    } else if diff < 86_400 {
+        format!("{}h ago", diff / 3600)
+    } else {
+        format!("{}d ago", diff / 86_400)
+    }
+}
+
+// ───────────────────────────── SQLite Incremental Scanner ─────────────────────────────
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FileStamp {
@@ -86,6 +195,11 @@ pub struct CallRecord {
     pub elapsed_ms: u64,
     pub transport_profile: String,
     pub provider_label: String,
+    /// Full cryptographic account binding hash (never a raw secret).
+    pub account_sha256: String,
+    /// Canonical account key: `<provider_label>::<short_hash>`.
+    pub account_key: String,
+    pub account_short: String,
     pub model: String,
     pub effort: String,
     pub input_tokens: u64,
@@ -156,7 +270,6 @@ impl TelemetryCache {
                 out.push(entry.clone());
             }
         }
-        // Sort most recently active workspace first.
         out.sort_by(|a, b| {
             let a_max = a.calls.iter().map(|c| c.updated_unix).max().unwrap_or(0);
             let b_max = b.calls.iter().map(|c| c.updated_unix).max().unwrap_or(0);
@@ -224,8 +337,10 @@ fn scan_workspace(dir: &Path, stamp: FileStamp) -> Result<WorkspaceTelemetry, St
     let mut actor_labels: HashMap<String, String> = HashMap::new();
     let mut actor_models: HashMap<String, String> = HashMap::new();
     let mut actor_profiles: HashMap<String, String> = HashMap::new();
+    let mut actor_accounts: HashMap<String, String> = HashMap::new();
     let mut default_model: Option<String> = None;
     let mut default_profile: Option<String> = None;
+    let mut default_account: Option<String> = None;
 
     if let Ok(mut stmt) = conn.prepare(
         "SELECT h.kind, h.id, o.bytes
@@ -267,6 +382,12 @@ fn scan_workspace(dir: &Path, stamp: FileStamp) -> Result<WorkspaceTelemetry, St
                         {
                             actor_profiles.insert(id.clone(), tp.to_owned());
                         }
+                        if let Some(acct) = body["provider"]["evidence"]["account_sha256"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                        {
+                            actor_accounts.insert(id.clone(), acct.to_owned());
+                        }
                     }
                     "config" => {
                         if let Some(m) = body["provider"]["model"]
@@ -280,6 +401,12 @@ fn scan_workspace(dir: &Path, stamp: FileStamp) -> Result<WorkspaceTelemetry, St
                             .filter(|s| !s.is_empty())
                         {
                             default_profile = Some(tp.to_owned());
+                        }
+                        if let Some(acct) = body["provider"]["evidence"]["account_sha256"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                        {
+                            default_account = Some(acct.to_owned());
                         }
                     }
                     _ => {}
@@ -335,7 +462,9 @@ fn scan_workspace(dir: &Path, stamp: FileStamp) -> Result<WorkspaceTelemetry, St
                     "ChatGPT OAuth"
                 } else if transport_profile.contains("anthropic") {
                     "Anthropic API key"
-                } else if transport_profile.contains("openai") || transport_profile.contains("platform") {
+                } else if transport_profile.contains("openai")
+                    || transport_profile.contains("platform")
+                {
                     "OpenAI API key"
                 } else if transport_profile == "unknown" {
                     "Unknown provider"
@@ -344,6 +473,25 @@ fn scan_workspace(dir: &Path, stamp: FileStamp) -> Result<WorkspaceTelemetry, St
                 }
             })
             .to_owned();
+
+        let account_sha256 = actor_accounts
+            .get(&actor)
+            .cloned()
+            .or_else(|| default_account.clone())
+            .or_else(|| {
+                rec["audit"]["configuration_sha256"]
+                    .as_str()
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_default();
+        let account_short = if account_sha256.len() >= 8 {
+            account_sha256[..8].to_owned()
+        } else if !account_sha256.is_empty() {
+            account_sha256.clone()
+        } else {
+            "default".to_owned()
+        };
+        let account_key = format!("{provider_label}::{account_short}");
 
         let model = rec["reported_model"]
             .as_str()
@@ -456,6 +604,9 @@ fn scan_workspace(dir: &Path, stamp: FileStamp) -> Result<WorkspaceTelemetry, St
             elapsed_ms,
             transport_profile,
             provider_label,
+            account_sha256,
+            account_key,
+            account_short,
             model,
             effort,
             input_tokens,
@@ -483,6 +634,8 @@ fn scan_workspace(dir: &Path, stamp: FileStamp) -> Result<WorkspaceTelemetry, St
         calls,
     })
 }
+
+// ───────────────────────────── Scopes, Filters & Metrics ─────────────────────────────
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TrackerScope {
@@ -612,7 +765,6 @@ impl MetricBucket {
             self.actual_billed_usd += actual_usd;
             self.actual_billed_calls += 1;
         } else if matches!(billing, BillingMode::PayPerToken) && c.tokens_reported {
-            // Paid API call without provider-reported charge: market rate is the estimated billed charge.
             self.actual_billed_usd += market_usd;
             self.actual_billed_calls += 1;
         }
@@ -623,6 +775,87 @@ impl MetricBucket {
     }
 }
 
+// ───────────────────────────── Attribution Rows & Flow Graph ─────────────────────────────
+
+#[derive(Clone, Debug)]
+pub struct AccountPurposeRow {
+    pub workspace_dir: PathBuf,
+    pub workspace_name: String,
+    pub work_id: String,
+    pub work_title: String,
+    pub first_unix: u64,
+    pub last_unix: u64,
+    pub metrics: MetricBucket,
+}
+
+#[derive(Clone, Debug)]
+pub struct AccountRow {
+    pub account_key: String,
+    pub display_name: String,
+    pub short_hash: String,
+    pub safe_key_label: Option<String>,
+    pub provider_label: String,
+    pub billing_mode: BillingMode,
+    pub metrics: MetricBucket,
+    pub first_used_unix: u64,
+    pub last_used_unix: u64,
+    pub quota_blocked_now: bool,
+    pub last_error: Option<String>,
+    pub models: Vec<String>,
+    pub purposes: Vec<AccountPurposeRow>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DayBucket {
+    pub day_start_unix: u64,
+    pub day_label: String,
+    pub first_unix: u64,
+    pub last_unix: u64,
+    pub calls: u64,
+    pub tokens: u64,
+    pub cached_tokens: u64,
+    pub actual_usd: f64,
+    pub market_usd: f64,
+    pub rate_limited: u64,
+    pub accounts: Vec<String>,
+    pub primary_purpose: String,
+    pub purposes_count: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct FlowNode {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub billing_mode: Option<BillingMode>,
+    pub tokens: u64,
+    pub cached_tokens: u64,
+    pub market_usd: f64,
+    pub actual_usd: f64,
+    pub calls: u64,
+    pub span_label: String,
+    pub quota_blocked: bool,
+    pub workspace_dir: Option<PathBuf>,
+    pub work_id: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FlowLink {
+    pub from_idx: usize,
+    pub to_idx: usize,
+    pub tokens: u64,
+    pub cached_tokens: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FlowGraph {
+    pub accounts: Vec<FlowNode>,
+    pub models: Vec<FlowNode>,
+    pub purposes: Vec<FlowNode>,
+    pub acct_to_model: Vec<FlowLink>,
+    pub model_to_purpose: Vec<FlowLink>,
+}
+
 #[derive(Clone, Debug)]
 pub struct ProviderRow {
     pub provider_label: String,
@@ -631,7 +864,6 @@ pub struct ProviderRow {
     pub last_status: Option<u16>,
     pub last_error: Option<String>,
     pub quota_blocked_now: bool,
-    pub last_rate_limit: Option<RateLimitDiagnostic>,
     pub last_call_unix: u64,
 }
 
@@ -644,6 +876,8 @@ pub struct ModelRow {
     pub rate_source: RateSource,
     pub matched_id: String,
     pub metrics: MetricBucket,
+    pub first_unix: u64,
+    pub last_unix: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -654,7 +888,9 @@ pub struct TaskRow {
     pub work_title: String,
     pub open: bool,
     pub metrics: MetricBucket,
+    pub first_call_unix: u64,
     pub last_call_unix: u64,
+    pub accounts_used: Vec<String>,
     pub quota_blocked_now: bool,
 }
 
@@ -663,6 +899,9 @@ pub struct PersonaRow {
     pub workspace_name: String,
     pub actor_label: String,
     pub primary_model: String,
+    pub account_display: String,
+    pub first_unix: u64,
+    pub last_unix: u64,
     pub metrics: MetricBucket,
 }
 
@@ -672,13 +911,17 @@ pub struct WorkspaceRow {
     pub name: String,
     pub work_count: usize,
     pub metrics: MetricBucket,
+    pub first_call_unix: u64,
     pub last_call_unix: u64,
+    pub accounts_used: Vec<String>,
     pub quota_blocked_now: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct SeriesPoint {
-    pub label: String,
+    pub start_unix: u64,
+    pub axis_label: String,
+    pub span_label: String,
     pub input_fresh: u64,
     pub input_cached: u64,
     pub output_tokens: u64,
@@ -686,18 +929,21 @@ pub struct SeriesPoint {
     pub market_usd: f64,
     pub calls: u64,
     pub rate_limited: u64,
+    pub accounts_summary: String,
+    pub purposes_summary: String,
 }
 
 #[derive(Clone, Debug)]
 pub struct QuotaAlert {
-    pub provider_label: String,
+    pub account_display: String,
     pub model: String,
-    pub workspace_name: String,
+    pub models_count: usize,
+    pub work_title: String,
     pub http_status: u16,
     pub is_daily_free_limit: bool,
     pub is_quota_exhausted: bool,
     pub active_now: bool,
-    pub consecutive_failures: u64,
+    pub total_hits: u64,
     pub message: String,
     pub last_seen_unix: u64,
     pub rate_limit: Option<RateLimitDiagnostic>,
@@ -705,7 +951,7 @@ pub struct QuotaAlert {
 
 #[derive(Clone, Debug)]
 pub struct SubscriptionRoiRow {
-    pub provider_label: String,
+    pub account_display: String,
     pub plan_label: String,
     pub monthly_usd: f64,
     pub tokens: u64,
@@ -726,6 +972,7 @@ pub struct LocalEconomicsSummary {
 #[derive(Clone, Debug)]
 pub struct EnrichedCall {
     pub raw: CallRecord,
+    pub account_display: String,
     pub billing_mode: BillingMode,
     pub actual_usd: f64,
     pub market_equiv_usd: f64,
@@ -744,8 +991,13 @@ pub struct OpenRouterFreeQuotaStatus {
 #[derive(Clone, Debug)]
 pub struct TrackerRollup {
     pub total: MetricBucket,
+    pub first_call_unix: u64,
+    pub last_call_unix: u64,
     pub active_runtime_hours: f64,
     pub by_billing: BTreeMap<BillingMode, MetricBucket>,
+    pub accounts: Vec<AccountRow>,
+    pub daily: Vec<DayBucket>,
+    pub flow: FlowGraph,
     pub providers: Vec<ProviderRow>,
     pub models: Vec<ModelRow>,
     pub tasks: Vec<TaskRow>,
@@ -760,7 +1012,37 @@ pub struct TrackerRollup {
     pub recent_calls: Vec<EnrichedCall>,
 }
 
-/// Estimate active execution hours across calls (summing call spans while capping idle gaps at 10m).
+fn resolve_account_display(
+    c: &CallRecord,
+    config: &EconomicsConfig,
+    openrouter_quota: Option<&OpenRouterKeyQuota>,
+) -> (String, Option<String>) {
+    let matched_or_label = openrouter_quota
+        .filter(|q| {
+            c.transport_profile.contains("openrouter")
+                && (q.matched_account_hashes.iter().any(|h| h == &c.account_sha256)
+                    || q.label.is_some())
+        })
+        .and_then(|q| q.label.clone());
+
+    if let Some(nick) = config
+        .account_nicknames
+        .get(&c.account_key)
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return (nick.to_owned(), matched_or_label);
+    }
+    if let Some(lbl) = &matched_or_label {
+        return (format!("OpenRouter ({lbl})"), Some(lbl.clone()));
+    }
+    (
+        format!("{} · #{}", c.provider_label, c.account_short),
+        None,
+    )
+}
+
 fn estimate_active_hours(calls: &[&CallRecord]) -> f64 {
     if calls.is_empty() {
         return 0.0;
@@ -796,6 +1078,8 @@ pub fn compute_rollup(
     all_workspaces: &[WorkspaceTelemetry],
     scope: &TrackerScope,
     window: TimeWindow,
+    filter_account: Option<&str>,
+    filter_day_utc: Option<u64>,
     catalog: &PricingCatalogCache,
     config: &EconomicsConfig,
     openrouter_quota: Option<&OpenRouterKeyQuota>,
@@ -804,8 +1088,7 @@ pub fn compute_rollup(
     let cutoff = window.cutoff_unix(now);
     let today_utc_start = now - (now % 86_400);
 
-    // Count global OpenRouter free-tier requests today UTC regardless of selected scope,
-    // because the provider enforces the 50/day limit globally per API key.
+    // Count global OpenRouter free-tier requests today UTC regardless of scope.
     let mut or_free_today: u64 = 0;
     let mut or_daily_hit_today = false;
     let mut saw_openrouter = openrouter_quota.is_some();
@@ -823,7 +1106,7 @@ pub fn compute_rollup(
                 if billing == BillingMode::FreeApi && c.created_unix >= today_utc_start {
                     if c.is_daily_free_limit {
                         or_daily_hit_today = true;
-                    } else if c.state != "provider_failed" || c.http_status == Some(200) {
+                    } else if c.state != "provider_failed" {
                         or_free_today += 1;
                     }
                 }
@@ -843,8 +1126,8 @@ pub fn compute_rollup(
         }
     });
 
-    // Collect matching calls for the requested scope and time window.
-    let mut matched: Vec<&CallRecord> = Vec::new();
+    // Collect scope-matched calls (before day filter so the daily strip stays visible for selection).
+    let mut scope_calls: Vec<&CallRecord> = Vec::new();
     let mut work_open_map: HashMap<(PathBuf, String), bool> = HashMap::new();
     for ws in all_workspaces {
         for (wid, meta) in &ws.works {
@@ -867,34 +1150,79 @@ pub fn compute_rollup(
                     continue;
                 }
             }
-            matched.push(c);
+            if let Some(fa) = filter_account {
+                if c.account_key != fa {
+                    continue;
+                }
+            }
+            scope_calls.push(c);
         }
     }
-    matched.sort_by_key(|c| (c.created_unix, c.updated_unix));
+    scope_calls.sort_by_key(|c| (c.created_unix, c.updated_unix));
+
+    // Build daily buckets across scope_calls (so user can click any day to filter/unfilter!).
+    let daily = build_daily_buckets(&scope_calls, catalog, config, openrouter_quota);
+
+    // Apply optional day filter.
+    let matched: Vec<&CallRecord> = match filter_day_utc {
+        Some(day_start) => {
+            let day_end = day_start.saturating_add(86_400);
+            scope_calls
+                .into_iter()
+                .filter(|c| c.created_unix >= day_start && c.created_unix < day_end)
+                .collect()
+        }
+        None => scope_calls,
+    };
 
     let active_runtime_hours = estimate_active_hours(&matched);
+    let first_call_unix = matched.first().map(|c| c.created_unix).unwrap_or(0);
+    let last_call_unix = matched
+        .iter()
+        .map(|c| c.updated_unix.max(c.created_unix))
+        .max()
+        .unwrap_or(0);
 
     let mut total = MetricBucket::default();
     let mut by_billing: BTreeMap<BillingMode, MetricBucket> = BTreeMap::new();
     let mut provider_map: BTreeMap<String, ProviderRow> = BTreeMap::new();
     let mut model_map: BTreeMap<(String, String), ModelRow> = BTreeMap::new();
     let mut task_map: BTreeMap<(PathBuf, String), TaskRow> = BTreeMap::new();
+    let mut task_acct_sets: HashMap<(PathBuf, String), BTreeSet<String>> = HashMap::new();
     let mut persona_map: BTreeMap<(String, String), PersonaRow> = BTreeMap::new();
     let mut ws_map: BTreeMap<PathBuf, WorkspaceRow> = BTreeMap::new();
+    let mut ws_acct_sets: HashMap<PathBuf, BTreeSet<String>> = HashMap::new();
 
-    // Track per-(workspace, provider) trailing consecutive failures for live quota alert status.
-    let mut trail_state: BTreeMap<(String, String), (u64, Option<&CallRecord>)> = BTreeMap::new();
+    // Per-account tracking + nested purposes per account.
+    struct AcctAcc {
+        row: AccountRow,
+        models: BTreeSet<String>,
+        purposes: BTreeMap<(PathBuf, String), AccountPurposeRow>,
+    }
+    let mut account_map: BTreeMap<String, AcctAcc> = BTreeMap::new();
+
+    // Flow ribbon accumulators: (tokens, cached_tokens)
+    let mut flow_acct_model: BTreeMap<(String, String), (u64, u64)> = BTreeMap::new();
+    let mut flow_model_purpose: BTreeMap<(String, (PathBuf, String)), (u64, u64)> = BTreeMap::new();
+
+    // Trailing quota alerts grouped per account_key: (consec_trailing, total_hits, models_hit, latest_call)
+    let mut trail_state: BTreeMap<
+        String,
+        (u64, u64, BTreeSet<String>, Option<(&CallRecord, String)>),
+    > = BTreeMap::new();
     let mut enriched_calls: Vec<EnrichedCall> = Vec::with_capacity(matched.len());
 
-    // Pre-populate workspace list in Global scope so even 0-call-in-window workspaces remain visible.
-    if matches!(scope, TrackerScope::Global) {
+    if matches!(scope, TrackerScope::Global) && filter_account.is_none() && filter_day_utc.is_none()
+    {
         for ws in all_workspaces {
             ws_map.entry(ws.dir.clone()).or_insert_with(|| WorkspaceRow {
                 dir: ws.dir.clone(),
                 name: ws.name.clone(),
                 work_count: ws.works.len(),
                 metrics: MetricBucket::default(),
+                first_call_unix: 0,
                 last_call_unix: 0,
+                accounts_used: Vec::new(),
                 quota_blocked_now: false,
             });
         }
@@ -926,6 +1254,7 @@ pub fn compute_rollup(
                 None => (0.0, false),
             },
         };
+        let (acct_display, safe_key_lbl) = resolve_account_display(c, config, openrouter_quota);
 
         total.accumulate(
             c,
@@ -946,6 +1275,90 @@ pub fn compute_rollup(
             breakdown.cache_savings_usd,
         );
 
+        // Account accumulator
+        let acct_entry = account_map
+            .entry(c.account_key.clone())
+            .or_insert_with(|| AcctAcc {
+                row: AccountRow {
+                    account_key: c.account_key.clone(),
+                    display_name: acct_display.clone(),
+                    short_hash: c.account_short.clone(),
+                    safe_key_label: safe_key_lbl.clone(),
+                    provider_label: c.provider_label.clone(),
+                    billing_mode: billing,
+                    metrics: MetricBucket::default(),
+                    first_used_unix: c.created_unix,
+                    last_used_unix: c.updated_unix.max(c.created_unix),
+                    quota_blocked_now: false,
+                    last_error: None,
+                    models: Vec::new(),
+                    purposes: Vec::new(),
+                },
+                models: BTreeSet::new(),
+                purposes: BTreeMap::new(),
+            });
+        acct_entry.row.metrics.accumulate(
+            c,
+            billing,
+            actual_usd,
+            has_actual,
+            breakdown.market_equiv_usd,
+            breakdown.uncached_equiv_usd,
+            breakdown.cache_savings_usd,
+        );
+        acct_entry.models.insert(c.model.clone());
+        if c.created_unix > 0 && c.created_unix < acct_entry.row.first_used_unix {
+            acct_entry.row.first_used_unix = c.created_unix;
+        }
+        let c_end = c.updated_unix.max(c.created_unix);
+        if c_end >= acct_entry.row.last_used_unix {
+            acct_entry.row.last_used_unix = c_end;
+            acct_entry.row.billing_mode = billing;
+            if c.state == "provider_failed" {
+                acct_entry.row.quota_blocked_now = c.is_quota_error || c.is_rate_limit;
+                acct_entry.row.last_error = c.error_message.clone();
+            } else if matches!(c.state.as_str(), "accepted" | "probe_complete" | "rejected") {
+                acct_entry.row.quota_blocked_now = false;
+                acct_entry.row.last_error = None;
+            }
+        }
+        let ap = acct_entry
+            .purposes
+            .entry((c.workspace_dir.clone(), c.work_id.clone()))
+            .or_insert_with(|| AccountPurposeRow {
+                workspace_dir: c.workspace_dir.clone(),
+                workspace_name: c.workspace_name.clone(),
+                work_id: c.work_id.clone(),
+                work_title: c.work_title.clone(),
+                first_unix: c.created_unix,
+                last_unix: c_end,
+                metrics: MetricBucket::default(),
+            });
+        ap.first_unix = ap.first_unix.min(c.created_unix);
+        ap.last_unix = ap.last_unix.max(c_end);
+        ap.metrics.accumulate(
+            c,
+            billing,
+            actual_usd,
+            has_actual,
+            breakdown.market_equiv_usd,
+            breakdown.uncached_equiv_usd,
+            breakdown.cache_savings_usd,
+        );
+
+        // Flow links
+        let am = flow_acct_model
+            .entry((c.account_key.clone(), c.model.clone()))
+            .or_insert((0, 0));
+        am.0 = am.0.saturating_add(c.total_tokens);
+        am.1 = am.1.saturating_add(c.cached_input_tokens);
+
+        let mp = flow_model_purpose
+            .entry((c.model.clone(), (c.workspace_dir.clone(), c.work_id.clone())))
+            .or_insert((0, 0));
+        mp.0 = mp.0.saturating_add(c.total_tokens);
+        mp.1 = mp.1.saturating_add(c.cached_input_tokens);
+
         // Provider row
         let prow = provider_map
             .entry(c.provider_label.clone())
@@ -956,7 +1369,6 @@ pub fn compute_rollup(
                 last_status: None,
                 last_error: None,
                 quota_blocked_now: false,
-                last_rate_limit: None,
                 last_call_unix: 0,
             });
         prow.metrics.accumulate(
@@ -968,14 +1380,11 @@ pub fn compute_rollup(
             breakdown.uncached_equiv_usd,
             breakdown.cache_savings_usd,
         );
-        if c.updated_unix >= prow.last_call_unix {
-            prow.last_call_unix = c.updated_unix;
+        if c_end >= prow.last_call_unix {
+            prow.last_call_unix = c_end;
             prow.billing_mode = billing;
             if c.http_status.is_some() {
                 prow.last_status = c.http_status;
-            }
-            if c.rate_limit.is_some() {
-                prow.last_rate_limit = c.rate_limit.clone();
             }
             if c.state == "provider_failed" {
                 prow.last_error = c.error_message.clone();
@@ -997,7 +1406,11 @@ pub fn compute_rollup(
                 rate_source: resolved.source,
                 matched_id: resolved.matched_id.clone(),
                 metrics: MetricBucket::default(),
+                first_unix: c.created_unix,
+                last_unix: c_end,
             });
+        mrow.first_unix = mrow.first_unix.min(c.created_unix);
+        mrow.last_unix = mrow.last_unix.max(c_end);
         mrow.metrics.accumulate(
             c,
             billing,
@@ -1011,6 +1424,10 @@ pub fn compute_rollup(
         // Task row
         let tkey = (c.workspace_dir.clone(), c.work_id.clone());
         let is_open = *work_open_map.get(&tkey).unwrap_or(&true);
+        task_acct_sets
+            .entry(tkey.clone())
+            .or_default()
+            .insert(acct_display.clone());
         let trow = task_map.entry(tkey).or_insert_with(|| TaskRow {
             workspace_dir: c.workspace_dir.clone(),
             workspace_name: c.workspace_name.clone(),
@@ -1018,9 +1435,12 @@ pub fn compute_rollup(
             work_title: c.work_title.clone(),
             open: is_open,
             metrics: MetricBucket::default(),
-            last_call_unix: 0,
+            first_call_unix: c.created_unix,
+            last_call_unix: c_end,
+            accounts_used: Vec::new(),
             quota_blocked_now: false,
         });
+        trow.first_call_unix = trow.first_call_unix.min(c.created_unix);
         trow.metrics.accumulate(
             c,
             billing,
@@ -1030,8 +1450,8 @@ pub fn compute_rollup(
             breakdown.uncached_equiv_usd,
             breakdown.cache_savings_usd,
         );
-        if c.updated_unix >= trow.last_call_unix {
-            trow.last_call_unix = c.updated_unix;
+        if c_end >= trow.last_call_unix {
+            trow.last_call_unix = c_end;
             if c.state == "provider_failed" {
                 trow.quota_blocked_now = c.is_quota_error || c.is_rate_limit;
             } else if matches!(c.state.as_str(), "accepted" | "probe_complete") {
@@ -1045,9 +1465,15 @@ pub fn compute_rollup(
             workspace_name: c.workspace_name.clone(),
             actor_label: c.actor_label.clone(),
             primary_model: c.model.clone(),
+            account_display: acct_display.clone(),
+            first_unix: c.created_unix,
+            last_unix: c_end,
             metrics: MetricBucket::default(),
         });
         arow.primary_model = c.model.clone();
+        arow.account_display = acct_display.clone();
+        arow.first_unix = arow.first_unix.min(c.created_unix);
+        arow.last_unix = arow.last_unix.max(c_end);
         arow.metrics.accumulate(
             c,
             billing,
@@ -1059,6 +1485,10 @@ pub fn compute_rollup(
         );
 
         // Workspace row
+        ws_acct_sets
+            .entry(c.workspace_dir.clone())
+            .or_default()
+            .insert(acct_display.clone());
         let wrow = ws_map
             .entry(c.workspace_dir.clone())
             .or_insert_with(|| WorkspaceRow {
@@ -1070,9 +1500,14 @@ pub fn compute_rollup(
                     .map(|w| w.works.len())
                     .unwrap_or(1),
                 metrics: MetricBucket::default(),
-                last_call_unix: 0,
+                first_call_unix: c.created_unix,
+                last_call_unix: c_end,
+                accounts_used: Vec::new(),
                 quota_blocked_now: false,
             });
+        if wrow.first_call_unix == 0 || c.created_unix < wrow.first_call_unix {
+            wrow.first_call_unix = c.created_unix;
+        }
         wrow.metrics.accumulate(
             c,
             billing,
@@ -1082,8 +1517,8 @@ pub fn compute_rollup(
             breakdown.uncached_equiv_usd,
             breakdown.cache_savings_usd,
         );
-        if c.updated_unix >= wrow.last_call_unix {
-            wrow.last_call_unix = c.updated_unix;
+        if c_end >= wrow.last_call_unix {
+            wrow.last_call_unix = c_end;
             if c.state == "provider_failed" {
                 wrow.quota_blocked_now = c.is_quota_error || c.is_rate_limit;
             } else if matches!(c.state.as_str(), "accepted" | "probe_complete") {
@@ -1091,12 +1526,15 @@ pub fn compute_rollup(
             }
         }
 
-        // Trailing quota failure tracking
-        let tk = (c.workspace_name.clone(), c.provider_label.clone());
-        let entry = trail_state.entry(tk).or_insert((0, None));
+        // Trailing quota failure tracking per account (aggregates hits across models)
+        let entry = trail_state
+            .entry(c.account_key.clone())
+            .or_insert_with(|| (0, 0, BTreeSet::new(), None));
         if c.state == "provider_failed" && (c.is_quota_error || c.is_rate_limit) {
             entry.0 += 1;
-            entry.1 = Some(c);
+            entry.1 += 1;
+            entry.2.insert(c.model.clone());
+            entry.3 = Some((c, acct_display.clone()));
         } else if matches!(c.state.as_str(), "accepted" | "probe_complete") {
             entry.0 = 0;
         }
@@ -1110,6 +1548,7 @@ pub fn compute_rollup(
         };
         enriched_calls.push(EnrichedCall {
             raw: c.clone(),
+            account_display: acct_display,
             billing_mode: billing,
             actual_usd: effective_actual,
             market_equiv_usd: breakdown.market_equiv_usd,
@@ -1118,10 +1557,59 @@ pub fn compute_rollup(
         });
     }
 
-    // Build quota alerts (active first, then recent historical).
+    // Finalize AccountRows
+    let mut accounts: Vec<AccountRow> = account_map
+        .into_values()
+        .map(|mut acc| {
+            acc.row.models = acc.models.into_iter().collect();
+            let mut ps: Vec<AccountPurposeRow> = acc.purposes.into_values().collect();
+            ps.sort_by(|a, b| b.metrics.total_tokens.cmp(&a.metrics.total_tokens));
+            acc.row.purposes = ps;
+            acc.row
+        })
+        .collect();
+    accounts.sort_by(|a, b| b.metrics.total_tokens.cmp(&a.metrics.total_tokens));
+
+    // Attach account names to TaskRows & WorkspaceRows
+    for (k, trow) in &mut task_map {
+        if let Some(s) = task_acct_sets.remove(k) {
+            trow.accounts_used = s.into_iter().collect();
+        }
+    }
+    for (k, wrow) in &mut ws_map {
+        if let Some(s) = ws_acct_sets.remove(k) {
+            wrow.accounts_used = s.into_iter().collect();
+        }
+    }
+
+    let mut providers: Vec<_> = provider_map.into_values().collect();
+    providers.sort_by(|a, b| b.metrics.total_tokens.cmp(&a.metrics.total_tokens));
+
+    let mut models: Vec<_> = model_map.into_values().collect();
+    models.sort_by(|a, b| b.metrics.total_tokens.cmp(&a.metrics.total_tokens));
+
+    let mut tasks: Vec<_> = task_map.into_values().collect();
+    tasks.sort_by(|a, b| b.last_call_unix.cmp(&a.last_call_unix));
+
+    let mut personas: Vec<_> = persona_map.into_values().collect();
+    personas.sort_by(|a, b| b.metrics.total_tokens.cmp(&a.metrics.total_tokens));
+
+    let mut workspaces: Vec<_> = ws_map.into_values().collect();
+    workspaces.sort_by(|a, b| b.metrics.total_tokens.cmp(&a.metrics.total_tokens));
+
+    // Build 3-column FlowGraph (Account -> Model -> Purpose)
+    let flow = build_flow_graph(
+        &accounts,
+        &models,
+        &tasks,
+        &flow_acct_model,
+        &flow_model_purpose,
+    );
+
+    // Build quota alerts (grouped per account so total 429s across all models are visible)
     let mut quota_alerts: Vec<QuotaAlert> = Vec::new();
-    for ((_ws, _prov), (consec, maybe_call)) in trail_state {
-        if let Some(c) = maybe_call {
+    for (_acct, (consec, total_hits, models_hit, maybe_call)) in trail_state {
+        if let Some((c, acct_display)) = maybe_call {
             let msg = c.error_message.clone().unwrap_or_else(|| {
                 if c.is_daily_free_limit {
                     "Daily free-model request quota reached (HTTP 429)".to_owned()
@@ -1135,16 +1623,17 @@ pub fn compute_rollup(
                 }
             });
             quota_alerts.push(QuotaAlert {
-                provider_label: c.provider_label.clone(),
+                account_display: acct_display,
                 model: c.model.clone(),
-                workspace_name: c.workspace_name.clone(),
+                models_count: models_hit.len().max(1),
+                work_title: c.work_title.clone(),
                 http_status: c.http_status.unwrap_or(429),
                 is_daily_free_limit: c.is_daily_free_limit,
                 is_quota_exhausted: c.is_quota_error,
                 active_now: consec > 0,
-                consecutive_failures: consec.max(1),
+                total_hits: total_hits.max(consec).max(1),
                 message: msg,
-                last_seen_unix: c.updated_unix,
+                last_seen_unix: c.updated_unix.max(c.created_unix),
                 rate_limit: c.rate_limit.clone(),
             });
         }
@@ -1155,33 +1644,33 @@ pub fn compute_rollup(
             .then_with(|| b.last_seen_unix.cmp(&a.last_seen_unix))
     });
 
-    // Build chronological time-series (up to 32 visual bars).
+    // Chronological series with real dates, accounts, and purposes!
     let series = build_series(&enriched_calls);
 
-    // Subscription OAuth ROI breakdown.
+    // Subscription OAuth ROI per OAuth account
     let mut subscription_roi = Vec::new();
-    for prow in provider_map.values() {
-        if prow.billing_mode == BillingMode::SubscriptionOAuth {
+    for acct in &accounts {
+        if acct.billing_mode == BillingMode::SubscriptionOAuth {
             let plan = config
                 .subscription_plans
-                .get(&prow.provider_label)
+                .get(&acct.provider_label)
                 .cloned()
                 .unwrap_or(super::pricing::SubscriptionPlan {
-                    label: format!("{} Subscription", prow.provider_label),
+                    label: format!("{} Subscription", acct.provider_label),
                     monthly_usd: 20.0,
                     enabled: true,
                 });
             if plan.enabled {
                 let mult = (plan.monthly_usd > 0.0)
-                    .then_some(prow.metrics.market_equiv_usd / plan.monthly_usd);
-                let eff_per_m = (prow.metrics.total_tokens > 0)
-                    .then_some(plan.monthly_usd * 1_000_000.0 / prow.metrics.total_tokens as f64);
+                    .then_some(acct.metrics.market_equiv_usd / plan.monthly_usd);
+                let eff_per_m = (acct.metrics.total_tokens > 0)
+                    .then_some(plan.monthly_usd * 1_000_000.0 / acct.metrics.total_tokens as f64);
                 subscription_roi.push(SubscriptionRoiRow {
-                    provider_label: prow.provider_label.clone(),
+                    account_display: acct.display_name.clone(),
                     plan_label: plan.label,
                     monthly_usd: plan.monthly_usd,
-                    tokens: prow.metrics.total_tokens,
-                    market_equiv_usd: prow.metrics.market_equiv_usd,
+                    tokens: acct.metrics.total_tokens,
+                    market_equiv_usd: acct.metrics.market_equiv_usd,
                     value_multiplier: mult,
                     effective_usd_per_m: eff_per_m,
                 });
@@ -1189,8 +1678,6 @@ pub fn compute_rollup(
         }
     }
 
-    // Cloud GPU & Local self-hosted economics (use Cloud/Local bucket when populated,
-    // or full scope volume when modeling "What if I self-hosted this workload?").
     let cloud_bucket = by_billing.get(&BillingMode::CloudSelfHosted);
     let cloud_src = cloud_bucket
         .filter(|b| b.total_tokens > 0)
@@ -1224,27 +1711,17 @@ pub fn compute_rollup(
             * config.local_hosting.throughput_tok_per_sec.max(0.0),
     };
 
-    let mut providers: Vec<_> = provider_map.into_values().collect();
-    providers.sort_by(|a, b| b.metrics.total_tokens.cmp(&a.metrics.total_tokens));
-
-    let mut models: Vec<_> = model_map.into_values().collect();
-    models.sort_by(|a, b| b.metrics.total_tokens.cmp(&a.metrics.total_tokens));
-
-    let mut tasks: Vec<_> = task_map.into_values().collect();
-    tasks.sort_by(|a, b| b.last_call_unix.cmp(&a.last_call_unix));
-
-    let mut personas: Vec<_> = persona_map.into_values().collect();
-    personas.sort_by(|a, b| b.metrics.total_tokens.cmp(&a.metrics.total_tokens));
-
-    let mut workspaces: Vec<_> = ws_map.into_values().collect();
-    workspaces.sort_by(|a, b| b.metrics.total_tokens.cmp(&a.metrics.total_tokens));
-
-    enriched_calls.reverse(); // Newest first for the live log.
+    enriched_calls.reverse();
 
     TrackerRollup {
         total,
+        first_call_unix,
+        last_call_unix,
         active_runtime_hours,
         by_billing,
+        accounts,
+        daily,
+        flow,
         providers,
         models,
         tasks,
@@ -1260,21 +1737,299 @@ pub fn compute_rollup(
     }
 }
 
+fn build_daily_buckets(
+    calls: &[&CallRecord],
+    catalog: &PricingCatalogCache,
+    config: &EconomicsConfig,
+    openrouter_quota: Option<&OpenRouterKeyQuota>,
+) -> Vec<DayBucket> {
+    struct DayAcc {
+        day_start: u64,
+        first: u64,
+        last: u64,
+        calls: u64,
+        tokens: u64,
+        cached: u64,
+        actual_usd: f64,
+        market_usd: f64,
+        rl: u64,
+        accounts: BTreeSet<String>,
+        purpose_tokens: BTreeMap<String, u64>,
+    }
+    let mut map: BTreeMap<u64, DayAcc> = BTreeMap::new();
+    for &c in calls {
+        if c.created_unix == 0 {
+            continue;
+        }
+        let day_start = c.created_unix - (c.created_unix % 86_400);
+        let billing = infer_billing_mode(
+            &c.transport_profile,
+            &c.provider_label,
+            &c.model,
+            catalog,
+            config,
+        );
+        let resolved = resolve_market_rate(&c.model, catalog, config);
+        let br = compute_token_cost(
+            c.input_tokens,
+            c.cached_input_tokens,
+            c.cache_write_tokens,
+            c.output_tokens,
+            &resolved.rate,
+        );
+        let actual_usd = match billing {
+            BillingMode::PayPerToken => c
+                .actual_cost_microusd
+                .map(|m| m as f64 / 1_000_000.0)
+                .unwrap_or(if c.tokens_reported { br.market_equiv_usd } else { 0.0 }),
+            _ => 0.0,
+        };
+        let (acct_disp, _) = resolve_account_display(c, config, openrouter_quota);
+        let c_end = c.updated_unix.max(c.created_unix);
+        let acc = map.entry(day_start).or_insert_with(|| DayAcc {
+            day_start,
+            first: c.created_unix,
+            last: c_end,
+            calls: 0,
+            tokens: 0,
+            cached: 0,
+            actual_usd: 0.0,
+            market_usd: 0.0,
+            rl: 0,
+            accounts: BTreeSet::new(),
+            purpose_tokens: BTreeMap::new(),
+        });
+        acc.first = acc.first.min(c.created_unix);
+        acc.last = acc.last.max(c_end);
+        acc.calls += 1;
+        acc.tokens = acc.tokens.saturating_add(c.total_tokens);
+        acc.cached = acc.cached.saturating_add(c.cached_input_tokens);
+        acc.actual_usd += actual_usd;
+        acc.market_usd += br.market_equiv_usd;
+        if c.is_rate_limit || c.is_quota_error {
+            acc.rl += 1;
+        }
+        acc.accounts.insert(acct_disp);
+        *acc.purpose_tokens.entry(c.work_title.clone()).or_insert(0) += c.total_tokens.max(1);
+    }
+
+    map.into_values()
+        .map(|d| {
+            let purposes_count = d.purpose_tokens.len();
+            let primary_purpose = d
+                .purpose_tokens
+                .into_iter()
+                .max_by_key(|(_, v)| *v)
+                .map(|(k, _)| k)
+                .unwrap_or_else(|| "General work".to_owned());
+            DayBucket {
+                day_start_unix: d.day_start,
+                day_label: fmt_utc_date(d.day_start),
+                first_unix: d.first,
+                last_unix: d.last,
+                calls: d.calls,
+                tokens: d.tokens,
+                cached_tokens: d.cached,
+                actual_usd: d.actual_usd,
+                market_usd: d.market_usd,
+                rate_limited: d.rl,
+                accounts: d.accounts.into_iter().collect(),
+                primary_purpose,
+                purposes_count,
+            }
+        })
+        .collect()
+}
+
+fn build_flow_graph(
+    accounts: &[AccountRow],
+    models: &[ModelRow],
+    tasks: &[TaskRow],
+    acct_model: &BTreeMap<(String, String), (u64, u64)>,
+    model_purpose: &BTreeMap<(String, (PathBuf, String)), (u64, u64)>,
+) -> FlowGraph {
+    let top_accounts: Vec<&AccountRow> = accounts.iter().take(6).collect();
+    let top_models: Vec<&ModelRow> = models.iter().take(6).collect();
+    // Sort tasks by token volume for the ribbon visual so the biggest spend drivers sit on top!
+    let mut tasks_by_vol: Vec<&TaskRow> = tasks.iter().collect();
+    tasks_by_vol.sort_by(|a, b| b.metrics.total_tokens.cmp(&a.metrics.total_tokens));
+    let top_tasks: Vec<&TaskRow> = tasks_by_vol.into_iter().take(6).collect();
+
+    // Detect colliding purpose titles (normalized first 24 chars) so separate runs are disambiguated cleanly!
+    let mut prefix_counts: HashMap<String, usize> = HashMap::new();
+    for t in &top_tasks {
+        let key: String = t
+            .work_title
+            .to_ascii_lowercase()
+            .chars()
+            .take(24)
+            .collect();
+        *prefix_counts.entry(key).or_insert(0) += 1;
+    }
+
+    let mut acct_idx: HashMap<&str, usize> = HashMap::new();
+    let flow_accounts: Vec<FlowNode> = top_accounts
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            acct_idx.insert(a.account_key.as_str(), i);
+            FlowNode {
+                id: a.account_key.clone(),
+                title: a.display_name.clone(),
+                subtitle: format!("{} · {}", a.billing_mode.short_badge(), a.short_hash),
+                billing_mode: Some(a.billing_mode),
+                tokens: a.metrics.total_tokens,
+                cached_tokens: a.metrics.cached_input_tokens,
+                market_usd: a.metrics.market_equiv_usd,
+                actual_usd: a.metrics.actual_billed_usd,
+                calls: a.metrics.calls,
+                span_label: fmt_span(a.first_used_unix, a.last_used_unix),
+                quota_blocked: a.quota_blocked_now,
+                workspace_dir: None,
+                work_id: None,
+            }
+        })
+        .collect();
+
+    let mut model_idx: HashMap<&str, usize> = HashMap::new();
+    let flow_models: Vec<FlowNode> = top_models
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            model_idx.insert(m.model.as_str(), i);
+            FlowNode {
+                id: m.model.clone(),
+                title: m.model.clone(),
+                subtitle: m.rate_source.label().to_owned(),
+                billing_mode: Some(m.billing_mode),
+                tokens: m.metrics.total_tokens,
+                cached_tokens: m.metrics.cached_input_tokens,
+                market_usd: m.metrics.market_equiv_usd,
+                actual_usd: m.metrics.actual_billed_usd,
+                calls: m.metrics.calls,
+                span_label: fmt_span(m.first_unix, m.last_unix),
+                quota_blocked: false,
+                workspace_dir: None,
+                work_id: None,
+            }
+        })
+        .collect();
+
+    let mut task_idx: HashMap<(PathBuf, String), usize> = HashMap::new();
+    let flow_purposes: Vec<FlowNode> = top_tasks
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            task_idx.insert((t.workspace_dir.clone(), t.work_id.clone()), i);
+            let pkey: String = t
+                .work_title
+                .to_ascii_lowercase()
+                .chars()
+                .take(24)
+                .collect();
+            let title = if prefix_counts.get(&pkey).copied().unwrap_or(0) > 1 {
+                let parts: Vec<&str> = t.workspace_name.split('-').collect();
+                let raw_tail = match parts.as_slice() {
+                    [.., prev, last] if last.len() <= 2 => format!("{prev}-{last}"),
+                    [.., last] => (*last).to_owned(),
+                    [] => t.workspace_name.clone(),
+                };
+                let tail: String = raw_tail
+                    .chars()
+                    .rev()
+                    .take(10)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                let max_head = 34usize.saturating_sub(tail.len() + 4);
+                let short_t: String = t.work_title.chars().take(max_head).collect();
+                if t.work_title.chars().count() > max_head {
+                    format!("{short_t}… [{tail}]")
+                } else {
+                    format!("{} [{tail}]", t.work_title)
+                }
+            } else {
+                t.work_title.clone()
+            };
+            FlowNode {
+                id: t.work_id.clone(),
+                title,
+                subtitle: t.workspace_name.clone(),
+                billing_mode: None,
+                tokens: t.metrics.total_tokens,
+                cached_tokens: t.metrics.cached_input_tokens,
+                market_usd: t.metrics.market_equiv_usd,
+                actual_usd: t.metrics.actual_billed_usd,
+                calls: t.metrics.calls,
+                span_label: fmt_span(t.first_call_unix, t.last_call_unix),
+                quota_blocked: t.quota_blocked_now,
+                workspace_dir: Some(t.workspace_dir.clone()),
+                work_id: Some(t.work_id.clone()),
+            }
+        })
+        .collect();
+
+    let mut acct_to_model = Vec::new();
+    for ((ak, mod_name), &(tok, cac)) in acct_model {
+        if let (Some(&fi), Some(&ti)) = (acct_idx.get(ak.as_str()), model_idx.get(mod_name.as_str()))
+        {
+            acct_to_model.push(FlowLink {
+                from_idx: fi,
+                to_idx: ti,
+                tokens: tok,
+                cached_tokens: cac,
+            });
+        }
+    }
+
+    let mut model_to_purpose = Vec::new();
+    for ((mod_name, tkey), &(tok, cac)) in model_purpose {
+        if let (Some(&fi), Some(&ti)) = (model_idx.get(mod_name.as_str()), task_idx.get(tkey)) {
+            model_to_purpose.push(FlowLink {
+                from_idx: fi,
+                to_idx: ti,
+                tokens: tok,
+                cached_tokens: cac,
+            });
+        }
+    }
+
+    FlowGraph {
+        accounts: flow_accounts,
+        models: flow_models,
+        purposes: flow_purposes,
+        acct_to_model,
+        model_to_purpose,
+    }
+}
+
 fn build_series(calls: &[EnrichedCall]) -> Vec<SeriesPoint> {
     if calls.is_empty() {
         return Vec::new();
     }
     let bins = calls.len().min(32);
+    let multi_day = calls
+        .first()
+        .zip(calls.last())
+        .is_some_and(|(a, b)| utc_ymd(a.raw.created_unix) != utc_ymd(b.raw.created_unix));
     let mut out = Vec::with_capacity(bins);
     for b in 0..bins {
         let lo = (b * calls.len()) / bins;
         let hi = (((b + 1) * calls.len()) / bins).max(lo + 1).min(calls.len());
         let slice = &calls[lo..hi];
+        let start_unix = slice.first().map(|x| x.raw.created_unix).unwrap_or(0);
+        let end_unix = slice
+            .last()
+            .map(|x| x.raw.updated_unix.max(x.raw.created_unix))
+            .unwrap_or(start_unix);
         let mut inp_total = 0_u64;
         let mut inp_cached = 0_u64;
         let mut out_tok = 0_u64;
         let mut usd = 0.0_f64;
         let mut rl = 0_u64;
+        let mut accts = BTreeSet::new();
+        let mut purposes = BTreeSet::new();
         for item in slice {
             inp_total = inp_total.saturating_add(item.raw.input_tokens);
             inp_cached = inp_cached.saturating_add(item.raw.cached_input_tokens);
@@ -1283,6 +2038,8 @@ fn build_series(calls: &[EnrichedCall]) -> Vec<SeriesPoint> {
             if item.raw.is_rate_limit || item.raw.is_quota_error {
                 rl += 1;
             }
+            accts.insert(item.account_display.clone());
+            purposes.insert(item.raw.work_title.clone());
         }
         let fresh = inp_total.saturating_sub(inp_cached);
         let cache_ratio = if inp_total > 0 {
@@ -1290,13 +2047,30 @@ fn build_series(calls: &[EnrichedCall]) -> Vec<SeriesPoint> {
         } else {
             0.0
         };
-        let label = if slice.len() == 1 {
-            format!("#{}", lo + 1)
+        let (h, m, _) = utc_hms(start_unix);
+        let axis_label = if multi_day {
+            format!("{} {:02}:{:02}", fmt_utc_date(start_unix), h, m)
         } else {
-            format!("#{}–{}", lo + 1, hi)
+            format!("{:02}:{:02}", h, m)
         };
+        let accounts_summary = accts.into_iter().take(2).collect::<Vec<_>>().join(", ");
+        let purposes_summary = purposes
+            .into_iter()
+            .take(2)
+            .map(|s| {
+                if s.chars().count() > 44 {
+                    let head: String = s.chars().take(43).collect();
+                    format!("{head}…")
+                } else {
+                    s
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" / ");
         out.push(SeriesPoint {
-            label,
+            start_unix,
+            axis_label,
+            span_label: fmt_span(start_unix, end_unix),
             input_fresh: fresh,
             input_cached: inp_cached,
             output_tokens: out_tok,
@@ -1304,6 +2078,8 @@ fn build_series(calls: &[EnrichedCall]) -> Vec<SeriesPoint> {
             market_usd: usd,
             calls: slice.len() as u64,
             rate_limited: rl,
+            accounts_summary,
+            purposes_summary,
         });
     }
     out
