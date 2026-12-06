@@ -77,13 +77,6 @@ impl Default for RateCard {
     }
 }
 
-impl RateCard {
-    pub fn blended_per_m(&self, input_share: f64) -> f64 {
-        let inp = input_share.clamp(0.0, 1.0);
-        inp * self.input_per_m + (1.0 - inp) * self.output_per_m
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RateSource {
     UserCustom,
@@ -166,56 +159,57 @@ fn default_true() -> bool {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LocalHostingConfig {
-    pub enabled: bool,
-    /// Set true once the user explicitly edits or selects a custom preset; otherwise auto-populated from detected local hardware.
+    /// Set true once the user explicitly edits local hardware settings; otherwise auto-populated from detected local specs.
     #[serde(default)]
     pub user_customized: bool,
     pub hardware_label: String,
-    /// Electricity + wear ($/hr). Default auto-derived from detected hardware wattage × $0.18/kWh.
-    pub hourly_power_usd: f64,
+    /// Estimated total machine power draw under LLM inference (Watts), auto-detected from GPU+CPU.
+    #[serde(default = "default_load_watts")]
+    pub load_watts: f64,
+    /// Local utility electricity price (USD per kWh).
+    #[serde(default = "default_kwh_rate")]
+    pub electricity_usd_per_kwh: f64,
+    /// If true, use manual_hours for actual local electricity calculation; if false, use observed active hours of local LLM calls.
+    #[serde(default)]
     pub use_manual_hours: bool,
+    #[serde(default)]
     pub manual_hours: f64,
-    /// Sustained output decode tok/s (prefill modeled at ~20× decode speed).
-    pub throughput_tok_per_sec: f64,
-    /// Optional upfront rig purchase cost (USD) for hardware payback vs commercial API.
-    #[serde(default = "default_local_rig_price")]
-    pub rig_purchase_usd: f64,
 }
 
-fn default_local_rig_price() -> f64 {
-    2200.0
+fn default_load_watts() -> f64 {
+    450.0
+}
+
+fn default_kwh_rate() -> f64 {
+    0.18
+}
+
+impl LocalHostingConfig {
+    pub fn hourly_power_usd(&self) -> f64 {
+        let raw = (self.load_watts.max(0.0) / 1000.0) * self.electricity_usd_per_kwh.max(0.0);
+        ((raw * 100.0).round() / 100.0).max(0.0)
+    }
 }
 
 impl Default for LocalHostingConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
             user_customized: false,
-            hardware_label: "Local GPU Workstation".to_owned(),
-            hourly_power_usd: 0.14,
+            hardware_label: "Local Machine".to_owned(),
+            load_watts: default_load_watts(),
+            electricity_usd_per_kwh: default_kwh_rate(),
             use_manual_hours: false,
-            manual_hours: 4.0,
-            throughput_tok_per_sec: 95.0,
-            rig_purchase_usd: 2200.0,
+            manual_hours: 0.0,
         }
     }
 }
 
-pub const LOCAL_RIG_PRESETS: &[(&str, f64, f64, f64)] = &[
-    // (label, $/hr power+wear, decode tok/s, purchase price $)
-    ("Apple M3 Max 64GB", 0.04, 55.0, 3600.0),
-    ("1× RTX 4090 24GB", 0.14, 95.0, 2200.0),
-    ("1× RTX 5090 32GB", 0.18, 135.0, 2800.0),
-    ("2× RTX 4090 48GB", 0.26, 160.0, 4200.0),
-    ("Mac Studio M2 Ultra 192GB", 0.06, 42.0, 5600.0),
-];
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CreditKind {
-    /// Free / promotional / startup / trial grant — burned FIRST before purchased credits.
+    /// Free / promotional / startup / trial grant — burned FIRST before purchased credits on the same account.
     ClaimedFree,
-    /// Prepaid / bought balance — burned SECOND before net out-of-pocket cash.
+    /// Prepaid / bought balance — burned SECOND before net out-of-pocket cash on the same account.
     PurchasedPrepaid,
 }
 
@@ -235,16 +229,41 @@ impl CreditKind {
     }
 }
 
-/// An explicit, attributable cloud credit pool naming the exact provider account and grant origin.
+/// An explicit cloud credit pool naming the exact cloud provider/account and grant origin.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CloudCreditSource {
     pub id: String,
-    /// Cloud provider & account identifier (e.g. "Google Cloud · personal-ml", "RunPod · main").
+    /// Cloud provider & account identifier (e.g. "Google Cloud · personal", "RunPod · main").
     pub account_name: String,
-    /// Human grant/balance label (e.g. "GCP $300 Free Trial", "RunPod Prepaid Balance").
+    /// Grant/balance label (e.g. "GCP Free Trial Credit", "RunPod Prepaid Balance").
     pub label: String,
     pub kind: CreditKind,
     pub amount_usd: f64,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// An actual LLM API instance deployed on one of the user's cloud accounts.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CloudDeployedInstance {
+    pub id: String,
+    /// Friendly deployed API name (e.g. "vllm-qwen3-32b", "deepseek-r1-runpod").
+    pub name: String,
+    /// GPU / instance type (e.g. "1× H100 80GB SXM", "1× A100 80GB").
+    pub gpu_label: String,
+    /// Cloud account name this instance bills against (matches `CloudCreditSource::account_name`).
+    pub cloud_account: String,
+    /// Hourly instance rate in USD/hr.
+    pub hourly_usd: f64,
+    /// If true, use `manual_uptime_hours` (actual rented VM hours); if false, derive from active hours of matched calls.
+    #[serde(default)]
+    pub use_manual_hours: bool,
+    #[serde(default)]
+    pub manual_uptime_hours: f64,
+    /// Optional substring matching telemetry `model`, `account_key`, or `provider_label` to bind actual calls to this instance.
+    /// When empty, binds calls whose billing mode is `BillingMode::CloudSelfHosted`.
+    #[serde(default)]
+    pub match_model_or_account: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
@@ -264,7 +283,7 @@ pub const CLOUD_CREDIT_TEMPLATES: &[(&str, &str, CreditKind, f64)] = &[
     ),
     (
         "RunPod · main-acct",
-        "RunPod Prepaid Top-Up",
+        "RunPod Prepaid Balance",
         CreditKind::PurchasedPrepaid,
         50.0,
     ),
@@ -276,61 +295,24 @@ pub const CLOUD_CREDIT_TEMPLATES: &[(&str, &str, CreditKind, f64)] = &[
     ),
 ];
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+pub const CLOUD_GPU_PRESETS: &[(&str, f64)] = &[
+    ("1× L40S 48GB", 0.89),
+    ("1× A100 80GB", 1.69),
+    ("1× H100 80GB SXM", 2.49),
+    ("2× H100 80GB", 4.98),
+    ("4× H100 80GB", 9.96),
+    ("8× H100 Node", 19.92),
+];
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CloudHostingConfig {
-    pub enabled: bool,
-    /// Which cloud provider/account hosts this GPU instance (e.g. "RunPod · main-acct").
-    #[serde(default = "default_cloud_account")]
-    pub cloud_account_label: String,
-    pub instance_label: String,
-    /// Actual cloud instance billing rate in USD per hour.
-    pub hourly_usd: f64,
-    pub use_manual_hours: bool,
-    pub manual_hours: f64,
-    /// Explicit per-account credit sources (Claimed Free Grants & Purchased Balances).
+    /// Explicit per-account cloud credit sources (Claimed Free Grants & Purchased Balances).
     #[serde(default)]
     pub credit_sources: Vec<CloudCreditSource>,
-    /// Expected sustained decode output throughput (tok/s); prefill modeled at 20× decode.
-    pub throughput_tok_per_sec: f64,
-    /// Hypothetical commercial API rate used when evaluating self-hosting capacity value.
+    /// Actual deployed LLM API instances running on your cloud accounts.
     #[serde(default)]
-    pub reference_api_rate: RateCard,
+    pub deployed_instances: Vec<CloudDeployedInstance>,
 }
-
-fn default_cloud_account() -> String {
-    "RunPod · personal".to_owned()
-}
-
-impl Default for CloudHostingConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            cloud_account_label: default_cloud_account(),
-            instance_label: "1× H100 80GB SXM".to_owned(),
-            hourly_usd: 2.49,
-            use_manual_hours: false,
-            manual_hours: 10.0,
-            credit_sources: Vec::new(),
-            throughput_tok_per_sec: 180.0,
-            reference_api_rate: RateCard {
-                input_per_m: 0.60,
-                cached_read_per_m: 0.15,
-                cache_write_per_m: 0.75,
-                output_per_m: 2.40,
-                label: "Open-weights API equivalent".to_owned(),
-            },
-        }
-    }
-}
-
-pub const CLOUD_GPU_PRESETS: &[(&str, f64, f64)] = &[
-    ("1× L40S 48GB", 0.89, 95.0),
-    ("1× A100 80GB", 1.69, 130.0),
-    ("1× H100 80GB SXM", 2.49, 180.0),
-    ("2× H100 80GB", 4.98, 320.0),
-    ("4× H100 80GB", 9.96, 600.0),
-    ("8× H100 Node", 19.92, 1150.0),
-];
 
 pub const BENCHMARK_RATE_PRESETS: &[(&str, f64, f64, f64)] = &[
     ("Flash / Lightweight", 0.25, 0.06, 1.00),
@@ -342,178 +324,47 @@ pub const BENCHMARK_RATE_PRESETS: &[(&str, f64, f64, f64)] = &[
 #[derive(Clone, Debug)]
 pub struct CreditBurnAllocation {
     pub source_id: String,
-    pub account_name: String,
-    pub label: String,
     pub original_usd: f64,
     pub used_usd: f64,
     pub remaining_usd: f64,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct CloudEconomicsSummary {
-    pub effective_hours: f64,
-    pub gross_compute_usd: f64,
-    pub claimed_credits_total_usd: f64,
-    pub claimed_credits_used_usd: f64,
-    pub claimed_credits_remaining_usd: f64,
-    pub purchased_credits_total_usd: f64,
-    pub purchased_credits_used_usd: f64,
-    pub purchased_credits_remaining_usd: f64,
-    pub net_out_of_pocket_usd: f64,
-    pub total_credits_remaining_usd: f64,
-    pub allocations: Vec<CreditBurnAllocation>,
-    pub runway_hours: Option<f64>,
+#[derive(Clone, Debug)]
+pub struct DeployedInstanceUsage {
+    pub instance_id: String,
+    pub hourly_usd: f64,
+    pub active_call_hours: f64,
+    pub billed_hours: f64,
+    pub instance_cost_usd: f64,
+    pub covered_by_credits_usd: f64,
+    pub net_cash_usd: f64,
+    pub calls: u64,
+    pub total_tokens: u64,
+    pub input_tokens: u64,
+    pub cached_tokens: u64,
+    pub output_tokens: u64,
+    pub hypothetical_api_usd: f64,
     pub effective_usd_per_m_tokens: Option<f64>,
-    pub hypothetical_capacity_tokens: f64,
-    pub utilization_pct: f64,
-    pub hypothetical_capacity_api_value_usd: f64,
-    /// Positive means cloud self-hosting is cheaper than commercial API for observed volume.
-    pub self_host_vs_api_delta_usd: f64,
-    /// Utilization % needed so hypothetical API value equals gross compute cost.
-    pub breakeven_utilization_pct: Option<f64>,
+    pub savings_vs_api_usd: f64,
+    pub models_observed: Vec<String>,
 }
 
-/// Shared realistic GPU serving throughput model:
-/// `decode_tok_s` is output generation speed; prefill (fresh input) runs ~20× faster.
-pub fn estimate_gpu_capacity_and_utilization(
-    effective_hours: f64,
-    decode_tok_s: f64,
-    observed_fresh_input: u64,
-    observed_output: u64,
-    observed_tokens: u64,
-) -> (f64, f64, f64) {
-    let dec = decode_tok_s.max(1.0);
-    let prefill = dec * 20.0;
-    let total_window_secs = effective_hours.max(0.0) * 3600.0;
-    let (input_share, output_share) = if observed_tokens > 0 && observed_output > 0 {
-        let out_s = (observed_output as f64 / observed_tokens as f64).clamp(0.03, 0.95);
-        (1.0 - out_s, out_s)
-    } else {
-        (0.85, 0.15)
-    };
-    let secs_per_blended = (input_share / prefill) + (output_share / dec);
-    let blended_tok_s = if secs_per_blended > 0.0 {
-        1.0 / secs_per_blended
-    } else {
-        dec
-    };
-    let capacity_tokens = total_window_secs * blended_tok_s;
-    let busy_secs = (observed_output as f64 / dec) + (observed_fresh_input as f64 / prefill);
-    let utilization_pct = if total_window_secs > 0.0 {
-        (busy_secs / total_window_secs * 100.0).clamp(0.0, 999.0)
-    } else {
-        0.0
-    };
-    (capacity_tokens, utilization_pct, input_share)
-}
-
-pub fn compute_cloud_economics(
-    cfg: &CloudHostingConfig,
-    auto_hours: f64,
-    observed_fresh_input: u64,
-    observed_output: u64,
-    observed_tokens: u64,
-    observed_market_usd: f64,
-) -> CloudEconomicsSummary {
-    let effective_hours = if cfg.use_manual_hours {
-        cfg.manual_hours.max(0.0)
-    } else {
-        auto_hours.max(0.0)
-    };
-    let hourly = cfg.hourly_usd.max(0.0);
-    let gross_compute_usd = effective_hours * hourly;
-
-    // Waterfall burn across explicit per-account credit sources:
-    // Pass 1: Claimed Free Grants burn first.
-    // Pass 2: Purchased Prepaid balances burn second.
-    // Remainder: Net cash out-of-pocket.
-    let mut remaining_bill = gross_compute_usd;
-    let mut allocations = Vec::new();
-    let mut claimed_total = 0.0_f64;
-    let mut claimed_used = 0.0_f64;
-    let mut purchased_total = 0.0_f64;
-    let mut purchased_used = 0.0_f64;
-
-    for pass_kind in [CreditKind::ClaimedFree, CreditKind::PurchasedPrepaid] {
-        for src in &cfg.credit_sources {
-            if !src.enabled || src.kind != pass_kind {
-                continue;
-            }
-            let orig = src.amount_usd.max(0.0);
-            let used = remaining_bill.min(orig);
-            remaining_bill = (remaining_bill - used).max(0.0);
-            let rem = (orig - used).max(0.0);
-            match pass_kind {
-                CreditKind::ClaimedFree => {
-                    claimed_total += orig;
-                    claimed_used += used;
-                }
-                CreditKind::PurchasedPrepaid => {
-                    purchased_total += orig;
-                    purchased_used += used;
-                }
-            }
-            allocations.push(CreditBurnAllocation {
-                source_id: src.id.clone(),
-                account_name: src.account_name.clone(),
-                label: src.label.clone(),
-                original_usd: orig,
-                used_usd: used,
-                remaining_usd: rem,
-            });
-        }
-    }
-
-    let net_out_of_pocket_usd = remaining_bill.max(0.0);
-    let claimed_credits_remaining_usd = (claimed_total - claimed_used).max(0.0);
-    let purchased_credits_remaining_usd = (purchased_total - purchased_used).max(0.0);
-    let total_credits_remaining_usd =
-        claimed_credits_remaining_usd + purchased_credits_remaining_usd;
-    let runway_hours = (hourly > 0.0).then_some(total_credits_remaining_usd / hourly);
-
-    let effective_usd_per_m_tokens = (observed_tokens > 0)
-        .then_some(gross_compute_usd * 1_000_000.0 / (observed_tokens as f64));
-
-    let (hypothetical_capacity_tokens, utilization_pct, input_share) =
-        estimate_gpu_capacity_and_utilization(
-            effective_hours,
-            cfg.throughput_tok_per_sec,
-            observed_fresh_input,
-            observed_output,
-            observed_tokens,
-        );
-
-    let effective_market_per_m = if observed_tokens > 0 && observed_market_usd > 0.0 {
-        observed_market_usd * 1_000_000.0 / (observed_tokens as f64)
-    } else {
-        cfg.reference_api_rate.blended_per_m(input_share)
-    };
-    let hypothetical_capacity_api_value_usd =
-        hypothetical_capacity_tokens * effective_market_per_m / 1_000_000.0;
-    let self_host_vs_api_delta_usd = observed_market_usd - gross_compute_usd;
-    let breakeven_utilization_pct = (hypothetical_capacity_api_value_usd > 0.0)
-        .then_some((gross_compute_usd / hypothetical_capacity_api_value_usd * 100.0).min(999.0));
-
-    CloudEconomicsSummary {
-        effective_hours,
-        gross_compute_usd,
-        claimed_credits_total_usd: claimed_total,
-        claimed_credits_used_usd: claimed_used,
-        claimed_credits_remaining_usd,
-        purchased_credits_total_usd: purchased_total,
-        purchased_credits_used_usd: purchased_used,
-        purchased_credits_remaining_usd,
-        net_out_of_pocket_usd,
-        total_credits_remaining_usd,
-        allocations,
-        runway_hours,
-        effective_usd_per_m_tokens,
-        hypothetical_capacity_tokens,
-        utilization_pct,
-        hypothetical_capacity_api_value_usd,
-        self_host_vs_api_delta_usd,
-        breakeven_utilization_pct,
-    }
+#[derive(Clone, Debug, Default)]
+pub struct CloudUsageSummary {
+    pub total_credit_pool_usd: f64,
+    pub total_credits_used_usd: f64,
+    pub total_credits_remaining_usd: f64,
+    pub claimed_used_usd: f64,
+    pub claimed_remaining_usd: f64,
+    pub purchased_used_usd: f64,
+    pub purchased_remaining_usd: f64,
+    pub total_instance_cost_usd: f64,
+    pub total_net_cash_usd: f64,
+    pub total_deployed_calls: u64,
+    pub total_deployed_tokens: u64,
+    pub total_deployed_api_equiv_usd: f64,
+    pub allocations: Vec<CreditBurnAllocation>,
+    pub instances: Vec<DeployedInstanceUsage>,
 }
 
 /// Persisted user economics & hosting preferences (no secrets).

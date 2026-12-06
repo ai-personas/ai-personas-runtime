@@ -23,8 +23,6 @@ pub struct LocalHardwareProfile {
     pub estimated_load_watts: f64,
     pub electricity_usd_per_kwh: f64,
     pub estimated_hourly_power_usd: f64,
-    pub estimated_decode_tok_s: f64,
-    pub estimated_rig_usd: f64,
     pub recommended_rig_label: String,
     pub runnable_models_note: String,
     pub capability_tier: String,
@@ -56,7 +54,7 @@ impl LocalHardwareProfile {
             ((estimated_load_watts / 1000.0) * electricity_usd_per_kwh * 100.0).round() / 100.0;
         let estimated_hourly_power_usd = estimated_hourly_power_usd.max(0.02);
 
-        let (estimated_decode_tok_s, estimated_rig_usd, capability_tier, runnable_models_note) =
+        let (_, _, capability_tier, runnable_models_note) =
             synthesize_llm_capability(&gpus, total_vram_gb, ram_total_gb, logical_cores);
 
         let recommended_rig_label = if gpus.len() == 1 {
@@ -92,8 +90,6 @@ impl LocalHardwareProfile {
             estimated_load_watts,
             electricity_usd_per_kwh,
             estimated_hourly_power_usd,
-            estimated_decode_tok_s,
-            estimated_rig_usd,
             recommended_rig_label,
             runnable_models_note,
             capability_tier,

@@ -133,6 +133,14 @@ pub struct TrackerController {
     pub new_credit_label: String,
     pub new_credit_kind: pricing::CreditKind,
     pub new_credit_amount_str: String,
+    /// Inline "Register Deployed Cloud LLM Instance" form state.
+    pub adding_cloud_instance: bool,
+    pub new_inst_name: String,
+    pub new_inst_gpu: String,
+    pub new_inst_account: String,
+    pub new_inst_hourly_str: String,
+    pub new_inst_hours_str: String,
+    pub new_inst_match_model: String,
 
     current_workspace: Option<PathBuf>,
     current_work: Option<String>,
@@ -160,9 +168,8 @@ impl TrackerController {
         let local_hw = hardware::LocalHardwareProfile::detect();
         if !config.local_hosting.user_customized {
             config.local_hosting.hardware_label = local_hw.recommended_rig_label.clone();
-            config.local_hosting.hourly_power_usd = local_hw.estimated_hourly_power_usd;
-            config.local_hosting.throughput_tok_per_sec = local_hw.estimated_decode_tok_s;
-            config.local_hosting.rig_purchase_usd = local_hw.estimated_rig_usd;
+            config.local_hosting.load_watts = local_hw.estimated_load_watts;
+            config.local_hosting.electricity_usd_per_kwh = local_hw.electricity_usd_per_kwh;
         }
         let catalog = PricingCatalogCache::load();
         let canon_ws = current_workspace
@@ -207,6 +214,13 @@ impl TrackerController {
             new_credit_label: String::new(),
             new_credit_kind: pricing::CreditKind::ClaimedFree,
             new_credit_amount_str: "100".to_owned(),
+            adding_cloud_instance: false,
+            new_inst_name: String::new(),
+            new_inst_gpu: "1× A100 80GB".to_owned(),
+            new_inst_account: String::new(),
+            new_inst_hourly_str: "1.69".to_owned(),
+            new_inst_hours_str: "0".to_owned(),
+            new_inst_match_model: String::new(),
             current_workspace: canon_ws,
             current_work,
             scan_cache: Arc::new(Mutex::new(TelemetryCache::default())),

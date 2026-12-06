@@ -8,8 +8,8 @@
 //! 5. Cloud GPU Cost-Crossover & Credit Runway Simulator (`Economics & Hosting`)
 use super::{
     pricing::{
-        BillingMode, CloudCreditSource, CreditKind, RateCard, BENCHMARK_RATE_PRESETS,
-        CLOUD_CREDIT_TEMPLATES, CLOUD_GPU_PRESETS, LOCAL_RIG_PRESETS,
+        BillingMode, CloudCreditSource, CloudDeployedInstance, CreditKind, RateCard,
+        BENCHMARK_RATE_PRESETS, CLOUD_CREDIT_TEMPLATES, CLOUD_GPU_PRESETS,
     },
     store::{
         fmt_relative_age, fmt_span, fmt_utc_date, fmt_utc_datetime, fmt_utc_datetime_sec,
@@ -38,18 +38,6 @@ pub fn compact_tokens(n: u64) -> String {
         format!("{:.2}K", n as f64 / 1e3)
     } else {
         n.to_string()
-    }
-}
-
-pub fn compact_f64_tokens(n: f64) -> String {
-    if n >= 1e9 {
-        format!("{:.2}B", n / 1e9)
-    } else if n >= 1e6 {
-        format!("{:.2}M", n / 1e6)
-    } else if n >= 1e3 {
-        format!("{:.1}K", n / 1e3)
-    } else {
-        format!("{:.0}", n)
     }
 }
 
@@ -1338,44 +1326,23 @@ fn paint_arc(
 
 fn paint_spend_value_bridge_instrument(
     ui: &mut Ui,
-    ctrl: &TrackerController,
+    _ctrl: &TrackerController,
     r: &TrackerRollup,
     p: theme::Palette,
 ) {
     let t = &r.total;
-    let has_real_cloud = r
-        .by_billing
-        .get(&BillingMode::CloudSelfHosted)
-        .is_some_and(|b| b.calls > 0);
-    let (pill_text, pill_tone, footer_text) = if ctrl.config.cloud_hosting.enabled && has_real_cloud
-    {
-        let cs = &r.cloud_summary;
-        let net_txt = format!("CLOUD NET {}", fmt_usd(cs.net_out_of_pocket_usd));
-        let foot = format!(
-            "Cloud GPU gross {} · {} credits left ({:.1}h runway)",
-            fmt_usd(cs.gross_compute_usd),
-            fmt_usd(cs.total_credits_remaining_usd),
-            cs.runway_hours.unwrap_or(0.0)
-        );
-        (
-            net_txt,
-            if cs.net_out_of_pocket_usd <= 0.001 {
-                p.green
-            } else {
-                p.blue
-            },
-            foot,
-        )
-    } else if let Some(sub) = r.subscription_roi.first() {
+    let cs = &r.cloud_summary;
+    let has_deployed_cloud = !cs.instances.is_empty() && cs.total_instance_cost_usd > 0.0;
+    let (pill_text, pill_tone, footer_text) = if let Some(sub) = r.subscription_roi.first() {
         let m_str = sub
             .value_multiplier
             .map(|m| format!("{m:.1}× ON {}/MO", fmt_usd_short(sub.monthly_usd)))
             .unwrap_or_else(|| "OAUTH PLAN".to_owned());
-        let cloud_note = if ctrl.config.cloud_hosting.enabled {
+        let cloud_note = if has_deployed_cloud {
             format!(
-                " · Cloud sim {} gross ({} net)",
-                fmt_usd(r.cloud_summary.gross_compute_usd),
-                fmt_usd(r.cloud_summary.net_out_of_pocket_usd)
+                " · Cloud {} ({} net cash)",
+                fmt_usd(cs.total_instance_cost_usd),
+                fmt_usd(cs.total_net_cash_usd)
             )
         } else {
             String::new()
@@ -1387,18 +1354,17 @@ fn paint_spend_value_bridge_instrument(
             fmt_usd_short(sub.monthly_usd)
         );
         (m_str, p.purple, foot)
-    } else if ctrl.config.cloud_hosting.enabled {
-        let cs = &r.cloud_summary;
-        let net_txt = format!("CLOUD SIM {}", fmt_usd(cs.net_out_of_pocket_usd));
+    } else if has_deployed_cloud {
+        let net_txt = format!("CLOUD NET {}", fmt_usd(cs.total_net_cash_usd));
         let foot = format!(
-            "What-if Cloud GPU gross {} · {} credits left ({:.1}h runway)",
-            fmt_usd(cs.gross_compute_usd),
+            "Deployed cloud {} · {} credits used ({} left)",
+            fmt_usd(cs.total_instance_cost_usd),
+            fmt_usd(cs.total_credits_used_usd),
             fmt_usd(cs.total_credits_remaining_usd),
-            cs.runway_hours.unwrap_or(0.0)
         );
         (
             net_txt,
-            if cs.net_out_of_pocket_usd <= 0.001 {
+            if cs.total_net_cash_usd <= 0.001 {
                 p.green
             } else {
                 p.blue
@@ -2394,37 +2360,28 @@ fn show_economics_comparison_card(
                 format!("Configured monthly subscription ({})", sub.plan_label),
             ));
         }
-        if ctrl.config.cloud_hosting.enabled {
+        if r.cloud_summary.total_instance_cost_usd > 0.0 {
             rows.push((
-                "Cloud GPU gross",
-                r.cloud_summary.gross_compute_usd,
+                "Deployed Cloud instances",
+                r.cloud_summary.total_instance_cost_usd,
                 p.blue,
                 format!(
-                    "{:.1}h × {}/hr ({})",
-                    r.cloud_summary.effective_hours,
-                    fmt_usd(ctrl.config.cloud_hosting.hourly_usd),
-                    ctrl.config.cloud_hosting.instance_label
+                    "{} deployed instance(s) · {} covered by credits · {} net cash",
+                    r.cloud_summary.instances.len(),
+                    fmt_usd(r.cloud_summary.total_credits_used_usd),
+                    fmt_usd(r.cloud_summary.total_net_cash_usd)
                 ),
             ));
+        }
+        if r.local_summary.calls > 0 || r.local_summary.actual_power_usd > 0.0 {
             rows.push((
-                "Cloud net out-of-pocket",
-                r.cloud_summary.net_out_of_pocket_usd,
+                "Local hardware power",
+                r.local_summary.actual_power_usd,
                 p.teal,
                 format!(
-                    "After {} claimed + {} purchased credits",
-                    fmt_usd(r.cloud_summary.claimed_credits_used_usd),
-                    fmt_usd(r.cloud_summary.purchased_credits_used_usd)
-                ),
-            ));
-        } else if ctrl.config.local_hosting.enabled {
-            rows.push((
-                "Local GPU power/hw",
-                r.local_summary.estimated_power_usd,
-                p.teal,
-                format!(
-                    "{:.1}h × {}/hr ({})",
-                    r.local_summary.effective_hours,
-                    fmt_usd(ctrl.config.local_hosting.hourly_power_usd),
+                    "{:.2}h × {}/hr ({})",
+                    r.local_summary.billed_hours,
+                    fmt_usd_rate(ctrl.config.local_hosting.hourly_power_usd()),
                     ctrl.config.local_hosting.hardware_label
                 ),
             ));
@@ -2554,24 +2511,26 @@ fn show_billing_mix_compact_card(
                 .color(p.purple),
             );
         }
-        if ctrl.config.cloud_hosting.enabled {
+        if r.cloud_summary.total_credit_pool_usd > 0.0 || !r.cloud_summary.instances.is_empty() {
             ui.label(
                 RichText::new(format!(
-                    "Cloud GPU simulator: {} ({}/hr · {} credits left)",
-                    ctrl.config.cloud_hosting.instance_label,
-                    fmt_usd(ctrl.config.cloud_hosting.hourly_usd),
+                    "Cloud credits & deployments: {} instance(s) · {} used / {} left",
+                    r.cloud_summary.instances.len(),
+                    fmt_usd(r.cloud_summary.total_credits_used_usd),
                     fmt_usd(r.cloud_summary.total_credits_remaining_usd)
                 ))
                 .size(10.5)
                 .color(p.blue),
             );
-        } else if ctrl.config.local_hosting.enabled {
+        }
+        if r.local_summary.calls > 0 {
             ui.label(
                 RichText::new(format!(
-                    "Local rig: {} ({}/hr · est. power {})",
+                    "Local ({}): {} tok ({} calls) · power {}",
                     ctrl.config.local_hosting.hardware_label,
-                    fmt_usd(ctrl.config.local_hosting.hourly_power_usd),
-                    fmt_usd(r.local_summary.estimated_power_usd)
+                    compact_tokens(r.local_summary.total_tokens),
+                    fmt_int(r.local_summary.calls),
+                    fmt_usd(r.local_summary.actual_power_usd)
                 ))
                 .size(10.5)
                 .color(p.teal),
@@ -3417,7 +3376,7 @@ fn mini_metric_bar(
     ui.label(RichText::new(caption).size(10.5).color(p.muted));
 }
 
-// ───────────────────────────── Tab 4: Economics & Hosting (4-Pillar Crystal-Clear Financial Console) ─────────────────────────────
+// ───────────────────────────── Tab 4: Economics & Hosting (Actual Usage, Credits & Deployments) ─────────────────────────────
 
 fn show_economics_tab(
     ui: &mut Ui,
@@ -3437,11 +3396,10 @@ fn show_economics_tab(
         ui.add_space(6.0);
     }
 
-    // ── Always-Visible Top Verdict Ribbon: separates REAL spend vs MARKET VALUE vs CREDITS immediately! ──
+    // Always-visible top summary ribbon — strictly ACTUAL usage & real credit accounts!
     show_economics_verdict_ribbon(ui, ctrl, r, p);
     ui.add_space(10.0);
 
-    // ── 4 Focused Pillars (no more crowded wall of unrelated forms!) ──
     let credit_n = ctrl
         .config
         .cloud_hosting
@@ -3449,12 +3407,30 @@ fn show_economics_tab(
         .iter()
         .filter(|s| s.enabled)
         .count();
-    let cloud_lbl = if credit_n == 1 {
-        "2. Cloud GPU & Credits (1 acct)".to_owned()
-    } else if credit_n > 1 {
-        format!("2. Cloud GPU & Credits ({credit_n} accts)")
+    let inst_n = ctrl
+        .config
+        .cloud_hosting
+        .deployed_instances
+        .iter()
+        .filter(|i| i.enabled)
+        .count();
+    let cloud_lbl = if inst_n > 0 {
+        format!("2. Cloud Credits & Deployed LLMs ({inst_n} live)")
+    } else if credit_n > 0 {
+        format!(
+            "2. Cloud Credits & Deployed LLMs ({credit_n} {})",
+            if credit_n == 1 { "acct" } else { "accts" }
+        )
     } else {
-        "2. Cloud GPU & Credit Sources".to_owned()
+        "2. Cloud Credits & Deployed LLMs".to_owned()
+    };
+    let local_lbl = if r.local_summary.calls > 0 {
+        format!(
+            "3. Local Hardware ({} tok)",
+            compact_tokens(r.local_summary.total_tokens)
+        )
+    } else {
+        "3. Local Hardware Usage".to_owned()
     };
     let rates_lbl = format!("4. Market Rates ({} models)", r.models.len());
 
@@ -3463,10 +3439,10 @@ fn show_economics_tab(
         for (sub, lbl) in [
             (
                 EconomicsSubTab::Overview,
-                "1. Active Accounts & Cost Compare".to_owned(),
+                "1. Active Accounts & Funding".to_owned(),
             ),
             (EconomicsSubTab::CloudCredits, cloud_lbl),
-            (EconomicsSubTab::LocalRig, "3. Local Rig & Payback".to_owned()),
+            (EconomicsSubTab::LocalRig, local_lbl),
             (EconomicsSubTab::MarketRates, rates_lbl),
         ] {
             if scope_chip(ui, &lbl, ctrl.econ_tab == sub, p) {
@@ -3512,28 +3488,25 @@ fn show_economics_verdict_ribbon(
     p: theme::Palette,
 ) {
     let sub_monthly_total: f64 = r.subscription_roi.iter().map(|s| s.monthly_usd).sum();
-    let has_real_cloud = r
-        .by_billing
-        .get(&BillingMode::CloudSelfHosted)
-        .is_some_and(|b| b.calls > 0);
-    let real_cloud_cash = if has_real_cloud {
-        r.cloud_summary.net_out_of_pocket_usd
-    } else {
-        0.0
-    };
-    let real_out_of_pocket = r.total.actual_billed_usd + sub_monthly_total + real_cloud_cash;
+    let cs = &r.cloud_summary;
+    let ls = &r.local_summary;
+    let real_out_of_pocket =
+        r.total.actual_billed_usd + sub_monthly_total + cs.total_net_cash_usd + ls.actual_power_usd;
 
     let mut spend_parts = Vec::new();
     if sub_monthly_total > 0.0 {
-        spend_parts.push(format!("{}/mo OAuth plan", fmt_usd_short(sub_monthly_total)));
+        spend_parts.push(format!("{}/mo OAuth", fmt_usd_short(sub_monthly_total)));
     }
     if r.total.actual_billed_usd > 0.0001 {
-        spend_parts.push(format!("{} paid API", fmt_usd(r.total.actual_billed_usd)));
+        spend_parts.push(format!("{} API", fmt_usd(r.total.actual_billed_usd)));
     } else if r.by_billing.contains_key(&BillingMode::FreeApi) {
-        spend_parts.push("$0.00 Free API".to_owned());
+        spend_parts.push("$0 Free API".to_owned());
     }
-    if real_cloud_cash > 0.0001 {
-        spend_parts.push(format!("{} cloud cash", fmt_usd(real_cloud_cash)));
+    if cs.total_net_cash_usd > 0.0001 {
+        spend_parts.push(format!("{} cloud cash", fmt_usd(cs.total_net_cash_usd)));
+    }
+    if ls.actual_power_usd > 0.0001 {
+        spend_parts.push(format!("{} local power", fmt_usd(ls.actual_power_usd)));
     }
     let real_sub = if spend_parts.is_empty() {
         format!("Across {} observed accounts", r.accounts.len())
@@ -3549,13 +3522,12 @@ fn show_economics_verdict_ribbon(
         .filter(|s| s.enabled && s.amount_usd > 0.0)
         .count();
     let (cred_val, cred_sub, cred_tone) = if active_credit_accts > 0 {
-        let cs = &r.cloud_summary;
-        let pool = cs.claimed_credits_total_usd + cs.purchased_credits_total_usd;
         (
             fmt_usd(cs.total_credits_remaining_usd),
             format!(
-                "Left of {} across {} cloud {}",
-                fmt_usd(pool),
+                "{} used of {} across {} cloud {}",
+                fmt_usd(cs.total_credits_used_usd),
+                fmt_usd(cs.total_credit_pool_usd),
                 active_credit_accts,
                 if active_credit_accts == 1 {
                     "account"
@@ -3580,56 +3552,64 @@ fn show_economics_verdict_ribbon(
             } else if let Some(rem) = kq.limit_remaining_usd {
                 (
                     fmt_usd(rem),
-                    "OpenRouter key balance · 0 cloud credit accts".to_owned(),
+                    "OpenRouter key credits · 0 cloud credit accts".to_owned(),
                     p.teal,
                 )
             } else {
                 (
                     "$0.00".to_owned(),
-                    "No cloud credit accounts added yet".to_owned(),
+                    "No cloud credit accounts registered".to_owned(),
                     p.muted,
                 )
             }
         } else {
             (
                 "$0.00".to_owned(),
-                "No cloud credit accounts added yet".to_owned(),
+                "No cloud credit accounts registered".to_owned(),
                 p.muted,
             )
         }
     } else {
         (
             "$0.00".to_owned(),
-            "No cloud credit accounts added yet".to_owned(),
+            "No cloud credit accounts registered".to_owned(),
             p.muted,
         )
     };
 
-    let net_saved_vs_market = r.total.market_equiv_usd - real_out_of_pocket;
-    let (sav_val, sav_sub, sav_tone) = if net_saved_vs_market >= 0.0 {
+    let self_hosted_tokens = cs.total_deployed_tokens.saturating_add(ls.total_tokens);
+    let self_hosted_api = cs.total_deployed_api_equiv_usd + ls.hypothetical_api_usd;
+    let (sh_val, sh_sub, sh_tone) = if self_hosted_tokens > 0 {
         (
-            format!("+{}", fmt_usd(net_saved_vs_market)),
-            if r.total.cache_savings_usd > 0.001 {
-                format!(
-                    "Saved vs API · incl. {} prompt cache",
-                    fmt_usd(r.total.cache_savings_usd)
-                )
-            } else {
-                "Saved vs paying commercial API rates".to_owned()
-            },
-            p.green,
+            format!("{} tok", compact_tokens(self_hosted_tokens)),
+            format!(
+                "Cloud {} + Local {} · ~{} API eq",
+                compact_tokens(cs.total_deployed_tokens),
+                compact_tokens(ls.total_tokens),
+                fmt_usd(self_hosted_api)
+            ),
+            p.teal,
+        )
+    } else if !cs.instances.is_empty() {
+        (
+            format!("{} deployed", cs.instances.len()),
+            format!(
+                "0 matched tok yet · {} cloud billed",
+                fmt_usd(cs.total_instance_cost_usd)
+            ),
+            p.blue,
         )
     } else {
         (
-            fmt_usd(net_saved_vs_market),
-            "Above market API eq (low volume on flat plan)".to_owned(),
-            p.amber,
+            "0 tok".to_owned(),
+            "No local or cloud-deployed calls yet".to_owned(),
+            p.muted,
         )
     };
 
     let cards = [
         (
-            "REAL OUT-OF-POCKET",
+            "ACTUAL SPEND",
             fmt_usd(real_out_of_pocket),
             real_sub,
             if real_out_of_pocket <= 0.001 {
@@ -3639,7 +3619,7 @@ fn show_economics_verdict_ribbon(
             },
         ),
         (
-            "COMMERCIAL API VALUE",
+            "HYPOTHETICAL API VALUE",
             format!("~{}", fmt_usd(r.total.market_equiv_usd)),
             format!(
                 "Market rate for {} tok ({} calls)",
@@ -3648,8 +3628,8 @@ fn show_economics_verdict_ribbon(
             ),
             p.accent,
         ),
-        ("AVAILABLE CREDITS", cred_val, cred_sub, cred_tone),
-        ("NET SAVINGS VS API", sav_val, sav_sub, sav_tone),
+        ("CLOUD CREDITS LEFT", cred_val, cred_sub, cred_tone),
+        ("SELF-HOSTED USAGE", sh_val, sh_sub, sh_tone),
     ];
 
     ui.columns(4, |cols| {
@@ -3677,7 +3657,7 @@ fn show_economics_verdict_ribbon(
     });
 }
 
-// ── Pillar 1: Active Accounts (Reality First) & 4-Way Cost Comparison ──
+// ── Pillar 1: Active Accounts & Actual Hosting Usage Rollup (ZERO What-If Charts!) ──
 
 fn show_econ_overview_pillar(
     ui: &mut Ui,
@@ -3687,12 +3667,12 @@ fn show_econ_overview_pillar(
 ) -> bool {
     let mut changed = false;
 
-    // Section A: Real Accounts Detected & Exactly How Each One Is Funded
+    // Section A: Real Observed Provider Accounts & Funding Provenance
     section_card(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                RichText::new("Real Active Accounts — Where Your Usage Ran & How It Is Funded")
+                RichText::new("Observed Provider Accounts — Actual Usage, Funding & Hypothetical API Value")
                     .strong()
                     .size(13.0)
                     .color(p.text),
@@ -3716,7 +3696,7 @@ fn show_econ_overview_pillar(
         });
         ui.label(
             RichText::new(
-                "Only credentials actually detected in your selected scope appear here — never hypothetical numbers. Adjust flat OAuth monthly plan rates inline.",
+                "Only credentials actually observed in your selected scope appear here. Shows actual billed cost, credits/quota, and what those exact tokens would cost at commercial API rates.",
             )
             .size(11.0)
             .color(p.muted),
@@ -3740,7 +3720,6 @@ fn show_econ_overview_pillar(
                 .inner_margin(egui::Margin::symmetric(12, 9))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    // Top line: Identity + When used
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 7.0;
                         badge(ui, acct.billing_mode.short_badge(), tone, p);
@@ -3767,7 +3746,6 @@ fn show_econ_overview_pillar(
                     });
                     ui.add_space(6.0);
 
-                    // Explicit Funding & Credit Source Row tailored to this account's billing mode
                     match acct.billing_mode {
                         BillingMode::SubscriptionOAuth => {
                             let plan = ctrl
@@ -3782,7 +3760,7 @@ fn show_econ_overview_pillar(
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
                                 ui.label(
-                                    RichText::new("Funding source: Flat OAuth Subscription")
+                                    RichText::new("Funding: Flat OAuth Subscription")
                                         .size(11.0)
                                         .color(p.text),
                                 );
@@ -3819,7 +3797,7 @@ fn show_econ_overview_pillar(
                                     }
                                     ui.label(
                                         RichText::new(format!(
-                                            "Paid {}/mo → Market ~{}{}",
+                                            "Paid {}/mo → Hypothetical API ~{}{}",
                                             fmt_usd_short(plan.monthly_usd),
                                             fmt_usd(acct.metrics.market_equiv_usd),
                                             eff_m
@@ -3837,7 +3815,7 @@ fn show_econ_overview_pillar(
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
                                 ui.label(
-                                    RichText::new("Funding source: Provider Free Tier ($0.00 billed)")
+                                    RichText::new("Funding: Provider Free Tier ($0.00 billed)")
                                         .size(11.0)
                                         .color(p.text),
                                 );
@@ -3872,7 +3850,7 @@ fn show_econ_overview_pillar(
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.label(
                                         RichText::new(format!(
-                                            "Paid $0.00 → Market ~{} saved",
+                                            "Paid $0.00 → Hypothetical API ~{}",
                                             fmt_usd(acct.metrics.market_equiv_usd)
                                         ))
                                         .monospace()
@@ -3886,7 +3864,7 @@ fn show_econ_overview_pillar(
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
                                 ui.label(
-                                    RichText::new("Funding source: Direct API Key Balance (pay-per-token)")
+                                    RichText::new("Funding: Direct Pay-Per-Token API Key")
                                         .size(11.0)
                                         .color(p.text),
                                 );
@@ -3907,15 +3885,11 @@ fn show_econ_overview_pillar(
                         BillingMode::CloudSelfHosted => {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
-                                    RichText::new(format!(
-                                        "Funding source: Cloud GPU ({} · {})",
-                                        ctrl.config.cloud_hosting.cloud_account_label,
-                                        ctrl.config.cloud_hosting.instance_label
-                                    ))
-                                    .size(11.0)
-                                    .color(p.text),
+                                    RichText::new("Funding: Deployed Cloud GPU Instance")
+                                        .size(11.0)
+                                        .color(p.text),
                                 );
-                                if ui.small_button("Manage Cloud Credits →").clicked() {
+                                if ui.small_button("View Cloud Deployments →").clicked() {
                                     ctrl.econ_tab = EconomicsSubTab::CloudCredits;
                                 }
                             });
@@ -3924,14 +3898,13 @@ fn show_econ_overview_pillar(
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
                                     RichText::new(format!(
-                                        "Funding source: Local Hardware ({} · {}/hr)",
-                                        ctrl.config.local_hosting.hardware_label,
-                                        fmt_usd(ctrl.config.local_hosting.hourly_power_usd)
+                                        "Funding: Local Hardware ({})",
+                                        ctrl.config.local_hosting.hardware_label
                                     ))
                                     .size(11.0)
                                     .color(p.text),
                                 );
-                                if ui.small_button("Configure Local Rig →").clicked() {
+                                if ui.small_button("View Local Hardware Usage →").clicked() {
                                     ctrl.econ_tab = EconomicsSubTab::LocalRig;
                                 }
                             });
@@ -3944,207 +3917,171 @@ fn show_econ_overview_pillar(
 
     ui.add_space(10.0);
 
-    // Section B: 4-Way Workload Cost Comparison (Explicit ACTUAL vs BENCHMARK vs WHAT-IF tags!)
-    section_card(p).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(
-            RichText::new(format!(
-                "4-Way Cost Comparison  ·  Same {} Tokens Across 4 Hosting Models",
-                compact_tokens(r.total.total_tokens)
-            ))
-            .strong()
-            .size(13.0)
-            .color(p.text),
-        );
-        ui.label(
-            RichText::new(
-                "Compare what your observed tokens actually cost today against commercial per-token APIs, renting a Cloud GPU, or running your own Local GPU rig.",
-            )
-            .size(11.0)
-            .color(p.muted),
-        );
-        ui.add_space(8.0);
+    // Section B: Actual Self-Hosted Infrastructure Summary (Cloud Deployments + Local Hardware)
+    let cs = &r.cloud_summary;
+    let ls = &r.local_summary;
+    let hw = &ctrl.local_hw;
 
-        let sub_monthly: f64 = r.subscription_roi.iter().map(|s| s.monthly_usd).sum();
-        let actual_total = r.total.actual_billed_usd + sub_monthly;
-        let market_total = r.total.market_equiv_usd;
-        let cloud_gross = r.cloud_summary.gross_compute_usd;
-        let cloud_net = r.cloud_summary.net_out_of_pocket_usd;
-        let local_power = r.local_summary.estimated_power_usd;
-
-        let has_real_cloud = r
-            .by_billing
-            .get(&BillingMode::CloudSelfHosted)
-            .is_some_and(|b| b.calls > 0);
-        let has_real_local = r
-            .by_billing
-            .get(&BillingMode::LocalSelfHosted)
-            .is_some_and(|b| b.calls > 0);
-
-        let cloud_credit_accts = ctrl
-            .config
-            .cloud_hosting
-            .credit_sources
-            .iter()
-            .filter(|s| s.enabled && s.amount_usd > 0.0)
-            .count();
-        let cloud_detail = if cloud_credit_accts > 0 {
-            format!(
-                "{} ({:.1}h) · {} gross → {} net cash ({} credit {})",
-                ctrl.config.cloud_hosting.instance_label,
-                r.cloud_summary.effective_hours,
-                fmt_usd(cloud_gross),
-                fmt_usd(cloud_net),
-                cloud_credit_accts,
-                if cloud_credit_accts == 1 {
-                    "acct"
-                } else {
-                    "accts"
-                }
-            )
-        } else {
-            format!(
-                "{} ({:.1}h × {}/h) · No credits configured yet",
-                ctrl.config.cloud_hosting.instance_label,
-                r.cloud_summary.effective_hours,
-                fmt_usd_rate(ctrl.config.cloud_hosting.hourly_usd)
-            )
-        };
-
-        let lanes: Vec<(&str, Color32, &str, String, f64, Option<EconomicsSubTab>)> = vec![
-            (
-                "ACTUAL",
-                p.green,
-                "Your Active Accounts",
-                if sub_monthly > 0.0 {
-                    format!(
-                        "{}/mo OAuth + {} direct API",
-                        fmt_usd_short(sub_monthly),
-                        fmt_usd(r.total.actual_billed_usd)
-                    )
-                } else {
-                    "Free API / measured direct API billing".to_owned()
-                },
-                actual_total,
-                None,
-            ),
-            (
-                "BENCHMARK",
-                p.accent,
-                "Commercial Pay-Per-Token API",
-                format!(
-                    "Live market catalog rates ({} prompt cache saved)",
-                    fmt_usd(r.total.cache_savings_usd)
-                ),
-                market_total,
-                Some(EconomicsSubTab::MarketRates),
-            ),
-            (
-                if has_real_cloud || ctrl.config.cloud_hosting.enabled {
-                    "CLOUD ACTIVE"
-                } else {
-                    "WHAT-IF"
-                },
-                p.blue,
-                "Cloud Self-Hosted GPU",
-                cloud_detail,
-                cloud_gross,
-                Some(EconomicsSubTab::CloudCredits),
-            ),
-            (
-                if has_real_local || ctrl.config.local_hosting.enabled {
-                    "LOCAL ACTIVE"
-                } else {
-                    "WHAT-IF"
-                },
-                p.teal,
-                "Local GPU Workstation",
-                format!(
-                    "{}{} ({:.1}h × {}/h electricity)",
-                    ctrl.config.local_hosting.hardware_label,
-                    if !ctrl.config.local_hosting.user_customized {
-                        " [this machine]"
-                    } else {
-                        ""
-                    },
-                    r.local_summary.effective_hours,
-                    fmt_usd_rate(ctrl.config.local_hosting.hourly_power_usd)
-                ),
-                local_power,
-                Some(EconomicsSubTab::LocalRig),
-            ),
-        ];
-
-        let max_v = lanes
-            .iter()
-            .map(|l| l.4)
-            .fold(0.0_f64, f64::max)
-            .max(0.01);
-
-        for (tag, tone, name, detail, amount, jump_tab) in lanes {
-            egui::Frame::new()
-                .fill(p.field)
-                .stroke(Stroke::new(0.8, p.hairline))
-                .corner_radius(CornerRadius::same(7))
-                .inner_margin(egui::Margin::symmetric(10, 7))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 7.0;
-                        badge(ui, tag, tone, p);
-                        ui.label(RichText::new(name).strong().size(12.0).color(p.text));
-                        ui.label(RichText::new(detail).size(10.5).color(p.muted));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if let Some(target) = jump_tab {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("Configure →")
-                                                .size(10.5)
-                                                .color(p.accent),
-                                        )
-                                        .frame(false),
-                                    )
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .clicked()
-                                {
-                                    ctrl.econ_tab = target;
-                                }
-                            }
-                            ui.label(
-                                RichText::new(fmt_usd(amount))
-                                    .monospace()
-                                    .strong()
-                                    .size(12.5)
-                                    .color(tone),
-                            );
-                        });
-                    });
-                    ui.add_space(4.0);
-                    let bw = ui.available_width().max(60.0);
-                    let (bar_r, _) = ui.allocate_exact_size(vec2(bw, 7.0), Sense::hover());
-                    ui.painter()
-                        .rect_filled(bar_r, CornerRadius::same(3), p.plinth);
-                    let frac = (amount / max_v).clamp(0.0, 1.0) as f32;
-                    if frac > 0.0 {
-                        ui.painter().rect_filled(
-                            Rect::from_min_size(
-                                bar_r.min,
-                                vec2((bar_r.width() * frac).max(4.0), bar_r.height()),
-                            ),
-                            CornerRadius::same(3),
-                            tone,
-                        );
+    ui.columns(2, |cols| {
+        // Left card: Cloud Credits & Deployed LLM Instances (ACTUAL ONLY)
+        section_card(p).show(&mut cols[0], |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Cloud Credits & Deployed LLMs")
+                        .strong()
+                        .size(12.5)
+                        .color(p.text),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Manage Cloud & Credits →")
+                                    .size(10.5)
+                                    .color(p.blue),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        ctrl.econ_tab = EconomicsSubTab::CloudCredits;
                     }
                 });
-            ui.add_space(5.0);
-        }
+            });
+            ui.add_space(6.0);
+            if cs.allocations.is_empty() && cs.instances.is_empty() {
+                ui.label(
+                    RichText::new("No cloud credit accounts or deployed LLM instances registered yet.")
+                        .size(11.0)
+                        .color(p.muted),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Register your GCP / AWS / RunPod / Lambda credits and deployed GPU instances to track exact credit burn, deployed token volume, and hypothetical API value.",
+                    )
+                    .size(10.5)
+                    .color(p.muted),
+                );
+            } else {
+                ui.label(
+                    RichText::new(format!(
+                        "Credits: {} used · {} left (pool {})",
+                        fmt_usd(cs.total_credits_used_usd),
+                        fmt_usd(cs.total_credits_remaining_usd),
+                        fmt_usd(cs.total_credit_pool_usd)
+                    ))
+                    .monospace()
+                    .size(10.5)
+                    .color(p.green),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Deployed instances: {} · Actual traffic: {} tok ({} calls)",
+                        cs.instances.len(),
+                        compact_tokens(cs.total_deployed_tokens),
+                        fmt_int(cs.total_deployed_calls)
+                    ))
+                    .monospace()
+                    .size(10.5)
+                    .color(p.text),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Instance cost: {} (net cash {}) · Hypothetical API: ~{}",
+                        fmt_usd(cs.total_instance_cost_usd),
+                        fmt_usd(cs.total_net_cash_usd),
+                        fmt_usd(cs.total_deployed_api_equiv_usd)
+                    ))
+                    .monospace()
+                    .size(10.5)
+                    .color(p.accent),
+                );
+            }
+        });
+
+        // Right card: Local Machine Hardware & Actual Local Usage (ACTUAL ONLY)
+        section_card(p).show(&mut cols[1], |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Local Hardware Usage (This Machine)")
+                        .strong()
+                        .size(12.5)
+                        .color(p.text),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Inspect Local Hardware →")
+                                    .size(10.5)
+                                    .color(p.teal),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        ctrl.econ_tab = EconomicsSubTab::LocalRig;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!(
+                    "{} · {:.1} GB RAM · {:.0}W ({}/hr)",
+                    hw.recommended_rig_label,
+                    hw.ram_total_gb,
+                    ctrl.config.local_hosting.load_watts,
+                    fmt_usd_rate(ctrl.config.local_hosting.hourly_power_usd())
+                ))
+                .size(10.5)
+                .color(p.teal),
+            );
+            ui.add_space(3.0);
+            if ls.calls == 0 {
+                ui.label(
+                    RichText::new(
+                        "Actual local usage: 0 calls · 0 tok · $0.00 power · $0.00 hypothetical API.",
+                    )
+                    .monospace()
+                    .size(10.5)
+                    .color(p.muted),
+                );
+            } else {
+                ui.label(
+                    RichText::new(format!(
+                        "Actual local usage: {} tok ({} calls) · {:.2}h",
+                        compact_tokens(ls.total_tokens),
+                        fmt_int(ls.calls),
+                        ls.billed_hours
+                    ))
+                    .monospace()
+                    .size(10.5)
+                    .color(p.text),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Electricity: {} · Hypothetical API: ~{} (saved {})",
+                        fmt_usd(ls.actual_power_usd),
+                        fmt_usd(ls.hypothetical_api_usd),
+                        fmt_usd(ls.savings_vs_api_usd)
+                    ))
+                    .monospace()
+                    .size(10.5)
+                    .color(p.green),
+                );
+            }
+        });
     });
 
     changed
 }
 
-// ── Pillar 2: Cloud GPU Hosting & Explicit Per-Account Credit Sources Ledger ──
+// ── Pillar 2: Cloud Credit Accounts & Deployed Cloud LLM Instances (ACTUAL TRACKER — NO BREAK-EVEN CURVE!) ──
 
 fn show_econ_cloud_pillar(
     ui: &mut Ui,
@@ -4153,64 +4090,14 @@ fn show_econ_cloud_pillar(
     p: theme::Palette,
 ) -> bool {
     let mut changed = false;
-    let has_real_cloud = r
-        .by_billing
-        .get(&BillingMode::CloudSelfHosted)
-        .is_some_and(|b| b.calls > 0);
     let cs = &r.cloud_summary;
 
-    // 1. Honest Mode Banner: explicitly states WHAT-IF SIMULATOR vs LIVE CLOUD BILLING
-    let banner_tone = if has_real_cloud { p.green } else { p.blue };
-    let banner_bg = p
-        .panel
-        .lerp_to_gamma(banner_tone, if p.dark { 0.12 } else { 0.07 });
-    egui::Frame::new()
-        .fill(banner_bg)
-        .stroke(Stroke::new(0.9, banner_tone.gamma_multiply(0.55)))
-        .corner_radius(CornerRadius::same(9))
-        .inner_margin(egui::Margin::symmetric(12, 8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                badge(
-                    ui,
-                    if has_real_cloud {
-                        "LIVE CLOUD HOSTING"
-                    } else {
-                        "WHAT-IF SIMULATOR"
-                    },
-                    banner_tone,
-                    p,
-                );
-                let desc = if has_real_cloud {
-                    "Tracking real Cloud Self-Hosted LLM tokens against your rented GPU hourly rate and cloud credit accounts."
-                } else {
-                    "Your observed tokens ran on OAuth / Free APIs — not a cloud GPU. Model renting a GPU and track which cloud accounts your free/purchased credits come from."
-                };
-                ui.label(RichText::new(desc).size(11.0).color(p.text));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .checkbox(
-                            &mut ctrl.config.cloud_hosting.enabled,
-                            "Pin scenario in Observatory",
-                        )
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                });
-            });
-        });
-
-    ui.add_space(10.0);
-
-    // 2. EXPLICIT CLOUD CREDIT SOURCES LEDGER — answers "FROM WHICH ACCOUNT DOES EACH CREDIT COME?"
+    // ── Section A: Where Your Cloud Credits Live & How Much Is Used ──
     section_card(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                RichText::new("Where Your Cloud Credits Come From  ·  Per-Account Credit Ledger")
+                RichText::new("1. Cloud Credit Accounts — Where Credits Come From & Balance Used")
                     .strong()
                     .size(13.0)
                     .color(p.text),
@@ -4218,7 +4105,7 @@ fn show_econ_cloud_pillar(
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 badge(
                     ui,
-                    "Burn order: 1st Claimed Free → 2nd Purchased → 3rd Cash",
+                    "Per-account burn: 1st Claimed Grant → 2nd Purchased → 3rd Cash",
                     p.muted,
                     p,
                 );
@@ -4226,7 +4113,7 @@ fn show_econ_cloud_pillar(
         });
         ui.label(
             RichText::new(
-                "Add each cloud provider account where you hold free trial/startup grants or prepaid balances. Credits automatically burn in priority order against gross GPU compute.",
+                "Track each cloud provider account where you have claimed free credits or purchased prepaid balances. Deployed LLM instances below automatically burn credits from their own cloud account.",
             )
             .size(11.0)
             .color(p.muted),
@@ -4238,19 +4125,17 @@ fn show_econ_cloud_pillar(
                 .fill(p.field)
                 .stroke(Stroke::new(0.8, p.border))
                 .corner_radius(CornerRadius::same(8))
-                .inner_margin(egui::Margin::symmetric(12, 10))
+                .inner_margin(egui::Margin::symmetric(12, 9))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(
-                        RichText::new(format!(
-                            "No cloud credit accounts added yet — 100% of gross GPU compute ({}) is counted as net out-of-pocket cash.",
-                            fmt_usd(cs.gross_compute_usd)
-                        ))
-                        .size(11.5)
-                        .color(p.text),
+                        RichText::new("No cloud credit accounts added yet.")
+                            .strong()
+                            .size(11.5)
+                            .color(p.text),
                     );
                     ui.label(
-                        RichText::new("Pick a quick template below or click \"+ Custom credit account\" to attribute credits to your exact GCP, AWS, RunPod, or Lambda account.")
+                        RichText::new("Add the cloud account(s) where you hold free trial/grant credits or prepaid GPU balances below.")
                             .size(10.5)
                             .color(p.muted),
                     );
@@ -4264,7 +4149,13 @@ fn show_econ_cloud_pillar(
                     .map(|a| (a.source_id.as_str(), a))
                     .collect();
 
-            for (idx, src) in ctrl.config.cloud_hosting.credit_sources.iter_mut().enumerate() {
+            for (idx, src) in ctrl
+                .config
+                .cloud_hosting
+                .credit_sources
+                .iter_mut()
+                .enumerate()
+            {
                 let tone = match src.kind {
                     CreditKind::ClaimedFree => p.green,
                     CreditKind::PurchasedPrepaid => p.blue,
@@ -4329,12 +4220,12 @@ fn show_econ_cloud_pillar(
                                 if let Some(a) = alloc {
                                     let status = if a.used_usd > 0.001 {
                                         format!(
-                                            "Burned {} · {} left",
+                                            "Used {} · {} left",
                                             fmt_usd(a.used_usd),
                                             fmt_usd(a.remaining_usd)
                                         )
                                     } else {
-                                        format!("Untouched ({} left)", fmt_usd(a.remaining_usd))
+                                        format!("$0.00 used · {} left", fmt_usd(a.remaining_usd))
                                     };
                                     ui.label(
                                         RichText::new(status)
@@ -4349,10 +4240,12 @@ fn show_econ_cloud_pillar(
                             if a.original_usd > 0.0 {
                                 ui.add_space(4.0);
                                 let bw = ui.available_width().max(60.0);
-                                let (br, _) = ui.allocate_exact_size(vec2(bw, 5.0), Sense::hover());
+                                let (br, _) =
+                                    ui.allocate_exact_size(vec2(bw, 5.0), Sense::hover());
                                 ui.painter()
                                     .rect_filled(br, CornerRadius::same(2), p.plinth);
-                                let used_frac = (a.used_usd / a.original_usd).clamp(0.0, 1.0) as f32;
+                                let used_frac =
+                                    (a.used_usd / a.original_usd).clamp(0.0, 1.0) as f32;
                                 if used_frac > 0.0 {
                                     ui.painter().rect_filled(
                                         Rect::from_min_size(
@@ -4374,10 +4267,10 @@ fn show_econ_cloud_pillar(
             }
         }
 
-        // Quick-add templates + Custom Account Credit toggle
+        // Quick-add cloud credit templates + Custom form
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
-            ui.label(RichText::new("Add credit from:").size(10.5).color(p.muted));
+            ui.label(RichText::new("Add credit account:").size(10.5).color(p.muted));
             for &(acct, lbl, kind, amt) in CLOUD_CREDIT_TEMPLATES {
                 let kcol = match kind {
                     CreditKind::ClaimedFree => p.green,
@@ -4386,9 +4279,13 @@ fn show_econ_cloud_pillar(
                 if ui
                     .add(
                         egui::Button::new(
-                            RichText::new(format!("+ {acct} ({} · {})", fmt_usd_short(amt), kind.short_label()))
-                                .size(10.0)
-                                .color(p.text),
+                            RichText::new(format!(
+                                "+ {acct} ({} · {})",
+                                fmt_usd_short(amt),
+                                kind.short_label()
+                            ))
+                            .size(10.0)
+                            .color(p.text),
                         )
                         .fill(p.field)
                         .stroke(Stroke::new(0.75, kcol.gamma_multiply(0.5)))
@@ -4397,7 +4294,11 @@ fn show_econ_cloud_pillar(
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                 {
-                    let id = format!("cr-{}", super::pricing::now_unix() + ctrl.config.cloud_hosting.credit_sources.len() as u64);
+                    let id = format!(
+                        "cr-{}-{}",
+                        super::pricing::now_unix(),
+                        ctrl.config.cloud_hosting.credit_sources.len()
+                    );
                     ctrl.config
                         .cloud_hosting
                         .credit_sources
@@ -4416,7 +4317,7 @@ fn show_econ_cloud_pillar(
                 .add(
                     egui::Button::new(
                         RichText::new(if ctrl.adding_credit_source {
-                            "Close custom form"
+                            "Close form"
                         } else {
                             "+ Custom credit account…"
                         })
@@ -4434,7 +4335,6 @@ fn show_econ_cloud_pillar(
             }
         });
 
-        // Inline Custom Credit Account Form
         if ctrl.adding_credit_source {
             ui.add_space(6.0);
             egui::Frame::new()
@@ -4449,13 +4349,13 @@ fn show_econ_cloud_pillar(
                         ui.label(RichText::new("Account:").size(11.0).color(p.muted));
                         ui.add(
                             egui::TextEdit::singleline(&mut ctrl.new_credit_account)
-                                .hint_text("e.g. Modal · personal, Azure · team")
+                                .hint_text("e.g. Modal · personal, GCP · ml")
                                 .desired_width(185.0),
                         );
                         ui.label(RichText::new("Grant / Note:").size(11.0).color(p.muted));
                         ui.add(
                             egui::TextEdit::singleline(&mut ctrl.new_credit_label)
-                                .hint_text("e.g. Startup Grant, Prepaid Card")
+                                .hint_text("e.g. Free Trial, Prepaid Top-Up")
                                 .desired_width(165.0),
                         );
                         if ui
@@ -4525,558 +4425,500 @@ fn show_econ_cloud_pillar(
                 });
         }
 
-        // Waterfall Burn Bar & Explicit Attribution Equation
-        ui.add_space(10.0);
-        let claimed_pool = cs.claimed_credits_total_usd;
-        let purchased_pool = cs.purchased_credits_total_usd;
-        let total_pool = (claimed_pool + purchased_pool)
-            .max(cs.gross_compute_usd)
-            .max(0.01);
-
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new("Waterfall Credit Burn & Runway")
-                    .strong()
-                    .size(11.5)
-                    .color(p.text),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let runway_txt = match cs.runway_hours {
-                    Some(hrs) if cs.total_credits_remaining_usd > 0.0 => format!(
-                        "{} credits left · ~{hrs:.1}h runway",
-                        fmt_usd(cs.total_credits_remaining_usd)
-                    ),
-                    _ => format!("Net cash due: {}", fmt_usd(cs.net_out_of_pocket_usd)),
-                };
-                badge(
+        if cs.total_credit_pool_usd > 0.0 || cs.total_instance_cost_usd > 0.0 {
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                legend_dot(
                     ui,
-                    &runway_txt,
-                    if cs.total_credits_remaining_usd > 0.0 {
-                        p.green
-                    } else if cs.net_out_of_pocket_usd > 0.0 {
-                        p.coral
-                    } else {
-                        p.muted
-                    },
+                    &format!(
+                        "Claimed used {} ({} left)",
+                        fmt_usd(cs.claimed_used_usd),
+                        fmt_usd(cs.claimed_remaining_usd)
+                    ),
+                    p.green,
+                    p,
+                );
+                legend_dot(
+                    ui,
+                    &format!(
+                        "Purchased used {} ({} left)",
+                        fmt_usd(cs.purchased_used_usd),
+                        fmt_usd(cs.purchased_remaining_usd)
+                    ),
+                    p.blue,
+                    p,
+                );
+                legend_dot(
+                    ui,
+                    &format!("Net cash out-of-pocket {}", fmt_usd(cs.total_net_cash_usd)),
+                    p.coral,
                     p,
                 );
             });
-        });
-        ui.add_space(4.0);
-        let bw = ui.available_width().max(80.0);
-        let (bar_rect, _) = ui.allocate_exact_size(vec2(bw, 14.0), Sense::hover());
-        ui.painter()
-            .rect_filled(bar_rect, CornerRadius::same(5), p.plinth);
-        let claimed_end_x = bar_rect.left()
-            + ((claimed_pool / total_pool).clamp(0.0, 1.0) as f32) * bar_rect.width();
-        let purch_end_x = bar_rect.left()
-            + (((claimed_pool + purchased_pool) / total_pool).clamp(0.0, 1.0) as f32)
-                * bar_rect.width();
-        if claimed_pool > 0.0 {
-            ui.painter().rect_filled(
-                Rect::from_min_max(bar_rect.min, pos2(claimed_end_x, bar_rect.bottom())),
-                CornerRadius::same(4),
-                p.green.gamma_multiply(if p.dark { 0.14 } else { 0.12 }),
-            );
         }
-        if purchased_pool > 0.0 {
-            ui.painter().rect_filled(
-                Rect::from_min_max(
-                    pos2(claimed_end_x, bar_rect.top()),
-                    pos2(purch_end_x, bar_rect.bottom()),
-                ),
-                CornerRadius::same(4),
-                p.blue.gamma_multiply(if p.dark { 0.14 } else { 0.12 }),
-            );
-        }
-        let mut x = bar_rect.left();
-        for (amount, col) in [
-            (cs.claimed_credits_used_usd, p.green),
-            (cs.purchased_credits_used_usd, p.blue),
-            (cs.net_out_of_pocket_usd, p.coral),
-        ] {
-            if amount > 0.0 {
-                let seg_w = ((amount / total_pool) * bar_rect.width() as f64).max(3.0) as f32;
-                let end_x = (x + seg_w).min(bar_rect.right());
-                ui.painter().rect_filled(
-                    Rect::from_min_max(pos2(x, bar_rect.top()), pos2(end_x, bar_rect.bottom())),
-                    CornerRadius::same(3),
-                    col,
-                );
-                x = end_x;
-            }
-        }
-        if claimed_pool > 0.0 && purchased_pool > 0.0 {
-            ui.painter().line_segment(
-                [
-                    pos2(claimed_end_x, bar_rect.top() - 1.0),
-                    pos2(claimed_end_x, bar_rect.bottom() + 1.0),
-                ],
-                Stroke::new(1.2, p.border),
-            );
-        }
-        ui.painter().rect_stroke(
-            bar_rect,
-            CornerRadius::same(5),
-            Stroke::new(0.8, p.hairline),
-            StrokeKind::Inside,
-        );
-        ui.add_space(5.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
-            legend_dot(
-                ui,
-                &format!(
-                    "1st Claimed used {} ({} left)",
-                    fmt_usd(cs.claimed_credits_used_usd),
-                    fmt_usd(cs.claimed_credits_remaining_usd)
-                ),
-                p.green,
-                p,
-            );
-            legend_dot(
-                ui,
-                &format!(
-                    "2nd Purchased used {} ({} left)",
-                    fmt_usd(cs.purchased_credits_used_usd),
-                    fmt_usd(cs.purchased_credits_remaining_usd)
-                ),
-                p.blue,
-                p,
-            );
-            legend_dot(
-                ui,
-                &format!("3rd Net cash {}", fmt_usd(cs.net_out_of_pocket_usd)),
-                p.coral,
-                p,
-            );
-        });
-        ui.add_space(3.0);
-
-        // Plain-English Burn Attribution Line (names the exact accounts paying the bill!)
-        let paying_accts: Vec<String> = cs
-            .allocations
-            .iter()
-            .filter(|a| a.used_usd > 0.001)
-            .map(|a| format!("{} ({} from {})", fmt_usd(a.used_usd), a.label, a.account_name))
-            .collect();
-        let burn_story = if paying_accts.is_empty() {
-            format!(
-                "Gross GPU compute {} → Paid $0.00 from credits → Net cash out-of-pocket {}",
-                fmt_usd(cs.gross_compute_usd),
-                fmt_usd(cs.net_out_of_pocket_usd)
-            )
-        } else {
-            format!(
-                "Gross GPU compute {} → Covered by {} → Net cash {}",
-                fmt_usd(cs.gross_compute_usd),
-                paying_accts.join(" + "),
-                fmt_usd(cs.net_out_of_pocket_usd)
-            )
-        };
-        ui.label(
-            RichText::new(burn_story)
-                .monospace()
-                .size(10.0)
-                .color(p.muted),
-        );
     });
 
     ui.add_space(10.0);
 
-    // 3. Cloud GPU Instance Sizing & Live Cost-Crossover Curve
+    // ── Section B: Deployed Cloud LLM API Instances (Actual Token Volume, Instance Cost & Hypothetical API Price) ──
     section_card(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(
-            RichText::new("Cloud GPU Instance & Break-Even Curve vs. Commercial Token APIs")
-                .strong()
-                .size(13.0)
-                .color(p.text),
-        );
-        ui.add_space(6.0);
-
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            ui.label(RichText::new("GPU Presets:").size(11.0).color(p.muted));
-            for &(name, hr_usd, tok_s) in CLOUD_GPU_PRESETS {
+            ui.label(
+                RichText::new("2. Deployed LLM API Instances — Actual Token Volume, Credit Burn & Hypothetical API Price")
+                    .strong()
+                    .size(13.0)
+                    .color(p.text),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(format!("{name} (${hr_usd:.2}/h)")).size(10.5),
-                        )
-                        .fill(p.field)
-                        .stroke(Stroke::new(0.75, p.border))
-                        .corner_radius(CornerRadius::same(6)),
-                    )
+                    .add(theme::primary(if ctrl.adding_cloud_instance {
+                        "Close form"
+                    } else {
+                        "+ Register Deployed Cloud LLM"
+                    }))
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                 {
-                    ctrl.config.cloud_hosting.instance_label = name.to_owned();
-                    ctrl.config.cloud_hosting.hourly_usd = hr_usd;
-                    ctrl.config.cloud_hosting.throughput_tok_per_sec = tok_s;
-                    changed = true;
+                    ctrl.adding_cloud_instance = !ctrl.adding_cloud_instance;
+                    if ctrl.adding_cloud_instance && ctrl.new_inst_account.trim().is_empty() {
+                        if let Some(first_cr) = ctrl.config.cloud_hosting.credit_sources.first() {
+                            ctrl.new_inst_account = first_cr.account_name.clone();
+                        }
+                    }
                 }
-            }
+            });
         });
+        ui.label(
+            RichText::new(
+                "Register each LLM API instance you actually deployed on a cloud VM/GPU. Each instance burns ONLY its own cloud account's credits and tracks ONLY actual calls routed to that deployment.",
+            )
+            .size(11.0)
+            .color(p.muted),
+        );
         ui.add_space(8.0);
 
-        egui::Grid::new("cloud-econ-grid")
-            .num_columns(4)
-            .spacing(vec2(14.0, 6.0))
-            .show(ui, |ui| {
-                ui.label(RichText::new("Cloud Account").size(11.0).color(p.muted));
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut ctrl.config.cloud_hosting.cloud_account_label)
-                            .hint_text("e.g. RunPod · personal, GCP · ml-proj")
-                            .desired_width(235.0),
-                    )
-                    .changed()
-                {
-                    changed = true;
-                }
-                ui.label(RichText::new("Hourly Rate").size(11.0).color(p.muted));
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut ctrl.config.cloud_hosting.hourly_usd)
-                            .speed(0.05)
-                            .range(0.0..=500.0)
-                            .prefix("$")
-                            .suffix("/hr")
-                            .fixed_decimals(2),
-                    )
-                    .changed()
-                {
-                    changed = true;
-                }
-                ui.end_row();
+        // Inline "+ Register Deployed Cloud LLM" Form
+        if ctrl.adding_cloud_instance {
+            egui::Frame::new()
+                .fill(p.field)
+                .stroke(Stroke::new(0.95, p.accent))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(11, 9))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
+                        ui.label(RichText::new("GPU Presets:").size(10.5).color(p.muted));
+                        for &(gpu, hr) in CLOUD_GPU_PRESETS {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(format!("{gpu} (${hr:.2}/h)")).size(10.0),
+                                    )
+                                    .fill(p.panel)
+                                    .stroke(Stroke::new(0.75, p.border))
+                                    .corner_radius(CornerRadius::same(6)),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                ctrl.new_inst_gpu = gpu.to_owned();
+                                ctrl.new_inst_hourly_str = format!("{hr:.2}");
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                    let credit_accts: Vec<String> = ctrl
+                        .config
+                        .cloud_hosting
+                        .credit_sources
+                        .iter()
+                        .map(|s| s.account_name.clone())
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    let mut save_inst = false;
+                    ui.columns(2, |cols| {
+                        // Left column: Deployment identity & telemetry matcher
+                        cols[0].horizontal(|ui| {
+                            ui.add_sized(
+                                vec2(126.0, 20.0),
+                                egui::Label::new(
+                                    RichText::new("Deployment Name").size(11.0).color(p.muted),
+                                ),
+                            );
+                            let w = (ui.available_width() - 6.0).max(160.0);
+                            ui.add_sized(
+                                vec2(w, 22.0),
+                                egui::TextEdit::singleline(&mut ctrl.new_inst_name)
+                                    .hint_text("e.g. vllm-qwen3-32b"),
+                            );
+                        });
+                        cols[0].add_space(5.0);
+                        cols[0].horizontal(|ui| {
+                            ui.add_sized(
+                                vec2(126.0, 20.0),
+                                egui::Label::new(
+                                    RichText::new("GPU Instance").size(11.0).color(p.muted),
+                                ),
+                            );
+                            let w = (ui.available_width() - 6.0).max(160.0);
+                            ui.add_sized(
+                                vec2(w, 22.0),
+                                egui::TextEdit::singleline(&mut ctrl.new_inst_gpu),
+                            );
+                        });
+                        cols[0].add_space(5.0);
+                        cols[0].horizontal(|ui| {
+                            ui.add_sized(
+                                vec2(126.0, 20.0),
+                                egui::Label::new(
+                                    RichText::new("Match Model / Acct").size(11.0).color(p.muted),
+                                ),
+                            );
+                            let w = (ui.available_width() - 6.0).max(160.0);
+                            ui.add_sized(
+                                vec2(w, 22.0),
+                                egui::TextEdit::singleline(&mut ctrl.new_inst_match_model)
+                                    .hint_text("Optional substring (blank = Cloud calls)"),
+                            );
+                        });
 
-                ui.label(RichText::new("GPU Instance").size(11.0).color(p.muted));
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut ctrl.config.cloud_hosting.instance_label)
-                            .desired_width(235.0),
-                    )
-                    .changed()
-                {
-                    changed = true;
-                }
-                ui.label(RichText::new("Decode Speed").size(11.0).color(p.muted));
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut ctrl.config.cloud_hosting.throughput_tok_per_sec)
-                            .speed(5.0)
-                            .range(1.0..=50_000.0)
-                            .suffix(" out/s")
-                            .fixed_decimals(0),
-                    )
-                    .on_hover_text(
-                        "Sustained output decode tokens/sec (prefill modeled at ~20× decode speed)",
-                    )
-                    .changed()
-                {
-                    changed = true;
-                }
-                ui.end_row();
-
-                ui.label(RichText::new("Billed Hours").size(11.0).color(p.muted));
-                ui.horizontal(|ui| {
-                    if ui
-                        .selectable_label(
-                            !ctrl.config.cloud_hosting.use_manual_hours,
-                            format!("Auto ({:.2}h observed)", r.active_runtime_hours),
-                        )
-                        .clicked()
-                    {
-                        ctrl.config.cloud_hosting.use_manual_hours = false;
-                        changed = true;
-                    }
-                    if ui
-                        .selectable_label(ctrl.config.cloud_hosting.use_manual_hours, "Manual")
-                        .clicked()
-                    {
-                        ctrl.config.cloud_hosting.use_manual_hours = true;
-                        changed = true;
-                    }
-                    if ctrl.config.cloud_hosting.use_manual_hours
-                        && ui
-                            .add(
-                                egui::DragValue::new(&mut ctrl.config.cloud_hosting.manual_hours)
-                                    .speed(0.25)
-                                    .range(0.0..=100_000.0)
-                                    .suffix(" h")
-                                    .fixed_decimals(1),
+                        // Right column: Billed Cloud Account, Hourly Rate & Uptime, Save
+                        cols[1].horizontal(|ui| {
+                            ui.add_sized(
+                                vec2(124.0, 20.0),
+                                egui::Label::new(
+                                    RichText::new("Billed Cloud Acct").size(11.0).color(p.muted),
+                                ),
+                            );
+                            if credit_accts.is_empty() {
+                                let w = (ui.available_width() - 6.0).max(150.0);
+                                ui.add_sized(
+                                    vec2(w, 22.0),
+                                    egui::TextEdit::singleline(&mut ctrl.new_inst_account)
+                                        .hint_text("e.g. Google Cloud · personal"),
+                                );
+                            } else {
+                                let w = (ui.available_width() - 72.0).max(120.0);
+                                ui.add_sized(
+                                    vec2(w, 22.0),
+                                    egui::TextEdit::singleline(&mut ctrl.new_inst_account)
+                                        .hint_text("Cloud account name"),
+                                );
+                                egui::ComboBox::from_id_salt("pick-credit-acct")
+                                    .selected_text(RichText::new("Pick").size(10.0))
+                                    .width(58.0)
+                                    .show_ui(ui, |ui| {
+                                        for a in &credit_accts {
+                                            if ui
+                                                .selectable_label(ctrl.new_inst_account == *a, a)
+                                                .clicked()
+                                            {
+                                                ctrl.new_inst_account = a.clone();
+                                            }
+                                        }
+                                    });
+                            }
+                        });
+                        cols[1].add_space(5.0);
+                        cols[1].horizontal(|ui| {
+                            ui.add_sized(
+                                vec2(124.0, 20.0),
+                                egui::Label::new(
+                                    RichText::new("Rate & Uptime").size(11.0).color(p.muted),
+                                ),
+                            );
+                            ui.label("$");
+                            ui.add_sized(
+                                vec2(58.0, 22.0),
+                                egui::TextEdit::singleline(&mut ctrl.new_inst_hourly_str),
+                            );
+                            ui.label("/hr   Uptime:");
+                            ui.add_sized(
+                                vec2(56.0, 22.0),
+                                egui::TextEdit::singleline(&mut ctrl.new_inst_hours_str)
+                                    .hint_text("0=auto"),
+                            );
+                            ui.label("h");
+                        });
+                        cols[1].add_space(5.0);
+                        cols[1].horizontal(|ui| {
+                            ui.add_space(128.0);
+                            if ui
+                                .add(theme::primary("Save Deployed Instance"))
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                save_inst = true;
+                            }
+                        });
+                    });
+                    if save_inst {
+                        let name = if ctrl.new_inst_name.trim().is_empty() {
+                            format!(
+                                "Cloud LLM #{}",
+                                ctrl.config.cloud_hosting.deployed_instances.len() + 1
                             )
-                            .changed()
-                    {
+                        } else {
+                            ctrl.new_inst_name.trim().to_owned()
+                        };
+                        let acct = if ctrl.new_inst_account.trim().is_empty() {
+                            "Unassigned Cloud Account".to_owned()
+                        } else {
+                            ctrl.new_inst_account.trim().to_owned()
+                        };
+                        let hourly = ctrl
+                            .new_inst_hourly_str
+                            .trim()
+                            .parse::<f64>()
+                            .unwrap_or(1.69)
+                            .max(0.0);
+                        let hrs = ctrl
+                            .new_inst_hours_str
+                            .trim()
+                            .parse::<f64>()
+                            .unwrap_or(0.0)
+                            .max(0.0);
+                        let id = format!(
+                            "inst-{}-{}",
+                            super::pricing::now_unix(),
+                            ctrl.config.cloud_hosting.deployed_instances.len()
+                        );
+                        ctrl.config
+                            .cloud_hosting
+                            .deployed_instances
+                            .push(CloudDeployedInstance {
+                                id,
+                                name,
+                                gpu_label: ctrl.new_inst_gpu.trim().to_owned(),
+                                cloud_account: acct,
+                                hourly_usd: hourly,
+                                use_manual_hours: hrs > 0.0,
+                                manual_uptime_hours: hrs,
+                                match_model_or_account: ctrl.new_inst_match_model.trim().to_owned(),
+                                enabled: true,
+                            });
+                        ctrl.new_inst_name.clear();
+                        ctrl.new_inst_hours_str = "0".to_owned();
+                        ctrl.new_inst_match_model.clear();
+                        ctrl.adding_cloud_instance = false;
                         changed = true;
                     }
                 });
-                ui.label("");
-                ui.label("");
-                ui.end_row();
-            });
+            ui.add_space(8.0);
+        }
 
-        ui.add_space(10.0);
-        paint_cost_crossover_curve(ui, cs, p);
-        ui.add_space(10.0);
+        if ctrl.config.cloud_hosting.deployed_instances.is_empty() {
+            egui::Frame::new()
+                .fill(p.field)
+                .stroke(Stroke::new(0.8, p.border))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("No deployed cloud LLM instances tracked yet (0 actual cloud calls · 0 tokens · $0.00 billed).")
+                            .size(11.5)
+                            .color(p.text),
+                    );
+                    ui.label(
+                        RichText::new("Click \"+ Register Deployed Cloud LLM\" above when you spin up vLLM / Ollama / SGLang on a cloud GPU to track its actual uptime cost, credit burn on that account, token volume, and hypothetical commercial API price.")
+                            .size(10.5)
+                            .color(p.muted),
+                    );
+                });
+        } else {
+            let usage_map: std::collections::HashMap<&str, &super::pricing::DeployedInstanceUsage> =
+                cs.instances
+                    .iter()
+                    .map(|u| (u.instance_id.as_str(), u))
+                    .collect();
+            let mut remove_inst: Option<usize> = None;
 
-        let verdict_good = cs.self_host_vs_api_delta_usd >= 0.0;
-        let tiles = [
-            (
-                "GROSS GPU COST",
-                fmt_usd(cs.gross_compute_usd),
-                format!(
-                    "{:.2}h × {}/h · Net cash {}",
-                    cs.effective_hours,
-                    fmt_usd_rate(ctrl.config.cloud_hosting.hourly_usd),
-                    fmt_usd(cs.net_out_of_pocket_usd)
-                ),
-                p.blue,
-            ),
-            (
-                "EFFECTIVE $/1M TOKENS",
-                cs.effective_usd_per_m_tokens
-                    .map(fmt_usd)
-                    .unwrap_or_else(|| "—".to_owned()),
-                format!(
-                    "Gross GPU ÷ {} observed tok",
-                    compact_tokens(r.total.total_tokens)
-                ),
-                p.amber,
-            ),
-            (
-                if verdict_good {
-                    "CLOUD SAVINGS VS API"
-                } else {
-                    "API CHEAPER HERE"
-                },
-                format!(
-                    "{}{}",
-                    if verdict_good { "+" } else { "" },
-                    fmt_usd(cs.self_host_vs_api_delta_usd)
-                ),
-                cs.breakeven_utilization_pct
-                    .map(|b| format!("Break-even: {b:.1}% util (now {:.1}%)", cs.utilization_pct))
-                    .unwrap_or_else(|| "Set hourly rate > $0".to_owned()),
-                if verdict_good { p.green } else { p.amber },
-            ),
-            (
-                "MAX GPU CAPACITY",
-                format!("{} tok", compact_f64_tokens(cs.hypothetical_capacity_tokens)),
-                format!(
-                    "~{} API equiv @ 100% ({:.1}% util)",
-                    fmt_usd(cs.hypothetical_capacity_api_value_usd),
-                    cs.utilization_pct
-                ),
-                p.purple,
-            ),
-        ];
-        ui.columns(4, |cols| {
-            for (col, (k, v, sub, tone)) in cols.iter_mut().zip(tiles) {
+            for (idx, inst) in ctrl
+                .config
+                .cloud_hosting
+                .deployed_instances
+                .iter_mut()
+                .enumerate()
+            {
+                let u = usage_map.get(inst.id.as_str()).copied();
                 egui::Frame::new()
                     .fill(p.field)
-                    .stroke(Stroke::new(0.8, p.hairline))
-                    .corner_radius(CornerRadius::same(7))
-                    .inner_margin(egui::Margin::symmetric(9, 7))
-                    .show(col, |ui| {
+                    .stroke(Stroke::new(0.85, p.blue.gamma_multiply(0.5)))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(11, 9))
+                    .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(RichText::new(k).monospace().size(9.0).color(p.muted));
-                        ui.label(RichText::new(v).strong().size(15.0).color(tone));
-                        ui.add(
-                            egui::Label::new(RichText::new(sub).size(10.0).color(p.muted)).wrap(),
-                        );
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 7.0;
+                            if ui.checkbox(&mut inst.enabled, "").changed() {
+                                changed = true;
+                            }
+                            badge(ui, "DEPLOYED CLOUD LLM", p.blue, p);
+                            ui.label(RichText::new(&inst.name).strong().size(12.5).color(p.text));
+                            badge(
+                                ui,
+                                &format!("{} · {}/hr", inst.gpu_label, fmt_usd_rate(inst.hourly_usd)),
+                                p.muted,
+                                p,
+                            );
+                            badge(ui, &format!("Billed to: {}", inst.cloud_account), p.teal, p);
+
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("×").size(12.0).color(p.coral),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .on_hover_text("Remove deployed instance")
+                                    .clicked()
+                                {
+                                    remove_inst = Some(idx);
+                                }
+                                if inst.use_manual_hours
+                                    && ui
+                                        .add(
+                                            egui::DragValue::new(&mut inst.manual_uptime_hours)
+                                                .speed(0.25)
+                                                .range(0.0..=100_000.0)
+                                                .suffix(" h")
+                                                .fixed_decimals(1),
+                                        )
+                                        .changed()
+                                {
+                                    changed = true;
+                                }
+                                if ui
+                                    .selectable_label(inst.use_manual_hours, "Manual hrs")
+                                    .clicked()
+                                {
+                                    inst.use_manual_hours = true;
+                                    changed = true;
+                                }
+                                let auto_h = u.map(|x| x.active_call_hours).unwrap_or(0.0);
+                                if ui
+                                    .selectable_label(
+                                        !inst.use_manual_hours,
+                                        format!("Auto ({auto_h:.2}h)"),
+                                    )
+                                    .clicked()
+                                {
+                                    inst.use_manual_hours = false;
+                                    changed = true;
+                                }
+                            });
+                        });
+
+                        if let Some(u) = u {
+                            ui.add_space(7.0);
+                            let cache_pct = if u.input_tokens > 0 {
+                                format!("{:.0}% cache", (u.cached_tokens as f64 / u.input_tokens as f64) * 100.0)
+                            } else {
+                                "0% cache".to_owned()
+                            };
+                            let tiles = [
+                                (
+                                    "INSTANCE COST & CREDIT BURN",
+                                    fmt_usd(u.instance_cost_usd),
+                                    format!(
+                                        "{:.2}h × {}/h · Credits {} · Cash {}",
+                                        u.billed_hours,
+                                        fmt_usd_rate(u.hourly_usd),
+                                        fmt_usd(u.covered_by_credits_usd),
+                                        fmt_usd(u.net_cash_usd)
+                                    ),
+                                    p.blue,
+                                ),
+                                (
+                                    "ACTUAL DEPLOYED TOKENS",
+                                    format!("{} tok", compact_tokens(u.total_tokens)),
+                                    format!(
+                                        "{} calls · {} in ({cache_pct}) · {} out",
+                                        fmt_int(u.calls),
+                                        compact_tokens(u.input_tokens),
+                                        compact_tokens(u.output_tokens)
+                                    ),
+                                    p.teal,
+                                ),
+                                (
+                                    "HYPOTHETICAL API PRICE",
+                                    format!("~{}", fmt_usd(u.hypothetical_api_usd)),
+                                    if u.models_observed.is_empty() {
+                                        "No calls matched this deployment yet".to_owned()
+                                    } else {
+                                        format!("Models: {}", u.models_observed.join(", "))
+                                    },
+                                    p.accent,
+                                ),
+                                (
+                                    "EFFECTIVE $/1M & DELTA",
+                                    u.effective_usd_per_m_tokens
+                                        .map(fmt_usd)
+                                        .unwrap_or_else(|| "—".to_owned()),
+                                    if u.total_tokens > 0 {
+                                        format!(
+                                            "{}{} vs commercial API",
+                                            if u.savings_vs_api_usd >= 0.0 { "+" } else { "" },
+                                            fmt_usd(u.savings_vs_api_usd)
+                                        )
+                                    } else {
+                                        "Awaiting deployed API traffic".to_owned()
+                                    },
+                                    if u.savings_vs_api_usd >= 0.0 && u.total_tokens > 0 {
+                                        p.green
+                                    } else {
+                                        p.muted
+                                    },
+                                ),
+                            ];
+                            ui.columns(4, |cols| {
+                                for (col, (k, v, sub, tone)) in cols.iter_mut().zip(tiles) {
+                                    egui::Frame::new()
+                                        .fill(p.panel)
+                                        .stroke(Stroke::new(0.75, p.hairline))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(egui::Margin::symmetric(8, 6))
+                                        .show(col, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.label(
+                                                RichText::new(k)
+                                                    .monospace()
+                                                    .size(8.5)
+                                                    .color(p.muted),
+                                            );
+                                            ui.label(
+                                                RichText::new(v).strong().size(14.0).color(tone),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(sub).size(9.5).color(p.muted),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+                                }
+                            });
+                        }
                     });
+                ui.add_space(6.0);
             }
-        });
+            if let Some(idx) = remove_inst {
+                ctrl.config.cloud_hosting.deployed_instances.remove(idx);
+                changed = true;
+            }
+        }
     });
 
     changed
 }
 
-fn paint_cost_crossover_curve(
-    ui: &mut Ui,
-    cs: &super::pricing::CloudEconomicsSummary,
-    p: theme::Palette,
-) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(
-            RichText::new("Cost-Crossover Curve  ·  Cloud GPU vs. Commercial Token API (0% → 100% GPU Utilization)")
-                .strong()
-                .size(11.5)
-                .color(p.text),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            legend_dot(ui, "Current workload", p.green, p);
-            legend_dot(ui, "Cloud GPU gross", p.blue, p);
-            legend_dot(ui, "Commercial API", p.accent, p);
-        });
-    });
-    ui.add_space(4.0);
-
-    let cw = ui.available_width().max(200.0);
-    let ch = 104.0;
-    let (rect, _) = ui.allocate_exact_size(vec2(cw, ch), Sense::hover());
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(6), p.plinth);
-
-    let pad_l = 48.0_f32;
-    let pad_r = 16.0_f32;
-    let pad_t = 12.0_f32;
-    let pad_b = 20.0_f32;
-    let plot = Rect::from_min_max(
-        pos2(rect.left() + pad_l, rect.top() + pad_t),
-        pos2(rect.right() - pad_r, rect.bottom() - pad_b),
-    );
-    let max_y = cs
-        .hypothetical_capacity_api_value_usd
-        .max(cs.gross_compute_usd * 1.25)
-        .max(1.0);
-
-    let y_of = |usd: f64| -> f32 {
-        let frac = (usd / max_y).clamp(0.0, 1.0) as f32;
-        plot.bottom() - frac * plot.height()
-    };
-    let x_of = |pct: f64| -> f32 {
-        let frac = (pct / 100.0).clamp(0.0, 1.0) as f32;
-        plot.left() + frac * plot.width()
-    };
-
-    // Grid & Y labels
-    ui.painter().hline(
-        plot.x_range(),
-        plot.bottom(),
-        Stroke::new(0.8, p.border),
-    );
-    ui.painter().hline(
-        plot.x_range(),
-        plot.center().y,
-        Stroke::new(0.6, p.hairline),
-    );
-    ui.painter().text(
-        pos2(plot.left() - 6.0, plot.top()),
-        Align2::RIGHT_CENTER,
-        fmt_usd_short(max_y),
-        FontId::monospace(9.0),
-        p.muted,
-    );
-    ui.painter().text(
-        pos2(plot.left() - 6.0, plot.bottom()),
-        Align2::RIGHT_CENTER,
-        "$0",
-        FontId::monospace(9.0),
-        p.muted,
-    );
-    for pct in [0, 25, 50, 75, 100] {
-        ui.painter().text(
-            pos2(x_of(pct as f64), rect.bottom() - 9.0),
-            Align2::CENTER_CENTER,
-            format!("{pct}%"),
-            FontId::monospace(9.0),
-            p.muted,
-        );
-    }
-
-    // Shaded translucent emerald "Self-hosting savings zone" to the right of Break-even!
-    let gpu_y = y_of(cs.gross_compute_usd);
-    let api_100_y = y_of(cs.hypothetical_capacity_api_value_usd);
-    if let Some(be) = cs.breakeven_utilization_pct.filter(|&b| b > 0.0 && b < 100.0) {
-        let bx = x_of(be);
-        if cs.hypothetical_capacity_api_value_usd > cs.gross_compute_usd {
-            ui.painter().add(Shape::convex_polygon(
-                vec![
-                    pos2(bx, gpu_y),
-                    pos2(plot.right(), api_100_y),
-                    pos2(plot.right(), gpu_y),
-                ],
-                p.green.gamma_multiply(if p.dark { 0.11 } else { 0.10 }),
-                Stroke::NONE,
-            ));
-        }
-    }
-
-    // Commercial API sloping line: $0 at 0% -> hypothetical_capacity_api_value_usd at 100%
-    ui.painter().line_segment(
-        [pos2(x_of(0.0), y_of(0.0)), pos2(x_of(100.0), api_100_y)],
-        Stroke::new(2.0, p.accent),
-    );
-
-    // Cloud GPU flat gross line + crisp right-edge readout
-    ui.painter().line_segment(
-        [pos2(plot.left(), gpu_y), pos2(plot.right(), gpu_y)],
-        Stroke::new(2.0, p.blue),
-    );
-    ui.painter().text(
-        pos2(plot.right() - 4.0, (gpu_y - 8.0).max(plot.top() + 8.0)),
-        Align2::RIGHT_CENTER,
-        format!("{} GPU", fmt_usd_short(cs.gross_compute_usd)),
-        FontId::monospace(8.5),
-        p.blue,
-    );
-
-    // Break-even vertical marker
-    if let Some(be) = cs.breakeven_utilization_pct.filter(|&b| b > 0.0 && b <= 100.0) {
-        let bx = x_of(be);
-        ui.painter().line_segment(
-            [pos2(bx, plot.top()), pos2(bx, plot.bottom())],
-            Stroke::new(1.0, p.amber.gamma_multiply(0.8)),
-        );
-        ui.painter().text(
-            pos2((bx + 4.0).min(plot.right() - 78.0), plot.top() + 7.0),
-            Align2::LEFT_CENTER,
-            format!("Break-even {be:.1}%"),
-            FontId::monospace(9.0),
-            p.amber,
-        );
-    }
-
-    // Current workload glowing marker + non-overlapping pill callout cleanly offset above/below the line
-    let cur_x = x_of(cs.utilization_pct.clamp(0.0, 100.0));
-    let cur_api_usd = (cs.utilization_pct.clamp(0.0, 100.0) / 100.0)
-        * cs.hypothetical_capacity_api_value_usd;
-    let cur_y = y_of(cur_api_usd);
-    ui.painter()
-        .circle_filled(pos2(cur_x, cur_y), 7.5, p.green.gamma_multiply(0.25));
-    ui.painter()
-        .circle_filled(pos2(cur_x, cur_y), 4.0, p.green);
-
-    let now_txt = format!("Now ({:.1}%)", cs.utilization_pct);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(now_txt, FontId::monospace(9.5), p.green);
-    let pill_pad = vec2(6.0, 2.0);
-    let pill_sz = galley.size() + pill_pad * 2.0;
-    let pill_cx = if cs.utilization_pct > 75.0 {
-        (cur_x - pill_sz.x * 0.5 - 6.0).max(plot.left() + pill_sz.x * 0.5 + 4.0)
-    } else {
-        (cur_x + pill_sz.x * 0.5 + 6.0).min(plot.right() - pill_sz.x * 0.5 - 4.0)
-    };
-    // Place pill cleanly below the API line when near the top of the plot so it never overlaps the slope!
-    let pill_cy = if cur_y < plot.top() + 26.0 {
-        (cur_y + 15.0).min(gpu_y - 12.0).max(cur_y + 12.0)
-    } else {
-        (cur_y - 15.0).max(plot.top() + 9.0)
-    };
-    let pill_rect = Rect::from_center_size(pos2(pill_cx, pill_cy), pill_sz);
-    ui.painter().rect(
-        pill_rect,
-        CornerRadius::same(5),
-        p.panel.lerp_to_gamma(p.green, if p.dark { 0.16 } else { 0.10 }),
-        Stroke::new(0.8, p.green.gamma_multiply(0.65)),
-        StrokeKind::Inside,
-    );
-    ui.painter().galley(
-        pos2(
-            pill_rect.left() + pill_pad.x,
-            pill_rect.center().y - galley.size().y * 0.5,
-        ),
-        galley,
-        p.green,
-    );
-}
-
-// ── Pillar 3: Local Rig & Hardware Payback ──
+// ── Pillar 3: Auto-Detected Local Hardware & ACTUAL Local LLM Usage Tracker ──
 
 fn show_econ_local_pillar(
     ui: &mut Ui,
@@ -5085,58 +4927,10 @@ fn show_econ_local_pillar(
     p: theme::Palette,
 ) -> bool {
     let mut changed = false;
-    let has_real_local = r
-        .by_billing
-        .get(&BillingMode::LocalSelfHosted)
-        .is_some_and(|b| b.calls > 0);
-
-    let banner_tone = if has_real_local { p.green } else { p.teal };
-    let banner_bg = p
-        .panel
-        .lerp_to_gamma(banner_tone, if p.dark { 0.12 } else { 0.07 });
-    egui::Frame::new()
-        .fill(banner_bg)
-        .stroke(Stroke::new(0.9, banner_tone.gamma_multiply(0.55)))
-        .corner_radius(CornerRadius::same(9))
-        .inner_margin(egui::Margin::symmetric(12, 8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                badge(
-                    ui,
-                    if has_real_local {
-                        "LIVE LOCAL HOSTING"
-                    } else {
-                        "WHAT-IF LOCAL RIG"
-                    },
-                    banner_tone,
-                    p,
-                );
-                let msg = if has_real_local {
-                    "Tracking live local LLM inference (Ollama / vLLM / llama.cpp) power cost and hardware payback vs. commercial API rates."
-                } else {
-                    "Model running your observed token volume on your own workstation GPU (electricity + wear + hardware payback vs. paying commercial APIs)."
-                };
-                ui.label(RichText::new(msg).size(11.0).color(p.text));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .checkbox(
-                            &mut ctrl.config.local_hosting.enabled,
-                            "Pin Local Rig in Observatory",
-                        )
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                });
-            });
-        });
-
-    ui.add_space(10.0);
-
-    // Detected Local Machine Specs Telemetry Card
     let hw = ctrl.local_hw.clone();
+    let ls = &r.local_summary;
+
+    // Section A: Real Hardware Specs Detected on This Exact Machine
     section_card(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
@@ -5151,7 +4945,7 @@ fn show_econ_local_pillar(
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new("Use This Machine's Specs")
+                                RichText::new("Reset to Detected Hardware")
                                     .size(10.5)
                                     .color(p.teal),
                             )
@@ -5164,13 +4958,12 @@ fn show_econ_local_pillar(
                     {
                         ctrl.config.local_hosting.user_customized = false;
                         ctrl.config.local_hosting.hardware_label = hw.recommended_rig_label.clone();
-                        ctrl.config.local_hosting.hourly_power_usd = hw.estimated_hourly_power_usd;
-                        ctrl.config.local_hosting.throughput_tok_per_sec = hw.estimated_decode_tok_s;
-                        ctrl.config.local_hosting.rig_purchase_usd = hw.estimated_rig_usd;
+                        ctrl.config.local_hosting.load_watts = hw.estimated_load_watts;
+                        ctrl.config.local_hosting.electricity_usd_per_kwh = hw.electricity_usd_per_kwh;
                         changed = true;
                     }
                 } else {
-                    badge(ui, "ACTIVE IN MODEL BELOW", p.green, p);
+                    badge(ui, "AUTO-APPLIED TO TRACKER", p.green, p);
                 }
             });
         });
@@ -5255,205 +5048,167 @@ fn show_econ_local_pillar(
 
     ui.add_space(10.0);
 
+    // Section B: STRICTLY ACTUAL Local LLM Usage on This Machine
     section_card(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(
-            RichText::new("Local Workstation Economics & Payback vs. Commercial APIs")
-                .strong()
-                .size(13.0)
-                .color(p.text),
-        );
-        ui.add_space(6.0);
-
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            ui.label(RichText::new("Compare Other Rigs:").size(11.0).color(p.muted));
-            for &(label, hr_usd, tok_s, price_usd) in LOCAL_RIG_PRESETS {
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(format!("{label} (${hr_usd:.2}/h)")).size(10.5),
-                        )
-                        .fill(p.field)
-                        .stroke(Stroke::new(0.75, p.border))
-                        .corner_radius(CornerRadius::same(6)),
-                    )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    ctrl.config.local_hosting.user_customized = true;
-                    ctrl.config.local_hosting.hardware_label = label.to_owned();
-                    ctrl.config.local_hosting.hourly_power_usd = hr_usd;
-                    ctrl.config.local_hosting.throughput_tok_per_sec = tok_s;
-                    ctrl.config.local_hosting.rig_purchase_usd = price_usd;
-                    changed = true;
-                }
-            }
+            ui.label(
+                RichText::new("Actual Local LLM Usage on This Machine")
+                    .strong()
+                    .size(13.0)
+                    .color(p.text),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                badge(
+                    ui,
+                    if ls.calls > 0 {
+                        "LIVE LOCAL TRAFFIC"
+                    } else {
+                        "0 LOCAL CALLS YET"
+                    },
+                    if ls.calls > 0 { p.green } else { p.muted },
+                    p,
+                );
+            });
         });
+        ui.label(
+            RichText::new(
+                "Tracks strictly calls served by local runtimes (Ollama / vLLM / llama.cpp / models marked Local self-hosted) — never mixes cloud or OAuth tokens into local stats.",
+            )
+            .size(11.0)
+            .color(p.muted),
+        );
         ui.add_space(8.0);
 
-        egui::Grid::new("local-rig-grid")
-            .num_columns(4)
-            .spacing(vec2(14.0, 6.0))
-            .show(ui, |ui| {
-                ui.label(RichText::new("Local Rig").size(11.0).color(p.muted));
-                if ui
+        // Compact electricity & actual runtime settings
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(10.0, 5.0);
+            ui.label(RichText::new("Load Watts:").size(11.0).color(p.muted));
+            if ui
+                .add(
+                    egui::DragValue::new(&mut ctrl.config.local_hosting.load_watts)
+                        .speed(5.0)
+                        .range(10.0..=5000.0)
+                        .suffix(" W")
+                        .fixed_decimals(0),
+                )
+                .changed()
+            {
+                ctrl.config.local_hosting.user_customized = true;
+                changed = true;
+            }
+            ui.label(RichText::new("Utility Rate:").size(11.0).color(p.muted));
+            if ui
+                .add(
+                    egui::DragValue::new(&mut ctrl.config.local_hosting.electricity_usd_per_kwh)
+                        .speed(0.01)
+                        .range(0.0..=2.0)
+                        .prefix("$")
+                        .suffix("/kWh")
+                        .fixed_decimals(2),
+                )
+                .changed()
+            {
+                ctrl.config.local_hosting.user_customized = true;
+                changed = true;
+            }
+            ui.label(
+                RichText::new(format!(
+                    "= {}/hr",
+                    fmt_usd_rate(ctrl.config.local_hosting.hourly_power_usd())
+                ))
+                .monospace()
+                .size(11.0)
+                .color(p.teal),
+            );
+            ui.separator();
+            ui.label(RichText::new("Inference Hours:").size(11.0).color(p.muted));
+            if ui
+                .selectable_label(
+                    !ctrl.config.local_hosting.use_manual_hours,
+                    format!("Auto ({:.2}h local calls)", ls.active_hours),
+                )
+                .clicked()
+            {
+                ctrl.config.local_hosting.use_manual_hours = false;
+                changed = true;
+            }
+            if ui
+                .selectable_label(ctrl.config.local_hosting.use_manual_hours, "Manual")
+                .clicked()
+            {
+                ctrl.config.local_hosting.use_manual_hours = true;
+                changed = true;
+            }
+            if ctrl.config.local_hosting.use_manual_hours
+                && ui
                     .add(
-                        egui::TextEdit::singleline(&mut ctrl.config.local_hosting.hardware_label)
-                            .desired_width(240.0),
+                        egui::DragValue::new(&mut ctrl.config.local_hosting.manual_hours)
+                            .speed(0.25)
+                            .range(0.0..=100_000.0)
+                            .suffix(" h")
+                            .fixed_decimals(1),
                     )
                     .changed()
-                {
-                    ctrl.config.local_hosting.user_customized = true;
-                    changed = true;
-                }
-                ui.label(RichText::new("Power + Wear").size(11.0).color(p.muted));
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut ctrl.config.local_hosting.hourly_power_usd)
-                            .speed(0.01)
-                            .range(0.0..=50.0)
-                            .prefix("$")
-                            .suffix("/hr")
-                            .fixed_decimals(2),
-                    )
-                    .changed()
-                {
-                    ctrl.config.local_hosting.user_customized = true;
-                    changed = true;
-                }
-                ui.end_row();
-
-                ui.label(RichText::new("Rig Purchase Price").size(11.0).color(p.muted));
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut ctrl.config.local_hosting.rig_purchase_usd)
-                            .speed(50.0)
-                            .range(0.0..=200_000.0)
-                            .prefix("$")
-                            .fixed_decimals(0),
-                    )
-                    .changed()
-                {
-                    ctrl.config.local_hosting.user_customized = true;
-                    changed = true;
-                }
-                ui.label(RichText::new("Decode Speed").size(11.0).color(p.muted));
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut ctrl.config.local_hosting.throughput_tok_per_sec)
-                            .speed(2.0)
-                            .range(1.0..=10_000.0)
-                            .suffix(" out/s")
-                            .fixed_decimals(0),
-                    )
-                    .on_hover_text(
-                        "Sustained output decode tokens/sec (prefill modeled at ~20× decode speed, identical to Cloud GPU math)",
-                    )
-                    .changed()
-                {
-                    ctrl.config.local_hosting.user_customized = true;
-                    changed = true;
-                }
-                ui.end_row();
-
-                ui.label(RichText::new("Run Hours").size(11.0).color(p.muted));
-                ui.horizontal(|ui| {
-                    if ui
-                        .selectable_label(
-                            !ctrl.config.local_hosting.use_manual_hours,
-                            format!("Auto ({:.2}h observed)", r.active_runtime_hours),
-                        )
-                        .clicked()
-                    {
-                        ctrl.config.local_hosting.use_manual_hours = false;
-                        changed = true;
-                    }
-                    if ui
-                        .selectable_label(ctrl.config.local_hosting.use_manual_hours, "Manual")
-                        .clicked()
-                    {
-                        ctrl.config.local_hosting.use_manual_hours = true;
-                        changed = true;
-                    }
-                    if ctrl.config.local_hosting.use_manual_hours
-                        && ui
-                            .add(
-                                egui::DragValue::new(&mut ctrl.config.local_hosting.manual_hours)
-                                    .speed(0.25)
-                                    .range(0.0..=100_000.0)
-                                    .suffix(" h")
-                                    .fixed_decimals(1),
-                            )
-                            .changed()
-                    {
-                        changed = true;
-                    }
-                });
-                ui.label("");
-                ui.label("");
-                ui.end_row();
-            });
+            {
+                changed = true;
+            }
+        });
 
         ui.add_space(10.0);
-        let ls = &r.local_summary;
-        let payback_val = ls
-            .runs_to_payback
-            .map(|n| format!("~{n:.1}× runs"))
-            .unwrap_or_else(|| "—".to_owned());
-        let payback_sub = if ls.runs_to_payback.is_some() {
-            format!(
-                "{} rig ÷ {} saved/window",
-                fmt_usd_short(ctrl.config.local_hosting.rig_purchase_usd),
-                fmt_usd_short(ls.savings_vs_api_usd)
-            )
-        } else {
-            "Set purchase price > $0".to_owned()
-        };
 
-        let cap_sub = if ls.utilization_pct > 100.0 && ls.effective_hours > 0.0 {
-            let needed_h = ls.effective_hours * (ls.utilization_pct / 100.0);
+        let cache_pct = if ls.input_tokens > 0 {
             format!(
-                "{:.0}% load (~{needed_h:.1}h needed @ 100%)",
-                ls.utilization_pct
+                "{:.0}% cache",
+                (ls.cached_tokens as f64 / ls.input_tokens as f64) * 100.0
             )
         } else {
-            format!(
-                "{:.1}% GPU utilization over {:.1}h",
-                ls.utilization_pct, ls.effective_hours
-            )
+            "0% cache".to_owned()
         };
         let tiles = [
             (
-                "ELECTRICITY & WEAR",
-                fmt_usd(ls.estimated_power_usd),
+                "ACTUAL LOCAL TOKENS",
+                format!("{} tok", compact_tokens(ls.total_tokens)),
                 format!(
-                    "{:.2}h × {}/h",
-                    ls.effective_hours,
-                    fmt_usd_rate(ctrl.config.local_hosting.hourly_power_usd)
+                    "{} calls · {} in ({cache_pct}) · {} out",
+                    fmt_int(ls.calls),
+                    compact_tokens(ls.input_tokens),
+                    compact_tokens(ls.output_tokens)
                 ),
-                p.teal,
+                if ls.total_tokens > 0 { p.teal } else { p.muted },
             ),
             (
-                "SAVINGS VS COMMERCIAL API",
+                "ACTUAL ELECTRICITY COST",
+                fmt_usd(ls.actual_power_usd),
                 format!(
-                    "{}{}",
-                    if ls.savings_vs_api_usd >= 0.0 { "+" } else { "" },
-                    fmt_usd(ls.savings_vs_api_usd)
+                    "{:.2}h × {}/hr ({:.0}W)",
+                    ls.billed_hours,
+                    fmt_usd_rate(ctrl.config.local_hosting.hourly_power_usd()),
+                    ctrl.config.local_hosting.load_watts
                 ),
-                format!("vs ~{} cloud API equiv", fmt_usd(ls.hypothetical_api_usd)),
-                if ls.savings_vs_api_usd >= 0.0 {
-                    p.green
+                if ls.actual_power_usd > 0.0 { p.amber } else { p.muted },
+            ),
+            (
+                "HYPOTHETICAL API PRICE",
+                format!("~{}", fmt_usd(ls.hypothetical_api_usd)),
+                "Commercial API cost of your actual local tokens".to_owned(),
+                if ls.hypothetical_api_usd > 0.0 { p.accent } else { p.muted },
+            ),
+            (
+                "NET LOCAL SAVINGS",
+                if ls.total_tokens > 0 {
+                    format!(
+                        "{}{}",
+                        if ls.savings_vs_api_usd >= 0.0 { "+" } else { "" },
+                        fmt_usd(ls.savings_vs_api_usd)
+                    )
                 } else {
-                    p.amber
+                    "$0.00".to_owned()
                 },
-            ),
-            ("HARDWARE PAYBACK", payback_val, payback_sub, p.purple),
-            (
-                "LOCAL RIG CAPACITY",
-                format!("{} tok", compact_f64_tokens(ls.hypothetical_capacity_tokens)),
-                cap_sub,
-                p.accent,
+                ls.effective_usd_per_m_tokens
+                    .map(|e| format!("Effective {}/1M tok (electricity)", fmt_usd(e)))
+                    .unwrap_or_else(|| "Run a local model to measure".to_owned()),
+                if ls.savings_vs_api_usd > 0.0 { p.green } else { p.muted },
             ),
         ];
 
@@ -5474,6 +5229,72 @@ fn show_econ_local_pillar(
                     });
             }
         });
+
+        ui.add_space(10.0);
+        if ls.models.is_empty() {
+            egui::Frame::new()
+                .fill(p.field)
+                .stroke(Stroke::new(0.8, p.border))
+                .corner_radius(CornerRadius::same(7))
+                .inner_margin(egui::Margin::symmetric(11, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("No local LLM calls recorded in this scope yet.")
+                            .strong()
+                            .size(11.0)
+                            .color(p.text),
+                    );
+                    ui.label(
+                        RichText::new("Point a persona to a local endpoint (Ollama, vLLM, or llama.cpp) — or set a model's billing mode to \"Local self-hosted LLM\" in Market Rates — to track its live local token volume, electricity cost, and hypothetical API savings here.")
+                            .size(10.5)
+                            .color(p.muted),
+                    );
+                });
+        } else {
+            ui.label(
+                RichText::new("LOCAL MODELS SERVED ON THIS MACHINE")
+                    .monospace()
+                    .size(9.5)
+                    .extra_letter_spacing(0.8)
+                    .color(p.muted),
+            );
+            ui.add_space(4.0);
+            for lm in &ls.models {
+                egui::Frame::new()
+                    .fill(p.field)
+                    .stroke(Stroke::new(0.8, p.hairline))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(&lm.model)
+                                    .monospace()
+                                    .strong()
+                                    .size(11.5)
+                                    .color(p.text),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} calls · {} tok ({} cached) · Hypothetical API ~{}",
+                                        fmt_int(lm.calls),
+                                        compact_tokens(lm.total_tokens),
+                                        compact_tokens(lm.cached_tokens),
+                                        fmt_usd(lm.hypothetical_api_usd)
+                                    ))
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(p.accent),
+                                );
+                            });
+                        });
+                    });
+                ui.add_space(4.0);
+            }
+        }
     });
 
     changed

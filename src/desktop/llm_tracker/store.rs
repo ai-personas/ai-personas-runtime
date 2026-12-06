@@ -2,9 +2,9 @@
 //! Workspace, and Global across all saved studios) with full Account,
 //! Purpose, Date/Time, and Flow-Ribbon attribution.
 use super::pricing::{
-    compute_cloud_economics, compute_token_cost, estimate_gpu_capacity_and_utilization,
-    infer_billing_mode, now_unix, resolve_market_rate, BillingMode, CloudEconomicsSummary,
-    EconomicsConfig, PricingCatalogCache, RateCard, RateSource,
+    compute_token_cost, infer_billing_mode, now_unix, resolve_market_rate, BillingMode,
+    CloudUsageSummary, CreditBurnAllocation, CreditKind, DeployedInstanceUsage, EconomicsConfig,
+    PricingCatalogCache, RateCard, RateSource,
 };
 use crate::desktop::providers::{transport_label, OpenRouterKeyQuota};
 use ai_personas::provider::RateLimitDiagnostic;
@@ -960,14 +960,28 @@ pub struct SubscriptionRoiRow {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct LocalEconomicsSummary {
-    pub effective_hours: f64,
-    pub estimated_power_usd: f64,
+pub struct LocalModelUsage {
+    pub model: String,
+    pub calls: u64,
+    pub total_tokens: u64,
+    pub cached_tokens: u64,
+    pub hypothetical_api_usd: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LocalUsageSummary {
+    pub calls: u64,
+    pub total_tokens: u64,
+    pub input_tokens: u64,
+    pub cached_tokens: u64,
+    pub output_tokens: u64,
+    pub active_hours: f64,
+    pub billed_hours: f64,
+    pub actual_power_usd: f64,
     pub hypothetical_api_usd: f64,
     pub savings_vs_api_usd: f64,
-    pub hypothetical_capacity_tokens: f64,
-    pub utilization_pct: f64,
-    pub runs_to_payback: Option<f64>,
+    pub effective_usd_per_m_tokens: Option<f64>,
+    pub models: Vec<LocalModelUsage>,
 }
 
 #[derive(Clone, Debug)]
@@ -1008,8 +1022,8 @@ pub struct TrackerRollup {
     pub quota_alerts: Vec<QuotaAlert>,
     pub openrouter_free: Option<OpenRouterFreeQuotaStatus>,
     pub subscription_roi: Vec<SubscriptionRoiRow>,
-    pub cloud_summary: CloudEconomicsSummary,
-    pub local_summary: LocalEconomicsSummary,
+    pub cloud_summary: CloudUsageSummary,
+    pub local_summary: LocalUsageSummary,
     pub recent_calls: Vec<EnrichedCall>,
 }
 
@@ -1675,51 +1689,11 @@ pub fn compute_rollup(
         }
     }
 
-    let cloud_bucket = by_billing.get(&BillingMode::CloudSelfHosted);
-    let cloud_src = cloud_bucket
-        .filter(|b| b.total_tokens > 0)
-        .unwrap_or(&total);
-    let cloud_summary = compute_cloud_economics(
-        &config.cloud_hosting,
-        active_runtime_hours,
-        cloud_src.fresh_input_tokens(),
-        cloud_src.output_tokens,
-        cloud_src.total_tokens,
-        cloud_src.market_equiv_usd,
-    );
+    // Strictly ACTUAL deployed Cloud GPU usage & per-account credit burn (ZERO leakage from OAuth/Free APIs!)
+    let cloud_summary = compute_actual_cloud_usage(&config.cloud_hosting, &enriched_calls);
 
-    let local_bucket = by_billing.get(&BillingMode::LocalSelfHosted);
-    let local_src = local_bucket
-        .filter(|b| b.total_tokens > 0)
-        .unwrap_or(&total);
-    let local_hours = if config.local_hosting.use_manual_hours {
-        config.local_hosting.manual_hours.max(0.0)
-    } else {
-        active_runtime_hours
-    };
-    let local_power_usd = local_hours * config.local_hosting.hourly_power_usd.max(0.0);
-    let (local_cap_tokens, local_util_pct, _) = estimate_gpu_capacity_and_utilization(
-        local_hours,
-        config.local_hosting.throughput_tok_per_sec,
-        local_src.fresh_input_tokens(),
-        local_src.output_tokens,
-        local_src.total_tokens,
-    );
-    let local_savings = local_src.market_equiv_usd - local_power_usd;
-    let runs_to_payback = if config.local_hosting.rig_purchase_usd > 0.0 && local_savings > 0.01 {
-        Some(config.local_hosting.rig_purchase_usd / local_savings)
-    } else {
-        None
-    };
-    let local_summary = LocalEconomicsSummary {
-        effective_hours: local_hours,
-        estimated_power_usd: local_power_usd,
-        hypothetical_api_usd: local_src.market_equiv_usd,
-        savings_vs_api_usd: local_savings,
-        hypothetical_capacity_tokens: local_cap_tokens,
-        utilization_pct: local_util_pct,
-        runs_to_payback,
-    };
+    // Strictly ACTUAL Local Hardware usage (ONLY `BillingMode::LocalSelfHosted` calls — ZERO leakage!)
+    let local_summary = compute_actual_local_usage(&config.local_hosting, &enriched_calls);
 
     enriched_calls.reverse();
 
@@ -1744,6 +1718,241 @@ pub fn compute_rollup(
         cloud_summary,
         local_summary,
         recent_calls: enriched_calls,
+    }
+}
+
+fn compute_actual_cloud_usage(
+    cfg: &super::pricing::CloudHostingConfig,
+    enriched_calls: &[EnrichedCall],
+) -> CloudUsageSummary {
+    // Prepare mutable per-source remaining credit ledger, ordered ClaimedFree first then PurchasedPrepaid.
+    struct CreditLedgerItem {
+        id: String,
+        account_lower: String,
+        kind: CreditKind,
+        original_usd: f64,
+        used_usd: f64,
+    }
+    let mut ledger: Vec<CreditLedgerItem> = Vec::new();
+    for pass_kind in [CreditKind::ClaimedFree, CreditKind::PurchasedPrepaid] {
+        for s in &cfg.credit_sources {
+            if s.enabled && s.kind == pass_kind {
+                ledger.push(CreditLedgerItem {
+                    id: s.id.clone(),
+                    account_lower: s.account_name.trim().to_ascii_lowercase(),
+                    kind: s.kind,
+                    original_usd: s.amount_usd.max(0.0),
+                    used_usd: 0.0,
+                });
+            }
+        }
+    }
+
+    let mut instances = Vec::new();
+    let mut total_instance_cost = 0.0_f64;
+    let mut total_net_cash = 0.0_f64;
+    let mut total_deployed_calls = 0_u64;
+    let mut total_deployed_tokens = 0_u64;
+    let mut total_deployed_api = 0.0_f64;
+
+    for inst in &cfg.deployed_instances {
+        if !inst.enabled {
+            continue;
+        }
+        let needle = inst.match_model_or_account.trim().to_ascii_lowercase();
+        let mut matched_raw: Vec<&CallRecord> = Vec::new();
+        let mut calls = 0_u64;
+        let mut total_tok = 0_u64;
+        let mut inp_tok = 0_u64;
+        let mut cac_tok = 0_u64;
+        let mut out_tok = 0_u64;
+        let mut api_usd = 0.0_f64;
+        let mut mods = BTreeSet::new();
+
+        for ec in enriched_calls {
+            let matches = if needle.is_empty() {
+                ec.billing_mode == BillingMode::CloudSelfHosted
+            } else {
+                ec.raw.model.to_ascii_lowercase().contains(&needle)
+                    || ec.raw.account_key.to_ascii_lowercase().contains(&needle)
+                    || ec.account_display.to_ascii_lowercase().contains(&needle)
+                    || ec.raw.provider_label.to_ascii_lowercase().contains(&needle)
+            };
+            if matches {
+                matched_raw.push(&ec.raw);
+                calls += 1;
+                total_tok = total_tok.saturating_add(ec.raw.total_tokens);
+                inp_tok = inp_tok.saturating_add(ec.raw.input_tokens);
+                cac_tok = cac_tok.saturating_add(ec.raw.cached_input_tokens);
+                out_tok = out_tok.saturating_add(ec.raw.output_tokens);
+                api_usd += ec.market_equiv_usd;
+                mods.insert(ec.raw.model.clone());
+            }
+        }
+
+        let active_call_hours = estimate_active_hours(&matched_raw);
+        let billed_hours = if inst.use_manual_hours {
+            inst.manual_uptime_hours.max(0.0)
+        } else {
+            active_call_hours
+        };
+        let instance_cost = billed_hours * inst.hourly_usd.max(0.0);
+
+        // Burn instance cost STRICTLY against credit sources belonging to THIS instance's cloud account!
+        let acct_l = inst.cloud_account.trim().to_ascii_lowercase();
+        let mut rem_bill = instance_cost;
+        let mut covered_credits = 0.0_f64;
+        for src in &mut ledger {
+            if rem_bill <= 0.0 {
+                break;
+            }
+            if src.account_lower != acct_l {
+                continue;
+            }
+            let avail = (src.original_usd - src.used_usd).max(0.0);
+            let burn = rem_bill.min(avail);
+            src.used_usd += burn;
+            rem_bill = (rem_bill - burn).max(0.0);
+            covered_credits += burn;
+        }
+        let net_cash = rem_bill.max(0.0);
+        let eff_per_m = (total_tok > 0).then_some(instance_cost * 1_000_000.0 / total_tok as f64);
+
+        total_instance_cost += instance_cost;
+        total_net_cash += net_cash;
+        total_deployed_calls += calls;
+        total_deployed_tokens = total_deployed_tokens.saturating_add(total_tok);
+        total_deployed_api += api_usd;
+
+        instances.push(DeployedInstanceUsage {
+            instance_id: inst.id.clone(),
+            hourly_usd: inst.hourly_usd,
+            active_call_hours,
+            billed_hours,
+            instance_cost_usd: instance_cost,
+            covered_by_credits_usd: covered_credits,
+            net_cash_usd: net_cash,
+            calls,
+            total_tokens: total_tok,
+            input_tokens: inp_tok,
+            cached_tokens: cac_tok,
+            output_tokens: out_tok,
+            hypothetical_api_usd: api_usd,
+            effective_usd_per_m_tokens: eff_per_m,
+            savings_vs_api_usd: api_usd - instance_cost,
+            models_observed: mods.into_iter().collect(),
+        });
+    }
+
+    let mut total_credit_pool = 0.0_f64;
+    let mut total_credits_used = 0.0_f64;
+    let mut claimed_used = 0.0_f64;
+    let mut claimed_rem = 0.0_f64;
+    let mut purchased_used = 0.0_f64;
+    let mut purchased_rem = 0.0_f64;
+    let mut allocations = Vec::with_capacity(ledger.len());
+    for item in ledger {
+        let rem = (item.original_usd - item.used_usd).max(0.0);
+        total_credit_pool += item.original_usd;
+        total_credits_used += item.used_usd;
+        match item.kind {
+            CreditKind::ClaimedFree => {
+                claimed_used += item.used_usd;
+                claimed_rem += rem;
+            }
+            CreditKind::PurchasedPrepaid => {
+                purchased_used += item.used_usd;
+                purchased_rem += rem;
+            }
+        }
+        allocations.push(CreditBurnAllocation {
+            source_id: item.id,
+            original_usd: item.original_usd,
+            used_usd: item.used_usd,
+            remaining_usd: rem,
+        });
+    }
+
+    CloudUsageSummary {
+        total_credit_pool_usd: total_credit_pool,
+        total_credits_used_usd: total_credits_used,
+        total_credits_remaining_usd: (total_credit_pool - total_credits_used).max(0.0),
+        claimed_used_usd: claimed_used,
+        claimed_remaining_usd: claimed_rem,
+        purchased_used_usd: purchased_used,
+        purchased_remaining_usd: purchased_rem,
+        total_instance_cost_usd: total_instance_cost,
+        total_net_cash_usd: total_net_cash,
+        total_deployed_calls,
+        total_deployed_tokens,
+        total_deployed_api_equiv_usd: total_deployed_api,
+        allocations,
+        instances,
+    }
+}
+
+fn compute_actual_local_usage(
+    cfg: &super::pricing::LocalHostingConfig,
+    enriched_calls: &[EnrichedCall],
+) -> LocalUsageSummary {
+    let mut raw_refs: Vec<&CallRecord> = Vec::new();
+    let mut calls = 0_u64;
+    let mut total_tokens = 0_u64;
+    let mut input_tokens = 0_u64;
+    let mut cached_tokens = 0_u64;
+    let mut output_tokens = 0_u64;
+    let mut hypothetical_api_usd = 0.0_f64;
+    let mut by_model: BTreeMap<String, LocalModelUsage> = BTreeMap::new();
+
+    for ec in enriched_calls {
+        if ec.billing_mode != BillingMode::LocalSelfHosted {
+            continue;
+        }
+        raw_refs.push(&ec.raw);
+        calls += 1;
+        total_tokens = total_tokens.saturating_add(ec.raw.total_tokens);
+        input_tokens = input_tokens.saturating_add(ec.raw.input_tokens);
+        cached_tokens = cached_tokens.saturating_add(ec.raw.cached_input_tokens);
+        output_tokens = output_tokens.saturating_add(ec.raw.output_tokens);
+        hypothetical_api_usd += ec.market_equiv_usd;
+
+        let entry = by_model
+            .entry(ec.raw.model.clone())
+            .or_insert_with(|| LocalModelUsage {
+                model: ec.raw.model.clone(),
+                ..Default::default()
+            });
+        entry.calls += 1;
+        entry.total_tokens = entry.total_tokens.saturating_add(ec.raw.total_tokens);
+        entry.cached_tokens = entry.cached_tokens.saturating_add(ec.raw.cached_input_tokens);
+        entry.hypothetical_api_usd += ec.market_equiv_usd;
+    }
+
+    let active_hours = estimate_active_hours(&raw_refs);
+    let billed_hours = if cfg.use_manual_hours {
+        cfg.manual_hours.max(0.0)
+    } else {
+        active_hours
+    };
+    let actual_power_usd = billed_hours * cfg.hourly_power_usd();
+    let effective_usd_per_m_tokens =
+        (total_tokens > 0).then_some(actual_power_usd * 1_000_000.0 / total_tokens as f64);
+    let mut models: Vec<LocalModelUsage> = by_model.into_values().collect();
+    models.sort_by(|a, b| b.total_tokens.cmp(&a.total_tokens));
+
+    LocalUsageSummary {
+        calls,
+        total_tokens,
+        input_tokens,
+        cached_tokens,
+        output_tokens,
+        active_hours,
+        billed_hours,
+        actual_power_usd,
+        hypothetical_api_usd,
+        savings_vs_api_usd: hypothetical_api_usd - actual_power_usd,
+        effective_usd_per_m_tokens,
+        models,
     }
 }
 
