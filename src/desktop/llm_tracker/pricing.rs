@@ -145,12 +145,195 @@ pub fn compute_token_cost(
     }
 }
 
+/// Persisted live-retrieved plan & funding snapshot for an account in a specific billing month (`YYYY-MM`).
+/// Never guessed or fabricated — only recorded when actually retrieved from the provider API / Codex CLI.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SubscriptionPlan {
-    pub label: String,
-    pub monthly_usd: f64,
-    #[serde(default = "default_true")]
-    pub enabled: bool,
+pub struct AccountPlanSnapshot {
+    /// Canonical provider family key (e.g. "chatgpt_oauth", "openrouter").
+    pub provider_kind: String,
+    /// One-way SHA-256 credential fingerprint(s) matching telemetry `account_sha256` (zero secrets).
+    /// Ensures multi-account users on the same provider never mix plans across distinct accounts.
+    #[serde(default)]
+    pub account_hashes: Vec<String>,
+    /// Non-secret account identity retrieved live (e.g. email or safe masked key label `"sk-or-v1-abc...xyz"`).
+    #[serde(default)]
+    pub account_identity: Option<String>,
+    /// Raw live plan identifier returned by the provider (e.g. "free", "plus", "pro", "team", "openrouter_free", "openrouter_paid").
+    pub plan_slug: String,
+    /// Human-readable plan label (e.g. "ChatGPT Free", "ChatGPT Pro", "OpenRouter Free Tier").
+    pub plan_label: String,
+    /// Published monthly list price if applicable to this retrieved plan (`Some(0.0)` for Free, `Some(20.0)` for Plus, `Some(200.0)` for Pro, `None` for pay-per-token / enterprise / unknown).
+    #[serde(default)]
+    pub list_monthly_usd: Option<f64>,
+    /// Billing month (`YYYY-MM` UTC) when this plan was observed so plan changes never overwrite past months.
+    pub billing_month: String,
+    /// UTC unix timestamp when this snapshot was retrieved live from the provider.
+    pub retrieved_unix: u64,
+    /// Retrieval provenance (e.g. "Codex account/read", "OpenRouter /api/v1/key").
+    pub source: String,
+}
+
+/// Live metadata returned by `ai_personas::auth::codex_account_snapshot` (zero secrets).
+#[derive(Clone, Debug)]
+pub struct CodexAccountInfo {
+    pub connected: bool,
+    pub account_sha256: Option<String>,
+    pub email: Option<String>,
+    pub plan_slug: Option<String>,
+    pub retrieved_unix: u64,
+}
+
+/// Official published plan label & monthly list price for a retrieved ChatGPT/Codex `planType`.
+/// Returns `None` for monthly price whenever the plan is custom/enterprise/unknown (never guesses!).
+pub fn chatgpt_plan_details(plan_slug: &str) -> (String, Option<f64>) {
+    match plan_slug.trim().to_ascii_lowercase().as_str() {
+        "free" => ("ChatGPT Free".to_owned(), Some(0.0)),
+        "go" => ("ChatGPT Go".to_owned(), Some(8.0)),
+        "plus" => ("ChatGPT Plus".to_owned(), Some(20.0)),
+        "pro" => ("ChatGPT Pro".to_owned(), Some(200.0)),
+        "team" => ("ChatGPT Team".to_owned(), Some(25.0)),
+        "business" => ("ChatGPT Business".to_owned(), Some(25.0)),
+        "edu" => ("ChatGPT Edu".to_owned(), None),
+        "enterprise" => ("ChatGPT Enterprise".to_owned(), None),
+        "" => ("ChatGPT OAuth (plan unknown)".to_owned(), None),
+        other => (format!("ChatGPT ({other})"), None),
+    }
+}
+
+/// Persisted store of live-retrieved account plan snapshots across billing months (zero secrets).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AccountPlanStore {
+    /// Keyed by `"<provider_kind>::<billing_month>"` (e.g. `"chatgpt_oauth::2026-12"`).
+    #[serde(default)]
+    pub monthly: BTreeMap<String, AccountPlanSnapshot>,
+    /// Most recent live snapshot per `provider_kind` (e.g. `"chatgpt_oauth"`, `"openrouter"`).
+    #[serde(default)]
+    pub latest: BTreeMap<String, AccountPlanSnapshot>,
+}
+
+impl AccountPlanStore {
+    pub fn store_path() -> Option<PathBuf> {
+        state_base().map(|b| b.join("ai-personas/llm-account-plans.json"))
+    }
+
+    pub fn load() -> Self {
+        let Some(path) = Self::store_path() else {
+            return Self::default();
+        };
+        let Ok(bytes) = fs::read(path) else {
+            return Self::default();
+        };
+        serde_json::from_slice(&bytes).unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        let Some(path) = Self::store_path() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(data) = serde_json::to_vec_pretty(self) {
+            let tmp = path.with_extension("json.tmp");
+            if fs::write(&tmp, data).is_ok() {
+                let _ = fs::rename(&tmp, &path);
+            }
+        }
+    }
+
+    pub fn record(&mut self, snap: AccountPlanSnapshot) {
+        if snap.account_hashes.is_empty() {
+            let mkey = format!("{}::{}", snap.provider_kind, snap.billing_month);
+            self.monthly.insert(mkey, snap.clone());
+            self.latest.insert(snap.provider_kind.clone(), snap);
+        } else {
+            for h in &snap.account_hashes {
+                let mkey = format!("acct:{h}::{}", snap.billing_month);
+                self.monthly.insert(mkey, snap.clone());
+                self.latest.insert(format!("acct:{h}"), snap.clone());
+            }
+        }
+        self.save();
+    }
+
+    pub fn has_any_for_provider(&self, provider_kind: &str) -> bool {
+        self.latest
+            .values()
+            .any(|s| s.provider_kind == provider_kind)
+    }
+
+    /// Strict per-account cryptographic lookup for a specific billing month (`YYYY-MM`).
+    /// Never mixes Account B's live plan onto Account A's telemetry!
+    pub fn for_account_month(
+        &self,
+        account_sha256: &str,
+        provider_kind: &str,
+        billing_month: &str,
+    ) -> Option<&AccountPlanSnapshot> {
+        if !account_sha256.is_empty() {
+            let mkey = format!("acct:{account_sha256}::{billing_month}");
+            if let Some(s) = self.monthly.get(&mkey) {
+                return Some(s);
+            }
+            if let Some(s) = self.latest.get(&format!("acct:{account_sha256}")) {
+                if s.billing_month == billing_month {
+                    return Some(s);
+                }
+            }
+            // If we have hash-bound snapshots for this provider, never bleed another account's plan onto a different hash.
+            return None;
+        }
+        let mkey = format!("{provider_kind}::{billing_month}");
+        self.monthly.get(&mkey).or_else(|| {
+            self.latest
+                .get(provider_kind)
+                .filter(|s| s.account_hashes.is_empty() && s.billing_month == billing_month)
+        })
+    }
+
+    pub fn latest_for_account(
+        &self,
+        account_sha256: &str,
+        provider_kind: &str,
+    ) -> Option<&AccountPlanSnapshot> {
+        if !account_sha256.is_empty() {
+            return self.latest.get(&format!("acct:{account_sha256}"));
+        }
+        self.latest
+            .get(provider_kind)
+            .filter(|s| s.account_hashes.is_empty())
+    }
+
+    /// All recorded monthly snapshots for this exact account in chronological order.
+    pub fn history_for_account(
+        &self,
+        account_sha256: &str,
+        provider_kind: &str,
+    ) -> Vec<&AccountPlanSnapshot> {
+        let prefix = if !account_sha256.is_empty() {
+            format!("acct:{account_sha256}::")
+        } else {
+            format!("{provider_kind}::")
+        };
+        self.monthly
+            .iter()
+            .filter(|(k, _)| k.starts_with(&prefix))
+            .map(|(_, v)| v)
+            .collect()
+    }
+}
+
+pub fn utc_billing_month(unix_secs: u64) -> String {
+    let z = (unix_secs / 86_400) as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}")
 }
 
 fn default_true() -> bool {
@@ -368,7 +551,7 @@ pub struct CloudUsageSummary {
 }
 
 /// Persisted user economics & hosting preferences (no secrets).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EconomicsConfig {
     #[serde(default)]
     pub default_fallback_rate: RateCard,
@@ -380,42 +563,9 @@ pub struct EconomicsConfig {
     #[serde(default)]
     pub account_nicknames: BTreeMap<String, String>,
     #[serde(default)]
-    pub subscription_plans: BTreeMap<String, SubscriptionPlan>,
-    #[serde(default)]
     pub local_hosting: LocalHostingConfig,
     #[serde(default)]
     pub cloud_hosting: CloudHostingConfig,
-}
-
-impl Default for EconomicsConfig {
-    fn default() -> Self {
-        let mut subscription_plans = BTreeMap::new();
-        subscription_plans.insert(
-            "ChatGPT OAuth".to_owned(),
-            SubscriptionPlan {
-                label: "ChatGPT / Codex Subscription".to_owned(),
-                monthly_usd: 20.0,
-                enabled: true,
-            },
-        );
-        subscription_plans.insert(
-            "OpenAI OAuth".to_owned(),
-            SubscriptionPlan {
-                label: "OpenAI OAuth Plan".to_owned(),
-                monthly_usd: 20.0,
-                enabled: true,
-            },
-        );
-        Self {
-            default_fallback_rate: RateCard::default(),
-            custom_model_rates: BTreeMap::new(),
-            billing_overrides: BTreeMap::new(),
-            account_nicknames: BTreeMap::new(),
-            subscription_plans,
-            local_hosting: LocalHostingConfig::default(),
-            cloud_hosting: CloudHostingConfig::default(),
-        }
-    }
 }
 
 impl EconomicsConfig {

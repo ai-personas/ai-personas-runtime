@@ -2,9 +2,9 @@
 //! Workspace, and Global across all saved studios) with full Account,
 //! Purpose, Date/Time, and Flow-Ribbon attribution.
 use super::pricing::{
-    compute_token_cost, infer_billing_mode, now_unix, resolve_market_rate, BillingMode,
-    CloudUsageSummary, CreditBurnAllocation, CreditKind, DeployedInstanceUsage, EconomicsConfig,
-    PricingCatalogCache, RateCard, RateSource,
+    compute_token_cost, infer_billing_mode, now_unix, resolve_market_rate, utc_billing_month,
+    AccountPlanStore, BillingMode, CloudUsageSummary, CreditBurnAllocation, CreditKind,
+    DeployedInstanceUsage, EconomicsConfig, PricingCatalogCache, RateCard, RateSource,
 };
 use crate::desktop::providers::{transport_label, OpenRouterKeyQuota};
 use ai_personas::provider::RateLimitDiagnostic;
@@ -232,6 +232,8 @@ pub struct WorkspaceTelemetry {
     pub stamp: FileStamp,
     pub works: BTreeMap<String, WorkMeta>,
     pub calls: Vec<CallRecord>,
+    pub openrouter_key_file: Option<PathBuf>,
+    pub codex_route: Option<(PathBuf, PathBuf, PathBuf)>,
 }
 
 #[derive(Default)]
@@ -342,6 +344,8 @@ fn scan_workspace(dir: &Path, stamp: FileStamp) -> Result<WorkspaceTelemetry, St
     let mut default_model: Option<String> = None;
     let mut default_profile: Option<String> = None;
     let mut default_account: Option<String> = None;
+    let mut openrouter_key_file: Option<PathBuf> = None;
+    let mut codex_route: Option<(PathBuf, PathBuf, PathBuf)> = None;
 
     if let Ok(mut stmt) = conn.prepare(
         "SELECT h.kind, h.id, o.bytes
@@ -408,6 +412,33 @@ fn scan_workspace(dir: &Path, stamp: FileStamp) -> Result<WorkspaceTelemetry, St
                             .filter(|s| !s.is_empty())
                         {
                             default_account = Some(acct.to_owned());
+                        }
+                        if let Some(or_file) = body["openrouter_key_file"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                        {
+                            openrouter_key_file = Some(PathBuf::from(or_file));
+                        }
+                        if let Some(ar) = body.get("auth_route").and_then(Value::as_object) {
+                            let exe = ar
+                                .get("codex_executable")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty());
+                            let host = ar
+                                .get("host_home")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty());
+                            let chome = ar
+                                .get("codex_home")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty());
+                            if let (Some(exe), Some(host), Some(chome)) = (exe, host, chome) {
+                                codex_route = Some((
+                                    PathBuf::from(exe),
+                                    PathBuf::from(host),
+                                    PathBuf::from(chome),
+                                ));
+                            }
                         }
                     }
                     _ => {}
@@ -633,6 +664,8 @@ fn scan_workspace(dir: &Path, stamp: FileStamp) -> Result<WorkspaceTelemetry, St
         stamp,
         works,
         calls,
+        openrouter_key_file,
+        codex_route,
     })
 }
 
@@ -804,6 +837,13 @@ pub struct AccountRow {
     pub last_error: Option<String>,
     pub models: Vec<String>,
     pub purposes: Vec<AccountPurposeRow>,
+    /// Live-retrieved actual plan metadata (never fabricated or hardcoded).
+    pub verified_plan_label: Option<String>,
+    pub verified_monthly_usd: Option<f64>,
+    pub verified_source: Option<String>,
+    pub verified_at_unix: Option<u64>,
+    pub verified_month_matches_usage: bool,
+    pub plan_history: Vec<(String, String, Option<f64>)>,
 }
 
 #[derive(Clone, Debug)]
@@ -1027,18 +1067,47 @@ pub struct TrackerRollup {
     pub recent_calls: Vec<EnrichedCall>,
 }
 
+fn provider_kind_for_call(c: &CallRecord) -> Option<&'static str> {
+    let p = c.transport_profile.to_ascii_lowercase();
+    let lbl = c.provider_label.to_ascii_lowercase();
+    if p.contains("chatgpt") || p.contains("siwc") || p.contains("oauth") || lbl.contains("chatgpt") {
+        Some("chatgpt_oauth")
+    } else if p.contains("openrouter") || lbl.contains("openrouter") {
+        Some("openrouter")
+    } else {
+        None
+    }
+}
+
 fn resolve_account_display(
     c: &CallRecord,
     config: &EconomicsConfig,
+    plan_store: &AccountPlanStore,
     openrouter_quota: Option<&OpenRouterKeyQuota>,
 ) -> (String, Option<String>) {
     let matched_or_label = openrouter_quota
         .filter(|q| {
             c.transport_profile.contains("openrouter")
-                && (q.matched_account_hashes.iter().any(|h| h == &c.account_sha256)
-                    || q.label.is_some())
+                && q.matched_account_hashes.iter().any(|h| h == &c.account_sha256)
         })
-        .and_then(|q| q.label.clone());
+        .and_then(|q| q.label.clone())
+        .or_else(|| {
+            (provider_kind_for_call(c) == Some("openrouter"))
+                .then(|| {
+                    plan_store
+                        .latest_for_account(&c.account_sha256, "openrouter")
+                        .and_then(|s| s.account_identity.clone())
+                })
+                .flatten()
+        });
+
+    let matched_chatgpt_email = (provider_kind_for_call(c) == Some("chatgpt_oauth"))
+        .then(|| {
+            plan_store
+                .latest_for_account(&c.account_sha256, "chatgpt_oauth")
+                .and_then(|s| s.account_identity.clone())
+        })
+        .flatten();
 
     if let Some(nick) = config
         .account_nicknames
@@ -1047,10 +1116,13 @@ fn resolve_account_display(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return (nick.to_owned(), matched_or_label);
+        return (nick.to_owned(), matched_or_label.or(matched_chatgpt_email));
     }
     if let Some(lbl) = &matched_or_label {
         return (format!("OpenRouter ({lbl})"), Some(lbl.clone()));
+    }
+    if let Some(email) = &matched_chatgpt_email {
+        return (format!("ChatGPT ({email})"), Some(email.clone()));
     }
     (
         format!("{} · #{}", c.provider_label, c.account_short),
@@ -1089,6 +1161,7 @@ fn estimate_active_hours(calls: &[&CallRecord]) -> f64 {
     (total_secs as f64) / 3600.0
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn compute_rollup(
     all_workspaces: &[WorkspaceTelemetry],
     scope: &TrackerScope,
@@ -1097,6 +1170,7 @@ pub fn compute_rollup(
     filter_day_utc: Option<u64>,
     catalog: &PricingCatalogCache,
     config: &EconomicsConfig,
+    plan_store: &AccountPlanStore,
     openrouter_quota: Option<&OpenRouterKeyQuota>,
 ) -> TrackerRollup {
     let now = now_unix();
@@ -1176,7 +1250,7 @@ pub fn compute_rollup(
     scope_calls.sort_by_key(|c| (c.created_unix, c.updated_unix));
 
     // Build daily buckets across scope_calls (so user can click any day to filter/unfilter!).
-    let daily = build_daily_buckets(&scope_calls, catalog, config, openrouter_quota);
+    let daily = build_daily_buckets(&scope_calls, catalog, config, plan_store, openrouter_quota);
 
     // Apply optional day filter.
     let matched: Vec<&CallRecord> = match filter_day_utc {
@@ -1210,6 +1284,7 @@ pub fn compute_rollup(
 
     // Per-account tracking + nested purposes per account.
     struct AcctAcc {
+        account_sha256: String,
         row: AccountRow,
         models: BTreeSet<String>,
         purposes: BTreeMap<(PathBuf, String), AccountPurposeRow>,
@@ -1269,7 +1344,8 @@ pub fn compute_rollup(
                 None => (0.0, false),
             },
         };
-        let (acct_display, safe_key_lbl) = resolve_account_display(c, config, openrouter_quota);
+        let (acct_display, safe_key_lbl) =
+            resolve_account_display(c, config, plan_store, openrouter_quota);
 
         total.accumulate(
             c,
@@ -1294,6 +1370,7 @@ pub fn compute_rollup(
         let acct_entry = account_map
             .entry(c.account_key.clone())
             .or_insert_with(|| AcctAcc {
+                account_sha256: c.account_sha256.clone(),
                 row: AccountRow {
                     account_key: c.account_key.clone(),
                     display_name: acct_display.clone(),
@@ -1308,6 +1385,12 @@ pub fn compute_rollup(
                     last_error: None,
                     models: Vec::new(),
                     purposes: Vec::new(),
+                    verified_plan_label: None,
+                    verified_monthly_usd: None,
+                    verified_source: None,
+                    verified_at_unix: None,
+                    verified_month_matches_usage: false,
+                    plan_history: Vec::new(),
                 },
                 models: BTreeSet::new(),
                 purposes: BTreeMap::new(),
@@ -1572,7 +1655,7 @@ pub fn compute_rollup(
         });
     }
 
-    // Finalize AccountRows
+    // Finalize AccountRows and attach live-retrieved verified plan snapshots (never hardcoded!)
     let mut accounts: Vec<AccountRow> = account_map
         .into_values()
         .map(|mut acc| {
@@ -1580,6 +1663,58 @@ pub fn compute_rollup(
             let mut ps: Vec<AccountPurposeRow> = acc.purposes.into_values().collect();
             ps.sort_by(|a, b| b.metrics.total_tokens.cmp(&a.metrics.total_tokens));
             acc.row.purposes = ps;
+
+            let pkind = if acc.row.billing_mode == BillingMode::SubscriptionOAuth
+                || acc
+                    .row
+                    .provider_label
+                    .to_ascii_lowercase()
+                    .contains("chatgpt")
+            {
+                Some("chatgpt_oauth")
+            } else if acc
+                .row
+                .provider_label
+                .to_ascii_lowercase()
+                .contains("openrouter")
+            {
+                Some("openrouter")
+            } else {
+                None
+            };
+            if let Some(pk) = pkind {
+                let usage_month = if acc.row.last_used_unix > 0 {
+                    utc_billing_month(acc.row.last_used_unix)
+                } else {
+                    utc_billing_month(now)
+                };
+                if let Some(snap) =
+                    plan_store.for_account_month(&acc.account_sha256, pk, &usage_month)
+                {
+                    acc.row.verified_plan_label = Some(snap.plan_label.clone());
+                    acc.row.verified_monthly_usd = snap.list_monthly_usd;
+                    acc.row.verified_source = Some(snap.source.clone());
+                    acc.row.verified_at_unix = Some(snap.retrieved_unix);
+                    acc.row.verified_month_matches_usage = true;
+                } else if let Some(snap) = plan_store.latest_for_account(&acc.account_sha256, pk) {
+                    acc.row.verified_plan_label = Some(snap.plan_label.clone());
+                    acc.row.verified_monthly_usd = snap.list_monthly_usd;
+                    acc.row.verified_source = Some(snap.source.clone());
+                    acc.row.verified_at_unix = Some(snap.retrieved_unix);
+                    acc.row.verified_month_matches_usage = false;
+                }
+                acc.row.plan_history = plan_store
+                    .history_for_account(&acc.account_sha256, pk)
+                    .into_iter()
+                    .map(|s| {
+                        (
+                            s.billing_month.clone(),
+                            s.plan_label.clone(),
+                            s.list_monthly_usd,
+                        )
+                    })
+                    .collect();
+            }
             acc.row
         })
         .collect();
@@ -1662,26 +1797,20 @@ pub fn compute_rollup(
     // Chronological series with real dates, accounts, and purposes!
     let series = build_series(&enriched_calls);
 
-    // Subscription OAuth ROI per OAuth account
+    // Subscription OAuth ROI — STRICTLY from verified live paid plans (NEVER fabricated $20 defaults!)
     let mut subscription_roi = Vec::new();
     for acct in &accounts {
-        if acct.billing_mode == BillingMode::SubscriptionOAuth {
-            let plan = config
-                .subscription_plans
-                .get(&acct.provider_label)
-                .cloned()
-                .unwrap_or(super::pricing::SubscriptionPlan {
-                    label: format!("{} Subscription", acct.provider_label),
-                    monthly_usd: 20.0,
-                    enabled: true,
-                });
-            if plan.enabled {
-                let mult = (plan.monthly_usd > 0.0)
-                    .then_some(acct.metrics.market_equiv_usd / plan.monthly_usd);
+        if acct.billing_mode == BillingMode::SubscriptionOAuth && acct.verified_month_matches_usage
+        {
+            if let Some(monthly_usd) = acct.verified_monthly_usd.filter(|&m| m > 0.0) {
+                let mult = Some(acct.metrics.market_equiv_usd / monthly_usd);
                 subscription_roi.push(SubscriptionRoiRow {
                     account_display: acct.display_name.clone(),
-                    plan_label: plan.label,
-                    monthly_usd: plan.monthly_usd,
+                    plan_label: acct
+                        .verified_plan_label
+                        .clone()
+                        .unwrap_or_else(|| acct.provider_label.clone()),
+                    monthly_usd,
                     market_equiv_usd: acct.metrics.market_equiv_usd,
                     value_multiplier: mult,
                 });
@@ -1960,6 +2089,7 @@ fn build_daily_buckets(
     calls: &[&CallRecord],
     catalog: &PricingCatalogCache,
     config: &EconomicsConfig,
+    plan_store: &AccountPlanStore,
     openrouter_quota: Option<&OpenRouterKeyQuota>,
 ) -> Vec<DayBucket> {
     struct DayAcc {
@@ -2003,7 +2133,7 @@ fn build_daily_buckets(
                 .unwrap_or(if c.tokens_reported { br.market_equiv_usd } else { 0.0 }),
             _ => 0.0,
         };
-        let (acct_disp, _) = resolve_account_display(c, config, openrouter_quota);
+        let (acct_disp, _) = resolve_account_display(c, config, plan_store, openrouter_quota);
         let c_end = c.updated_unix.max(c.created_unix);
         let acc = map.entry(day_start).or_insert_with(|| DayAcc {
             day_start,

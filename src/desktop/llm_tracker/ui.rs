@@ -1373,7 +1373,14 @@ fn paint_spend_value_bridge_instrument(
         )
     } else {
         let saved = t.saved_vs_market_usd();
-        let foot = if t.total_tokens > 0 {
+        let verified_plans: Vec<String> = r
+            .accounts
+            .iter()
+            .filter_map(|a| a.verified_plan_label.clone())
+            .collect();
+        let foot = if !verified_plans.is_empty() {
+            format!("Verified live plans: {}", verified_plans.join(" · "))
+        } else if t.total_tokens > 0 {
             format!(
                 "Market benchmark rate: {}/1M tokens · {} {}",
                 fmt_usd(t.market_equiv_usd * 1e6 / t.total_tokens as f64),
@@ -2496,6 +2503,27 @@ fn show_billing_mix_compact_card(
         }
         ui.add_space(4.0);
         // Active Subscription / Hosting configuration digest for balance & instant clarity
+        // Live verified provider plan digest (read-only from Codex / OpenRouter)
+        let verified_digest: Vec<String> = r
+            .accounts
+            .iter()
+            .filter_map(|a| {
+                let lbl = a.verified_plan_label.as_deref()?;
+                let price = match a.verified_monthly_usd {
+                    Some(m) if m > 0.0 => format!(" ({}/mo)", fmt_usd_short(m)),
+                    Some(_) => " ($0)".to_owned(),
+                    None => String::new(),
+                };
+                Some(format!("{lbl}{price}"))
+            })
+            .collect();
+        if !verified_digest.is_empty() {
+            ui.label(
+                RichText::new(format!("Verified live plans: {}", verified_digest.join(" · ")))
+                    .size(10.5)
+                    .color(p.teal),
+            );
+        }
         if let Some(sub) = r.subscription_roi.first() {
             let m_txt = sub
                 .value_multiplier
@@ -2503,7 +2531,7 @@ fn show_billing_mix_compact_card(
                 .unwrap_or_else(|| "active".to_owned());
             ui.label(
                 RichText::new(format!(
-                    "OAuth plan: {} ({}/mo) · {m_txt}",
+                    "Paid OAuth plan: {} ({}/mo) · {m_txt}",
                     sub.plan_label,
                     fmt_usd_short(sub.monthly_usd)
                 ))
@@ -2621,6 +2649,27 @@ fn show_accounts_and_purposes_tab(
                         if !acct.display_name.contains(sk.as_str()) {
                             badge(ui, sk, p.teal, p);
                         }
+                    }
+                    if let Some(plan_lbl) = &acct.verified_plan_label {
+                        let price_tag = match acct.verified_monthly_usd {
+                            Some(m) if m > 0.0 => format!(" ({}/mo)", fmt_usd_short(m)),
+                            Some(_) => " ($0)".to_owned(),
+                            None => String::new(),
+                        };
+                        let plan_tone = match acct.verified_monthly_usd {
+                            Some(m) if m > 0.0 => p.purple,
+                            Some(_) => p.green,
+                            None => p.teal,
+                        };
+                        let tip = match (&acct.verified_source, acct.verified_at_unix) {
+                            (Some(src), Some(ts)) => {
+                                format!("Verified live via {src} on {}", fmt_utc_datetime(ts))
+                            }
+                            (Some(src), None) => format!("Verified live via {src}"),
+                            _ => "Live retrieved account plan".to_owned(),
+                        };
+                        badge(ui, &format!("{plan_lbl}{price_tag}"), plan_tone, p)
+                            .on_hover_text(tip);
                     }
                     if acct.quota_blocked_now {
                         badge(ui, "QUOTA BLOCKED NOW", p.coral, p);
@@ -3494,13 +3543,21 @@ fn show_economics_verdict_ribbon(
         r.total.actual_billed_usd + sub_monthly_total + cs.total_net_cash_usd + ls.actual_power_usd;
 
     let mut spend_parts = Vec::new();
-    if sub_monthly_total > 0.0 {
-        spend_parts.push(format!("{}/mo OAuth", fmt_usd_short(sub_monthly_total)));
+    for acct in &r.accounts {
+        if let Some(lbl) = &acct.verified_plan_label {
+            match acct.verified_monthly_usd {
+                Some(m) if m > 0.0 && acct.verified_month_matches_usage => {
+                    spend_parts.push(format!("{lbl} ({}/mo)", fmt_usd_short(m)));
+                }
+                Some(_) => {
+                    spend_parts.push(format!("{lbl} ($0)"));
+                }
+                None => {}
+            }
+        }
     }
     if r.total.actual_billed_usd > 0.0001 {
         spend_parts.push(format!("{} API", fmt_usd(r.total.actual_billed_usd)));
-    } else if r.by_billing.contains_key(&BillingMode::FreeApi) {
-        spend_parts.push("$0 Free API".to_owned());
     }
     if cs.total_net_cash_usd > 0.0001 {
         spend_parts.push(format!("{} cloud cash", fmt_usd(cs.total_net_cash_usd)));
@@ -3665,19 +3722,38 @@ fn show_econ_overview_pillar(
     r: &TrackerRollup,
     p: theme::Palette,
 ) -> bool {
-    let mut changed = false;
+    let changed = false;
 
-    // Section A: Real Observed Provider Accounts & Funding Provenance
+    // Section A: Real Observed Provider Accounts & Live-Retrieved Funding Provenance (READ-ONLY — NEVER FAKE!)
     section_card(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                RichText::new("Observed Provider Accounts — Actual Usage, Funding & Hypothetical API Value")
-                    .strong()
-                    .size(13.0)
-                    .color(p.text),
+                RichText::new(
+                    "Observed Provider Accounts — Live-Verified Plans, Actual Spend & Hypothetical API Value",
+                )
+                .strong()
+                .size(13.0)
+                .color(p.text),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Refresh live plans").size(10.5).color(p.accent),
+                        )
+                        .fill(p.field)
+                        .stroke(Stroke::new(0.8, p.accent.gamma_multiply(0.5)))
+                        .corner_radius(CornerRadius::same(6)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(
+                        "Re-query actual live subscription tier & key quota from Codex and OpenRouter (stored per billing month)",
+                    )
+                    .clicked()
+                {
+                    ctrl.refresh_live_plans();
+                }
                 badge(
                     ui,
                     &format!(
@@ -3696,7 +3772,7 @@ fn show_econ_overview_pillar(
         });
         ui.label(
             RichText::new(
-                "Only credentials actually observed in your selected scope appear here. Shows actual billed cost, credits/quota, and what those exact tokens would cost at commercial API rates.",
+                "Actual account plans are retrieved live from each provider (Codex account/read & OpenRouter /api/v1/key) and cached per billing month so plan changes never overwrite past months.",
             )
             .size(11.0)
             .color(p.muted),
@@ -3748,87 +3824,131 @@ fn show_econ_overview_pillar(
 
                     match acct.billing_mode {
                         BillingMode::SubscriptionOAuth => {
-                            let plan = ctrl
-                                .config
-                                .subscription_plans
-                                .entry(acct.provider_label.clone())
-                                .or_insert(super::pricing::SubscriptionPlan {
-                                    label: format!("{} Subscription", acct.provider_label),
-                                    monthly_usd: 20.0,
-                                    enabled: true,
-                                });
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
-                                ui.label(
-                                    RichText::new("Funding: Flat OAuth Subscription")
-                                        .size(11.0)
-                                        .color(p.text),
-                                );
-                                if ui
-                                    .add(
-                                        egui::DragValue::new(&mut plan.monthly_usd)
-                                            .speed(1.0)
-                                            .range(0.0..=5000.0)
-                                            .prefix("$")
-                                            .suffix("/mo")
-                                            .fixed_decimals(0),
-                                    )
-                                    .changed()
-                                {
-                                    changed = true;
-                                }
-                                if ui.small_button("$20").clicked() {
-                                    plan.monthly_usd = 20.0;
-                                    changed = true;
-                                }
-                                if ui.small_button("$200").clicked() {
-                                    plan.monthly_usd = 200.0;
-                                    changed = true;
-                                }
-                                let mult = (plan.monthly_usd > 0.0)
-                                    .then_some(acct.metrics.market_equiv_usd / plan.monthly_usd);
-                                let eff_m = (acct.metrics.total_tokens > 0).then_some(
-                                    plan.monthly_usd * 1_000_000.0
-                                        / acct.metrics.total_tokens as f64,
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if let Some(m) = mult {
-                                        badge(ui, &format!("{m:.1}× plan value"), p.purple, p);
+                                if let Some(plan_lbl) = &acct.verified_plan_label {
+                                    let (plan_text, plan_tone) = match acct.verified_monthly_usd {
+                                        Some(m) if m > 0.0 => (
+                                            format!("Actual plan: {plan_lbl} ({}/mo list)", fmt_usd_short(m)),
+                                            p.purple,
+                                        ),
+                                        Some(_) => (format!("Actual plan: {plan_lbl} ($0/mo)"), p.green),
+                                        None => (format!("Actual plan: {plan_lbl}"), p.teal),
+                                    };
+                                    badge(ui, &plan_text, plan_tone, p);
+                                    if let (Some(src), Some(ts)) =
+                                        (&acct.verified_source, acct.verified_at_unix)
+                                    {
+                                        let month_note = if acct.verified_month_matches_usage {
+                                            format!("Verified via {src} · {}", fmt_utc_datetime(ts))
+                                        } else {
+                                            format!(
+                                                "Current plan via {src} ({}) · prior month unrecorded",
+                                                fmt_utc_datetime(ts)
+                                            )
+                                        };
+                                        ui.label(
+                                            RichText::new(month_note)
+                                                .size(10.0)
+                                                .color(p.muted),
+                                        );
                                     }
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Paid {}/mo → Hypothetical API ~{}{}",
-                                            fmt_usd_short(plan.monthly_usd),
-                                            fmt_usd(acct.metrics.market_equiv_usd),
-                                            eff_m
-                                                .map(|e| format!(" ({}/1M)", fmt_usd(e)))
-                                                .unwrap_or_default()
-                                        ))
-                                        .monospace()
-                                        .size(10.5)
-                                        .color(p.accent),
+                                } else {
+                                    badge(
+                                        ui,
+                                        "Plan: Retrieving live from Codex…",
+                                        p.amber,
+                                        p,
                                     );
+                                }
+
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    match acct.verified_monthly_usd {
+                                        Some(m) if m > 0.0 && acct.verified_month_matches_usage => {
+                                            let mult = acct.metrics.market_equiv_usd / m;
+                                            badge(
+                                                ui,
+                                                &format!("{mult:.1}× plan value"),
+                                                p.purple,
+                                                p,
+                                            );
+                                            let eff_m = (acct.metrics.total_tokens > 0).then_some(
+                                                m * 1_000_000.0
+                                                    / acct.metrics.total_tokens as f64,
+                                            );
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Plan {}/mo → Hypothetical API ~{}{}",
+                                                    fmt_usd_short(m),
+                                                    fmt_usd(acct.metrics.market_equiv_usd),
+                                                    eff_m
+                                                        .map(|e| format!(" ({}/1M)", fmt_usd(e)))
+                                                        .unwrap_or_default()
+                                                ))
+                                                .monospace()
+                                                .size(10.5)
+                                                .color(p.accent),
+                                            );
+                                        }
+                                        Some(_) => {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Actual $0.00 → Hypothetical API ~{}",
+                                                    fmt_usd(acct.metrics.market_equiv_usd)
+                                                ))
+                                                .monospace()
+                                                .size(10.5)
+                                                .color(p.green),
+                                            );
+                                        }
+                                        None => {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Hypothetical API ~{}",
+                                                    fmt_usd(acct.metrics.market_equiv_usd)
+                                                ))
+                                                .monospace()
+                                                .size(10.5)
+                                                .color(p.accent),
+                                            );
+                                        }
+                                    }
                                 });
                             });
+                            if acct.plan_history.len() > 1 {
+                                ui.add_space(4.0);
+                                let trail = acct
+                                    .plan_history
+                                    .iter()
+                                    .map(|(mo, lbl, usd)| match usd {
+                                        Some(m) if *m > 0.0 => {
+                                            format!("{mo}: {lbl} ({}/mo)", fmt_usd_short(*m))
+                                        }
+                                        Some(_) => format!("{mo}: {lbl} ($0)"),
+                                        None => format!("{mo}: {lbl}"),
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("  →  ");
+                                ui.label(
+                                    RichText::new(format!("Recorded plan history: {trail}"))
+                                        .monospace()
+                                        .size(9.5)
+                                        .color(p.muted),
+                                );
+                            }
                         }
                         BillingMode::FreeApi => {
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
-                                ui.label(
-                                    RichText::new("Funding: Provider Free Tier ($0.00 billed)")
-                                        .size(11.0)
-                                        .color(p.text),
-                                );
+                                let plan_lbl = acct
+                                    .verified_plan_label
+                                    .as_deref()
+                                    .unwrap_or("Provider Free Tier");
+                                badge(ui, &format!("Actual plan: {plan_lbl} ($0)"), p.green, p);
                                 if acct.provider_label.contains("OpenRouter") {
                                     if let Some(or) = &r.openrouter_free {
                                         if let Some(kq) = &or.key_quota {
                                             if kq.is_free_tier {
-                                                badge(
-                                                    ui,
-                                                    "Account credits: $0.00 (Free tier)",
-                                                    p.amber,
-                                                    p,
-                                                );
                                                 if let Some(lim) = kq.limit_usd {
                                                     badge(
                                                         ui,
@@ -3847,10 +3967,22 @@ fn show_econ_overview_pillar(
                                         }
                                     }
                                 }
+                                if let (Some(src), Some(ts)) =
+                                    (&acct.verified_source, acct.verified_at_unix)
+                                {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Verified via {src} · {}",
+                                            fmt_utc_datetime(ts)
+                                        ))
+                                        .size(10.0)
+                                        .color(p.muted),
+                                    );
+                                }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.label(
                                         RichText::new(format!(
-                                            "Paid $0.00 → Hypothetical API ~{}",
+                                            "Actual $0.00 → Hypothetical API ~{}",
                                             fmt_usd(acct.metrics.market_equiv_usd)
                                         ))
                                         .monospace()

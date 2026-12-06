@@ -11,11 +11,15 @@ pub mod store;
 pub mod ui;
 
 use crate::desktop::providers::{
-    fetch_openrouter_key_quota, fetch_openrouter_market_pricing, locate_openrouter_key,
+    fetch_openrouter_key_quota, fetch_openrouter_market_pricing, locate_openrouter_keys,
     OpenRouterKeyQuota,
 };
-use pricing::{EconomicsConfig, PricingCatalogCache};
+use pricing::{
+    chatgpt_plan_details, now_unix, utc_billing_month, AccountPlanSnapshot, AccountPlanStore,
+    CodexAccountInfo, EconomicsConfig, PricingCatalogCache,
+};
 use std::{
+    collections::BTreeSet,
     path::{Path, PathBuf},
     sync::{
         mpsc::{self, Receiver, Sender},
@@ -95,7 +99,8 @@ pub struct TopBarSummary {
 enum WorkerEvent {
     WorkspacesLoaded(Vec<WorkspaceTelemetry>),
     PricingLoaded(PricingCatalogCache),
-    QuotaLoaded(Result<OpenRouterKeyQuota, String>),
+    QuotaLoaded(Vec<OpenRouterKeyQuota>),
+    CodexAccountLoaded(Vec<CodexAccountInfo>),
 }
 
 pub struct TrackerController {
@@ -113,6 +118,8 @@ pub struct TrackerController {
     pub filter_day_utc: Option<u64>,
     pub config: EconomicsConfig,
     pub catalog: PricingCatalogCache,
+    /// Persisted store of live-retrieved account plan snapshots per provider & billing month (`YYYY-MM`).
+    pub plan_store: AccountPlanStore,
     pub openrouter_quota: Option<OpenRouterKeyQuota>,
     pub workspaces: Vec<WorkspaceTelemetry>,
     pub rollup: Option<TrackerRollup>,
@@ -150,8 +157,12 @@ pub struct TrackerController {
     scan_in_flight: bool,
     pricing_in_flight: bool,
     quota_in_flight: bool,
+    codex_account_in_flight: bool,
     last_scan: Option<Instant>,
     last_quota_fetch: Option<Instant>,
+    last_codex_fetch: Option<Instant>,
+    seen_or_key_files: BTreeSet<PathBuf>,
+    seen_codex_routes: BTreeSet<(PathBuf, PathBuf, PathBuf)>,
     dirty_rollup: bool,
 }
 
@@ -172,6 +183,7 @@ impl TrackerController {
             config.local_hosting.electricity_usd_per_kwh = local_hw.electricity_usd_per_kwh;
         }
         let catalog = PricingCatalogCache::load();
+        let plan_store = AccountPlanStore::load();
         let canon_ws = current_workspace
             .as_deref()
             .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
@@ -196,6 +208,7 @@ impl TrackerController {
             filter_day_utc: None,
             config,
             catalog,
+            plan_store,
             openrouter_quota: None,
             workspaces: Vec::new(),
             rollup: None,
@@ -229,8 +242,12 @@ impl TrackerController {
             scan_in_flight: false,
             pricing_in_flight: false,
             quota_in_flight: false,
+            codex_account_in_flight: false,
             last_scan: None,
             last_quota_fetch: None,
+            last_codex_fetch: None,
+            seen_or_key_files: BTreeSet::new(),
+            seen_codex_routes: BTreeSet::new(),
             dirty_rollup: true,
         }
     }
@@ -286,9 +303,19 @@ impl TrackerController {
     pub fn force_refresh(&mut self) {
         self.last_scan = None;
         self.last_quota_fetch = None;
+        self.last_codex_fetch = None;
         self.trigger_scan();
         self.trigger_pricing_fetch(true);
         self.trigger_quota_fetch(true);
+        self.trigger_codex_account_fetch();
+    }
+
+    pub fn refresh_live_plans(&mut self) {
+        self.last_quota_fetch = None;
+        self.last_codex_fetch = None;
+        self.trigger_quota_fetch(true);
+        self.trigger_codex_account_fetch();
+        self.status_notice = Some("Refreshing live account plans from providers…".to_owned());
     }
 
     pub fn poll(&mut self, live_activity: bool, console_open: bool) -> bool {
@@ -297,7 +324,27 @@ impl TrackerController {
             match ev {
                 WorkerEvent::WorkspacesLoaded(list) => {
                     self.scan_in_flight = false;
+                    let mut new_or_files = false;
+                    let mut new_codex_routes = false;
+                    for ws in &list {
+                        if let Some(p) = &ws.openrouter_key_file {
+                            if self.seen_or_key_files.insert(p.clone()) {
+                                new_or_files = true;
+                            }
+                        }
+                        if let Some(r) = &ws.codex_route {
+                            if self.seen_codex_routes.insert(r.clone()) {
+                                new_codex_routes = true;
+                            }
+                        }
+                    }
                     self.workspaces = list;
+                    if new_or_files && !self.quota_in_flight {
+                        self.last_quota_fetch = None;
+                    }
+                    if new_codex_routes && !self.codex_account_in_flight {
+                        self.last_codex_fetch = None;
+                    }
                     self.dirty_rollup = true;
                     changed = true;
                 }
@@ -309,13 +356,71 @@ impl TrackerController {
                         changed = true;
                     }
                 }
-                WorkerEvent::QuotaLoaded(res) => {
+                WorkerEvent::QuotaLoaded(quotas) => {
                     self.quota_in_flight = false;
-                    if let Ok(q) = res {
-                        self.openrouter_quota = Some(q);
+                    let ts = now_unix();
+                    for q in &quotas {
+                        let (plan_slug, plan_label, list_monthly) = if q.is_free_tier {
+                            (
+                                "openrouter_free".to_owned(),
+                                "OpenRouter Free Tier".to_owned(),
+                                Some(0.0),
+                            )
+                        } else {
+                            (
+                                "openrouter_paid".to_owned(),
+                                "OpenRouter Pay-Per-Token".to_owned(),
+                                None,
+                            )
+                        };
+                        self.plan_store.record(AccountPlanSnapshot {
+                            provider_kind: "openrouter".to_owned(),
+                            account_hashes: q.matched_account_hashes.clone(),
+                            account_identity: q.label.clone(),
+                            plan_slug,
+                            plan_label,
+                            list_monthly_usd: list_monthly,
+                            billing_month: utc_billing_month(ts),
+                            retrieved_unix: ts,
+                            source: "OpenRouter /api/v1/key".to_owned(),
+                        });
+                    }
+                    if let Some(first) = quotas.into_iter().next() {
+                        self.openrouter_quota = Some(first);
                     }
                     self.dirty_rollup = true;
                     changed = true;
+                }
+                WorkerEvent::CodexAccountLoaded(infos) => {
+                    self.codex_account_in_flight = false;
+                    for info in infos {
+                        if info.connected {
+                            let slug = info
+                                .plan_slug
+                                .as_deref()
+                                .unwrap_or("")
+                                .trim()
+                                .to_ascii_lowercase();
+                            let (plan_label, list_monthly) = chatgpt_plan_details(&slug);
+                            self.plan_store.record(AccountPlanSnapshot {
+                                provider_kind: "chatgpt_oauth".to_owned(),
+                                account_hashes: info.account_sha256.into_iter().collect(),
+                                account_identity: info.email.clone(),
+                                plan_slug: if slug.is_empty() {
+                                    "unknown".to_owned()
+                                } else {
+                                    slug
+                                },
+                                plan_label,
+                                list_monthly_usd: list_monthly,
+                                billing_month: utc_billing_month(info.retrieved_unix),
+                                retrieved_unix: info.retrieved_unix,
+                                source: "Codex account/read".to_owned(),
+                            });
+                            self.dirty_rollup = true;
+                            changed = true;
+                        }
+                    }
                 }
             }
         }
@@ -340,11 +445,22 @@ impl TrackerController {
         let quota_due = self
             .last_quota_fetch
             .is_none_or(|t| t.elapsed() >= QUOTA_REFRESH_TTL);
-        if (console_open || self.workspace_summary.active_quota_alert.is_some())
+        let quota_needs_initial = !self.plan_store.has_any_for_provider("openrouter");
+        if (console_open
+            || quota_needs_initial
+            || self.workspace_summary.active_quota_alert.is_some())
             && quota_due
             && !self.quota_in_flight
         {
             self.trigger_quota_fetch(false);
+        }
+
+        let codex_due = self
+            .last_codex_fetch
+            .is_none_or(|t| t.elapsed() >= QUOTA_REFRESH_TTL);
+        let codex_needs_initial = !self.plan_store.has_any_for_provider("chatgpt_oauth");
+        if (console_open || codex_needs_initial) && codex_due && !self.codex_account_in_flight {
+            self.trigger_codex_account_fetch();
         }
 
         if self.dirty_rollup {
@@ -384,6 +500,7 @@ impl TrackerController {
             self.filter_day_utc,
             &self.catalog,
             &self.config,
+            &self.plan_store,
             self.openrouter_quota.as_ref(),
         );
         self.rollup = Some(rollup);
@@ -404,6 +521,7 @@ impl TrackerController {
                     None,
                     &self.catalog,
                     &self.config,
+                    &self.plan_store,
                     self.openrouter_quota.as_ref(),
                 ))
             };
@@ -426,6 +544,7 @@ impl TrackerController {
                 None,
                 &self.catalog,
                 &self.config,
+                &self.plan_store,
                 self.openrouter_quota.as_ref(),
             ))
         };
@@ -479,17 +598,80 @@ impl TrackerController {
     }
 
     fn trigger_quota_fetch(&mut self, _force: bool) {
-        let Some(key) = locate_openrouter_key() else {
+        let extra_files: Vec<PathBuf> = self.seen_or_key_files.iter().cloned().collect();
+        let keys = locate_openrouter_keys(&extra_files);
+        if keys.is_empty() {
             self.last_quota_fetch = Some(Instant::now());
             return;
-        };
+        }
         self.quota_in_flight = true;
         self.last_quota_fetch = Some(Instant::now());
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let res = fetch_openrouter_key_quota(&key);
-            let _ = tx.send(WorkerEvent::QuotaLoaded(res));
+            let mut out = Vec::new();
+            for key in keys {
+                if let Ok(q) = fetch_openrouter_key_quota(&key) {
+                    out.push(q);
+                }
+            }
+            let _ = tx.send(WorkerEvent::QuotaLoaded(out));
         });
+    }
+
+    #[cfg(unix)]
+    fn trigger_codex_account_fetch(&mut self) {
+        let mut routes: BTreeSet<(PathBuf, PathBuf, PathBuf)> = self.seen_codex_routes.clone();
+        if let Some(c) = crate::desktop::helpers::codex(None) {
+            routes.insert((
+                PathBuf::from(c.executable),
+                PathBuf::from(c.host_home),
+                PathBuf::from(c.codex_home),
+            ));
+        }
+        if routes.is_empty() {
+            self.last_codex_fetch = Some(Instant::now());
+            return;
+        }
+        self.codex_account_in_flight = true;
+        self.last_codex_fetch = Some(Instant::now());
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let mut out = Vec::new();
+            for (exe, host_home, codex_home) in routes {
+                if let Ok(val) = ai_personas::auth::codex_account_snapshot(
+                    &exe,
+                    &host_home,
+                    &codex_home,
+                    ai_personas::provider::Cancellation::default(),
+                ) {
+                    out.push(CodexAccountInfo {
+                        connected: val["connected"].as_bool().unwrap_or(false),
+                        account_sha256: val["account_sha256"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned),
+                        email: val["email"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned),
+                        plan_slug: val["plan"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned),
+                        retrieved_unix: now_unix(),
+                    });
+                }
+            }
+            let _ = tx.send(WorkerEvent::CodexAccountLoaded(out));
+        });
+    }
+
+    #[cfg(not(unix))]
+    fn trigger_codex_account_fetch(&mut self) {
+        self.last_codex_fetch = Some(Instant::now());
     }
 }
 

@@ -32,8 +32,8 @@ macro_rules! opaque_debug {
 pub(crate) mod codex_adapter;
 #[cfg(unix)]
 pub use codex_adapter::{
-    catalogue_codex, catalogue_codex_cancellable, codex_account, configure_codex,
-    configure_codex_cancellable, CodexModelCatalogue,
+    catalogue_codex, catalogue_codex_cancellable, codex_account, codex_account_snapshot,
+    configure_codex, configure_codex_cancellable, CodexModelCatalogue,
 };
 #[cfg(unix)]
 pub use codex_jsonrpc::{CodexEffortChoice, CodexModelChoice};

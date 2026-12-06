@@ -120,6 +120,48 @@ pub fn codex_account(
     })
 }
 
+/// Read-only live account metadata including one-way `account_sha256` digest so
+/// multi-account telemetry can bind each live plan snapshot to its exact account
+/// without ever exporting bearer tokens outside this trusted adapter.
+pub fn codex_account_snapshot(
+    executable: &std::path::Path,
+    host_home: &std::path::Path,
+    codex_home: &std::path::Path,
+    cancellation: p::Cancellation,
+) -> Result<serde_json::Value, super::onboarding::Code> {
+    use super::onboarding::Code;
+    let executable = std::fs::canonicalize(executable).map_err(|_| Code::CredentialUnavailable)?;
+    let host_home = std::fs::canonicalize(host_home).map_err(|_| Code::CredentialUnavailable)?;
+    let codex_home = std::fs::canonicalize(codex_home).map_err(|_| Code::CredentialUnavailable)?;
+    if !executable.is_file() || !host_home.is_dir() || !codex_home.is_dir() {
+        return Err(Code::CredentialUnavailable);
+    }
+    let factory = super::codex_jsonrpc::ProcessJsonRpcPeerFactory::new(
+        executable,
+        vec!["app-server".into()],
+        host_home,
+        codex_home,
+    )
+    .with_cancellation(cancellation);
+    let rpc = super::codex_jsonrpc::AuthOnlyJsonRpc::new(factory);
+    let mut meta = rpc.account_read().map_err(|error| match error {
+        super::codex_jsonrpc::RpcError::Cancelled => Code::Cancelled,
+        _ => Code::CredentialUnavailable,
+    })?;
+    if meta["connected"].as_bool() == Some(true) {
+        if let Ok(status) = rpc.acquire() {
+            if status.auth_method == Some(CodexAuthMethod::Chatgpt) {
+                if let Some(token) = status.auth_token {
+                    if let Ok((account_id, _expiry)) = token_identity_and_expiry(&token) {
+                        meta["account_sha256"] = serde_json::Value::String(account_digest(&account_id));
+                    }
+                }
+            }
+        }
+    }
+    Ok(meta)
+}
+
 /// Discover models and reasoning options through the selected Codex CLI.
 /// This lists client metadata; it neither requests credentials nor starts inference.
 pub fn catalogue_codex(

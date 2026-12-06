@@ -293,26 +293,62 @@ pub fn fetch_openrouter_market_pricing() -> Result<BTreeMap<String, CatalogModel
     })
 }
 
-/// Locate a local OpenRouter API key (private state key file or env) without ever logging it.
-pub fn locate_openrouter_key() -> Option<String> {
+fn extract_openrouter_key_from_file(path: &std::path::Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let key = if trimmed.starts_with('{') {
+        let val: Value = serde_json::from_str(trimmed).ok()?;
+        val["keys"]["open_router"].as_str()?.trim().to_owned()
+    } else {
+        trimmed.to_owned()
+    };
+    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) {
+        return None;
+    }
+    Some(key)
+}
+
+/// Locate all unique local OpenRouter API keys (env, default state key file, and
+/// any workspace-configured key/credential files) without ever logging secrets.
+pub fn locate_openrouter_keys(extra_files: &[std::path::PathBuf]) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut seen_hashes = BTreeSet::new();
+    let mut push_unique = |k: String| {
+        let trimmed = k.trim();
+        if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
+            return;
+        }
+        let digest = hex::encode(Sha256::digest(trimmed.as_bytes()));
+        if seen_hashes.insert(digest) {
+            keys.push(trimmed.to_owned());
+        }
+    };
+
     for var in ["OPENROUTER_API_KEY", "PERSONAS_OPENROUTER_API_KEY"] {
         if let Ok(v) = std::env::var(var) {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
-            }
+            push_unique(v);
         }
     }
-    let state_base = std::env::var_os("XDG_STATE_HOME")
+    if let Some(state_base) = std::env::var_os("XDG_STATE_HOME")
         .filter(|s| !s.is_empty())
         .map(std::path::PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/state"))
-        })?;
-    let key_path = state_base.join("ai-personas/keys/openrouter.key");
-    let raw = std::fs::read_to_string(&key_path).ok()?;
-    let trimmed = raw.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        })
+    {
+        if let Some(k) = extract_openrouter_key_from_file(&state_base.join("ai-personas/keys/openrouter.key")) {
+            push_unique(k);
+        }
+    }
+    for path in extra_files {
+        if let Some(k) = extract_openrouter_key_from_file(path) {
+            push_unique(k);
+        }
+    }
+    keys
 }
 
 /// Query live OpenRouter key quota and spend metadata from `/api/v1/key`.
@@ -359,8 +395,12 @@ pub fn fetch_openrouter_key_quota(key: &str) -> Result<OpenRouterKeyQuota> {
         let free_daily_cap = if is_free_tier { Some(50) } else { Some(1000) };
         let key_sha = hex::encode(Sha256::digest(key.as_bytes()));
         let matched_account_hashes = vec![
-            hex::encode(Sha256::digest(format!("openrouter-key:{key_sha}").as_bytes())),
-            hex::encode(Sha256::digest(format!("desktop-key:openrouter:{key_sha}").as_bytes())),
+            hex::encode(Sha256::digest(
+                format!("studio-openrouter-key:{key_sha}").as_bytes(),
+            )),
+            hex::encode(Sha256::digest(
+                format!("desktop-key:openrouter:{key_sha}").as_bytes(),
+            )),
         ];
         let fetched_at_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
