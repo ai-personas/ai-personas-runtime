@@ -184,3 +184,191 @@ pub fn catalogue(provider: ApiProvider, key: String, cancel: super::helpers::Can
       }
     })
 }
+
+/// Live per-token market pricing (USD per 1M tokens) fetched from a public catalogue.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CatalogModelPrice {
+    pub input_per_m: f64,
+    #[serde(default)]
+    pub cached_read_per_m: Option<f64>,
+    #[serde(default)]
+    pub cache_write_per_m: Option<f64>,
+    pub output_per_m: f64,
+    #[serde(default)]
+    pub is_free: bool,
+    #[serde(default)]
+    pub context_length: Option<u64>,
+}
+
+/// Live OpenRouter API key credit & tier metadata from `/api/v1/key` (never contains secret).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct OpenRouterKeyQuota {
+    pub label: Option<String>,
+    pub is_free_tier: bool,
+    pub usage_usd: f64,
+    pub usage_daily_usd: f64,
+    pub usage_weekly_usd: f64,
+    pub usage_monthly_usd: f64,
+    pub limit_usd: Option<f64>,
+    pub limit_remaining_usd: Option<f64>,
+    /// OpenRouter documents 50 free requests/day on free-tier accounts and 1,000/day with >=10 credits.
+    pub free_daily_cap: Option<u64>,
+    pub fetched_at_unix: u64,
+}
+
+fn parse_per_token_to_per_m(val: &Value) -> Option<f64> {
+    let raw = match val {
+        Value::String(s) => s.trim().parse::<f64>().ok()?,
+        Value::Number(n) => n.as_f64()?,
+        _ => return None,
+    };
+    if !raw.is_finite() || raw < 0.0 {
+        return None;
+    }
+    Some(raw * 1_000_000.0)
+}
+
+/// Fetch live public model pricing from OpenRouter `/api/v1/models` (no credentials sent).
+pub fn fetch_openrouter_market_pricing() -> Result<BTreeMap<String, CatalogModelPrice>> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(journal::io)?;
+    runtime.block_on(async move {
+        let client = reqwest::Client::builder()
+            .https_only(true)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(12))
+            .build()
+            .map_err(|_| "Could not initialize HTTP client for pricing catalogue.")?;
+        let response = client
+            .get("https://openrouter.ai/api/v1/models")
+            .send()
+            .await
+            .map_err(|_| "Could not reach OpenRouter pricing catalogue.")?;
+        journal::require(
+            response.status().is_success(),
+            &format!(
+                "OpenRouter pricing catalogue returned HTTP {}.",
+                response.status().as_u16()
+            ),
+        )?;
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|_| "Could not read OpenRouter pricing catalogue.")?;
+        let value: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| "OpenRouter pricing catalogue returned invalid JSON.")?;
+        let data = value["data"]
+            .as_array()
+            .ok_or("OpenRouter pricing catalogue is missing data array.")?;
+        let mut out = BTreeMap::new();
+        for m in data {
+            let Some(id) = m["id"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let pricing = &m["pricing"];
+            let input_per_m = parse_per_token_to_per_m(&pricing["prompt"]).unwrap_or(0.0);
+            let output_per_m = parse_per_token_to_per_m(&pricing["completion"]).unwrap_or(0.0);
+            let cached_read_per_m = parse_per_token_to_per_m(&pricing["input_cache_read"]);
+            let cache_write_per_m = parse_per_token_to_per_m(&pricing["input_cache_write"]);
+            let is_free = id.ends_with(":free") || (input_per_m == 0.0 && output_per_m == 0.0);
+            out.insert(
+                id.to_owned(),
+                CatalogModelPrice {
+                    input_per_m,
+                    cached_read_per_m,
+                    cache_write_per_m,
+                    output_per_m,
+                    is_free,
+                    context_length: m["context_length"].as_u64(),
+                },
+            );
+        }
+        Ok(out)
+    })
+}
+
+/// Locate a local OpenRouter API key (private state key file or env) without ever logging it.
+pub fn locate_openrouter_key() -> Option<String> {
+    for var in ["OPENROUTER_API_KEY", "PERSONAS_OPENROUTER_API_KEY"] {
+        if let Ok(v) = std::env::var(var) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    let state_base = std::env::var_os("XDG_STATE_HOME")
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/state"))
+        })?;
+    let key_path = state_base.join("ai-personas/keys/openrouter.key");
+    let raw = std::fs::read_to_string(&key_path).ok()?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Query live OpenRouter key quota and spend metadata from `/api/v1/key`.
+pub fn fetch_openrouter_key_quota(key: &str) -> Result<OpenRouterKeyQuota> {
+    let key = key.trim().to_owned();
+    if key.is_empty() {
+        return Err("No OpenRouter API key configured.".into());
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(journal::io)?;
+    runtime.block_on(async move {
+        let client = reqwest::Client::builder()
+            .https_only(true)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .map_err(|_| "Could not initialize HTTP client for OpenRouter quota check.")?;
+        let response = client
+            .get("https://openrouter.ai/api/v1/key")
+            .bearer_auth(&key)
+            .send()
+            .await
+            .map_err(|_| "Could not reach OpenRouter key endpoint.")?;
+        journal::require(
+            response.status().is_success(),
+            &format!(
+                "OpenRouter key check returned HTTP {}.",
+                response.status().as_u16()
+            ),
+        )?;
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|_| "Could not read OpenRouter key metadata.")?;
+        let value: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| "OpenRouter key endpoint returned invalid JSON.")?;
+        let d = &value["data"];
+        let is_free_tier = d["is_free_tier"].as_bool().unwrap_or(false);
+        let limit_usd = d["limit"].as_f64();
+        let limit_remaining_usd = d["limit_remaining"].as_f64();
+        let free_daily_cap = if is_free_tier { Some(50) } else { Some(1000) };
+        let fetched_at_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|dur| dur.as_secs())
+            .unwrap_or(0);
+        Ok(OpenRouterKeyQuota {
+            label: d["label"].as_str().filter(|s| !s.is_empty()).map(ToOwned::to_owned),
+            is_free_tier,
+            usage_usd: d["usage"].as_f64().unwrap_or(0.0),
+            usage_daily_usd: d["usage_daily"].as_f64().unwrap_or(0.0),
+            usage_weekly_usd: d["usage_weekly"].as_f64().unwrap_or(0.0),
+            usage_monthly_usd: d["usage_monthly"].as_f64().unwrap_or(0.0),
+            limit_usd,
+            limit_remaining_usd,
+            free_daily_cap,
+            fetched_at_unix,
+        })
+    })
+}

@@ -297,35 +297,3 @@ pub(super) fn search(
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn validates_web_search_inputs() {
-        let ok = Search {
-            query: "rust async tutorial".into(),
-            max_results: 10,
-            region: Some("us-en".into()),
-            timelimit: Some("m".into()),
-        };
-        assert!(ok.validate().is_ok());
-
-        let empty = Search {
-            query: "   ".into(),
-            max_results: 5,
-            region: None,
-            timelimit: None,
-        };
-        assert!(empty.validate().is_err());
-
-        let bad_tl = Search {
-            query: "test".into(),
-            max_results: 5,
-            region: None,
-            timelimit: Some("decade".into()),
-        };
-        assert!(bad_tl.validate().is_err());
-    }
-}

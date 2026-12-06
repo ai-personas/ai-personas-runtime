@@ -195,6 +195,7 @@ enum Update {
 }
 pub struct App {
     pub(super) show_library: bool,
+    pub(super) switch_workspace: Option<PathBuf>,
     operator: String,
     operator_desk: operator_desk::Launcher,
     root: PathBuf,
@@ -265,6 +266,8 @@ pub struct App {
     mesh_profile: mesh_profile::Window,
     command_bench: command_bench::Bench,
     usage: usage::Panel,
+    llm_tracker: super::llm_tracker::TrackerController,
+    quota_banner_dismissed: Option<String>,
     responsibilities: responsibilities::Board,
     agreement_book: agreements::Book,
     preview_generation: u64,
@@ -342,9 +345,10 @@ impl App {
             });
         Self {
             show_library: false,
+            switch_workspace: None,
             operator,
             operator_desk: Default::default(),
-            root,
+            root: root.clone(),
             snapshot: Default::default(),
             delta_ledger_worker,
             delta_ledger,
@@ -412,6 +416,8 @@ impl App {
             mesh_profile: Default::default(),
             command_bench: Default::default(),
             usage: Default::default(),
+            llm_tracker: super::llm_tracker::TrackerController::new(Some(root), None),
+            quota_banner_dismissed: None,
             responsibilities: Default::default(),
             agreement_book: Default::default(),
             preview_generation: 0,

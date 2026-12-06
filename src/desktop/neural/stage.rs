@@ -114,7 +114,7 @@ impl Tool {
             Self::Artifacts => "Files",
             Self::Character => "Character Lab",
             Self::Atlas => "Character Atlas",
-            Self::Usage => "Usage",
+            Self::Usage => "LLM API Tracker",
         }
     }
 }
@@ -285,6 +285,21 @@ impl App {
     /// The whole window, every frame.
     pub(super) fn stage_shell(&mut self, ctx: &egui::Context) {
         self.stage.sync_dock_for_delta_expand(ctx, None);
+        let focused_work = self
+            .focus
+            .work(&self.stage.model)
+            .map(ToOwned::to_owned)
+            .or_else(|| self.stage.scope_work.clone())
+            .or_else(|| (!self.work.is_empty()).then(|| self.work.clone()));
+        self.llm_tracker
+            .set_context(Some(&self.root), focused_work.as_deref());
+        let tracker_live = self.stage.model.pulse.live > 0 || self.running;
+        if self
+            .llm_tracker
+            .poll(tracker_live, self.tool == Some(Tool::Usage))
+        {
+            ctx.request_repaint();
+        }
         let mut actions = Actions::default();
         if !self.snapshot.status.is_null()
             && ctx.input_mut(|i| i.consume_shortcut(&palette::SHORTCUT))
@@ -901,6 +916,18 @@ impl App {
                             actions.push(Action::ToggleMindStream);
                         }
 
+                        let api_compact = ui.ctx().content_rect().width() < 1260.0_f32;
+                        if crate::desktop::llm_tracker::ui::paint_topbar_pill(
+                            ui,
+                            &self.llm_tracker.workspace_summary,
+                            false,
+                            api_compact,
+                            p,
+                            dark,
+                        ) {
+                            actions.push(Action::OpenTool(Tool::Usage));
+                        }
+
                         let hydration = &model.hydration;
                         if !hydration.events_complete
                             && hydration.total_events > hydration.loaded_events
@@ -1068,6 +1095,141 @@ impl App {
                 } else {
                     self.notice.clear();
                 }
+            }
+        }
+        // Surface active provider quota / rate-limit blocks (e.g. HTTP 429 daily free limit)
+        // prominently with direct 1-click actions to inspect telemetry or switch provider/model.
+        let active_quota = self
+            .llm_tracker
+            .workspace_summary
+            .active_quota_alert
+            .clone()
+            .filter(|msg| self.quota_banner_dismissed.as_deref() != Some(msg.as_str()));
+        if let Some(quota_msg) = active_quota {
+            let provider_name = self
+                .llm_tracker
+                .workspace_summary
+                .active_quota_provider
+                .clone()
+                .unwrap_or_else(|| "Model provider".to_owned());
+            let strip_bg = p
+                .panel
+                .lerp_to_gamma(CORAL, if dark { 0.14_f32 } else { 0.09_f32 });
+            let tone_ink = p.ink_on(CORAL, strip_bg);
+            let mut dismiss_quota = false;
+            let quota_bar = egui::TopBottomPanel::top("stage-quota-alert")
+                .show_separator_line(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(strip_bg)
+                        .inner_margin(egui::Margin {
+                            left: 16,
+                            right: 12,
+                            top: 5,
+                            bottom: 5,
+                        }),
+                )
+                .show(ctx, |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                        let close = egui::Button::new(
+                            RichText::new("×").size(13.0_f32).strong().color(p.muted),
+                        )
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::new(0.75_f32, p.border))
+                        .corner_radius(5)
+                        .min_size(egui::vec2(20.0_f32, 20.0_f32));
+                        if ui
+                            .add(close)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Dismiss quota banner")
+                            .clicked()
+                        {
+                            dismiss_quota = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Switch provider")
+                                        .size(11.0_f32)
+                                        .strong()
+                                        .color(p.text),
+                                )
+                                .fill(p.panel)
+                                .stroke(Stroke::new(0.85_f32, p.border))
+                                .corner_radius(6)
+                                .min_size(egui::vec2(0.0_f32, 22.0_f32)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            actions.push(Action::Settings);
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Open API Tracker")
+                                        .size(11.0_f32)
+                                        .strong()
+                                        .color(tone_ink),
+                                )
+                                .fill(strip_bg.lerp_to_gamma(CORAL, 0.18))
+                                .stroke(Stroke::new(0.85_f32, CORAL.gamma_multiply(0.6)))
+                                .corner_radius(6)
+                                .min_size(egui::vec2(0.0_f32, 22.0_f32)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            actions.push(Action::OpenTool(Tool::Usage));
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 7.0_f32;
+                            ui.label(
+                                RichText::new("QUOTA LIMIT")
+                                    .monospace()
+                                    .size(9.5_f32)
+                                    .strong()
+                                    .extra_letter_spacing(0.8_f32)
+                                    .color(tone_ink),
+                            );
+                            let short: String = quota_msg.chars().take(130).collect();
+                            let free_note = self
+                                .llm_tracker
+                                .workspace_summary
+                                .free_reqs_today
+                                .map(|(used, cap, _)| format!(" ({used}/{cap} free reqs today UTC)"))
+                                .unwrap_or_default();
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("{provider_name}{free_note}: {short}"))
+                                        .size(11.5_f32)
+                                        .color(p.text),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    });
+                });
+            let nr = quota_bar.response.rect;
+            let np = ctx.layer_painter(quota_bar.response.layer_id);
+            np.rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(nr.left(), nr.top()),
+                    egui::pos2(nr.left() + 3.0_f32, nr.bottom()),
+                ),
+                0.0_f32,
+                tone_ink,
+            );
+            np.line_segment(
+                [
+                    egui::pos2(nr.left(), nr.bottom() - 0.5_f32),
+                    egui::pos2(nr.right(), nr.bottom() - 0.5_f32),
+                ],
+                Stroke::new(1.0_f32, p.border.lerp_to_gamma(tone_ink, 0.35_f32)),
+            );
+            if dismiss_quota {
+                self.quota_banner_dismissed = Some(quota_msg);
             }
         }
     }
@@ -1719,6 +1881,13 @@ impl App {
                 (bounds.width() * 0.92_f32).clamp(min_size.x, max_size.x),
                 (bounds.height() * 0.92_f32).clamp(min_size.y, max_size.y),
             )
+        } else if tool == Tool::Usage {
+            egui::vec2(
+                (bounds.width() * 0.88_f32)
+                    .min(1280.0_f32)
+                    .clamp(min_size.x, max_size.x),
+                (bounds.height() * 0.88_f32).clamp(min_size.y, max_size.y),
+            )
         } else {
             egui::vec2(
                 (bounds.width() * 0.74_f32).min(1200.0_f32).clamp(min_size.x, max_size.x),
@@ -1997,7 +2166,28 @@ impl App {
                     Tool::Artifacts => self.artifacts(ui),
                     Tool::Character => self.character(ui),
                     Tool::Atlas => self.character_atlas(ui),
-                    Tool::Usage => self.usage_panel(ui),
+                    Tool::Usage => {
+                        let (tracker_actions, show_audit) =
+                            crate::desktop::llm_tracker::ui::show_console(
+                                ui,
+                                &mut self.llm_tracker,
+                                true,
+                                true,
+                            );
+                        if show_audit {
+                            self.usage_panel(ui);
+                        }
+                        for act in tracker_actions {
+                            match act {
+                                crate::desktop::llm_tracker::TrackerAction::OpenConnectionSettings => {
+                                    self.open_workspace_settings();
+                                }
+                                crate::desktop::llm_tracker::TrackerAction::OpenWorkspace(dir) => {
+                                    self.switch_workspace = Some(dir);
+                                }
+                            }
+                        }
+                    }
                 });
             ui.expand_to_include_rect(body_rect);
         });

@@ -9,6 +9,7 @@ mod document;
 mod html_view;
 mod data_view;
 mod backend;
+pub(crate) mod llm_tracker;
 mod providers;
 mod helpers;
 mod journal;

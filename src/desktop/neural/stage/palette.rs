@@ -162,7 +162,11 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("Agreement book", "agreement consensus terms endorse", "Inspect shared work agreements"),
     ("Responsibilities", "outcomes commitments handoff duties", "Inspect work outcomes and ownership"),
     ("Character Atlas", "map characters atlas", "Explore persona characters"),
-    ("Usage & tokens", "tokens cost usage spend", "Inspect token usage"),
+    (
+        "LLM API Tracker & Economics",
+        "tokens cost usage spend quota 429 cache cloud gpu credits oauth",
+        "Live per-task & global tokens, cache hits, quotas, and hypothetical API/hosting economics",
+    ),
     ("Settings…", "provider model preferences config", "Workspace & model settings"),
     ("Switch workspace…", "library workspace switch open", "Open workspace library"),
     ("Operator desk…", "another desk operator window", "Open another operator desk"),

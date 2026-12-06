@@ -16,9 +16,28 @@ fn failed_attempt(db: &Connection, call: &str, digest: &str) -> neural::Result<V
     }
     let http = &receipt["http_diagnostic"];
     let stream = &receipt["stream_diagnostic"];
-    let quota = (receipt["http_status"].as_u64().is_some_and(|s| s >= 400)
-        && http["body_complete"] == true && http["json_observed"] == true
-        && (http["error_type"] == "insufficient_quota" || http["error_code"] == "insufficient_quota"))
+    let http_status = receipt["http_status"].as_u64();
+    let http_msg = http["message"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let lower_msg = http_msg.map(str::to_ascii_lowercase).unwrap_or_default();
+    let daily_free_quota = http_status == Some(429)
+        && (lower_msg.contains("free-models-per-day")
+            || lower_msg.contains("daily limit")
+            || lower_msg.contains("per-day"));
+    let credits_quota = http_status == Some(402)
+        || (http_status.is_some_and(|s| s >= 400)
+            && (lower_msg.contains("insufficient credits")
+                || lower_msg.contains("more credits")
+                || lower_msg.contains("insufficient_quota")
+                || lower_msg.contains("quota exceeded")));
+    let rate_limited = http_status == Some(429) && !daily_free_quota;
+    let quota = daily_free_quota
+        || credits_quota
+        || (http_status.is_some_and(|s| s >= 400)
+            && http["body_complete"] == true && http["json_observed"] == true
+            && (http["error_type"] == "insufficient_quota" || http["error_code"] == "insufficient_quota"))
         || (stream["stage"] == "event"
             && matches!(stream["event_type"].as_str(), Some("error" | "response.error" | "response.failed"))
             && (stream_label(stream, "remote_error_type", "insufficient_quota")
@@ -35,8 +54,37 @@ fn failed_attempt(db: &Connection, call: &str, digest: &str) -> neural::Result<V
             || stream_label(stream, "remote_error_type", "server_error")
             || stream_label(stream, "remote_error_code", "server_is_overloaded")
             || stream_label(stream, "remote_error_code", "server_error"));
-    let summary = if quota {
-        Some(format!("{connection}: insufficient quota"))
+    let quota_kind = if daily_free_quota {
+        Some("daily_free_limit")
+    } else if quota {
+        Some("insufficient_quota")
+    } else if rate_limited {
+        Some("rate_limit")
+    } else if overloaded_stream {
+        Some("overloaded")
+    } else {
+        None
+    };
+    let summary = if daily_free_quota {
+        Some(format!(
+            "{connection}: daily free-model quota reached (HTTP 429)"
+        ))
+    } else if quota {
+        Some(match http_msg {
+            Some(msg) => {
+                let short: String = msg.chars().take(120).collect();
+                format!("{connection}: quota exhausted — {short}")
+            }
+            None => format!("{connection}: insufficient quota"),
+        })
+    } else if rate_limited {
+        Some(match http_msg {
+            Some(msg) => {
+                let short: String = msg.chars().take(120).collect();
+                format!("{connection}: rate limited (HTTP 429) — {short}")
+            }
+            None => format!("{connection}: rate limited (HTTP 429)"),
+        })
     } else if overloaded_stream {
         Some(format!("{connection}: provider reported an overloaded server"))
     } else if receipt["http_status"] == 200 && receipt["reported_terminal_status"].is_null()
@@ -60,8 +108,15 @@ fn failed_attempt(db: &Connection, call: &str, digest: &str) -> neural::Result<V
         None
     };
     Ok(json!({
-        "receipt": format!("object:{digest}"), "connection": connection,
-        "quota": quota, "summary": summary,
+        "receipt": format!("object:{digest}"),
+        "connection": connection,
+        "http_status": http_status,
+        "quota": quota,
+        "rate_limited": rate_limited,
+        "quota_kind": quota_kind,
+        "message": http_msg,
+        "rate_limit": receipt.get("rate_limit").cloned().unwrap_or(Value::Null),
+        "summary": summary,
     }))
 }
 

@@ -157,6 +157,19 @@ impl App {
                         }
 
                         if wide_bar {
+                            if crate::desktop::llm_tracker::ui::paint_topbar_pill(
+                                ui,
+                                &self.llm_tracker.global_summary,
+                                true,
+                                content_w < 1160.0_f32,
+                                p,
+                                dark,
+                            ) {
+                                self.show_global_tracker = !self.show_global_tracker;
+                                if self.show_global_tracker {
+                                    self.llm_tracker.force_refresh();
+                                }
+                            }
                             if ui
                                 .add(top_bar_action("File viewer", p, dark))
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -219,6 +232,11 @@ impl App {
                                             ui.close();
                                         }
                                         ui.separator();
+                                        if ui.button("Global LLM API Tracker").clicked() {
+                                            self.show_global_tracker = true;
+                                            self.llm_tracker.force_refresh();
+                                            ui.close();
+                                        }
                                         if ui.button("File viewer").clicked() {
                                             file_desk::request(ctx, false);
                                             ui.close();
@@ -504,6 +522,61 @@ impl App {
                     });
             });
         self.show_restore_desk(ctx);
+        if self.show_global_tracker {
+            let mut open = true;
+            let mut open_ws: Option<PathBuf> = None;
+            let scrim_id = egui::Id::new("global-llm-tracker-scrim");
+            let win_id = egui::Id::new("global-llm-tracker-win");
+            let scrim_resp = design::backdrop_scrim(ctx, scrim_id, egui::Order::Foreground);
+            ctx.set_sublayer(
+                egui::LayerId::new(egui::Order::Foreground, scrim_id),
+                egui::LayerId::new(egui::Order::Foreground, win_id),
+            );
+            let viewport = ctx.content_rect().shrink(18.0_f32);
+            let modal_w = (viewport.width() * 0.92_f32).clamp(640.0_f32, 1300.0_f32);
+            let modal_h = (viewport.height() * 0.90_f32).clamp(440.0_f32, 920.0_f32);
+            let modal_frame = egui::Frame::new()
+                .fill(p.canvas)
+                .stroke(Stroke::new(1.0_f32, p.border))
+                .corner_radius(egui::CornerRadius::same(12))
+                .inner_margin(egui::Margin::symmetric(16, 12));
+            egui::Window::new("Global LLM API Tracker & Economics")
+                .id(win_id)
+                .order(egui::Order::Foreground)
+                .collapsible(false)
+                .resizable(true)
+                .open(&mut open)
+                .default_size(egui::vec2(modal_w, modal_h))
+                .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .frame(modal_frame)
+                .show(ctx, |ui| {
+                    let (acts, _) = crate::desktop::llm_tracker::ui::show_console(
+                        ui,
+                        &mut self.llm_tracker,
+                        false,
+                        false,
+                    );
+                    for a in acts {
+                        match a {
+                            crate::desktop::llm_tracker::TrackerAction::OpenWorkspace(dir) => {
+                                open_ws = Some(dir);
+                            }
+                            crate::desktop::llm_tracker::TrackerAction::OpenConnectionSettings => {}
+                        }
+                    }
+                });
+            if scrim_resp.clicked()
+                || (!ctx.wants_keyboard_input()
+                    && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
+            {
+                open = false;
+            }
+            self.show_global_tracker = open;
+            if let Some(ws) = open_ws {
+                self.show_global_tracker = false;
+                self.open(ctx, ws);
+            }
+        }
         if self.open_path {
             let mut open = true;
             let mut submit_path = false;

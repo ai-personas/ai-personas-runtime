@@ -351,6 +351,8 @@ pub struct App {
     scroll_to_step: Option<usize>,
     restore_desk: Option<restore::Form>,
     library_filter: String,
+    llm_tracker: super::llm_tracker::TrackerController,
+    show_global_tracker: bool,
 }
 
 fn onboarding_error(code: auth::onboarding::Code) -> String {
@@ -827,6 +829,8 @@ impl App {
             scroll_to_step: None,
             restore_desk: None,
             create_mode: explicit_new_state,
+            llm_tracker: super::llm_tracker::TrackerController::new(None, None),
+            show_global_tracker: false,
         };
         if let Some(root)=existing {app.open(ctx,root);}
         app
@@ -3390,6 +3394,12 @@ impl eframe::App for App {
         }
         if let Some(workspace) = &mut self.workspace {
             workspace.update(ctx, frame);
+            if let Some(next_root) = workspace.switch_workspace.take() {
+                workspace.on_exit(self.gl.as_deref());
+                self.workspace = None;
+                self.open(ctx, next_root);
+                return;
+            }
             if workspace.show_library {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Title("Persona Studio".into()));
                 workspace.on_exit(self.gl.as_deref());
@@ -3401,6 +3411,9 @@ impl eframe::App for App {
                 theme::apply(ctx, self.library_dark, ctx.zoom_factor());
             }
             return;
+        }
+        if self.llm_tracker.poll(false, self.show_global_tracker) {
+            ctx.request_repaint();
         }
         let _timing = super::timings::frame(ctx, frame);
         self.library(ctx);

@@ -785,6 +785,99 @@ pub enum ReportedTerminalStatus {
     Incomplete,
 }
 
+/// Safe, bounded rate-limit and quota headers observed on the HTTP response.
+/// Never carries credentials or response body content.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RateLimitDiagnostic {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit_requests: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remaining_requests: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset_requests: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit_tokens: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remaining_tokens: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset_tokens: Option<String>,
+}
+
+impl RateLimitDiagnostic {
+    fn is_empty(&self) -> bool {
+        self.retry_after.is_none()
+            && self.limit_requests.is_none()
+            && self.remaining_requests.is_none()
+            && self.reset_requests.is_none()
+            && self.limit_tokens.is_none()
+            && self.remaining_tokens.is_none()
+            && self.reset_tokens.is_none()
+    }
+}
+
+fn bounded_header(headers: &reqwest::header::HeaderMap, names: &[&str]) -> Option<String> {
+    for name in names {
+        if let Some(val) = headers.get(*name).and_then(|v| v.to_str().ok()) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty()
+                && trimmed.len() <= 64
+                && trimmed.bytes().all(|b| (0x20..=0x7e).contains(&b))
+            {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn extract_rate_limit_headers(headers: &reqwest::header::HeaderMap) -> Option<RateLimitDiagnostic> {
+    let diag = RateLimitDiagnostic {
+        retry_after: bounded_header(headers, &["retry-after", "retry-after-ms"]),
+        limit_requests: bounded_header(
+            headers,
+            &[
+                "x-ratelimit-limit-requests",
+                "anthropic-ratelimit-requests-limit",
+                "x-ratelimit-limit",
+            ],
+        ),
+        remaining_requests: bounded_header(
+            headers,
+            &[
+                "x-ratelimit-remaining-requests",
+                "anthropic-ratelimit-requests-remaining",
+                "x-ratelimit-remaining",
+            ],
+        ),
+        reset_requests: bounded_header(
+            headers,
+            &[
+                "x-ratelimit-reset-requests",
+                "anthropic-ratelimit-requests-reset",
+                "x-ratelimit-reset",
+            ],
+        ),
+        limit_tokens: bounded_header(
+            headers,
+            &["x-ratelimit-limit-tokens", "anthropic-ratelimit-tokens-limit"],
+        ),
+        remaining_tokens: bounded_header(
+            headers,
+            &[
+                "x-ratelimit-remaining-tokens",
+                "anthropic-ratelimit-tokens-remaining",
+            ],
+        ),
+        reset_tokens: bounded_header(
+            headers,
+            &["x-ratelimit-reset-tokens", "anthropic-ratelimit-tokens-reset"],
+        ),
+    };
+    (!diag.is_empty()).then_some(diag)
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct AttemptReceipt {
     pub audit: RequestAudit,
@@ -796,6 +889,8 @@ pub struct AttemptReceipt {
     pub http_status: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub http_diagnostic: Option<HttpErrorDiagnostic>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<RateLimitDiagnostic>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network_diagnostic: Option<NetworkDiagnostic>,
     pub stream_bytes_observed: u64,
@@ -831,6 +926,9 @@ pub struct AttemptReceipt {
     pub reported_effort: Option<String>,
     /// The prior report if two snapshots contradict. Both values are bounded.
     pub previous_reported_effort: Option<String>,
+    /// Configured model requested on this attempt (preserved even when HTTP fails before streaming).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_model: Option<String>,
     /// Safe reported model label retained even when host binding rejects output.
     /// This is provider-reported metadata, not proof of served-model identity.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -849,6 +947,7 @@ impl AttemptReceipt {
             dispatch_may_have_begun: false,
             http_status: None,
             http_diagnostic: None,
+            rate_limit: None,
             network_diagnostic: None,
             stream_bytes_observed: 0,
             stream_eof: false,
@@ -864,6 +963,7 @@ impl AttemptReceipt {
             web_search: None,
             reported_effort: None,
             previous_reported_effort: None,
+            requested_model: None,
             reported_model: None,
             usage: Usage::default(),
             elapsed_ms: 0,
@@ -1074,6 +1174,8 @@ pub struct HttpResponse {
     /// SIWC may omit Content-Type; this is provisional until the bounded
     /// collector validates completion and the body reaches clean EOF.
     pub is_unencoded_sse: bool,
+    /// Bounded safe rate-limit/quota headers observed on the HTTP response.
+    pub rate_limit: Option<RateLimitDiagnostic>,
     pub body: Box<dyn HttpBody>,
 }
 /// Each read returns the next chunk available from the transport. Empty chunks are
@@ -1227,9 +1329,11 @@ impl ReqwestTransport {
                     }
                 })?;
             let status = response.status().as_u16();
+            let rate_limit = extract_rate_limit_headers(response.headers());
             Ok(HttpResponse {
                 status,
                 is_unencoded_sse: permits_unencoded_sse(response.headers(), mode),
+                rate_limit,
                 body: Box::new(ReqwestBody { response, diagnostics }),
             })
         })
@@ -1653,6 +1757,7 @@ impl DirectCall {
                 web_search,
             } = *self;
             let mut receipt = AttemptReceipt::new(audit.clone());
+            receipt.requested_model = Some(inner.settings.model.clone());
             receipt.intake_expires_at_unix = intake_expires_at_unix;
             let intake_guard = intake_expires_at_unix
                 .map(|deadline| Arc::new(IntakeLaunchGuard::new(deadline, inner.clock.clone())));
@@ -1707,6 +1812,7 @@ impl DirectCall {
                         request, intake_guard.clone(), diagnostics.clone(),
                     ).await?;
                     receipt.http_status = Some(response.status);
+                    receipt.rate_limit = response.rate_limit;
                     if response.status != 200 {
                         let capture = http_error_capture.insert((
                             http_error::Capture::new(
