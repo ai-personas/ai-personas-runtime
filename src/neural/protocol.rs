@@ -68,9 +68,12 @@ pub struct DecisionV4 {
     pub asset_maintenance: Maintenance,
     pub next_model: NextModel,
     pub next_context: ContextChoice,
-    /// Message for the requester. In a persona-originated activity it returns to that persona.
-    /// Setting `null` is completely valid when taking investigative, analytical, or collaborative
-    /// operations without sending a redundant user message.
+    /// Message for the requester (returns to the originating persona in a persona-originated
+    /// activity). Setting `null` is completely valid when taking investigative, analytical, or
+    /// collaborative operations without sending a redundant user message. Sending a `reply` does
+    /// not itself pause the turn loop: choose `continuation.kind = "wait"` (e.g.
+    /// `on_events: ["user_message"]` with `wake_at_unix: null`) to pause for a human response,
+    /// or `"ready"` only when you still have immediate autonomous work to run next.
     pub reply: Option<String>,
     /// Optional exact received exchange from the requester or local human. Choose its reply_targets address, inbox event or a previously selected exact read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -325,6 +328,139 @@ fn prune_unreachable_defs(schema: &mut Value, defs_key: &str) {
     }
 }
 
+fn dedup_strings(items: &[String]) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if seen.insert(item.as_str()) {
+            out.push(item.clone());
+        }
+    }
+    out
+}
+
+fn named_edit_schema(in_axes: &[&str], out_axes: &[&str]) -> Value {
+    json!({
+        "oneOf": [
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["bias", "value"],
+                "properties": {
+                    "bias": {"type": "string", "enum": out_axes},
+                    "expected": {"anyOf": [{"type": "null"}, {"type": "number"}]},
+                    "value": {"type": "number"}
+                }
+            },
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["output", "input", "value"],
+                "properties": {
+                    "output": {"type": "string", "enum": out_axes},
+                    "input": {"type": "string", "enum": in_axes},
+                    "channel": {"type": "string", "enum": ["value", "known"]},
+                    "expected": {"anyOf": [{"type": "null"}, {"type": "number"}]},
+                    "value": {"type": "number"}
+                }
+            },
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["hidden_unit", "input", "value"],
+                "properties": {
+                    "hidden_unit": {"type": "integer", "minimum": 0},
+                    "input": {"type": "string", "enum": in_axes},
+                    "channel": {"type": "string", "enum": ["value", "known"]},
+                    "expected": {"anyOf": [{"type": "null"}, {"type": "number"}]},
+                    "value": {"type": "number"}
+                }
+            },
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["hidden_bias", "value"],
+                "properties": {
+                    "hidden_bias": {"type": "integer", "minimum": 0},
+                    "expected": {"anyOf": [{"type": "null"}, {"type": "number"}]},
+                    "value": {"type": "number"}
+                }
+            },
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["output", "hidden_unit", "value"],
+                "properties": {
+                    "output": {"type": "string", "enum": out_axes},
+                    "hidden_unit": {"type": "integer", "minimum": 0},
+                    "expected": {"anyOf": [{"type": "null"}, {"type": "number"}]},
+                    "value": {"type": "number"}
+                }
+            }
+        ]
+    })
+}
+
+fn practice_action_schema() -> Value {
+    json!({
+        "oneOf": [
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind"],
+                "properties": {
+                    "kind": {"const": "reply"}
+                }
+            },
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind", "id"],
+                "properties": {
+                    "kind": {"const": "operation"},
+                    "id": {"type": "string", "minLength": 1}
+                }
+            }
+        ]
+    })
+}
+
+pub struct LocalLlmSchemaContext<'a> {
+    pub active: bool,
+    pub accepted: bool,
+    pub context_recovery: bool,
+    pub invocation: &'a str,
+    pub actor: &'a str,
+    pub work_id: &'a str,
+    pub active_model: Option<&'a str>,
+    pub now_unix: i64,
+    pub contract_digest: &'a str,
+    pub available_tools: &'a [String],
+    pub evidence_refs: &'a [String],
+    pub readable_refs: &'a [String],
+    pub exp_refs: &'a [String],
+    pub observed_call_refs: &'a [String],
+    pub observed_event_refs: &'a [String],
+    pub observed_dev_refs: &'a [String],
+    pub examinable_dev_refs: &'a [String],
+    pub action_outcome_refs: &'a [String],
+    pub work_choice_basis_refs: &'a [String],
+    pub candidate_refs: &'a [String],
+    pub activatable_candidates: &'a [String],
+    pub rollback_ancestors: &'a [String],
+    pub reply_targets: &'a [String],
+    pub work_choice_available: bool,
+    pub can_reuse_evaluation: bool,
+    pub last_eval_ref: Option<&'a str>,
+    pub has_persona_maint_tools: bool,
+    pub legal_leading_axes: &'a [String],
+    pub legal_restrained_axes: &'a [String],
+    pub forward_stop_guard_active: bool,
+    pub eligible_settled_refs: &'a [String],
+    pub eligible_pub_peers: &'a [String],
+    pub open_human_request_refs: &'a [String],
+}
+
 /// Build a compact, GBNF-clean DecisionV4 wire schema for `AccessMode::LocalLlm`
 /// only (never used for cloud providers). Strips non-structural annotations,
 /// replaces boolean `Operation.input: true` with `{"type": "object"}`, pins
@@ -332,21 +468,8 @@ fn prune_unreachable_defs(schema: &mut Value, defs_key: &str) {
 /// snapshot enums (preventing regex loops and invalid-reference rejections on
 /// small open-weight models), prunes unreachable `$defs`, and enforces
 /// `next_context.appraisal` + `AppraisalChoice::Baseline.reason` on active turns.
-#[allow(clippy::too_many_arguments)]
-pub fn local_llm_decision_schema(
-    active: bool,
-    accepted: bool,
-    invocation: &str,
-    actor: &str,
-    contract_digest: &str,
-    available_tools: &[String],
-    supplied_references: &[String],
-    candidate_refs: &[String],
-    reply_targets: &[String],
-    work_choice_available: bool,
-    has_last_evaluation: bool,
-) -> Value {
-    let Ok(mut schema) = decision_schema(active, work_choice_available) else {
+pub fn local_llm_decision_schema(ctx: &LocalLlmSchemaContext<'_>) -> Value {
+    let Ok(mut schema) = decision_schema(ctx.active, ctx.work_choice_available) else {
         return crate::provider::json_object_schema();
     };
     let defs_key = if schema.get("$defs").is_some() {
@@ -359,30 +482,49 @@ pub fn local_llm_decision_schema(
 
     if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
         props.insert("version".into(), json!({"const": 4}));
-        props.insert("invocation".into(), json!({"const": invocation}));
+        props.insert("invocation".into(), json!({"const": ctx.invocation}));
     }
 
     let contract = crate::persona_model::FeatureContract::standard();
     let in_axes: Vec<&str> = contract.inputs.iter().map(|a| a.id.as_str()).collect();
     let out_axes: Vec<&str> = contract.outputs.iter().map(|a| a.id.as_str()).collect();
 
-    let evidence_refs: Vec<String> = if active {
-        // Pre-decision appraisal probe handles (`experience:appr-*`) are not readable
-        // experiences in decision scope; keep only real event/call/record handles.
-        supplied_references
-            .iter()
-            .filter(|r| !r.starts_with("experience:appr-"))
-            .cloned()
-            .collect()
-    } else {
-        // Bootstrap tool_result events are not exposed through experience::read;
-        // restrict bootstrap evidence handles to persona/candidate/object/work.
-        supplied_references
-            .iter()
-            .filter(|r| !r.starts_with("experience:"))
-            .cloned()
-            .collect()
+    let evidence_refs: Vec<String> = {
+        let filtered: Vec<String> = if ctx.active {
+            // Pre-decision appraisal probe handles (`experience:appr-*`) are not readable
+            // experiences in decision scope; keep only real event/call/record handles.
+            ctx.evidence_refs
+                .iter()
+                .filter(|r| !r.starts_with("experience:appr-"))
+                .cloned()
+                .collect()
+        } else {
+            // Bootstrap tool_result events are not exposed through experience::read;
+            // defensively exclude experience:* on bootstrap turns.
+            ctx.evidence_refs
+                .iter()
+                .filter(|r| !r.starts_with("experience:"))
+                .cloned()
+                .collect()
+        };
+        dedup_strings(&filtered)
     };
+    let readable_refs = dedup_strings(ctx.readable_refs);
+    let exp_refs = dedup_strings(ctx.exp_refs);
+    let observed_call_refs = dedup_strings(ctx.observed_call_refs);
+    let observed_event_refs = dedup_strings(ctx.observed_event_refs);
+    let observed_dev_refs = dedup_strings(ctx.observed_dev_refs);
+    let examinable_dev_refs = dedup_strings(ctx.examinable_dev_refs);
+    let action_outcome_refs = dedup_strings(ctx.action_outcome_refs);
+    let work_choice_basis_refs = dedup_strings(ctx.work_choice_basis_refs);
+    let candidate_refs = dedup_strings(ctx.candidate_refs);
+    let activatable_candidates = dedup_strings(ctx.activatable_candidates);
+    let rollback_ancestors = dedup_strings(ctx.rollback_ancestors);
+    let reply_targets = dedup_strings(ctx.reply_targets);
+    let legal_leading_axes = dedup_strings(ctx.legal_leading_axes);
+    let legal_restrained_axes = dedup_strings(ctx.legal_restrained_axes);
+    let eligible_settled_refs = dedup_strings(ctx.eligible_settled_refs);
+    let eligible_pub_peers = dedup_strings(ctx.eligible_pub_peers);
 
     if let Some(work_props) = schema
         .get_mut(defs_key)
@@ -390,6 +532,7 @@ pub fn local_llm_decision_schema(
         .and_then(|w| w.get_mut("properties"))
         .and_then(Value::as_object_mut)
     {
+        work_props.insert("reason".into(), json!({"type": "string", "minLength": 1}));
         if evidence_refs.is_empty() {
             work_props.insert("evidence".into(), json!({"type": "array", "maxItems": 0}));
         } else {
@@ -414,6 +557,10 @@ pub fn local_llm_decision_schema(
         .and_then(|f| f.get_mut("properties"))
         .and_then(Value::as_object_mut)
     {
+        feat_props.insert(
+            "value".into(),
+            json!({"type": "number", "minimum": -1.0, "maximum": 1.0}),
+        );
         if evidence_refs.is_empty() {
             feat_props.insert("evidence".into(), json!({"type": "array", "maxItems": 0}));
         } else {
@@ -421,19 +568,66 @@ pub fn local_llm_decision_schema(
                 "evidence".into(),
                 json!({
                     "type": "array",
+                    "minItems": 1,
                     "maxItems": 4,
                     "items": {"type": "string", "enum": evidence_refs}
                 }),
             );
         }
+        feat_props.insert(
+            "interpretation".into(),
+            json!({"type": "string", "minLength": 1}),
+        );
     }
+
+    if let Some(appr_props) = schema
+        .get_mut(defs_key)
+        .and_then(|d| d.get_mut("Appraisal"))
+        .and_then(|a| a.get_mut("properties"))
+        .and_then(Value::as_object_mut)
+    {
+        let mut axis_props = serde_json::Map::new();
+        for axis in &in_axes {
+            axis_props.insert(
+                (*axis).to_owned(),
+                json!({"$ref": format!("#/{defs_key}/FeatureValue")}),
+            );
+        }
+        appr_props.insert(
+            "features".into(),
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": Value::Object(axis_props)
+            }),
+        );
+    }
+
+    if let Some(rec_props) = schema
+        .get_mut(defs_key)
+        .and_then(|d| d.get_mut("AppraisalReconsideration"))
+        .and_then(|r| r.get_mut("properties"))
+        .and_then(Value::as_object_mut)
+    {
+        rec_props.insert("condition".into(), json!({"type": "string", "minLength": 1}));
+        rec_props.insert(
+            "event_kind".into(),
+            json!({"anyOf": [{"type": "null"}, {"type": "string", "minLength": 1}]}),
+        );
+    }
+
+    let excluded_active_tool = |t: &str| {
+        t == "persona.evaluate"
+            || t == "persona.initialize"
+            || (ctx.accepted && t == "peer.respond")
+    };
 
     if let Some(op_def) = schema
         .get_mut(defs_key)
         .and_then(Value::as_object_mut)
         .and_then(|d| d.get_mut("Operation"))
     {
-        if active && !accepted {
+        if ctx.active && !ctx.accepted {
             // Before accepting an invitation, operations.rs rejects ordinary work tools
             // (web.search, workspace.write, command.local, etc.). Present peer.respond
             // (accept: true or false) directly so small local models respond to their
@@ -461,26 +655,117 @@ pub fn local_llm_decision_schema(
             .get_mut("properties")
             .and_then(Value::as_object_mut)
         {
+            op_props.insert("id".into(), json!({"type": "string", "minLength": 1}));
             op_props.insert("input".into(), json!({"type": "object"}));
-            if active && !available_tools.is_empty() {
-                op_props.insert(
-                    "tool".into(),
-                    json!({"type": "string", "enum": available_tools}),
+            if ctx.active {
+                let filtered_tools: Vec<String> = dedup_strings(
+                    &ctx.available_tools
+                        .iter()
+                        .filter(|t| !excluded_active_tool(t.as_str()))
+                        .cloned()
+                        .collect::<Vec<_>>(),
                 );
+                if !filtered_tools.is_empty() {
+                    op_props.insert(
+                        "tool".into(),
+                        json!({"type": "string", "enum": filtered_tools}),
+                    );
+                } else {
+                    op_props.insert("tool".into(), json!({"type": "string", "minLength": 1}));
+                }
             }
         }
     }
 
-    if !active {
-        let init_refs: Vec<String> = supplied_references
+    let no_change_schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "reason"],
+        "properties": {
+            "kind": {"const": "no_change"},
+            "reason": {"type": "string", "minLength": 1}
+        }
+    });
+    let preserve_model_schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind"],
+        "properties": {
+            "kind": {"const": "preserve"}
+        }
+    });
+
+    // Separate asset_maintenance inline from persona_maintenance so changes to one
+    // never clobber the other.
+    if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        if !ctx.active || !ctx.accepted {
+            props.insert("asset_maintenance".into(), no_change_schema.clone());
+        } else {
+            props.insert(
+                "asset_maintenance".into(),
+                json!({
+                    "oneOf": [
+                        no_change_schema.clone(),
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["kind", "reason"],
+                            "properties": {
+                                "kind": {"const": "defer"},
+                                "reason": {"type": "string", "minLength": 1}
+                            }
+                        },
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["kind", "operations", "reason"],
+                            "properties": {
+                                "kind": {"const": "change"},
+                                "operations": {
+                                    "type": "array",
+                                    "minItems": 1,
+                                    "maxItems": 6,
+                                    "items": {"type": "string", "minLength": 1}
+                                },
+                                "reason": {"type": "string", "minLength": 1}
+                            }
+                        }
+                    ]
+                }),
+            );
+        }
+    }
+
+    if !ctx.active {
+        let is_bootstrap_ref = |r: &String| {
+            r.starts_with("persona:")
+                || r.starts_with("candidate:")
+                || r.starts_with("object:")
+        };
+        let mut init_refs: Vec<String> = evidence_refs
             .iter()
-            .filter(|r| {
-                r.starts_with("persona:")
-                    || r.starts_with("candidate:")
-                    || r.starts_with("object:")
-            })
+            .filter(|r| is_bootstrap_ref(r))
             .cloned()
             .collect();
+        if init_refs.is_empty() {
+            init_refs = readable_refs
+                .iter()
+                .filter(|r| is_bootstrap_ref(r))
+                .cloned()
+                .collect();
+        }
+        let bootstrap_context_refs: Vec<String> = {
+            let from_readable: Vec<String> = readable_refs
+                .iter()
+                .filter(|r| is_bootstrap_ref(r))
+                .cloned()
+                .collect();
+            if from_readable.is_empty() {
+                init_refs.clone()
+            } else {
+                from_readable
+            }
+        };
         let has_candidate = !candidate_refs.is_empty();
 
         // Remove active-only optional fields on bootstrap so the GBNF grammar
@@ -507,6 +792,7 @@ pub fn local_llm_decision_schema(
                         "items": {"$ref": format!("#/{defs_key}/Operation")}
                     }),
                 );
+                props.insert("next_model".into(), preserve_model_schema.clone());
                 props.insert(
                     "persona_maintenance".into(),
                     json!({
@@ -542,12 +828,12 @@ pub fn local_llm_decision_schema(
                 );
             }
         }
-        if let Some(ctx) = schema
+        if let Some(ctx_choice) = schema
             .get_mut(defs_key)
             .and_then(|d| d.get_mut("ContextChoice"))
             .and_then(Value::as_object_mut)
         {
-            if let Some(props) = ctx.get_mut("properties").and_then(Value::as_object_mut) {
+            if let Some(props) = ctx_choice.get_mut("properties").and_then(Value::as_object_mut) {
                 props.remove("appraisal");
                 props.insert(
                     "tools".into(),
@@ -557,54 +843,21 @@ pub fn local_llm_decision_schema(
                         "items": {"type": "string", "enum": ["persona.initialize", "persona.read", "tools.search", "tools.describe", "asset.read"]}
                     }),
                 );
-                if init_refs.is_empty() {
+                if bootstrap_context_refs.is_empty() {
                     props.insert("references".into(), json!({"type": "array", "maxItems": 0}));
                 } else {
                     props.insert(
                         "references".into(),
                         json!({
                             "type": "array",
-                            "maxItems": init_refs.len().min(4),
-                            "items": {"type": "string", "enum": init_refs}
+                            "maxItems": bootstrap_context_refs.len().min(4),
+                            "items": {"type": "string", "enum": bootstrap_context_refs}
                         }),
                     );
                 }
             }
-            if let Some(req) = ctx.get_mut("required").and_then(Value::as_array_mut) {
+            if let Some(req) = ctx_choice.get_mut("required").and_then(Value::as_array_mut) {
                 req.retain(|v| v.as_str() != Some("appraisal"));
-            }
-        }
-        if let Some(next_model) = schema
-            .get_mut(defs_key)
-            .and_then(|d| d.get_mut("NextModel"))
-            .and_then(Value::as_object_mut)
-        {
-            for branch_key in ["oneOf", "anyOf"] {
-                if let Some(variants) = next_model
-                    .get_mut(branch_key)
-                    .and_then(Value::as_array_mut)
-                {
-                    variants.retain(|v| {
-                        !variant_kind_is(v, "rollback")
-                            && (has_candidate || !variant_kind_is(v, "activate"))
-                    });
-                    for variant in variants.iter_mut() {
-                        if variant_kind_is(variant, "activate") {
-                            if let Some(props) = variant
-                                .get_mut("properties")
-                                .and_then(Value::as_object_mut)
-                            {
-                                props.insert(
-                                    "candidate".into(),
-                                    json!({"type": "string", "enum": candidate_refs}),
-                                );
-                                props.insert("expected_model".into(), json!({"type": "null"}));
-                                props.remove("current_development");
-                                props.remove("follow_up");
-                            }
-                        }
-                    }
-                }
             }
         }
         if let Some(cont) = schema
@@ -612,14 +865,42 @@ pub fn local_llm_decision_schema(
             .and_then(|d| d.get_mut("Continuation"))
             .and_then(Value::as_object_mut)
         {
+            let wake_min = ctx.now_unix.saturating_add(1);
+            let wake_max = ctx.now_unix.saturating_add(86400 * 365 * 4);
             for branch_key in ["oneOf", "anyOf"] {
                 if let Some(variants) = cont.get_mut(branch_key).and_then(Value::as_array_mut) {
                     for variant in variants.iter_mut() {
-                        if variant_kind_is(variant, "wait") {
-                            if let Some(props) = variant
-                                .get_mut("properties")
-                                .and_then(Value::as_object_mut)
-                            {
+                        let is_ready = variant_kind_is(variant, "ready");
+                        let is_wait = variant_kind_is(variant, "wait");
+                        let is_stop = variant_kind_is(variant, "stop");
+                        if let Some(props) = variant
+                            .get_mut("properties")
+                            .and_then(Value::as_object_mut)
+                        {
+                            if is_ready {
+                                props.insert(
+                                    "purpose".into(),
+                                    json!({"type": "string", "minLength": 1}),
+                                );
+                            } else if is_stop {
+                                props.insert(
+                                    "reason".into(),
+                                    json!({"type": "string", "minLength": 1}),
+                                );
+                            } else if is_wait {
+                                props.insert(
+                                    "reason".into(),
+                                    json!({"type": "string", "minLength": 1}),
+                                );
+                                props.insert(
+                                    "wake_at_unix".into(),
+                                    json!({
+                                        "anyOf": [
+                                            {"type": "null"},
+                                            {"type": "integer", "minimum": wake_min, "maximum": wake_max}
+                                        ]
+                                    }),
+                                );
                                 props.remove("on_peer_settled");
                                 props.remove("on_peer_publication");
                             }
@@ -633,15 +914,15 @@ pub fn local_llm_decision_schema(
             .and_then(Value::as_object_mut)
             .and_then(|d| d.get_mut("Operation"))
         {
-            let persona_schema = if actor.is_empty() {
+            let persona_schema = if ctx.actor.is_empty() {
                 json!({"type": "string", "minLength": 1})
             } else {
-                json!({"const": actor})
+                json!({"const": ctx.actor})
             };
-            let contract_schema = if contract_digest.is_empty() {
+            let contract_schema = if ctx.contract_digest.is_empty() {
                 json!({"type": "string", "minLength": 1})
             } else {
-                json!({"const": contract_digest})
+                json!({"const": ctx.contract_digest})
             };
             let bias_s = json!({
                 "type": "object",
@@ -731,7 +1012,7 @@ pub fn local_llm_decision_schema(
                                     "contract": contract_schema,
                                     "predecessor": {"type": "null"},
                                     "hidden_units": {"const": 1},
-                                    "intent": {"type": "string"},
+                                    "intent": {"type": "string", "minLength": 1},
                                     "evidence": pkg_evidence
                                 }
                             },
@@ -753,11 +1034,392 @@ pub fn local_llm_decision_schema(
         }
     } else {
         // Active-model turn constraints for small/medium local LLMs.
-        let all_tool_names: Vec<&str> = super::tools::NAMES.iter().map(|(n, _)| *n).collect();
-        if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
-            if !work_choice_available {
-                props.remove("work_choice");
+        let all_tool_names: Vec<&str> = super::tools::NAMES
+            .iter()
+            .map(|(n, _)| *n)
+            .filter(|n| !excluded_active_tool(n))
+            .collect();
+        let can_activate = ctx.accepted
+            && !ctx.context_recovery
+            && !activatable_candidates.is_empty()
+            && ctx.active_model.is_some();
+        let can_rollback = ctx.accepted
+            && !ctx.context_recovery
+            && !rollback_ancestors.is_empty()
+            && !exp_refs.is_empty()
+            && ctx.active_model.is_some();
+        let can_switch_model = can_activate || can_rollback;
+        let can_trial = ctx.accepted
+            && !ctx.context_recovery
+            && !observed_call_refs.is_empty()
+            && ctx.active_model.is_some();
+        let has_behavior_outcomes = ctx.accepted && !ctx.context_recovery && !action_outcome_refs.is_empty();
+        let has_examining = !ctx.context_recovery && !examinable_dev_refs.is_empty();
+
+        // Register helper defs used by Trial, behavior, and examining (pruned if unused).
+        if let Some(defs) = schema.get_mut(defs_key).and_then(Value::as_object_mut) {
+            if can_trial {
+                defs.insert("NamedEdit".into(), named_edit_schema(&in_axes, &out_axes));
             }
+            if has_behavior_outcomes || has_examining {
+                defs.insert("PracticeAction".into(), practice_action_schema());
+            }
+            if has_behavior_outcomes {
+                let plan_base = if observed_dev_refs.is_empty() {
+                    json!({"type": "null"})
+                } else {
+                    json!({"anyOf": [{"type": "null"}, {"type": "string", "enum": observed_dev_refs}]})
+                };
+                defs.insert(
+                    "BehaviorPlan".into(),
+                    json!({
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["outcome", "when", "approach", "alternative", "watch_for"],
+                        "properties": {
+                            "outcome": {"type": "string", "enum": action_outcome_refs},
+                            "when": {"type": "string", "minLength": 1},
+                            "approach": {"type": "string", "minLength": 1},
+                            "alternative": {"type": "string", "minLength": 1},
+                            "watch_for": {"type": "string", "minLength": 1},
+                            "preserve": {"anyOf": [{"type": "null"}, {"type": "string", "minLength": 1}]},
+                            "base": plan_base
+                        }
+                    }),
+                );
+            }
+        }
+
+        if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+            // work_choice
+            if !ctx.work_choice_available || work_choice_basis_refs.is_empty() {
+                props.remove("work_choice");
+            } else {
+                props.insert(
+                    "work_choice".into(),
+                    json!({
+                        "anyOf": [
+                            {"type": "null"},
+                            {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["open_result", "basis", "independent"],
+                                "properties": {
+                                    "open_result": {"type": "string", "minLength": 1},
+                                    "basis": {"type": "string", "enum": work_choice_basis_refs},
+                                    "independent": {
+                                        "oneOf": [
+                                            {
+                                                "type": "object",
+                                                "additionalProperties": false,
+                                                "required": ["kind", "action"],
+                                                "properties": {
+                                                    "kind": {"const": "pursue"},
+                                                    "action": {"type": "string", "minLength": 1}
+                                                }
+                                            },
+                                            {
+                                                "type": "object",
+                                                "additionalProperties": false,
+                                                "required": ["kind", "action", "reason"],
+                                                "properties": {
+                                                    "kind": {"const": "defer"},
+                                                    "action": {"type": "string", "minLength": 1},
+                                                    "reason": {"type": "string", "minLength": 1}
+                                                }
+                                            },
+                                            {
+                                                "type": "object",
+                                                "additionalProperties": false,
+                                                "required": ["kind", "reason"],
+                                                "properties": {
+                                                    "kind": {"const": "none_identified"},
+                                                    "reason": {"type": "string", "minLength": 1}
+                                                }
+                                            }
+                                        ]
+                                    }
+                                }
+                            }
+                        ]
+                    }),
+                );
+            }
+
+            // behavior
+            if ctx.context_recovery || !ctx.accepted {
+                props.remove("behavior");
+            } else {
+                let mut behavior_any = vec![
+                    json!({"type": "null"}),
+                    json!({
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["kind", "reason"],
+                        "properties": {
+                            "kind": {"const": "local"},
+                            "reason": {"type": "string", "minLength": 1}
+                        }
+                    }),
+                    json!({
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["kind", "reason"],
+                        "properties": {
+                            "kind": {"const": "undecided"},
+                            "reason": {"type": "string", "minLength": 1}
+                        }
+                    }),
+                ];
+                if has_behavior_outcomes {
+                    behavior_any.push(json!({
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["kind", "plan"],
+                        "properties": {
+                            "kind": {"const": "next_time"},
+                            "plan": {"$ref": format!("#/{defs_key}/BehaviorPlan")}
+                        }
+                    }));
+                    behavior_any.push(json!({
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["kind", "plan", "action"],
+                        "properties": {
+                            "kind": {"const": "practice"},
+                            "plan": {"$ref": format!("#/{defs_key}/BehaviorPlan")},
+                            "action": {"$ref": format!("#/{defs_key}/PracticeAction")}
+                        }
+                    }));
+                }
+                props.insert("behavior".into(), json!({"anyOf": behavior_any}));
+            }
+
+            // examining
+            if !has_examining {
+                props.remove("examining");
+            } else {
+                props.insert(
+                    "examining".into(),
+                    json!({
+                        "type": "array",
+                        "maxItems": examinable_dev_refs.len().min(4),
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["question", "watch_for"],
+                            "properties": {
+                                "question": {"type": "string", "enum": examinable_dev_refs},
+                                "watch_for": {"type": "string", "minLength": 1},
+                                "action": {
+                                    "anyOf": [
+                                        {"type": "null"},
+                                        {"$ref": format!("#/{defs_key}/PracticeAction")}
+                                    ]
+                                }
+                            }
+                        }
+                    }),
+                );
+            }
+
+            // next_model
+            if !can_switch_model {
+                props.insert("next_model".into(), preserve_model_schema.clone());
+            } else {
+                let mut model_variants = vec![preserve_model_schema.clone()];
+                if let Some(active_model) = ctx.active_model {
+                    if can_activate {
+                        model_variants.push(json!({
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["kind", "candidate", "expected_model", "follow_up", "reason"],
+                            "properties": {
+                                "kind": {"const": "activate"},
+                                "candidate": {"type": "string", "enum": activatable_candidates},
+                                "current_development": {"anyOf": [{"type": "null"}, {"type": "string", "minLength": 1}]},
+                                "follow_up": {"type": "string", "minLength": 1},
+                                "expected_model": {"const": active_model},
+                                "reason": {"type": "string", "minLength": 1}
+                            }
+                        }));
+                    }
+                    if can_rollback {
+                        model_variants.push(json!({
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["kind", "model", "expected_model", "reason", "evidence"],
+                            "properties": {
+                                "kind": {"const": "rollback"},
+                                "model": {"type": "string", "enum": rollback_ancestors},
+                                "expected_model": {"const": active_model},
+                                "reason": {"type": "string", "minLength": 1},
+                                "evidence": {
+                                    "type": "array",
+                                    "minItems": 1,
+                                    "maxItems": 4,
+                                    "items": {"type": "string", "enum": exp_refs}
+                                }
+                            }
+                        }));
+                    }
+                }
+                if model_variants.len() == 1 {
+                    props.insert("next_model".into(), model_variants.remove(0));
+                } else {
+                    props.insert("next_model".into(), json!({"oneOf": model_variants}));
+                }
+            }
+
+            // persona_maintenance
+            if !ctx.accepted {
+                props.insert("persona_maintenance".into(), no_change_schema.clone());
+            } else {
+                let revisit_work = if ctx.work_id.is_empty() {
+                    json!({"type": "null"})
+                } else {
+                    json!({"anyOf": [{"type": "null"}, {"const": ctx.work_id}]})
+                };
+                let defer_base = if observed_dev_refs.is_empty() {
+                    json!({"type": "null"})
+                } else {
+                    json!({"anyOf": [{"type": "null"}, {"type": "string", "enum": observed_dev_refs}]})
+                };
+                let mut persona_variants = vec![
+                    no_change_schema.clone(),
+                    json!({
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["kind", "reason", "revisit"],
+                        "properties": {
+                            "kind": {"const": "defer"},
+                            "reason": {"type": "string", "minLength": 1},
+                            "revisit": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["condition"],
+                                "properties": {
+                                    "condition": {"type": "string", "minLength": 1},
+                                    "at_unix": {"anyOf": [{"type": "null"}, {"type": "integer"}]},
+                                    "event_kind": {"anyOf": [{"type": "null"}, {"type": "string", "minLength": 1}]},
+                                    "work": revisit_work
+                                }
+                            },
+                            "question": {"anyOf": [{"type": "null"}, {"type": "string", "minLength": 1}]},
+                            "base": defer_base.clone()
+                        }
+                    }),
+                ];
+                if ctx.has_persona_maint_tools || can_switch_model {
+                    let ops_schema = if !ctx.has_persona_maint_tools {
+                        json!({"type": "array", "maxItems": 0})
+                    } else if !can_switch_model {
+                        json!({
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 6,
+                            "items": {"type": "string", "minLength": 1}
+                        })
+                    } else {
+                        json!({
+                            "type": "array",
+                            "maxItems": 6,
+                            "items": {"type": "string", "minLength": 1}
+                        })
+                    };
+                    persona_variants.push(json!({
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["kind", "operations", "reason"],
+                        "properties": {
+                            "kind": {"const": "change"},
+                            "operations": ops_schema,
+                            "reason": {"type": "string", "minLength": 1}
+                        }
+                    }));
+                }
+                if can_trial {
+                    if let Some(active_model) = ctx.active_model {
+                        let trial_outcome = if observed_event_refs.is_empty() {
+                            json!({"type": "null"})
+                        } else {
+                            json!({"anyOf": [{"type": "null"}, {"type": "string", "enum": observed_event_refs}]})
+                        };
+                        let probe_appraisal_schema = if evidence_refs.is_empty() {
+                            json!({"type": "null"})
+                        } else {
+                            json!({"anyOf": [{"type": "null"}, {"$ref": format!("#/{defs_key}/Appraisal")}]})
+                        };
+                        persona_variants.push(json!({
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                                "kind",
+                                "decision",
+                                "outcome",
+                                "question",
+                                "reason",
+                                "prediction",
+                                "preserve",
+                                "alternative_explanation",
+                                "expected_model",
+                                "edits"
+                            ],
+                            "properties": {
+                                "kind": {"const": "trial"},
+                                "decision": {"type": "string", "enum": observed_call_refs},
+                                "outcome": trial_outcome,
+                                "question": {"type": "string", "minLength": 1},
+                                "reason": {"type": "string", "minLength": 1},
+                                "prediction": {"type": "string", "minLength": 1},
+                                "preserve": {"type": "string", "minLength": 1},
+                                "alternative_explanation": {"type": "string", "minLength": 1},
+                                "expected_model": {"const": active_model},
+                                "hidden_units": {"anyOf": [{"type": "null"}, {"type": "integer", "minimum": 0}]},
+                                "edits": {
+                                    "type": "array",
+                                    "minItems": 1,
+                                    "maxItems": 12,
+                                    "items": {"$ref": format!("#/{defs_key}/NamedEdit")}
+                                },
+                                "protect": {
+                                    "anyOf": [
+                                        {"type": "null"},
+                                        {
+                                            "type": "object",
+                                            "additionalProperties": false,
+                                            "required": ["decision", "inclinations"],
+                                            "properties": {
+                                                "decision": {"type": "string", "enum": observed_call_refs},
+                                                "inclinations": {
+                                                    "type": "array",
+                                                    "minItems": 1,
+                                                    "maxItems": 12,
+                                                    "items": {"type": "string", "enum": out_axes}
+                                                }
+                                            }
+                                        }
+                                    ]
+                                },
+                                "assess": {"type": "boolean"},
+                                "probe_appraisal": probe_appraisal_schema,
+                                "base": defer_base,
+                                "extra_decisions": {
+                                    "type": "array",
+                                    "maxItems": 4,
+                                    "items": {"type": "string", "enum": observed_call_refs}
+                                }
+                            }
+                        }));
+                    }
+                }
+                props.insert(
+                    "persona_maintenance".into(),
+                    json!({"oneOf": persona_variants}),
+                );
+            }
+
+            // reply_to
             if reply_targets.is_empty() {
                 props.remove("reply_to");
             } else {
@@ -771,7 +1433,9 @@ pub fn local_llm_decision_schema(
                     }),
                 );
             }
-            if active && !accepted {
+
+            // operations
+            if !ctx.accepted {
                 // On the first active turn while the invitation is pending, require a single
                 // peer.respond (accept: true or false) so the persona cleanly accepts/declines
                 // and immediately unlocks web/workspace/collaboration tools on the next turn.
@@ -794,10 +1458,8 @@ pub fn local_llm_decision_schema(
                     }),
                 );
             }
-            let exp_refs: Vec<&String> = supplied_references
-                .iter()
-                .filter(|r| r.starts_with("experience:") && !r.starts_with("experience:appr-"))
-                .collect();
+
+            // considered_experience
             if exp_refs.is_empty() {
                 props.insert(
                     "considered_experience".into(),
@@ -814,36 +1476,56 @@ pub fn local_llm_decision_schema(
                 );
             }
         }
+
+        // CharacterStance
         if let Some(stance_props) = schema
             .get_mut(defs_key)
             .and_then(|d| d.get_mut("CharacterStance"))
             .and_then(|s| s.get_mut("properties"))
             .and_then(Value::as_object_mut)
         {
+            let (leading_enum, leading_max) = if legal_leading_axes.is_empty() {
+                (json!(out_axes), out_axes.len().min(3))
+            } else {
+                (json!(legal_leading_axes), legal_leading_axes.len().min(3))
+            };
             stance_props.insert(
                 "leading_drives".into(),
                 json!({
                     "type": "array",
                     "minItems": 1,
-                    "maxItems": 3,
-                    "items": {"type": "string", "enum": out_axes}
+                    "maxItems": leading_max,
+                    "items": {"type": "string", "enum": leading_enum}
                 }),
             );
+            if legal_restrained_axes.is_empty() {
+                stance_props.insert(
+                    "restrained_axes".into(),
+                    json!({"type": "array", "maxItems": 0}),
+                );
+            } else {
+                stance_props.insert(
+                    "restrained_axes".into(),
+                    json!({
+                        "type": "array",
+                        "maxItems": legal_restrained_axes.len().min(3),
+                        "items": {"type": "string", "enum": legal_restrained_axes}
+                    }),
+                );
+            }
             stance_props.insert(
-                "restrained_axes".into(),
-                json!({
-                    "type": "array",
-                    "maxItems": 3,
-                    "items": {"type": "string", "enum": out_axes}
-                }),
+                "discretionary_effect".into(),
+                json!({"type": "string", "minLength": 10}),
             );
         }
-        if let Some(ctx) = schema
+
+        // ContextChoice
+        if let Some(ctx_choice) = schema
             .get_mut(defs_key)
             .and_then(|d| d.get_mut("ContextChoice"))
             .and_then(Value::as_object_mut)
         {
-            if let Some(props) = ctx.get_mut("properties").and_then(Value::as_object_mut) {
+            if let Some(props) = ctx_choice.get_mut("properties").and_then(Value::as_object_mut) {
                 props.insert(
                     "appraisal".into(),
                     json!({"$ref": format!("#/{defs_key}/AppraisalChoice")}),
@@ -856,18 +1538,184 @@ pub fn local_llm_decision_schema(
                         "items": {"type": "string", "enum": all_tool_names}
                     }),
                 );
+                if readable_refs.is_empty() {
+                    props.insert("references".into(), json!({"type": "array", "maxItems": 0}));
+                } else {
+                    props.insert(
+                        "references".into(),
+                        json!({
+                            "type": "array",
+                            "maxItems": readable_refs.len().min(8),
+                            "items": {"type": "string", "enum": readable_refs}
+                        }),
+                    );
+                }
             }
-            ensure_required(ctx, "appraisal");
+            ensure_required(ctx_choice, "appraisal");
         }
-        if !has_last_evaluation {
-            if let Some(appr) = schema
-                .get_mut(defs_key)
-                .and_then(|d| d.get_mut("AppraisalChoice"))
-                .and_then(Value::as_object_mut)
-            {
+
+        // AppraisalChoice
+        if let Some(appr) = schema
+            .get_mut(defs_key)
+            .and_then(|d| d.get_mut("AppraisalChoice"))
+        {
+            let mut collapsed: Option<Value> = None;
+            if let Some(appr_obj) = appr.as_object_mut() {
                 for branch_key in ["oneOf", "anyOf"] {
-                    if let Some(variants) = appr.get_mut(branch_key).and_then(Value::as_array_mut) {
-                        variants.retain(|v| !variant_kind_is(v, "reuse"));
+                    if let Some(variants) =
+                        appr_obj.get_mut(branch_key).and_then(Value::as_array_mut)
+                    {
+                        variants.retain(|v| {
+                            !variant_kind_is(v, "before_action")
+                                && (ctx.can_reuse_evaluation || !variant_kind_is(v, "reuse"))
+                                && (!evidence_refs.is_empty() || !variant_kind_is(v, "evaluate"))
+                        });
+                        for variant in variants.iter_mut() {
+                            let is_baseline = variant_kind_is(variant, "baseline");
+                            let is_evaluate = variant_kind_is(variant, "evaluate");
+                            let is_reuse = variant_kind_is(variant, "reuse");
+                            if let Some(v_obj) = variant.as_object_mut() {
+                                if is_baseline || is_evaluate || is_reuse {
+                                    ensure_required(v_obj, "reason");
+                                    if let Some(props) = v_obj
+                                        .get_mut("properties")
+                                        .and_then(Value::as_object_mut)
+                                    {
+                                        props.insert(
+                                            "reason".into(),
+                                            json!({"type": "string", "minLength": 1}),
+                                        );
+                                        if is_reuse {
+                                            props.insert(
+                                                "evaluation".into(),
+                                                json!({"type": "null"}),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if variants.len() == 1 {
+                            collapsed = variants.pop();
+                        }
+                    }
+                }
+            }
+            if let Some(single) = collapsed {
+                *appr = single;
+            }
+        }
+
+        // Continuation
+        if let Some(cont) = schema
+            .get_mut(defs_key)
+            .and_then(|d| d.get_mut("Continuation"))
+            .and_then(Value::as_object_mut)
+        {
+            let wake_min = ctx.now_unix.saturating_add(1);
+            let wake_max = ctx.now_unix.saturating_add(86400 * 365 * 4);
+            let mut wait_event_tokens: Vec<String> = [
+                "user_message",
+                "peer_message",
+                "delivery",
+                "result_delivery",
+                "delivery_check",
+                "package_review",
+                "result_review",
+                "request_return",
+                "request_status",
+                "human_request_progress",
+                "asset_feedback",
+                "agreement_proposed",
+                "agreement_response",
+                "handoff_offered",
+                "handoff_resolved",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+            for r in ctx.open_human_request_refs {
+                if !wait_event_tokens.contains(r) {
+                    wait_event_tokens.push(r.clone());
+                }
+            }
+            let stop_min_len: usize = if ctx.forward_stop_guard_active { 40 } else { 1 };
+            for branch_key in ["oneOf", "anyOf"] {
+                if let Some(variants) = cont.get_mut(branch_key).and_then(Value::as_array_mut) {
+                    for variant in variants.iter_mut() {
+                        let is_ready = variant_kind_is(variant, "ready");
+                        let is_wait = variant_kind_is(variant, "wait");
+                        let is_stop = variant_kind_is(variant, "stop");
+                        if let Some(props) = variant
+                            .get_mut("properties")
+                            .and_then(Value::as_object_mut)
+                        {
+                            if is_ready {
+                                props.insert(
+                                    "purpose".into(),
+                                    json!({"type": "string", "minLength": 1}),
+                                );
+                            } else if is_stop {
+                                props.insert(
+                                    "reason".into(),
+                                    json!({"type": "string", "minLength": stop_min_len}),
+                                );
+                            } else if is_wait {
+                                props.insert(
+                                    "reason".into(),
+                                    json!({"type": "string", "minLength": 1}),
+                                );
+                                props.insert(
+                                    "wake_at_unix".into(),
+                                    json!({
+                                        "anyOf": [
+                                            {"type": "null"},
+                                            {"type": "integer", "minimum": wake_min, "maximum": wake_max}
+                                        ]
+                                    }),
+                                );
+                                props.insert(
+                                    "on_events".into(),
+                                    json!({
+                                        "type": "array",
+                                        "maxItems": 4,
+                                        "items": {"type": "string", "enum": wait_event_tokens}
+                                    }),
+                                );
+                                if eligible_settled_refs.is_empty() {
+                                    props.remove("on_peer_settled");
+                                } else {
+                                    props.insert(
+                                        "on_peer_settled".into(),
+                                        json!({
+                                            "type": "array",
+                                            "maxItems": eligible_settled_refs.len().min(6),
+                                            "items": {"type": "string", "enum": eligible_settled_refs}
+                                        }),
+                                    );
+                                }
+                                if eligible_pub_peers.is_empty() {
+                                    props.remove("on_peer_publication");
+                                } else {
+                                    props.insert(
+                                        "on_peer_publication".into(),
+                                        json!({
+                                            "type": "array",
+                                            "maxItems": (eligible_pub_peers.len() * 2).min(6),
+                                            "items": {
+                                                "type": "object",
+                                                "additionalProperties": false,
+                                                "required": ["kind", "peer"],
+                                                "properties": {
+                                                    "peer": {"type": "string", "enum": eligible_pub_peers},
+                                                    "kind": {"type": "string", "enum": ["delivery", "package_review"]}
+                                                }
+                                            }
+                                        }),
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -879,7 +1727,7 @@ pub fn local_llm_decision_schema(
     // or wrong persona_maintenance:
     //   Branch A: operation-free activation (operations:[], next_model:activate, persona_maintenance:{change,[]})
     //   Branch B: refined initialization (operations:[init-character], next_model:preserve, persona_maintenance:{change,["init-character"]})
-    if !active && !candidate_refs.is_empty() {
+    if !ctx.active && !candidate_refs.is_empty() {
         let mut activate_branch = schema.clone();
         let mut refine_branch = schema.clone();
         if let Some(obj) = activate_branch.as_object_mut() {
@@ -928,15 +1776,7 @@ pub fn local_llm_decision_schema(
                     "items": {"$ref": format!("#/{defs_key}/Operation")}
                 }),
             );
-            props.insert(
-                "next_model".into(),
-                json!({
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["kind"],
-                    "properties": {"kind": {"const": "preserve"}}
-                }),
-            );
+            props.insert("next_model".into(), preserve_model_schema);
             props.insert(
                 "persona_maintenance".into(),
                 json!({
@@ -1244,12 +2084,17 @@ impl PublicationKind {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Continuation {
-    /// Continue autonomously when purposeful exploration, invention, experimentation,
-    /// verification, refinement, or peer coordination remains (especially when `original_need`
-    /// is unresolved and your character drives pull further effort).
+    /// Immediately invoke your next autonomous turn without pausing for the human. Use when
+    /// purposeful exploration, invention, experimentation, verification, refinement, or peer
+    /// coordination remains (especially when `original_need` is unresolved and your character
+    /// drives pull further effort) — never use `ready` when you are waiting for a user reply.
     Ready {
         purpose: String,
     },
+    /// Pause participation until a chosen arrival or wake time. To pause cleanly for a human
+    /// reply after sending a message or question, set `on_events: ["user_message"]` and
+    /// `wake_at_unix: null` (or add a future Unix timestamp in seconds if you also want a timed
+    /// check).
     Wait {
         reason: String,
         wake_at_unix: Option<i64>,

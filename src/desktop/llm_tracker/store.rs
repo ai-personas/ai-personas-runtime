@@ -5,16 +5,17 @@ use super::pricing::{
     compute_token_cost, infer_billing_mode, now_unix, resolve_market_rate, utc_billing_month,
     AccountPlanStore, BillingMode, CloudUsageSummary, CreditBurnAllocation, CreditKind,
     DeployedInstanceUsage, EconomicsConfig, PricingCatalogCache, RateCard, RateSource,
+    ResolvedRate,
 };
 use crate::desktop::providers::{transport_label, OpenRouterKeyQuota};
 use ai_personas::provider::RateLimitDiagnostic;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{params_from_iter, types::Value as SqlValue, Connection, OpenFlags};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::UNIX_EPOCH,
 };
 
@@ -181,7 +182,7 @@ impl CallKind {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CallRecord {
     pub workspace_dir: PathBuf,
     pub workspace_name: String,
@@ -241,7 +242,7 @@ impl CallRecord {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkMeta {
     pub title: String,
     pub open: bool,
@@ -251,6 +252,7 @@ pub struct WorkMeta {
 pub struct WorkspaceTelemetry {
     pub dir: PathBuf,
     pub name: String,
+    #[allow(dead_code)]
     pub stamp: FileStamp,
     pub works: BTreeMap<String, WorkMeta>,
     pub calls: Vec<CallRecord>,
@@ -259,13 +261,87 @@ pub struct WorkspaceTelemetry {
     pub is_local_llm_configured: bool,
 }
 
+struct CachedWorkspace {
+    stamp: FileStamp,
+    version: u64,
+    telemetry: Arc<WorkspaceTelemetry>,
+    last_invocation_rowid: i64,
+    last_max_updated: i64,
+    in_flight_ids: Vec<String>,
+    call_index: HashMap<String, usize>,
+}
+
+enum ScanOutcome {
+    Unchanged,
+    Updated(CachedWorkspace),
+}
+
 #[derive(Default)]
 pub struct TelemetryCache {
-    entries: HashMap<PathBuf, WorkspaceTelemetry>,
+    entries: HashMap<PathBuf, CachedWorkspace>,
+    last_all_dirs: BTreeSet<PathBuf>,
+    last_all_versions: HashMap<PathBuf, u64>,
+    last_single_versions: HashMap<PathBuf, u64>,
+    next_version: u64,
 }
 
 impl TelemetryCache {
-    pub fn load_all(&mut self, extra_workspace: Option<&Path>) -> Vec<WorkspaceTelemetry> {
+    fn refresh_entry(&mut self, canon: &Path, stamp: FileStamp) {
+        let needs_check = self
+            .entries
+            .get(canon)
+            .is_none_or(|cached| cached.stamp != stamp);
+        if !needs_check {
+            return;
+        }
+        let outcome = {
+            let prev = self.entries.get(canon);
+            scan_workspace_incremental(canon, stamp, prev)
+        };
+        match outcome {
+            Ok(ScanOutcome::Unchanged) => {
+                if let Some(cached) = self.entries.get_mut(canon) {
+                    cached.stamp = stamp;
+                }
+            }
+            Ok(ScanOutcome::Updated(mut next)) => {
+                self.next_version = self.next_version.wrapping_add(1).max(1);
+                next.version = self.next_version;
+                self.entries.insert(canon.to_path_buf(), next);
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// Incrementally check and load ONLY the given active workspace.
+    /// Returns `None` when nothing changed (unless `force_emit` is set),
+    /// avoiding all cloning, rollups, and idle repaints.
+    pub fn load_single(
+        &mut self,
+        root: &Path,
+        force_emit: bool,
+    ) -> Option<Arc<WorkspaceTelemetry>> {
+        let canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let stamp = workspace_stamp(&canon)?;
+        self.refresh_entry(&canon, stamp);
+        let entry = self.entries.get(&canon)?;
+        let changed = force_emit
+            || self.last_single_versions.get(&canon).copied() != Some(entry.version);
+        if !changed {
+            return None;
+        }
+        self.last_single_versions.insert(canon, entry.version);
+        Some(Arc::clone(&entry.telemetry))
+    }
+
+    /// Incrementally check and load all discovered workspaces (plus optional `extra_workspace`).
+    /// Returns `None` when no workspace stamps/invocations changed and the workspace set
+    /// is unchanged since the last emitted snapshot (unless `force_emit` is set).
+    pub fn load_all(
+        &mut self,
+        extra_workspace: Option<&Path>,
+        force_emit: bool,
+    ) -> Option<Vec<Arc<WorkspaceTelemetry>>> {
         let mut dirs: Vec<PathBuf> = discover_workspace_dirs();
         if let Some(extra) = extra_workspace {
             let canon = fs::canonicalize(extra).unwrap_or_else(|_| extra.to_path_buf());
@@ -274,7 +350,7 @@ impl TelemetryCache {
             }
         }
         let mut seen = BTreeSet::new();
-        let mut out = Vec::new();
+        let mut valid_dirs = BTreeSet::new();
         for dir in dirs {
             let canon = fs::canonicalize(&dir).unwrap_or(dir);
             if !seen.insert(canon.clone()) {
@@ -283,25 +359,44 @@ impl TelemetryCache {
             let Some(stamp) = workspace_stamp(&canon) else {
                 continue;
             };
-            let needs_reload = self
-                .entries
-                .get(&canon)
-                .is_none_or(|cached| cached.stamp != stamp);
-            if needs_reload {
-                if let Ok(loaded) = scan_workspace(&canon, stamp) {
-                    self.entries.insert(canon.clone(), loaded);
-                }
-            }
-            if let Some(entry) = self.entries.get(&canon) {
-                out.push(entry.clone());
+            self.refresh_entry(&canon, stamp);
+            if self.entries.contains_key(&canon) {
+                valid_dirs.insert(canon);
             }
         }
+
+        let mut any_changed = force_emit || valid_dirs != self.last_all_dirs;
+        if !any_changed {
+            for canon in &valid_dirs {
+                if let Some(entry) = self.entries.get(canon) {
+                    if self.last_all_versions.get(canon).copied() != Some(entry.version) {
+                        any_changed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !any_changed {
+            return None;
+        }
+
+        let mut out = Vec::with_capacity(valid_dirs.len());
+        let mut next_versions = HashMap::with_capacity(valid_dirs.len());
+        for canon in &valid_dirs {
+            if let Some(entry) = self.entries.get(canon) {
+                next_versions.insert(canon.clone(), entry.version);
+                out.push(Arc::clone(&entry.telemetry));
+            }
+        }
+        self.last_all_dirs = valid_dirs;
+        self.last_all_versions = next_versions;
+
         out.sort_by(|a, b| {
             let a_max = a.calls.iter().map(|c| c.updated_unix).max().unwrap_or(0);
             let b_max = b.calls.iter().map(|c| c.updated_unix).max().unwrap_or(0);
             b_max.cmp(&a_max).then_with(|| a.name.cmp(&b.name))
         });
-        out
+        Some(out)
     }
 }
 
@@ -419,7 +514,298 @@ fn format_stream_diagnostic(sd: &Value) -> Option<String> {
     Some(parts.join(" · "))
 }
 
-fn scan_workspace(dir: &Path, stamp: FileStamp) -> Result<WorkspaceTelemetry, String> {
+struct WorkspaceHeads {
+    works: BTreeMap<String, WorkMeta>,
+    actor_labels: HashMap<String, String>,
+    actor_models: HashMap<String, String>,
+    actor_profiles: HashMap<String, String>,
+    actor_accounts: HashMap<String, String>,
+    actor_endpoints: HashMap<String, String>,
+    default_model: Option<String>,
+    default_profile: Option<String>,
+    default_account: Option<String>,
+    default_endpoint: Option<String>,
+    default_local_endpoint: Option<String>,
+    openrouter_key_file: Option<PathBuf>,
+    codex_route: Option<(PathBuf, PathBuf, PathBuf)>,
+    is_local_llm_configured: bool,
+}
+
+fn is_mutable_invocation_state(state: &str) -> bool {
+    matches!(
+        state,
+        "prepared" | "dispatched" | "responded" | "probe_prepared" | "probe_dispatched"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_invocation_row(
+    dir: &Path,
+    ws_name: &str,
+    heads: &WorkspaceHeads,
+    inv_id: String,
+    work_id: String,
+    actor: String,
+    state: String,
+    created: i64,
+    updated: i64,
+    receipt_bytes: Option<Vec<u8>>,
+) -> CallRecord {
+    let rec: Value = receipt_bytes
+        .as_deref()
+        .and_then(|b| serde_json::from_slice(b).ok())
+        .unwrap_or(Value::Null);
+
+    let transport_profile = rec["audit"]["transport_profile"]
+        .as_str()
+        .or_else(|| rec["transport_profile"].as_str())
+        .map(ToOwned::to_owned)
+        .or_else(|| heads.actor_profiles.get(&actor).cloned())
+        .or_else(|| heads.default_profile.clone())
+        .unwrap_or_else(|| "unknown".to_owned());
+
+    let lower_tp = transport_profile.to_ascii_lowercase();
+    let provider_label = transport_label(&transport_profile)
+        .unwrap_or_else(|| {
+            if lower_tp.contains("local")
+                || lower_tp.contains("llama")
+                || lower_tp.contains("ollama")
+                || lower_tp.contains("vllm")
+            {
+                "Local LLM"
+            } else if lower_tp.contains("openrouter") {
+                "OpenRouter API key"
+            } else if lower_tp.contains("chatgpt") {
+                "ChatGPT OAuth"
+            } else if lower_tp.contains("anthropic") {
+                "Anthropic API key"
+            } else if lower_tp.contains("openai") || lower_tp.contains("platform") {
+                "OpenAI API key"
+            } else if lower_tp == "unknown" {
+                "Unknown provider"
+            } else {
+                "Custom provider"
+            }
+        })
+        .to_owned();
+
+    let account_sha256 = heads
+        .actor_accounts
+        .get(&actor)
+        .filter(|_| {
+            heads
+                .actor_profiles
+                .get(&actor)
+                .is_some_and(|p| p == &transport_profile)
+        })
+        .cloned()
+        .or_else(|| {
+            heads
+                .default_account
+                .as_ref()
+                .filter(|_| heads.default_profile.as_deref() == Some(transport_profile.as_str()))
+                .cloned()
+        })
+        .or_else(|| {
+            rec["audit"]["configuration_sha256"]
+                .as_str()
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_default();
+    let account_short = if account_sha256.len() >= 8 {
+        account_sha256[..8].to_owned()
+    } else if !account_sha256.is_empty() {
+        account_sha256.clone()
+    } else {
+        "default".to_owned()
+    };
+    let account_key = format!("{provider_label}::{account_short}");
+
+    let is_local_call = provider_label.eq_ignore_ascii_case("local llm")
+        || lower_tp.contains("local")
+        || lower_tp.contains("llama")
+        || lower_tp.contains("ollama")
+        || lower_tp.contains("vllm");
+    let local_endpoint = if is_local_call {
+        heads
+            .actor_endpoints
+            .get(&actor)
+            .filter(|_| {
+                heads
+                    .actor_profiles
+                    .get(&actor)
+                    .is_some_and(|p| p == &transport_profile)
+            })
+            .or_else(|| {
+                heads.default_endpoint.as_ref().filter(|_| {
+                    heads.default_profile.as_deref() == Some(transport_profile.as_str())
+                })
+            })
+            .or(heads.default_local_endpoint.as_ref())
+            .and_then(|raw| format_local_endpoint_host(raw))
+    } else {
+        None
+    };
+
+    let model = rec["reported_model"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| rec["requested_model"].as_str().filter(|s| !s.is_empty()))
+        .or_else(|| rec["model"].as_str().filter(|s| !s.is_empty()))
+        .map(ToOwned::to_owned)
+        .or_else(|| heads.actor_models.get(&actor).cloned())
+        .or_else(|| heads.default_model.clone())
+        .unwrap_or_else(|| "unknown".to_owned());
+
+    let effort = rec["reported_effort"]
+        .as_str()
+        .unwrap_or("default")
+        .to_owned();
+
+    let usage = &rec["usage"];
+    let raw_input = usage["input_tokens"].as_u64().unwrap_or(0);
+    let raw_cached = usage["cached_input_tokens"].as_u64().unwrap_or(0);
+    let raw_write = usage["cache_write_input_tokens"].as_u64();
+    let ttl_30m = usage["cache_write_30m_input_tokens"].as_u64().unwrap_or(0);
+    let ttl_12h = usage["cache_write_12h_input_tokens"].as_u64().unwrap_or(0);
+    let ttl_sum = ttl_30m.saturating_add(ttl_12h);
+    let cache_write_tokens = raw_write.map(|w| w.max(ttl_sum)).unwrap_or(ttl_sum);
+    let is_legacy_anthropic =
+        transport_profile == "anthropic_messages_v1" && usage["total_tokens"].is_null();
+    let input_tokens = if is_legacy_anthropic {
+        raw_input
+            .saturating_add(raw_cached)
+            .saturating_add(cache_write_tokens)
+    } else {
+        raw_input
+    };
+    let cached_input_tokens = raw_cached.min(input_tokens);
+    let output_tokens = usage["output_tokens"].as_u64().unwrap_or(0);
+    let reasoning_tokens = usage["reasoning_tokens"]
+        .as_u64()
+        .unwrap_or(0)
+        .min(output_tokens);
+    let total_tokens = usage["total_tokens"]
+        .as_u64()
+        .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
+    let tokens_reported = usage["input_tokens"].is_u64()
+        || usage["output_tokens"].is_u64()
+        || usage["total_tokens"].is_u64()
+        || (is_legacy_anthropic
+            && (usage["cached_input_tokens"].is_u64()
+                || usage["cache_write_input_tokens"].is_u64()));
+    let cache_reported = usage["cached_input_tokens"].is_u64();
+    let measured_decode_tok_s = rec["stream_progress"]["measured_decode_tok_s"]
+        .as_f64()
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let actual_cost_microusd = usage["actual_cost_microusd"].as_u64();
+
+    let http_status = rec["http_status"].as_u64().map(|v| v as u16);
+    let http_diag = &rec["http_diagnostic"];
+    let stream_err = &rec["stream_error_diagnostic"];
+    let error_message = http_diag["message"]
+        .as_str()
+        .or_else(|| stream_err["message"].as_str())
+        .or_else(|| rec["error"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| format_network_diagnostic(&rec["network_diagnostic"]))
+        .or_else(|| format_stream_diagnostic(&rec["stream_diagnostic"]));
+    let lower_err = error_message
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+
+    let is_daily_free_limit = http_status == Some(429)
+        && (lower_err.contains("free-models-per-day")
+            || lower_err.contains("daily limit")
+            || lower_err.contains("per-day"));
+    let is_quota_error = is_daily_free_limit
+        || http_status == Some(402)
+        || http_diag["error_type"] == "insufficient_quota"
+        || http_diag["error_code"] == "insufficient_quota"
+        || lower_err.contains("insufficient_quota")
+        || lower_err.contains("insufficient credits")
+        || lower_err.contains("quota exceeded");
+    let is_rate_limit = http_status == Some(429);
+
+    let rate_limit: Option<RateLimitDiagnostic> = rec
+        .get("rate_limit")
+        .filter(|v| !v.is_null())
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+
+    let elapsed_ms = rec["elapsed_ms"].as_u64().unwrap_or_else(|| {
+        updated
+            .saturating_sub(created)
+            .max(0)
+            .saturating_mul(1000) as u64
+    });
+
+    let kind = if inv_id.starts_with("appr-") {
+        CallKind::Appraisal
+    } else if inv_id.starts_with("probe-") || state.starts_with("probe_") {
+        CallKind::Comparison
+    } else {
+        CallKind::Decision
+    };
+
+    let work_title = heads
+        .works
+        .get(&work_id)
+        .map(|w| w.title.clone())
+        .unwrap_or_else(|| work_id.clone());
+    let actor_label = heads
+        .actor_labels
+        .get(&actor)
+        .cloned()
+        .unwrap_or_else(|| actor.clone());
+
+    CallRecord {
+        workspace_dir: dir.to_path_buf(),
+        workspace_name: ws_name.to_owned(),
+        work_id,
+        work_title,
+        actor,
+        actor_label,
+        invocation_id: inv_id,
+        kind,
+        state,
+        created_unix: created.max(0) as u64,
+        updated_unix: updated.max(0) as u64,
+        elapsed_ms,
+        transport_profile,
+        provider_label,
+        account_sha256,
+        account_key,
+        account_short,
+        local_endpoint,
+        model,
+        effort,
+        input_tokens,
+        cached_input_tokens,
+        cache_write_tokens,
+        output_tokens,
+        reasoning_tokens,
+        total_tokens,
+        tokens_reported,
+        cache_reported,
+        measured_decode_tok_s,
+        actual_cost_microusd,
+        http_status,
+        error_message,
+        is_quota_error,
+        is_daily_free_limit,
+        is_rate_limit,
+        rate_limit,
+    }
+}
+
+fn scan_workspace_incremental(
+    dir: &Path,
+    stamp: FileStamp,
+    prev: Option<&CachedWorkspace>,
+) -> Result<ScanOutcome, String> {
     let db_path = dir.join("neural.sqlite");
     let conn = Connection::open_with_flags(
         &db_path,
@@ -573,10 +959,194 @@ fn scan_workspace(dir: &Path, stamp: FileStamp) -> Result<WorkspaceTelemetry, St
             l.contains("local") || l.contains("llama") || l.contains("ollama") || l.contains("vllm")
         });
 
+    let heads = WorkspaceHeads {
+        works,
+        actor_labels,
+        actor_models,
+        actor_profiles,
+        actor_accounts,
+        actor_endpoints,
+        default_model,
+        default_profile,
+        default_account,
+        default_endpoint,
+        default_local_endpoint,
+        openrouter_key_file,
+        codex_route,
+        is_local_llm_configured,
+    };
+
+    // Attempt incremental WAL scan when the cached workspace has monotonic mtime/length/rowid.
+    let mut incremental_expected_rows: Option<usize> = None;
+    if let Some(prev) = prev {
+        let stamp_monotonic = stamp.sqlite_mtime >= prev.stamp.sqlite_mtime
+            && stamp.sqlite_len >= prev.stamp.sqlite_len;
+        let works_monotonic = heads.works.len() >= prev.telemetry.works.len();
+        if stamp_monotonic && works_monotonic && prev.in_flight_ids.len() <= 500 {
+            if let Ok((row_count, max_rowid)) = conn.query_row(
+                "SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM invocations",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            ) {
+                if row_count >= 0
+                    && (row_count as usize) >= prev.telemetry.calls.len()
+                    && max_rowid >= prev.last_invocation_rowid
+                {
+                    incremental_expected_rows = Some(row_count as usize);
+                }
+            }
+        }
+    }
+
+    if let (Some(prev), Some(expected_rows)) = (prev, incremental_expected_rows) {
+        let mut params: Vec<SqlValue> = Vec::with_capacity(2 + prev.in_flight_ids.len());
+        params.push(SqlValue::Integer(prev.last_invocation_rowid));
+        params.push(SqlValue::Integer(prev.last_max_updated));
+        let sql = if prev.in_flight_ids.is_empty() {
+            "SELECT i.rowid, i.id, i.work, i.actor, i.state, i.created, i.updated, o.bytes
+             FROM invocations i
+             LEFT JOIN objects o ON o.digest = i.receipt
+             WHERE i.rowid > ?1
+                OR i.updated > ?2
+                OR (i.state = 'probe_invalid' AND i.updated >= ?2)
+             ORDER BY i.rowid ASC"
+                .to_owned()
+        } else {
+            let mut placeholders = String::new();
+            for (idx, id) in prev.in_flight_ids.iter().enumerate() {
+                if idx > 0 {
+                    placeholders.push(',');
+                }
+                placeholders.push('?');
+                placeholders.push_str(&(idx + 3).to_string());
+                params.push(SqlValue::Text(id.clone()));
+            }
+            format!(
+                "SELECT i.rowid, i.id, i.work, i.actor, i.state, i.created, i.updated, o.bytes
+                 FROM invocations i
+                 LEFT JOIN objects o ON o.digest = i.receipt
+                 WHERE i.rowid > ?1
+                    OR i.updated > ?2
+                    OR (i.state = 'probe_invalid' AND i.updated >= ?2)
+                    OR i.id IN ({placeholders})
+                 ORDER BY i.rowid ASC"
+            )
+        };
+
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| format!("prepare incremental invocations: {e}"))?;
+        let rows = stmt
+            .query_map(params_from_iter(params), |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, Option<Vec<u8>>>(7)?,
+                ))
+            })
+            .map_err(|e| format!("query incremental invocations: {e}"))?;
+
+        let mut delta: Vec<(i64, i64, CallRecord)> = Vec::new();
+        for row in rows.flatten() {
+            let (rowid, inv_id, work_id, actor, state, created, updated, receipt_bytes) = row;
+            let rec = parse_invocation_row(
+                dir,
+                &ws_name,
+                &heads,
+                inv_id,
+                work_id,
+                actor,
+                state,
+                created,
+                updated,
+                receipt_bytes,
+            );
+            delta.push((rowid, updated, rec));
+        }
+
+        let meta_changed = heads.works != prev.telemetry.works
+            || heads.openrouter_key_file != prev.telemetry.openrouter_key_file
+            || heads.codex_route != prev.telemetry.codex_route
+            || heads.is_local_llm_configured != prev.telemetry.is_local_llm_configured;
+        let calls_changed = delta.iter().any(|(_, _, rec)| {
+            match prev.call_index.get(&rec.invocation_id) {
+                Some(&idx) => prev.telemetry.calls.get(idx) != Some(rec),
+                None => true,
+            }
+        });
+
+        if !meta_changed && !calls_changed && prev.telemetry.calls.len() == expected_rows {
+            return Ok(ScanOutcome::Unchanged);
+        }
+
+        let mut calls = prev.telemetry.calls.clone();
+        let mut call_index = prev.call_index.clone();
+        let mut last_invocation_rowid = prev.last_invocation_rowid;
+        let mut last_max_updated = prev.last_max_updated;
+        for (rowid, updated, rec) in delta {
+            last_invocation_rowid = last_invocation_rowid.max(rowid);
+            last_max_updated = last_max_updated.max(updated);
+            if let Some(&idx) = call_index.get(&rec.invocation_id) {
+                calls[idx] = rec;
+            } else {
+                let idx = calls.len();
+                call_index.insert(rec.invocation_id.clone(), idx);
+                calls.push(rec);
+            }
+        }
+
+        if calls.len() == expected_rows {
+            if meta_changed {
+                for c in &mut calls {
+                    if let Some(w) = heads.works.get(&c.work_id) {
+                        if c.work_title != w.title {
+                            c.work_title = w.title.clone();
+                        }
+                    }
+                }
+            }
+            let in_flight_ids: Vec<String> = calls
+                .iter()
+                .filter(|c| is_mutable_invocation_state(&c.state))
+                .map(|c| c.invocation_id.clone())
+                .collect();
+            let telemetry = Arc::new(WorkspaceTelemetry {
+                dir: dir.to_path_buf(),
+                name: ws_name,
+                stamp,
+                works: heads.works,
+                calls,
+                openrouter_key_file: heads.openrouter_key_file,
+                codex_route: heads.codex_route,
+                is_local_llm_configured: heads.is_local_llm_configured,
+            });
+            return Ok(ScanOutcome::Updated(CachedWorkspace {
+                stamp,
+                version: 0,
+                telemetry,
+                last_invocation_rowid,
+                last_max_updated,
+                in_flight_ids,
+                call_index,
+            }));
+        }
+    }
+
+    // Full scan (first load or fallback after DB compaction/reset/schema regression).
     let mut calls = Vec::new();
+    let mut call_index = HashMap::new();
+    let mut in_flight_ids = Vec::new();
+    let mut last_invocation_rowid = 0_i64;
+    let mut last_max_updated = 0_i64;
+
     let mut stmt = conn
         .prepare(
-            "SELECT i.id, i.work, i.actor, i.state, i.created, i.updated, o.bytes
+            "SELECT i.rowid, i.id, i.work, i.actor, i.state, i.created, i.updated, o.bytes
              FROM invocations i
              LEFT JOIN objects o ON o.digest = i.receipt
              ORDER BY i.rowid ASC",
@@ -586,272 +1156,61 @@ fn scan_workspace(dir: &Path, stamp: FileStamp) -> Result<WorkspaceTelemetry, St
     let rows = stmt
         .query_map([], |row| {
             Ok((
-                row.get::<_, String>(0)?,
+                row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
-                row.get::<_, i64>(4)?,
+                row.get::<_, String>(4)?,
                 row.get::<_, i64>(5)?,
-                row.get::<_, Option<Vec<u8>>>(6)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, Option<Vec<u8>>>(7)?,
             ))
         })
         .map_err(|e| format!("query invocations: {e}"))?;
 
     for row in rows.flatten() {
-        let (inv_id, work_id, actor, state, created, updated, receipt_bytes) = row;
-        let rec: Value = receipt_bytes
-            .as_deref()
-            .and_then(|b| serde_json::from_slice(b).ok())
-            .unwrap_or(Value::Null);
-
-        let transport_profile = rec["audit"]["transport_profile"]
-            .as_str()
-            .or_else(|| rec["transport_profile"].as_str())
-            .map(ToOwned::to_owned)
-            .or_else(|| actor_profiles.get(&actor).cloned())
-            .or_else(|| default_profile.clone())
-            .unwrap_or_else(|| "unknown".to_owned());
-
-        let lower_tp = transport_profile.to_ascii_lowercase();
-        let provider_label = transport_label(&transport_profile)
-            .unwrap_or_else(|| {
-                if lower_tp.contains("local")
-                    || lower_tp.contains("llama")
-                    || lower_tp.contains("ollama")
-                    || lower_tp.contains("vllm")
-                {
-                    "Local LLM"
-                } else if lower_tp.contains("openrouter") {
-                    "OpenRouter API key"
-                } else if lower_tp.contains("chatgpt") {
-                    "ChatGPT OAuth"
-                } else if lower_tp.contains("anthropic") {
-                    "Anthropic API key"
-                } else if lower_tp.contains("openai") || lower_tp.contains("platform") {
-                    "OpenAI API key"
-                } else if lower_tp == "unknown" {
-                    "Unknown provider"
-                } else {
-                    "Custom provider"
-                }
-            })
-            .to_owned();
-
-        let account_sha256 = actor_accounts
-            .get(&actor)
-            .filter(|_| {
-                actor_profiles
-                    .get(&actor)
-                    .is_some_and(|p| p == &transport_profile)
-            })
-            .cloned()
-            .or_else(|| {
-                default_account
-                    .as_ref()
-                    .filter(|_| default_profile.as_deref() == Some(transport_profile.as_str()))
-                    .cloned()
-            })
-            .or_else(|| {
-                rec["audit"]["configuration_sha256"]
-                    .as_str()
-                    .map(ToOwned::to_owned)
-            })
-            .unwrap_or_default();
-        let account_short = if account_sha256.len() >= 8 {
-            account_sha256[..8].to_owned()
-        } else if !account_sha256.is_empty() {
-            account_sha256.clone()
-        } else {
-            "default".to_owned()
-        };
-        let account_key = format!("{provider_label}::{account_short}");
-
-        let is_local_call = provider_label.eq_ignore_ascii_case("local llm")
-            || lower_tp.contains("local")
-            || lower_tp.contains("llama")
-            || lower_tp.contains("ollama")
-            || lower_tp.contains("vllm");
-        let local_endpoint = if is_local_call {
-            actor_endpoints
-                .get(&actor)
-                .filter(|_| {
-                    actor_profiles
-                        .get(&actor)
-                        .is_some_and(|p| p == &transport_profile)
-                })
-                .or_else(|| {
-                    default_endpoint.as_ref().filter(|_| {
-                        default_profile.as_deref() == Some(transport_profile.as_str())
-                    })
-                })
-                .or(default_local_endpoint.as_ref())
-                .and_then(|raw| format_local_endpoint_host(raw))
-        } else {
-            None
-        };
-
-        let model = rec["reported_model"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .or_else(|| rec["requested_model"].as_str().filter(|s| !s.is_empty()))
-            .or_else(|| rec["model"].as_str().filter(|s| !s.is_empty()))
-            .map(ToOwned::to_owned)
-            .or_else(|| actor_models.get(&actor).cloned())
-            .or_else(|| default_model.clone())
-            .unwrap_or_else(|| "unknown".to_owned());
-
-        let effort = rec["reported_effort"]
-            .as_str()
-            .unwrap_or("default")
-            .to_owned();
-
-        let usage = &rec["usage"];
-        let raw_input = usage["input_tokens"].as_u64().unwrap_or(0);
-        let raw_cached = usage["cached_input_tokens"].as_u64().unwrap_or(0);
-        let raw_write = usage["cache_write_input_tokens"].as_u64();
-        let ttl_30m = usage["cache_write_30m_input_tokens"].as_u64().unwrap_or(0);
-        let ttl_12h = usage["cache_write_12h_input_tokens"].as_u64().unwrap_or(0);
-        let ttl_sum = ttl_30m.saturating_add(ttl_12h);
-        let cache_write_tokens = raw_write.map(|w| w.max(ttl_sum)).unwrap_or(ttl_sum);
-        let is_legacy_anthropic =
-            transport_profile == "anthropic_messages_v1" && usage["total_tokens"].is_null();
-        let input_tokens = if is_legacy_anthropic {
-            raw_input
-                .saturating_add(raw_cached)
-                .saturating_add(cache_write_tokens)
-        } else {
-            raw_input
-        };
-        let cached_input_tokens = raw_cached.min(input_tokens);
-        let output_tokens = usage["output_tokens"].as_u64().unwrap_or(0);
-        let reasoning_tokens = usage["reasoning_tokens"]
-            .as_u64()
-            .unwrap_or(0)
-            .min(output_tokens);
-        let total_tokens = usage["total_tokens"]
-            .as_u64()
-            .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
-        let tokens_reported = usage["input_tokens"].is_u64()
-            || usage["output_tokens"].is_u64()
-            || usage["total_tokens"].is_u64()
-            || (is_legacy_anthropic
-                && (usage["cached_input_tokens"].is_u64()
-                    || usage["cache_write_input_tokens"].is_u64()));
-        let cache_reported = usage["cached_input_tokens"].is_u64();
-        let measured_decode_tok_s = rec["stream_progress"]["measured_decode_tok_s"]
-            .as_f64()
-            .filter(|v| v.is_finite() && *v > 0.0);
-        let actual_cost_microusd = usage["actual_cost_microusd"].as_u64();
-
-        let http_status = rec["http_status"].as_u64().map(|v| v as u16);
-        let http_diag = &rec["http_diagnostic"];
-        let stream_err = &rec["stream_error_diagnostic"];
-        let error_message = http_diag["message"]
-            .as_str()
-            .or_else(|| stream_err["message"].as_str())
-            .or_else(|| rec["error"].as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .or_else(|| format_network_diagnostic(&rec["network_diagnostic"]))
-            .or_else(|| format_stream_diagnostic(&rec["stream_diagnostic"]));
-        let lower_err = error_message
-            .as_deref()
-            .map(str::to_ascii_lowercase)
-            .unwrap_or_default();
-
-        let is_daily_free_limit = http_status == Some(429)
-            && (lower_err.contains("free-models-per-day")
-                || lower_err.contains("daily limit")
-                || lower_err.contains("per-day"));
-        let is_quota_error = is_daily_free_limit
-            || http_status == Some(402)
-            || http_diag["error_type"] == "insufficient_quota"
-            || http_diag["error_code"] == "insufficient_quota"
-            || lower_err.contains("insufficient_quota")
-            || lower_err.contains("insufficient credits")
-            || lower_err.contains("quota exceeded");
-        let is_rate_limit = http_status == Some(429);
-
-        let rate_limit: Option<RateLimitDiagnostic> = rec
-            .get("rate_limit")
-            .filter(|v| !v.is_null())
-            .and_then(|v| serde_json::from_value(v.clone()).ok());
-
-        let elapsed_ms = rec["elapsed_ms"].as_u64().unwrap_or_else(|| {
-            updated
-                .saturating_sub(created)
-                .max(0)
-                .saturating_mul(1000) as u64
-        });
-
-        let kind = if inv_id.starts_with("appr-") {
-            CallKind::Appraisal
-        } else if inv_id.starts_with("probe-") || state.starts_with("probe_") {
-            CallKind::Comparison
-        } else {
-            CallKind::Decision
-        };
-
-        let work_title = works
-            .get(&work_id)
-            .map(|w| w.title.clone())
-            .unwrap_or_else(|| work_id.clone());
-        let actor_label = actor_labels
-            .get(&actor)
-            .cloned()
-            .unwrap_or_else(|| actor.clone());
-
-        calls.push(CallRecord {
-            workspace_dir: dir.to_path_buf(),
-            workspace_name: ws_name.clone(),
+        let (rowid, inv_id, work_id, actor, state, created, updated, receipt_bytes) = row;
+        last_invocation_rowid = last_invocation_rowid.max(rowid);
+        last_max_updated = last_max_updated.max(updated);
+        let rec = parse_invocation_row(
+            dir,
+            &ws_name,
+            &heads,
+            inv_id,
             work_id,
-            work_title,
             actor,
-            actor_label,
-            invocation_id: inv_id,
-            kind,
             state,
-            created_unix: created.max(0) as u64,
-            updated_unix: updated.max(0) as u64,
-            elapsed_ms,
-            transport_profile,
-            provider_label,
-            account_sha256,
-            account_key,
-            account_short,
-            local_endpoint,
-            model,
-            effort,
-            input_tokens,
-            cached_input_tokens,
-            cache_write_tokens,
-            output_tokens,
-            reasoning_tokens,
-            total_tokens,
-            tokens_reported,
-            cache_reported,
-            measured_decode_tok_s,
-            actual_cost_microusd,
-            http_status,
-            error_message,
-            is_quota_error,
-            is_daily_free_limit,
-            is_rate_limit,
-            rate_limit,
-        });
+            created,
+            updated,
+            receipt_bytes,
+        );
+        if is_mutable_invocation_state(&rec.state) {
+            in_flight_ids.push(rec.invocation_id.clone());
+        }
+        let idx = calls.len();
+        call_index.insert(rec.invocation_id.clone(), idx);
+        calls.push(rec);
     }
 
-    Ok(WorkspaceTelemetry {
+    let telemetry = Arc::new(WorkspaceTelemetry {
         dir: dir.to_path_buf(),
         name: ws_name,
         stamp,
-        works,
+        works: heads.works,
         calls,
-        openrouter_key_file,
-        codex_route,
-        is_local_llm_configured,
-    })
+        openrouter_key_file: heads.openrouter_key_file,
+        codex_route: heads.codex_route,
+        is_local_llm_configured: heads.is_local_llm_configured,
+    });
+    Ok(ScanOutcome::Updated(CachedWorkspace {
+        stamp,
+        version: 0,
+        telemetry,
+        last_invocation_rowid,
+        last_max_updated,
+        in_flight_ids,
+        call_index,
+    }))
 }
 
 // ───────────────────────────── Scopes, Filters & Metrics ─────────────────────────────
@@ -1469,9 +1828,22 @@ fn estimate_active_hours(calls: &[&CallRecord]) -> f64 {
     (total_secs as f64) / 3600.0
 }
 
+struct PrecomputedCall<'a> {
+    call: &'a CallRecord,
+    billing: BillingMode,
+    rate_idx: usize,
+    market_equiv_usd: f64,
+    uncached_equiv_usd: f64,
+    cache_savings_usd: f64,
+    actual_usd: f64,
+    has_actual: bool,
+    effective_actual: f64,
+    acct_idx: usize,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn compute_rollup(
-    all_workspaces: &[WorkspaceTelemetry],
+    all_workspaces: &[Arc<WorkspaceTelemetry>],
     scope: &TrackerScope,
     window: TimeWindow,
     filter_account: Option<&str>,
@@ -1485,6 +1857,8 @@ pub fn compute_rollup(
     let cutoff = window.cutoff_unix(now);
     let today_utc_start = now - (now % 86_400);
 
+    let mut billing_cache: HashMap<(&str, &str, &str), BillingMode> = HashMap::new();
+
     // Count global OpenRouter free-tier requests today UTC regardless of scope.
     let mut or_free_today: u64 = 0;
     let mut or_daily_hit_today = false;
@@ -1493,13 +1867,21 @@ pub fn compute_rollup(
         for c in &ws.calls {
             if c.transport_profile.contains("openrouter") {
                 saw_openrouter = true;
-                let billing = infer_billing_mode(
-                    &c.transport_profile,
-                    &c.provider_label,
-                    &c.model,
-                    catalog,
-                    config,
-                );
+                let billing = *billing_cache
+                    .entry((
+                        c.transport_profile.as_str(),
+                        c.provider_label.as_str(),
+                        c.model.as_str(),
+                    ))
+                    .or_insert_with(|| {
+                        infer_billing_mode(
+                            &c.transport_profile,
+                            &c.provider_label,
+                            &c.model,
+                            catalog,
+                            config,
+                        )
+                    });
                 if billing == BillingMode::FreeApi && c.created_unix >= today_utc_start {
                     if c.is_daily_free_limit {
                         or_daily_hit_today = true;
@@ -1527,9 +1909,6 @@ pub fn compute_rollup(
     let mut scope_calls: Vec<&CallRecord> = Vec::new();
     let mut work_open_map: HashMap<(PathBuf, String), bool> = HashMap::new();
     for ws in all_workspaces {
-        for (wid, meta) in &ws.works {
-            work_open_map.insert((ws.dir.clone(), wid.clone()), meta.open);
-        }
         let ws_matches = match scope {
             TrackerScope::Global => true,
             TrackerScope::Workspace(p) => &ws.dir == p,
@@ -1537,6 +1916,9 @@ pub fn compute_rollup(
         };
         if !ws_matches {
             continue;
+        }
+        for (wid, meta) in &ws.works {
+            work_open_map.insert((ws.dir.clone(), wid.clone()), meta.open);
         }
         for c in &ws.calls {
             if c.created_unix < cutoff {
@@ -1557,26 +1939,114 @@ pub fn compute_rollup(
     }
     scope_calls.sort_by_key(|c| (c.created_unix, c.updated_unix));
 
+    // Resolve billing mode, market rate, token cost, and account display ONCE per call
+    // (with per-model and per-account memoization) and share between daily buckets & rollup.
+    let mut rate_list: Vec<ResolvedRate> = Vec::new();
+    let mut rate_map: HashMap<&str, usize> = HashMap::new();
+    let mut acct_list: Vec<(String, Option<String>)> = Vec::new();
+    let mut acct_map: HashMap<(&str, &str, &str, &str, &str, Option<&str>), usize> =
+        HashMap::new();
+    let mut precomputed: Vec<PrecomputedCall<'_>> = Vec::with_capacity(scope_calls.len());
+
+    for &c in &scope_calls {
+        let billing = *billing_cache
+            .entry((
+                c.transport_profile.as_str(),
+                c.provider_label.as_str(),
+                c.model.as_str(),
+            ))
+            .or_insert_with(|| {
+                infer_billing_mode(
+                    &c.transport_profile,
+                    &c.provider_label,
+                    &c.model,
+                    catalog,
+                    config,
+                )
+            });
+        let rate_idx = *rate_map.entry(c.model.as_str()).or_insert_with(|| {
+            let idx = rate_list.len();
+            rate_list.push(resolve_market_rate(&c.model, catalog, config));
+            idx
+        });
+        let breakdown = compute_token_cost(
+            c.input_tokens,
+            c.cached_input_tokens,
+            c.cache_write_tokens,
+            c.output_tokens,
+            &rate_list[rate_idx].rate,
+        );
+        let (actual_usd, has_actual) = match billing {
+            BillingMode::FreeApi
+            | BillingMode::SubscriptionOAuth
+            | BillingMode::LocalSelfHosted
+            | BillingMode::CloudSelfHosted => (0.0, true),
+            BillingMode::PayPerToken => match c.actual_cost_microusd {
+                Some(micro) => (micro as f64 / 1_000_000.0, true),
+                None => (0.0, false),
+            },
+        };
+        let effective_actual = if has_actual {
+            actual_usd
+        } else if billing == BillingMode::PayPerToken && c.tokens_reported {
+            breakdown.market_equiv_usd
+        } else {
+            0.0
+        };
+        let acct_idx = *acct_map
+            .entry((
+                c.account_key.as_str(),
+                c.account_sha256.as_str(),
+                c.transport_profile.as_str(),
+                c.provider_label.as_str(),
+                c.account_short.as_str(),
+                c.local_endpoint.as_deref(),
+            ))
+            .or_insert_with(|| {
+                let idx = acct_list.len();
+                acct_list.push(resolve_account_display(
+                    c,
+                    config,
+                    plan_store,
+                    openrouter_quota,
+                ));
+                idx
+            });
+        precomputed.push(PrecomputedCall {
+            call: c,
+            billing,
+            rate_idx,
+            market_equiv_usd: breakdown.market_equiv_usd,
+            uncached_equiv_usd: breakdown.uncached_equiv_usd,
+            cache_savings_usd: breakdown.cache_savings_usd,
+            actual_usd,
+            has_actual,
+            effective_actual,
+            acct_idx,
+        });
+    }
+
     // Build daily buckets across scope_calls (so user can click any day to filter/unfilter!).
-    let daily = build_daily_buckets(&scope_calls, catalog, config, plan_store, openrouter_quota);
+    let daily = build_daily_buckets(&precomputed, &acct_list);
 
     // Apply optional day filter.
-    let matched: Vec<&CallRecord> = match filter_day_utc {
+    let matched: Vec<PrecomputedCall<'_>> = match filter_day_utc {
         Some(day_start) => {
             let day_end = day_start.saturating_add(86_400);
-            scope_calls
+            precomputed
                 .into_iter()
-                .filter(|c| c.created_unix >= day_start && c.created_unix < day_end)
+                .filter(|pc| pc.call.created_unix >= day_start && pc.call.created_unix < day_end)
                 .collect()
         }
-        None => scope_calls,
+        None => precomputed,
     };
 
-    let active_runtime_hours = estimate_active_hours(&matched);
-    let first_call_unix = matched.first().map(|c| c.created_unix).unwrap_or(0);
+    let matched_refs: Vec<&CallRecord> = matched.iter().map(|pc| pc.call).collect();
+    let active_runtime_hours = estimate_active_hours(&matched_refs);
+    let first_call_unix = matched.first().map(|pc| pc.call.created_unix).unwrap_or(0);
     let last_call_unix = matched
         .iter()
-        .map(|c| c.updated_unix.max(c.created_unix))
+        .map(|pc| pc.call.updated_unix.max(pc.call.created_unix))
         .max()
         .unwrap_or(0);
 
@@ -1630,52 +2100,31 @@ pub fn compute_rollup(
         }
     }
 
-    for &c in &matched {
-        let billing = infer_billing_mode(
-            &c.transport_profile,
-            &c.provider_label,
-            &c.model,
-            catalog,
-            config,
-        );
-        let resolved = resolve_market_rate(&c.model, catalog, config);
-        let breakdown = compute_token_cost(
-            c.input_tokens,
-            c.cached_input_tokens,
-            c.cache_write_tokens,
-            c.output_tokens,
-            &resolved.rate,
-        );
-        let (actual_usd, has_actual) = match billing {
-            BillingMode::FreeApi
-            | BillingMode::SubscriptionOAuth
-            | BillingMode::LocalSelfHosted
-            | BillingMode::CloudSelfHosted => (0.0, true),
-            BillingMode::PayPerToken => match c.actual_cost_microusd {
-                Some(micro) => (micro as f64 / 1_000_000.0, true),
-                None => (0.0, false),
-            },
-        };
-        let (acct_display, safe_key_lbl) =
-            resolve_account_display(c, config, plan_store, openrouter_quota);
+    for pc in &matched {
+        let c = pc.call;
+        let billing = pc.billing;
+        let resolved = &rate_list[pc.rate_idx];
+        let actual_usd = pc.actual_usd;
+        let has_actual = pc.has_actual;
+        let (acct_display, safe_key_lbl) = &acct_list[pc.acct_idx];
 
         total.accumulate(
             c,
             billing,
             actual_usd,
             has_actual,
-            breakdown.market_equiv_usd,
-            breakdown.uncached_equiv_usd,
-            breakdown.cache_savings_usd,
+            pc.market_equiv_usd,
+            pc.uncached_equiv_usd,
+            pc.cache_savings_usd,
         );
         by_billing.entry(billing).or_default().accumulate(
             c,
             billing,
             actual_usd,
             has_actual,
-            breakdown.market_equiv_usd,
-            breakdown.uncached_equiv_usd,
-            breakdown.cache_savings_usd,
+            pc.market_equiv_usd,
+            pc.uncached_equiv_usd,
+            pc.cache_savings_usd,
         );
 
         // Account accumulator
@@ -1712,9 +2161,9 @@ pub fn compute_rollup(
             billing,
             actual_usd,
             has_actual,
-            breakdown.market_equiv_usd,
-            breakdown.uncached_equiv_usd,
-            breakdown.cache_savings_usd,
+            pc.market_equiv_usd,
+            pc.uncached_equiv_usd,
+            pc.cache_savings_usd,
         );
         acct_entry.models.insert(c.model.clone());
         if c.created_unix > 0 && c.created_unix < acct_entry.row.first_used_unix {
@@ -1751,9 +2200,9 @@ pub fn compute_rollup(
             billing,
             actual_usd,
             has_actual,
-            breakdown.market_equiv_usd,
-            breakdown.uncached_equiv_usd,
-            breakdown.cache_savings_usd,
+            pc.market_equiv_usd,
+            pc.uncached_equiv_usd,
+            pc.cache_savings_usd,
         );
 
         // Flow links
@@ -1795,9 +2244,9 @@ pub fn compute_rollup(
             billing,
             actual_usd,
             has_actual,
-            breakdown.market_equiv_usd,
-            breakdown.uncached_equiv_usd,
-            breakdown.cache_savings_usd,
+            pc.market_equiv_usd,
+            pc.uncached_equiv_usd,
+            pc.cache_savings_usd,
         );
         if c_end >= prow.last_call_unix {
             prow.last_call_unix = c_end;
@@ -1835,9 +2284,9 @@ pub fn compute_rollup(
             billing,
             actual_usd,
             has_actual,
-            breakdown.market_equiv_usd,
-            breakdown.uncached_equiv_usd,
-            breakdown.cache_savings_usd,
+            pc.market_equiv_usd,
+            pc.uncached_equiv_usd,
+            pc.cache_savings_usd,
         );
 
         // Task row
@@ -1865,9 +2314,9 @@ pub fn compute_rollup(
             billing,
             actual_usd,
             has_actual,
-            breakdown.market_equiv_usd,
-            breakdown.uncached_equiv_usd,
-            breakdown.cache_savings_usd,
+            pc.market_equiv_usd,
+            pc.uncached_equiv_usd,
+            pc.cache_savings_usd,
         );
         if c_end >= trow.last_call_unix {
             trow.last_call_unix = c_end;
@@ -1898,9 +2347,9 @@ pub fn compute_rollup(
             billing,
             actual_usd,
             has_actual,
-            breakdown.market_equiv_usd,
-            breakdown.uncached_equiv_usd,
-            breakdown.cache_savings_usd,
+            pc.market_equiv_usd,
+            pc.uncached_equiv_usd,
+            pc.cache_savings_usd,
         );
 
         // Workspace row
@@ -1932,9 +2381,9 @@ pub fn compute_rollup(
             billing,
             actual_usd,
             has_actual,
-            breakdown.market_equiv_usd,
-            breakdown.uncached_equiv_usd,
-            breakdown.cache_savings_usd,
+            pc.market_equiv_usd,
+            pc.uncached_equiv_usd,
+            pc.cache_savings_usd,
         );
         if c_end >= wrow.last_call_unix {
             wrow.last_call_unix = c_end;
@@ -1958,20 +2407,13 @@ pub fn compute_rollup(
             entry.0 = 0;
         }
 
-        let effective_actual = if has_actual {
-            actual_usd
-        } else if billing == BillingMode::PayPerToken && c.tokens_reported {
-            breakdown.market_equiv_usd
-        } else {
-            0.0
-        };
         enriched_calls.push(EnrichedCall {
             raw: c.clone(),
-            account_display: acct_display,
+            account_display: acct_display.clone(),
             billing_mode: billing,
-            actual_usd: effective_actual,
-            market_equiv_usd: breakdown.market_equiv_usd,
-            cache_savings_usd: breakdown.cache_savings_usd,
+            actual_usd: pc.effective_actual,
+            market_equiv_usd: pc.market_equiv_usd,
+            cache_savings_usd: pc.cache_savings_usd,
             rate_source: resolved.source,
         });
     }
@@ -2533,11 +2975,8 @@ fn compute_actual_local_usage(
 }
 
 fn build_daily_buckets(
-    calls: &[&CallRecord],
-    catalog: &PricingCatalogCache,
-    config: &EconomicsConfig,
-    plan_store: &AccountPlanStore,
-    openrouter_quota: Option<&OpenRouterKeyQuota>,
+    calls: &[PrecomputedCall<'_>],
+    acct_list: &[(String, Option<String>)],
 ) -> Vec<DayBucket> {
     struct DayAcc {
         day_start: u64,
@@ -2553,34 +2992,13 @@ fn build_daily_buckets(
         purpose_tokens: BTreeMap<String, u64>,
     }
     let mut map: BTreeMap<u64, DayAcc> = BTreeMap::new();
-    for &c in calls {
+    for pc in calls {
+        let c = pc.call;
         if c.created_unix == 0 {
             continue;
         }
         let day_start = c.created_unix - (c.created_unix % 86_400);
-        let billing = infer_billing_mode(
-            &c.transport_profile,
-            &c.provider_label,
-            &c.model,
-            catalog,
-            config,
-        );
-        let resolved = resolve_market_rate(&c.model, catalog, config);
-        let br = compute_token_cost(
-            c.input_tokens,
-            c.cached_input_tokens,
-            c.cache_write_tokens,
-            c.output_tokens,
-            &resolved.rate,
-        );
-        let actual_usd = match billing {
-            BillingMode::PayPerToken => c
-                .actual_cost_microusd
-                .map(|m| m as f64 / 1_000_000.0)
-                .unwrap_or(if c.tokens_reported { br.market_equiv_usd } else { 0.0 }),
-            _ => 0.0,
-        };
-        let (acct_disp, _) = resolve_account_display(c, config, plan_store, openrouter_quota);
+        let acct_disp = &acct_list[pc.acct_idx].0;
         let c_end = c.updated_unix.max(c.created_unix);
         let acc = map.entry(day_start).or_insert_with(|| DayAcc {
             day_start,
@@ -2600,12 +3018,12 @@ fn build_daily_buckets(
         acc.calls += 1;
         acc.tokens = acc.tokens.saturating_add(c.total_tokens);
         acc.cached = acc.cached.saturating_add(c.cached_input_tokens);
-        acc.actual_usd += actual_usd;
-        acc.market_usd += br.market_equiv_usd;
+        acc.actual_usd += pc.effective_actual;
+        acc.market_usd += pc.market_equiv_usd;
         if c.is_rate_limit || c.is_quota_error {
             acc.rl += 1;
         }
-        acc.accounts.insert(acct_disp);
+        acc.accounts.insert(acct_disp.clone());
         *acc.purpose_tokens.entry(c.work_title.clone()).or_insert(0) += c.total_tokens.max(1);
     }
 

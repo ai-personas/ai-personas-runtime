@@ -25,11 +25,10 @@ fn main() -> eframe::Result {
             }
         }
     }
-    // On CPU-only / software-GL hosts, keep Mesa llvmpipe from spawning 16-32
-    // rasterizer threads that starve a local llama-server running on the same CPU.
-    if std::env::var_os("LP_NUM_THREADS").is_none()
-        && !ai_personas::local_llm::LocalHardwareProfile::detect_cached().has_gpu()
-    {
+    // Cap Mesa llvmpipe software-GL rasterizer threads unless explicitly overridden.
+    // Hardware OpenGL drivers ignore LP_NUM_THREADS, whereas Mesa llvmpipe (including
+    // inside CUDA-GPU Docker/X11/Xvfb containers) otherwise spawns 16-32 CPU threads.
+    if std::env::var_os("LP_NUM_THREADS").is_none() {
         std::env::set_var("LP_NUM_THREADS", "2");
     }
     desktop::run()

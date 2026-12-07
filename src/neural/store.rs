@@ -761,7 +761,14 @@ fn matching_event<S: AsRef<str>>(db:&Connection, work:&str, actor:&str, after:i6
                     | "request_declined"
                     | "request_left"
             );
-        if (kinds.is_empty() && kind != "appraisal_selected") || kinds.iter().any(|requested| {
+        let runtime_bookkeeping = matches!(
+            kind.as_str(),
+            "appraisal_selected"
+                | "decision_rejected"
+                | "control_changed"
+                | "inference_recovery_scheduled"
+        );
+        if (kinds.is_empty() && !runtime_bookkeeping) || kinds.iter().any(|requested| {
             let requested = requested.as_ref();
             requested == kind.as_str()
                 || (requested == "peer_message" && incoming_peer_message)
@@ -837,4 +844,61 @@ pub fn job_index(db: &Connection, unfinished_only: bool) -> Result<Vec<Value>> {
         body["reference"] = json!(record.reference.handle());
         body
     }).collect())
+}
+
+/// True when an outgoing nonblank `reply` or `message` addressed to `"user"`
+/// (optionally filtered to one `actor`) exists in `work` at a `seq` strictly
+/// greater than the latest incoming operator event (`user_message`,
+/// `requirements_amended`, `user_acceptance`, or `explicit_resume`).
+pub fn has_unanswered_user_communication(
+    db: &Connection,
+    work: &str,
+    actor: Option<&str>,
+) -> Result<bool> {
+    let last_outgoing_seq: Option<i64> = match actor {
+        Some(actor) => db.query_row(
+            "SELECT MAX(e.seq) FROM events e
+             JOIN objects o ON o.digest = e.digest
+             WHERE e.work = ?1
+               AND e.actor = ?2
+               AND e.target = 'user'
+               AND e.kind IN ('reply', 'message')
+               AND json_valid(CAST(o.bytes AS TEXT))
+               AND length(trim(COALESCE(json_extract(CAST(o.bytes AS TEXT), '$.text'), ''))) > 0",
+            params![work, actor],
+            |r| r.get(0),
+        )?,
+        None => db.query_row(
+            "SELECT MAX(e.seq) FROM events e
+             JOIN objects o ON o.digest = e.digest
+             WHERE e.work = ?1
+               AND e.target = 'user'
+               AND e.kind IN ('reply', 'message')
+               AND json_valid(CAST(o.bytes AS TEXT))
+               AND length(trim(COALESCE(json_extract(CAST(o.bytes AS TEXT), '$.text'), ''))) > 0",
+            [work],
+            |r| r.get(0),
+        )?,
+    };
+    let Some(outgoing_seq) = last_outgoing_seq else {
+        return Ok(false);
+    };
+    let last_incoming_seq: i64 = match actor {
+        Some(actor) => db.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM events
+             WHERE work = ?1
+               AND target IN (?2, '*')
+               AND kind IN ('user_message', 'requirements_amended', 'user_acceptance', 'explicit_resume')",
+            params![work, actor],
+            |r| r.get(0),
+        )?,
+        None => db.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM events
+             WHERE work = ?1
+               AND kind IN ('user_message', 'requirements_amended', 'user_acceptance', 'explicit_resume')",
+            [work],
+            |r| r.get(0),
+        )?,
+    };
+    Ok(outgoing_seq > last_incoming_seq)
 }

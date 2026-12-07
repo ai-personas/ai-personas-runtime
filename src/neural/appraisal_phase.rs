@@ -39,6 +39,7 @@ Rules:
      * Score progress on actual advancement toward satisfying original_need—not merely packaging a partial substitute or answering a status check.
      * Treat a live gap between a delivered/partial result and an unmet original_need—or user pushback questioning whether the result meets the need—as real evidence_conflict (+0.20..+0.70), NOT settled -0.80 agreement merely because local packaging reviews passed.
      * Reserve positive repetition (+0.20..+0.95) for re-running the exact same unchanged step or status churn without new insight; purposeful multi-pass exploration trying genuinely distinct hypotheses, formulations, tools, or approaches after earlier setbacks is negative/low repetition (-0.60..-0.10), NOT repetition.
+     * Check user_conversation when present: if user_replied_since is false and no genuinely independent work avenues remain until the user answers, feasible_work is negative (-0.80..-0.20) and re-asking the unanswered question or re-broadcasting peer status chatter without new information is high repetition (+0.60..+0.95).
    - Use NEGATIVE values (-0.20..-0.90) whenever observations genuinely ground low, calm, resolved, absent, or opposite conditions—for example: clear/specific requirements -> negative ambiguity; genuinely resolved core goal or routine mechanical step with no open discovery -> negative uncertainty and negative novelty; easily undone local workspace check -> negative consequence and positive reversibility; no deadline pressure -> negative urgency; fresh step or purposeful distinct approach -> negative repetition; truly aligned evidence satisfying the active question without pushback -> negative evidence_conflict and negative criticism.
    - Omit an input axis ONLY when current observations give you no basis to judge it (unknown -> [0.0, 0.0]), NEVER merely because the condition is calm, low, or negative; use near-zero (-0.15..+0.15) when observations genuinely ground a mixed or neutral state.
 4. Score completely FRESH from the current observations below. If previously_scored_axes is present, it lists only which input axis names were previously considered (without prior values) so you can re-evaluate whether they changed or resolved—NEVER anchor on prior appraisal numbers or assume earlier states persist.
@@ -72,9 +73,9 @@ fn bipolar_calibration_guide() -> Value {
             "urgency": "[-0.8..-0.3] no explicit time deadline on this step; [+0.2..+0.5] peer, user follow-up, or workflow waiting on timely handoff; [+0.6..+0.95] explicit imminent deadline or time-bounded wake.",
             "peer_relevance": "[-0.7..-0.2] self-contained solo step; [+0.2..+0.55] peer context, critique, or coordination moderately helpful; [+0.6..+0.95] direct peer dependency, review handoff, or division of labor right now.",
             "obligation_gap": "[-0.8..-0.3] both your owned commitments and the underlying original_need are genuinely satisfied; [+0.2..+0.55] active in-progress work remaining on your slice or toward original_need; [+0.65..+0.95] newly accepted unstarted mandate, reopened need, or acute unmet core commitment (finishing a narrow subtask or passing review on a partial delivery with need_standing.deliveries.claimed_complete == 0 is a checkpoint, not satisfaction of original_need—score the remaining gap to original_need rather than treating the closed subtask as done).",
-            "feasible_work": "[-0.8..-0.2] genuinely blocked on external input with no independent avenues available; [+0.2..+0.55] clear bounded next step or testable hypothesis available; [+0.6..+0.9] rich set of high-leverage analytical, experimental, constructive, or distinct untried approaches immediately executable toward original_need (after a partial delivery with need_standing.deliveries.claimed_complete == 0, reflect open untried avenues toward original_need—not merely whether the already-packaged partial edition needs another replay).",
+            "feasible_work": "[-0.8..-0.2] genuinely blocked on external input with no independent avenues available (including when user_conversation.user_replied_since is false and no independent avenues remain without the user's answer); [+0.2..+0.55] clear bounded next step or testable hypothesis available; [+0.6..+0.9] rich set of high-leverage analytical, experimental, constructive, or distinct untried approaches immediately executable toward original_need (after a partial delivery with need_standing.deliveries.claimed_complete == 0, reflect open untried avenues toward original_need—not merely whether the already-packaged partial edition needs another replay).",
             "progress": "[-0.8..-0.2] setback, failed run, stalled output, or no substantive advance toward original_need; [+0.15..+0.55] genuine incremental advance or learning toward satisfying original_need; [+0.6..+0.9] major breakthrough, solved core milestone, or coherent convergence actually satisfying original_need (do NOT score high progress merely for packaging a partial/diagnostic substitute or answering a status check).",
-            "repetition": "[-0.8..-0.3] fresh step advancing beyond prior turns; [-0.6..-0.1] purposeful multi-pass exploration trying genuinely distinct hypotheses, formulations, tools, or approaches after earlier setbacks (NOT repetition); [+0.2..+0.5] re-running a largely unchanged step without a new angle; [+0.6..+0.95] repeated identical retries or status churn without new insight or progress.",
+            "repetition": "[-0.8..-0.3] fresh step advancing beyond prior turns; [-0.6..-0.1] purposeful multi-pass exploration trying genuinely distinct hypotheses, formulations, tools, or approaches after earlier setbacks (NOT repetition); [+0.2..+0.5] re-running a largely unchanged step without a new angle; [+0.6..+0.95] repeated identical retries, re-asking an unanswered question when user_conversation.user_replied_since is false, or re-broadcasting peer status churn without new insight or progress.",
             "integration_gap": "[-0.8..-0.3] pieces are unified and cross-checked against original_need; [+0.2..+0.55] normal parallel component development prior to merge; [+0.65..+0.95] concrete cross-part interface mismatch or imminent package assembly gap.",
             "social_opportunity": "[-0.7..-0.2] quiet solo execution turn; [+0.2..+0.55] constructive peer sync or acknowledgment opening; [+0.6..+0.9] direct message, invitation, or collaborative alignment moment.",
             "criticism": "[-0.8..-0.3] no pushback and reviews supported your work as meeting the need; [+0.2..+0.5] constructive caveat, user question on sufficiency, or refinement suggestion; [+0.6..+0.95] direct critique, dissent, user pushback, or rejected check targeting your claim/artifact.",
@@ -194,38 +195,83 @@ pub(super) fn parse_response(bytes: &[u8]) -> Result<(Option<Appraisal>, String)
 
 fn local_llm_appraisal_schema(
     contract: &FeatureContract,
-    supplied_refs: &BTreeSet<String>,
+    evidence_refs: &[String],
+    observed_at: i64,
 ) -> Value {
-    let mut schema = appraisal_schema(contract);
-    if let Some(features) = schema
-        .pointer_mut("/properties/features")
-        .and_then(Value::as_object_mut)
-    {
-        features.insert("maxItems".into(), json!(10));
-        if let Some(item_props) = features
-            .get_mut("items")
-            .and_then(|v| v.get_mut("properties"))
-            .and_then(Value::as_object_mut)
-        {
-            item_props.insert(
-                "value".into(),
-                json!({"type": "number", "minimum": -1.0, "maximum": 1.0}),
-            );
-            if !supplied_refs.is_empty() {
-                let refs: Vec<&String> = supplied_refs.iter().collect();
-                item_props.insert(
-                    "evidence".into(),
-                    json!({
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": 2,
-                        "items": {"type": "string", "enum": refs}
-                    }),
-                );
-            }
-        }
+    let axis_ids: Vec<&str> = contract.inputs.iter().map(|a| a.id.as_str()).collect();
+    let baseline_branch = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "kind": {"const": "baseline"},
+            "reason": {"type": "string", "minLength": 1},
+            "features": {"type": "array", "maxItems": 0},
+            "reconsideration": {"type": "null"}
+        },
+        "required": ["kind", "reason", "features", "reconsideration"]
+    });
+    if evidence_refs.is_empty() {
+        return baseline_branch;
     }
-    schema
+    let min_at_unix = observed_at.saturating_add(1);
+    let appraise_branch = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "kind": {"const": "appraise"},
+            "reason": {"type": "string", "minLength": 1},
+            "features": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 10,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "axis": {"type": "string", "enum": axis_ids},
+                        "value": {"type": "number", "minimum": -1.0, "maximum": 1.0},
+                        "evidence": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 2,
+                            "items": {"type": "string", "enum": evidence_refs}
+                        },
+                        "interpretation": {"type": "string", "minLength": 1}
+                    },
+                    "required": ["axis", "value", "evidence", "interpretation"]
+                }
+            },
+            "reconsideration": {
+                "oneOf": [
+                    {"type": "null"},
+                    {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "condition": {"type": "string", "minLength": 1},
+                            "at_unix": {
+                                "oneOf": [
+                                    {"type": "null"},
+                                    {"type": "integer", "minimum": min_at_unix}
+                                ]
+                            },
+                            "event_kind": {
+                                "oneOf": [
+                                    {"type": "null"},
+                                    {"type": "string", "minLength": 1}
+                                ]
+                            }
+                        },
+                        "required": ["condition", "at_unix", "event_kind"]
+                    }
+                ]
+            }
+        },
+        "required": ["kind", "reason", "features", "reconsideration"]
+    });
+    json!({
+        "oneOf": [appraise_branch, baseline_branch]
+    })
 }
 
 fn appraisal_schema(contract: &FeatureContract) -> Value {
@@ -1417,6 +1463,7 @@ fn payload_order(payload: &Value) -> Result<Vec<String>> {
         "your_signed_model_weights",
     ];
     const LAST: &[&str] = &[
+        "user_conversation",
         "earlier_operator_messages",
         "need_standing",
         "open_outcomes",
@@ -1491,18 +1538,24 @@ struct PreparedAppraisal {
     model_digest: String,
     observed_at: i64,
     supplied_refs: BTreeSet<String>,
+    schema_evidence_refs: Vec<String>,
 }
 
 impl PreparedAppraisal {
     fn request(&self) -> provider::ProviderRequest {
         let output_schema = if self.settings.mode == provider::AccessMode::LocalLlm {
-            local_llm_appraisal_schema(&FeatureContract::standard(), &self.supplied_refs)
+            local_llm_appraisal_schema(
+                &FeatureContract::standard(),
+                &self.schema_evidence_refs,
+                self.observed_at,
+            )
         } else {
             provider::json_object_schema()
         };
         provider::ProviderRequest {
             prompt: self.prompt.clone(),
             reusable_prefix_bytes: self.reusable_prefix_bytes,
+            stable_user_prefix_bytes: None,
             input_history: None,
             images: vec![],
             output_schema,
@@ -1973,6 +2026,49 @@ fn prepare(
         }
         let earlier_operator: Vec<Value> = earlier_operator_by_seq.into_values().collect();
 
+        let latest_own_reply: Option<(i64, String)> = db
+            .query_row(
+                "SELECT seq, digest FROM events
+                 WHERE work = ?1 AND actor = ?2 AND target = 'user' AND kind IN ('reply', 'message')
+                 ORDER BY seq DESC LIMIT 1",
+                params![work_id, actor],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let user_conversation: Option<Value> =
+            if let Some((reply_seq, reply_digest)) = latest_own_reply {
+                let latest_incoming_user_seq: i64 = db.query_row(
+                    "SELECT COALESCE(MAX(seq), 0) FROM events
+                     WHERE work = ?1 AND (target = ?2 OR target = '*')
+                       AND kind IN ('user_message', 'requirements_amended', 'user_acceptance', 'explicit_resume')",
+                    params![work_id, actor],
+                    |r| r.get(0),
+                )?;
+                let user_replied_since = latest_incoming_user_seq > reply_seq;
+                let consecutive_unanswered_user_replies: u64 = if user_replied_since {
+                    0
+                } else {
+                    db.query_row(
+                        "SELECT COUNT(*) FROM events
+                         WHERE work = ?1 AND actor = ?2 AND target = 'user'
+                           AND kind IN ('reply', 'message') AND seq > ?3",
+                        params![work_id, actor, latest_incoming_user_seq],
+                        |r| r.get::<_, i64>(0),
+                    )?
+                    .max(0) as u64
+                };
+                let reply_body: Value = store::object(db, &reply_digest)?;
+                let preview = truncate_utf8(reply_body["text"].as_str().unwrap_or(""), 240);
+                Some(json!({
+                    "latest_user_reply_event": format!("experience:event-{reply_seq}@1"),
+                    "latest_user_reply_preview": preview,
+                    "user_replied_since": user_replied_since,
+                    "consecutive_unanswered_user_replies": consecutive_unanswered_user_replies,
+                }))
+            } else {
+                None
+            };
+
         // Surface only previously scored input axis names (never prior values or prior prose
         // reasons that could quote numbers) so re-appraisals stay fresh and unanchored.
         let previously_scored_axes: Vec<String> = {
@@ -2030,8 +2126,16 @@ fn prepare(
                 supplied_refs.insert(resume.event.clone());
             }
         }
+        if let Some(uc) = &user_conversation {
+            collect_verified_refs(db, uc, &mut supplied_refs);
+        }
         collect_verified_refs(db, &recent_activity, &mut supplied_refs);
-        let available_handles: Vec<String> = supplied_refs.iter().cloned().collect();
+        let schema_evidence_refs: Vec<String> = supplied_refs
+            .iter()
+            .filter(|r| is_current_evidence_handle(db, r))
+            .cloned()
+            .collect();
+        let available_handles = schema_evidence_refs.clone();
 
         // Strip prior judgment evidence handles so unsupplied historical citations
         // cannot leak into the appraisal prompt as tempting invalid evidence.
@@ -2067,6 +2171,9 @@ fn prepare(
         });
         if !recent_prior_observations.is_empty() {
             payload["recent_prior_observations"] = json!(recent_prior_observations);
+        }
+        if let Some(uc) = user_conversation {
+            payload["user_conversation"] = uc;
         }
         if !earlier_operator.is_empty() {
             payload["earlier_operator_messages"] = json!(earlier_operator);
@@ -2134,6 +2241,7 @@ fn prepare(
             model_digest,
             observed_at,
             supplied_refs,
+            schema_evidence_refs,
         }))
     })
 }
@@ -2165,6 +2273,19 @@ pub(super) fn check_authority(db: &Connection, prepared: &Value) -> Result<()> {
         return Err(failure("Authority changed before pre-decision appraisal dispatch"));
     }
     Ok(())
+}
+
+fn is_current_evidence_handle(db: &Connection, reference: &str) -> bool {
+    if reference.starts_with("object:") || reference.starts_with("experience:") {
+        return true;
+    }
+    let Ok(record) = store::exact(db, reference) else {
+        return false;
+    };
+    let Ok(head) = store::required(db, &record.reference.kind, &record.reference.id) else {
+        return false;
+    };
+    head.reference == record.reference && head.body["retired"] != true
 }
 
 fn mutable_heads_current(db: &Connection, appraisal: &Appraisal) -> Result<bool> {

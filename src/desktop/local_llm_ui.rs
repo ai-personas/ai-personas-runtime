@@ -4,7 +4,7 @@
 //! locally measured tok/s provenance, Suggested Best model highlight,
 //! external loopback server support (Ollama/LM Studio/vLLM), and automatic
 //! pull & server startup with progress & cancellation.
-use super::theme;
+use super::{design, theme};
 use ai_personas::local_llm::{
     self, ExecutionFit, LocalHardwareProfile, LocalModelSpec, LocalServerStatus,
     ManagedServerState, PullProgress, RankedLocalModel, WorkspaceLocalLlmConfig,
@@ -30,7 +30,7 @@ pub(crate) enum SortMode {
 
 enum WorkerMsg {
     HardwareRefreshed(LocalHardwareProfile),
-    Probed(LocalServerStatus),
+    Probed(LocalServerStatus, Option<ManagedServerState>),
     SearchFinished(String, Result<Vec<LocalModelSpec>, String>),
     PullUpdate(PullProgress),
     StartFinished(Result<ManagedServerState, String>),
@@ -59,6 +59,7 @@ pub(crate) struct LocalLlmPanel {
     last_search_query: String,
     last_search_ids: BTreeSet<String>,
     probed_once: bool,
+    cached_live_state: Option<ManagedServerState>,
     cancel: Arc<AtomicBool>,
     tx: Sender<WorkerMsg>,
     rx: Receiver<WorkerMsg>,
@@ -147,6 +148,7 @@ impl LocalLlmPanel {
             last_search_query: String::new(),
             last_search_ids: BTreeSet::new(),
             probed_once: false,
+            cached_live_state: saved,
             cancel: Arc::new(AtomicBool::new(false)),
             tx,
             rx,
@@ -293,8 +295,8 @@ impl LocalLlmPanel {
                 return true;
             }
         }
-        if let Some(live) = local_llm::load_live_server_state() {
-            if local_llm::endpoint_matches_managed(&live, &norm) {
+        if let Some(live) = &self.cached_live_state {
+            if local_llm::endpoint_matches_managed(live, &norm) {
                 return false;
             }
         }
@@ -309,6 +311,7 @@ impl LocalLlmPanel {
     fn on_endpoint_edited(&mut self) {
         self.user_edited = true;
         self.server_status = None;
+        self.cached_live_state = local_llm::load_live_server_state();
         if self.is_non_managed_endpoint() {
             let had_hf = self.selected_hf_repo.is_some() || self.selected_hf_file.is_some();
             self.selected_hf_repo = None;
@@ -340,7 +343,11 @@ impl LocalLlmPanel {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let status = local_llm::probe_server_blocking(&endpoint);
-            let _ = tx.send(WorkerMsg::Probed(status));
+            let live_state = status
+                .state
+                .clone()
+                .or_else(local_llm::load_live_server_state);
+            let _ = tx.send(WorkerMsg::Probed(status, live_state));
             ctx.request_repaint();
         });
     }
@@ -473,7 +480,8 @@ impl LocalLlmPanel {
                         self.hw.accelerator.short_tag()
                     ));
                 }
-                WorkerMsg::Probed(status) => {
+                WorkerMsg::Probed(status, live_state) => {
+                    self.cached_live_state = live_state;
                     if status.healthy
                         && !status.managed
                         && !self.user_edited
@@ -546,6 +554,7 @@ impl LocalLlmPanel {
                                 state.accelerator,
                                 state.ctx_size / 1024
                             ));
+                            self.cached_live_state = Some(state);
                             selection_changed = true;
                             self.trigger_probe(ctx);
                         }
@@ -564,9 +573,13 @@ impl LocalLlmPanel {
                 }
                 WorkerMsg::StopFinished(res) => {
                     match res {
-                        Ok(true) => self.notice = Some("Stopped managed local LLM server.".into()),
+                        Ok(true) => {
+                            self.cached_live_state = None;
+                            self.notice = Some("Stopped managed local LLM server.".into());
+                        }
                         Ok(false) => {
-                            self.notice = Some("No managed local LLM server was running.".into())
+                            self.cached_live_state = None;
+                            self.notice = Some("No managed local LLM server was running.".into());
                         }
                         Err(e) => self.error = Some(e),
                     }
@@ -1340,7 +1353,11 @@ impl LocalLlmPanel {
             ui.add_space(4.0);
             if let Some(pct) = prog.pct() {
                 ui.horizontal(|ui| {
-                    ui.spinner();
+                    let (spin_rect, _) = ui.allocate_exact_size(
+                        egui::Vec2::splat(14.0_f32),
+                        egui::Sense::hover(),
+                    );
+                    design::calm_spinner(ui, spin_rect, p.accent);
                     ui.add(
                         egui::ProgressBar::new(pct)
                             .text(&prog.message)
@@ -1349,7 +1366,11 @@ impl LocalLlmPanel {
                 });
             } else {
                 ui.horizontal(|ui| {
-                    ui.spinner();
+                    let (spin_rect, _) = ui.allocate_exact_size(
+                        egui::Vec2::splat(14.0_f32),
+                        egui::Sense::hover(),
+                    );
+                    design::calm_spinner(ui, spin_rect, p.accent);
                     ui.add(
                         egui::Label::new(RichText::new(&prog.message).size(11.5).color(p.text))
                             .wrap(),

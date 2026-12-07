@@ -5779,6 +5779,7 @@ impl Runtime {
                 let native = provider.prepare(provider::ProviderRequest {
                     prompt: prepared.prompt.clone(),
                     reusable_prefix_bytes: prepared.reusable_prefix_bytes,
+                    stable_user_prefix_bytes: None,
                     input_history: prepared.input_history.clone(),
                     images: prepared.images.clone(),
                     output_schema: prepared.output_schema.clone(),

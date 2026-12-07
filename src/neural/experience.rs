@@ -174,6 +174,12 @@ pub(super) fn reply_targets(db: &Connection, actor: &str, work: &str) -> Result<
 }
 
 pub(super) fn reply_targets_since(db: &Connection, actor: &str, work: &str, after:i64) -> Result<Vec<Value>> {
+    let latest_own_user_reply_seq: i64 = db.query_row(
+        "SELECT COALESCE(MAX(seq), 0) FROM events
+         WHERE work=?1 AND actor=?2 AND target='user' AND kind IN ('reply','message')",
+        params![work, actor],
+        |r| r.get(0),
+    )?;
     let sql = format!("{EVENTS} WHERE {VISIBLE} AND e.work=?2 AND e.seq>?3 AND e.kind IN
         ('user_message','user_acceptance','requirements_amended','explicit_resume','invitation','message','contribution_proposal','request_reply','request_delivery','requester_message','requester_review','request_joined','request_declined','request_left') ORDER BY e.seq DESC");
     let mut statement = db.prepare(&sql)?;
@@ -189,6 +195,14 @@ pub(super) fn reply_targets_since(db: &Connection, actor: &str, work: &str, afte
             if seen.insert((exchange.actor.clone(), recipient.to_owned(), route)) {
                 let mut target = json!({"experience":format!("experience:{}@1",exchange.id),"author":exchange.actor,
                     "recipient_for_reply":recipient,"kind":exchange.kind,"received_at":exchange.created});
+                if recipient == "user" {
+                    let event_seq = exchange
+                        .id
+                        .strip_prefix("event-")
+                        .and_then(|s| s.parse::<i64>().ok());
+                    target["already_replied_by_you"] =
+                        json!(event_seq.is_some_and(|seq| latest_own_user_reply_seq > seq));
+                }
                 if exchange.kind == "user_message" {
                     let body: Value = store::object(db, &exchange.digest)?;
                     if let Some(reference) = body.get("delivery") {

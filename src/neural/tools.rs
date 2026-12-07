@@ -244,7 +244,7 @@ pub struct InspectProgram {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Message {
-    /// Exact persona ID, "user", or "*" to broadcast once to all invited/accepted peers in this activity.
+    /// Exact persona ID, "user", or "*" (peer-only room broadcast to all invited/accepted peers in this activity; does NOT deliver to "user" and wakes waiting peers).
     pub to: String,
     pub text: String,
     /// Optional exact references. Omit for text alone. Linking an experience does not give the recipient your history; attaching your own relationship note shares that exact edition.
@@ -533,7 +533,7 @@ pub const NAMES: &[(&str,&str)] = &[
     ("document.render_pdf","View a page of an exact retained PDF document or attachment. Choose a one-based page to receive its PNG pixels and the total page count."),
     ("compute.inspect","Read the declared imports, exports and function signatures of an exact WebAssembly asset without running it. Execution produces a separate result receipt."),
     ("compute.run","Execute an exact retained compiled WebAssembly (.wasm) or WebAssembly text (.wat) asset with the compute.wasm.v1 ABI. Supply UTF-8 input. The module returns text using its exported memory and run(i32,i32) -> i64. High 32 bits give the output offset and low 32 bits its length."),
-    ("peer.message","Deliver an attributed text message to one peer, user, or \"*\" (room broadcast to all invited/accepted peers in this activity) with optional exact references; wakes waiting peers, never stopped ones."),
+    ("peer.message","Deliver an attributed text message to one peer, \"user\", or \"*\" (peer-only room broadcast to all invited/accepted peers in this activity—does NOT deliver to \"user\"; wakes waiting peers, never stopped ones, and must not duplicate your user-facing reply) with optional exact references."),
     ("peer.invite","Invite an existing persona to choose a contribution to this work."),
     ("peer.respond","Accept or decline your actual invitation, recording your own commitment only."),
     ("work.commitment","Revise your own accepted contribution as the work develops, retaining the earlier commitment and explaining unfinished obligations. Does not change the original need, assign peers or resume anyone."),

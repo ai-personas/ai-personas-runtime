@@ -2643,6 +2643,7 @@ fn paint_persona_filter_chips(
 #[derive(Default)]
 struct MindCardInteraction {
     focus_persona: bool,
+    open_rejection_seq: Option<i64>,
     open_rev_id: Option<u64>,
     inspect_flow_relay: Option<(u64, bool)>,
     open_persona_flow: Option<String>,
@@ -2661,7 +2662,10 @@ fn apply_mind_card_interaction(
     if let Some(pref) = interaction.toggle_strip_pref {
         state.card_strip_pref.insert(persona_id.to_owned(), pref);
     }
-    if let Some((relay_id, expand)) = interaction.inspect_flow_relay {
+    if let Some(seq) = interaction.open_rejection_seq {
+        *focus = Focus::Persona(persona_id.to_owned());
+        actions.push(Action::OpenRejection(seq));
+    } else if let Some((relay_id, expand)) = interaction.inspect_flow_relay {
         *focus = Focus::Persona(persona_id.to_owned());
         actions.push(Action::InspectFlowRelay { relay_id, expand });
     } else if let Some(pid) = interaction.open_persona_flow {
@@ -4524,9 +4528,23 @@ fn paint_mind_card_with_delta(
     let live_or_last_cmd =
         flow_persona.and_then(|fp| fp.live_command.as_deref().or(fp.last_command.as_deref()));
 
+    let has_rejection_streak = person.consecutive_rejections >= 2;
+    let rejection_reason = has_rejection_streak
+        .then(|| {
+            person
+                .last_rejection_reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+        })
+        .flatten();
+
     let fill = if selected {
         p.panel
             .lerp_to_gamma(hue, if dark { 0.12_f32 } else { 0.065_f32 })
+    } else if has_rejection_streak {
+        p.panel
+            .lerp_to_gamma(CORAL, if dark { 0.08_f32 } else { 0.048_f32 })
     } else if is_live {
         p.panel
             .lerp_to_gamma(hue, if dark { 0.065_f32 } else { 0.035_f32 })
@@ -4535,6 +4553,9 @@ fn paint_mind_card_with_delta(
     };
     let border_col = if selected {
         p.ink_on(hue, fill)
+    } else if has_rejection_streak {
+        p.border
+            .lerp_to_gamma(p.ink(CORAL), if dark { 0.72_f32 } else { 0.62_f32 })
     } else if is_live {
         p.border_for(hue)
     } else {
@@ -4542,6 +4563,8 @@ fn paint_mind_card_with_delta(
     };
     let stroke_w = if selected {
         1.35_f32
+    } else if has_rejection_streak {
+        1.25_f32
     } else if is_live {
         1.05_f32
     } else {
@@ -4564,6 +4587,14 @@ fn paint_mind_card_with_delta(
     let rev_strip_h = 30.0_f32;
     let row_weather_h = 20.0_f32;
     let base_h = row1_h + gap_y + row2_h + gap_y;
+    let rej_banner_h = 18.0_f32;
+    let show_rej_banner =
+        rejection_reason.is_some() && inner_h >= base_h + gap_y + rej_banner_h + 16.0_f32;
+    let rej_h = if show_rej_banner {
+        gap_y + rej_banner_h
+    } else {
+        0.0_f32
+    };
 
     let has_cmd = live_or_last_cmd.is_some();
     let has_rev = latest_rev.is_some() && delta_service.is_some();
@@ -4602,8 +4633,11 @@ fn paint_mind_card_with_delta(
     let has_weather_content =
         person.vad.is_some() || !person.top_drives.is_empty() || has_passing;
     let has_weather = has_weather_content
-        && inner_h >= base_h + row4_h + 36.0_f32 + gap_y + row_weather_h;
-    let fixed_h = base_h + row4_h + if has_weather { gap_y + row_weather_h } else { 0.0_f32 };
+        && inner_h >= base_h + rej_h + row4_h + 36.0_f32 + gap_y + row_weather_h;
+    let fixed_h = base_h
+        + rej_h
+        + row4_h
+        + if has_weather { gap_y + row_weather_h } else { 0.0_f32 };
     let pane_h = (inner_h - fixed_h).max(0.0_f32);
 
     // Pre-fetch visible latest delta ONLY when rendering the embedded change strip.
@@ -4645,7 +4679,8 @@ fn paint_mind_card_with_delta(
                     ui.set_max_height(inner_h);
                     ui.spacing_mut().item_spacing.y = gap_y;
 
-                    // Row 1 (24px fixed): Breathing sigil + Name + Status pill | Phase stepper + Elapsed/Rate
+                    // Row 1 (24px fixed): Breathing sigil + Name + Status pill + optional rejection pill | Phase stepper + Elapsed/Rate
+                    let mut rej_chip_rect: Option<Rect> = None;
                     let hdr = ui
                         .allocate_ui_with_layout(
                             vec2(inner_w, row1_h),
@@ -4688,6 +4723,14 @@ fn paint_mind_card_with_delta(
                                     .min(inner_w * right_cap_frac);
 
                                 let state_chip_w = measure_mini_state_chip_width(ui, person.state);
+                                let rej_chip_w = if has_rejection_streak {
+                                    measure_mini_rejection_chip_width(
+                                        ui,
+                                        person.consecutive_rejections,
+                                    ) + 6.0_f32
+                                } else {
+                                    0.0_f32
+                                };
                                 let name_floor = if inner_w < 280.0_f32 {
                                     58.0_f32
                                 } else {
@@ -4697,6 +4740,7 @@ fn paint_mind_card_with_delta(
                                     - 24.0_f32
                                     - 6.0_f32
                                     - state_chip_w
+                                    - rej_chip_w
                                     - 6.0_f32
                                     - right_min_w
                                     - 8.0_f32)
@@ -4729,6 +4773,14 @@ fn paint_mind_card_with_delta(
                                 ));
 
                                 paint_mini_state_chip(ui, person.state, p, dark);
+                                if has_rejection_streak {
+                                    rej_chip_rect = Some(paint_mini_rejection_chip(
+                                        ui,
+                                        person.consecutive_rejections,
+                                        p,
+                                        dark,
+                                    ));
+                                }
 
                                 let rem_w = ui.available_width();
                                 if rem_w >= 44.0_f32 {
@@ -4787,7 +4839,36 @@ fn paint_mind_card_with_delta(
                         .response
                         .interact(Sense::click())
                         .on_hover_cursor(CursorIcon::PointingHand);
-                    if hdr.clicked() {
+                    let mut rej_chip_acted = false;
+                    if let Some(r_rect) = rej_chip_rect {
+                        let rej_tip = match rejection_reason {
+                            Some(why) => format!(
+                                "{} consecutive rejected decisions · Click to inspect\n{why}",
+                                person.consecutive_rejections
+                            ),
+                            None => format!(
+                                "{} consecutive rejected decisions · Click to inspect",
+                                person.consecutive_rejections
+                            ),
+                        };
+                        let r_resp = ui
+                            .interact(
+                                r_rect,
+                                ui.id().with(("mind-rej-chip", &person.id)),
+                                Sense::click(),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(rej_tip);
+                        if r_resp.clicked() {
+                            if let Some(seq) = person.last_rejection_seq {
+                                interaction.open_rejection_seq = Some(seq);
+                            } else {
+                                interaction.focus_persona = true;
+                            }
+                            rej_chip_acted = true;
+                        }
+                    }
+                    if !rej_chip_acted && hdr.clicked() {
                         interaction.focus_persona = true;
                     }
 
@@ -4850,6 +4931,61 @@ fn paint_mind_card_with_delta(
                             }
                         },
                     );
+
+                    // Optional coral rejection reason strip (18px fixed) when persona has >= 2 consecutive rejections
+                    if show_rej_banner {
+                        if let Some(reason) = rejection_reason {
+                            let rej_fill = widgets::dual_wash(p, dark, CORAL);
+                            let rej_ink = p.ink_on(CORAL, rej_fill);
+                            let char_budget =
+                                ((inner_w / 6.8_f32).floor() as usize).clamp(24, 110);
+                            let line = format!("Rejected: {}", clip(reason, char_budget));
+                            let (strip_r, strip_resp) = ui.allocate_exact_size(
+                                vec2(inner_w, rej_banner_h),
+                                Sense::click(),
+                            );
+                            let painter = ui.painter().with_clip_rect(strip_r);
+                            painter.rect_filled(strip_r, CornerRadius::same(5), rej_fill);
+                            painter.rect_stroke(
+                                strip_r,
+                                CornerRadius::same(5),
+                                Stroke::new(0.75_f32, widgets::dual_border(p, dark, CORAL)),
+                                StrokeKind::Inside,
+                            );
+                            let galley = WidgetText::from(
+                                RichText::new(&line).size(10.5_f32).color(rej_ink),
+                            )
+                            .into_galley(
+                                ui,
+                                Some(TextWrapMode::Truncate),
+                                (inner_w - 12.0_f32).max(40.0_f32),
+                                TextStyle::Small,
+                            );
+                            painter.galley(
+                                pos2(
+                                    strip_r.left() + 6.0_f32,
+                                    strip_r.center().y - galley.size().y * 0.5_f32,
+                                ),
+                                galley,
+                                rej_ink,
+                            );
+                            let tip = format!(
+                                "{} consecutive rejected decisions · Click to inspect\n{reason}",
+                                person.consecutive_rejections
+                            );
+                            if strip_resp
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text(tip)
+                                .clicked()
+                            {
+                                if let Some(seq) = person.last_rejection_seq {
+                                    interaction.open_rejection_seq = Some(seq);
+                                } else {
+                                    interaction.focus_persona = true;
+                                }
+                            }
+                        }
+                    }
 
                     // Row 3 (flex >= 44px): Live Streaming Draft OR Real Previous Response / Stance Well
                     if pane_h >= 16.0_f32 {
@@ -5906,6 +6042,50 @@ fn paint_mini_state_chip(ui: &mut Ui, state: NowState, p: theme::Palette, dark: 
         g,
         ink,
     );
+}
+
+fn measure_mini_rejection_chip_width(ui: &Ui, count: u32) -> f32 {
+    let label = format!("{count} rejected");
+    WidgetText::from(RichText::new(label).monospace().size(9.0_f32).strong())
+        .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small)
+        .size()
+        .x
+        .ceil()
+        + 10.0_f32
+}
+
+fn paint_mini_rejection_chip(
+    ui: &mut Ui,
+    count: u32,
+    p: theme::Palette,
+    dark: bool,
+) -> Rect {
+    let fill = widgets::dual_wash(p, dark, CORAL);
+    let ink = p.ink_on(CORAL, fill);
+    let label = format!("{count} rejected");
+    let g = WidgetText::from(
+        RichText::new(label)
+            .monospace()
+            .size(9.0_f32)
+            .strong()
+            .color(ink),
+    )
+    .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+    let sz = g.size();
+    let (r, _) = ui.allocate_exact_size(vec2(sz.x + 10.0_f32, 15.0_f32), Sense::hover());
+    ui.painter().rect(
+        r,
+        CornerRadius::same(7),
+        fill,
+        Stroke::new(0.8_f32, widgets::dual_border(p, dark, CORAL)),
+        StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        pos2(r.center().x - sz.x * 0.5_f32, r.center().y - sz.y * 0.5_f32),
+        g,
+        ink,
+    );
+    r
 }
 
 #[allow(clippy::too_many_arguments)]

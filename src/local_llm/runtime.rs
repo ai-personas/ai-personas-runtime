@@ -2604,7 +2604,7 @@ async fn launch_llama_server(
         .arg("--slot-prompt-similarity")
         .arg("0.10")
         .arg("--checkpoint-min-step")
-        .arg("2048")
+        .arg("1024")
         .arg("--ctx-checkpoints")
         .arg("16")
         .arg("--jinja")
@@ -2646,8 +2646,17 @@ async fn launch_llama_server(
     }
 
     let help_text = binary_help_text(bin_path, lib_dir);
-    if cfg.cache_ram_mib > 0 && help_text.contains("--cache-idle-slots") {
-        cmd.arg("--cache-idle-slots");
+    let kv_unified_oversubscribed = cfg
+        .kv_unified_per_slot
+        .is_some_and(|p| cfg.ctx_size < p.saturating_mul(cfg.parallel_slots));
+    if kv_unified_oversubscribed {
+        if cfg.cache_ram_mib > 0 && help_text.contains("--cache-idle-slots") {
+            cmd.arg("--cache-idle-slots");
+        }
+    } else if help_text.contains("--no-cache-idle-slots")
+        || help_text.contains("--[no-]cache-idle-slots")
+    {
+        cmd.arg("--no-cache-idle-slots");
     }
     if help_text.contains("--cors-origins") {
         cmd.arg("--cors-origins").arg("localhost");

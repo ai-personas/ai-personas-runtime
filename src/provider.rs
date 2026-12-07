@@ -1197,6 +1197,12 @@ pub struct ProviderRequest {
     /// Never place retrieved or persona-authored material in that prefix.
     /// None sends the complete prompt in one user message.
     pub reusable_prefix_bytes: Option<usize>,
+    /// Optional secondary byte boundary inside `prompt` (strictly after `reusable_prefix_bytes`)
+    /// separating multi-turn stable persona/workspace context from per-turn volatile tail fields.
+    /// Local Chat Completions runtimes whose chat template supports consecutive user messages
+    /// (e.g. Qwen/ChatML/Llama-3) split at this boundary so hybrid/recurrent KV checkpoints retain
+    /// the stable prefix across turns. Other transports ignore it.
+    pub stable_user_prefix_bytes: Option<usize>,
     pub input_history: Option<InputHistory>,
     pub images: Vec<ImageInput>,
     /// The unconstrained object schema selects JSON-object transport. Native
@@ -1700,12 +1706,14 @@ fn current_input(
     Ok(input)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn response_only_body(
     profile: &WireProfile,
     model: &str,
     effort: &str,
     prompt: &str,
     reusable_prefix_bytes: Option<usize>,
+    stable_user_prefix_bytes: Option<usize>,
     images: &[ImageInput],
     input_history: Option<&InputHistory>,
     schema: &Value,
@@ -1713,16 +1721,29 @@ fn response_only_body(
 ) -> Result<Value, Failure> {
     let ordinary = [false, true].into_iter()
         .any(|needs| schema == &crate::protocol::ordinary_provider_schema(needs));
-    response_only_body_for_contract(profile, model, effort, prompt, reusable_prefix_bytes,
-        images, input_history, schema, max_output_tokens, ordinary)
+    response_only_body_for_contract(
+        profile,
+        model,
+        effort,
+        prompt,
+        reusable_prefix_bytes,
+        stable_user_prefix_bytes,
+        images,
+        input_history,
+        schema,
+        max_output_tokens,
+        ordinary,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn response_only_body_for_contract(
     profile: &WireProfile,
     model: &str,
     effort: &str,
     prompt: &str,
     reusable_prefix_bytes: Option<usize>,
+    stable_user_prefix_bytes: Option<usize>,
     images: &[ImageInput],
     input_history: Option<&InputHistory>,
     schema: &Value,
@@ -1733,7 +1754,18 @@ fn response_only_body_for_contract(
         return messages::body(profile, model, effort, prompt, reusable_prefix_bytes, images, input_history, schema, max_output_tokens);
     }
     if profile.id == AccessMode::LocalLlm.profile() {
-        return chat_completions::body(profile, model, effort, prompt, reusable_prefix_bytes, images, input_history, schema, max_output_tokens);
+        return chat_completions::body(
+            profile,
+            model,
+            effort,
+            prompt,
+            reusable_prefix_bytes,
+            stable_user_prefix_bytes,
+            images,
+            input_history,
+            schema,
+            max_output_tokens,
+        );
     }
     let format = if schema == &json_object_schema() {
         json!({"type":"json_object"})
@@ -1887,6 +1919,7 @@ pub(crate) fn response_only_request_matches(
                     effort,
                     prompt,
                     reusable_prefix_bytes,
+                    None,
                     images,
                     input_history,
                     schema,
@@ -1925,6 +1958,7 @@ impl ModelProvider for DirectProvider {
                 &settings.effort,
                 &request.prompt,
                 request.reusable_prefix_bytes,
+                request.stable_user_prefix_bytes,
                 &request.images,
                 request.input_history.as_ref(),
                 &request.output_schema,

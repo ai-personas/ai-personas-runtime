@@ -309,7 +309,10 @@ pub struct App {
     export_generation: u64,
 }
 fn operator_call(root:&std::path::Path,operator:&str,command:Command,request:Option<&str>)->Result<Value,String>{
-    let runtime=tokio::runtime::Runtime::new().map_err(|e|e.to_string())?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
     runtime.block_on(cli::execute_with_request(root,operator,command,request)).map_err(|e|e.to_string())
 }
 fn workspace_has_unsettled_work(root: &std::path::Path) -> Result<bool, String> {
@@ -350,6 +353,7 @@ impl App {
         gl: Option<&Arc<eframe::glow::Context>>,
         operator: String,
     ) -> Self {
+        design::init_gl_renderer(gl.map(|g| &**g));
         let operator = operator.trim().to_owned();
         let folder = root.file_name().unwrap_or_default().to_string_lossy();
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{operator} · {folder} — Persona Studio")));
@@ -681,7 +685,11 @@ impl App {
                             Duration::from_millis(if pending_backfill {
                                 15
                             } else if is_live || in_burst {
-                                80
+                                if design::is_software_gl() {
+                                    220
+                                } else {
+                                    80
+                                }
                             } else if any_pending {
                                 250
                             } else {
@@ -878,13 +886,29 @@ impl App {
         self.following=Some((work.clone(),finish.clone()));
         self.nudge_monitor();
         std::thread::spawn(move ||{
-            let result=tokio::runtime::Runtime::new().map_err(|e|e.to_string()).and_then(|runtime|
-                runtime.block_on(async {
-                    match work {
-                        Some(work) => ai_personas::neural::runner::follow_activity(&root,&work,&finish).await,
-                        None => ai_personas::neural::runner::follow_workspace(&root,&finish).await,
-                    }
-                }).map_err(|e|e.to_string()));
+            let result = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(3)
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())
+                .and_then(|runtime| {
+                    runtime
+                        .block_on(async {
+                            match work {
+                                Some(work) => {
+                                    ai_personas::neural::runner::follow_activity(
+                                        &root, &work, &finish,
+                                    )
+                                    .await
+                                }
+                                None => {
+                                    ai_personas::neural::runner::follow_workspace(&root, &finish)
+                                        .await
+                                }
+                            }
+                        })
+                        .map_err(|e| e.to_string())
+                });
             let _=tx.send(Update::RunDone(result));ctx.request_repaint();
         });
     }
@@ -929,7 +953,10 @@ impl App {
         std::thread::spawn(move || {
             let result = if let Some(overrides) = connection_override {
                 (|| -> Result<Value, String> {
-                    let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| e.to_string())?;
                     if let Command::ConnectCodex(ref route) = command {
                         if workspace_has_unsettled_work(&root)? {
                             return Err(

@@ -93,10 +93,30 @@ impl Event {
     }
 
     fn record_matches(&self, record: &Value) -> bool {
+        let Some(obj) = record.as_object() else {
+            return false;
+        };
+        let allowed_extra = obj
+            .get("already_replied_by_you")
+            .is_none_or(Value::is_boolean);
+        let expected_len = if obj.contains_key("already_replied_by_you") {
+            10
+        } else {
+            9
+        };
+        if !allowed_extra || obj.len() != expected_len {
+            return false;
+        }
         let reference = self.reference();
-        *record == json!({"reference":reference,"work":self.work,
-            "actor":self.actor,"target":self.target,"kind":self.kind,"invocation":self.invocation,
-            "time":self.created,"source":format!("object:{}",self.digest),"body":self.body})
+        record["reference"] == reference
+            && record["work"] == self.work
+            && record["actor"] == self.actor
+            && record["target"] == self.target
+            && record["kind"] == self.kind
+            && record["invocation"] == json!(self.invocation)
+            && record["time"] == self.created
+            && record["source"] == format!("object:{}", self.digest)
+            && record["body"] == self.body
     }
 
     fn request(&self, db: &Connection) -> Result<Option<String>> {

@@ -161,6 +161,12 @@ pub(crate) struct PersonaNow {
     pub waiting_on: Option<String>,
     /// Active pause reason (runtime failure summary or operator hold reason) when paused.
     pub pause_reason: Option<String>,
+    /// Number of consecutive `decision_rejected` events since the last accepted turn or operator intervention.
+    pub consecutive_rejections: u32,
+    /// Sequence number of the latest consecutive `decision_rejected` event.
+    pub last_rejection_seq: Option<i64>,
+    /// Reason from the latest consecutive `decision_rejected` event.
+    pub last_rejection_reason: Option<String>,
     /// First remaining item from its last self-judgment.
     pub next_step: Option<String>,
     /// Full remaining list from its last self-judgment.
@@ -415,8 +421,21 @@ pub(crate) enum NeedKind {
     Request,
     /// A scheduling control is not running.
     Paused,
+    /// Persona is stuck in consecutive rejected decisions.
+    RejectionLoop { seq: Option<i64>, count: u32 },
     /// Delivery edition without an operator review.
     Review,
+}
+
+impl NeedKind {
+    fn sort_rank(self) -> u8 {
+        match self {
+            Self::Request => 0,
+            Self::Paused => 1,
+            Self::RejectionLoop { .. } => 2,
+            Self::Review => 3,
+        }
+    }
 }
 
 /// Something only the operator can unblock.
@@ -1698,6 +1717,47 @@ impl AuthoredAcc {
     }
 }
 
+#[derive(Default, Clone, Debug)]
+struct RejectionAcc {
+    /// Highest `seq` of an accepted persona turn event or operator intervention.
+    last_reset_seq: Option<i64>,
+    /// Observed `decision_rejected` events strictly newer than `last_reset_seq`, keyed by `seq`.
+    rejections: BTreeMap<i64, Option<String>>,
+}
+
+impl RejectionAcc {
+    fn observe_rejection(&mut self, seq: i64, reason: Option<String>) {
+        if self.last_reset_seq.is_some_and(|r| seq <= r) {
+            return;
+        }
+        self.rejections.insert(seq, reason);
+    }
+
+    fn observe_reset(&mut self, seq: i64) {
+        if self.last_reset_seq.is_none_or(|r| seq > r) {
+            self.last_reset_seq = Some(seq);
+            self.rejections.retain(|&q, _| q > seq);
+        }
+    }
+
+    fn count(&self) -> u32 {
+        self.rejections.len().min(u32::MAX as usize) as u32
+    }
+
+    fn last_seq(&self) -> Option<i64> {
+        self.rejections.keys().next_back().copied()
+    }
+
+    fn snapshot(&self) -> (u32, Option<i64>, Option<String>) {
+        let count = self.count();
+        if let Some((&seq, reason)) = self.rejections.iter().next_back() {
+            (count, Some(seq), reason.clone())
+        } else {
+            (0, None, None)
+        }
+    }
+}
+
 #[derive(Default)]
 struct RecentDirty {
     dialogue: bool,
@@ -1818,6 +1878,8 @@ pub(crate) struct Builder {
     issued: BTreeMap<String, (i64, i64)>,
     appraisal_reason_by_work: BTreeMap<(String, String), (i64, String)>,
     appraisal_reason: BTreeMap<String, (i64, String)>,
+    rejections_by_work: BTreeMap<(String, String), RejectionAcc>,
+    rejections_by_persona: BTreeMap<String, RejectionAcc>,
     recent_tools: BTreeMap<String, Vec<(i64, String)>>,
     hottest_peer_edge: Option<(String, String, i64, i64)>,
     // Precomputed O(1) recent-event indices (newest seq first).
@@ -1952,6 +2014,42 @@ impl Builder {
             persona_idx.entry(p.id.clone()).or_insert(i);
         }
         let workspace_route_label = derive_workspace_route_label(&personas);
+        let has_rejection_loop = personas.iter().any(|p| p.consecutive_rejections >= 2);
+        let (needs, need_idx, urgent_need_count) = if has_rejection_loop {
+            let mut merged: Vec<Need> = self.needs.iter().cloned().collect();
+            for p in &personas {
+                if p.consecutive_rejections >= 2 {
+                    merged.push(Need {
+                        kind: NeedKind::RejectionLoop {
+                            seq: p.last_rejection_seq,
+                            count: p.consecutive_rejections,
+                        },
+                        urgent: true,
+                        reference: format!("rejection:{}", p.id),
+                        work: p.work.clone(),
+                        persona: Some(p.id.clone()),
+                        title: format!("{} · {} rejected", p.label, p.consecutive_rejections),
+                        detail: p.last_rejection_reason.clone().unwrap_or_else(|| {
+                            format!("{} consecutive decisions rejected", p.consecutive_rejections)
+                        }),
+                        seq: p.last_rejection_seq,
+                    });
+                }
+            }
+            merged.sort_by_key(|n| (!n.urgent, n.kind.sort_rank(), std::cmp::Reverse(n.seq)));
+            let mut idx: BTreeMap<String, usize> = BTreeMap::new();
+            for (i, n) in merged.iter().enumerate() {
+                idx.entry(n.reference.clone()).or_insert(i);
+            }
+            let urgent_count = merged.iter().filter(|n| n.urgent).count();
+            (SharedVec::from_vec(merged), Arc::new(idx), urgent_count)
+        } else {
+            (
+                self.needs.clone(),
+                Arc::clone(&self.need_idx),
+                self.urgent_need_count,
+            )
+        };
         let model = Arc::new(StageModel {
             generation: self.generation,
             timeline_generation: self.timeline_generation,
@@ -1964,8 +2062,8 @@ impl Builder {
             outcomes: self.outcomes.clone(),
             deliveries: self.deliveries.clone(),
             edges: self.edges.clone(),
-            needs: self.needs.clone(),
-            urgent_need_count: self.urgent_need_count,
+            needs,
+            urgent_need_count,
             unreviewed_partial_count: self.unreviewed_partial_count,
             timeline: Arc::clone(&self.timeline),
             recent_dialogue: Arc::clone(&self.recent_dialogue),
@@ -1984,7 +2082,7 @@ impl Builder {
             work_idx: Arc::clone(&self.work_idx),
             outcome_idx: Arc::clone(&self.outcome_idx),
             delivery_idx: Arc::clone(&self.delivery_idx),
-            need_idx: Arc::clone(&self.need_idx),
+            need_idx,
         });
         if !runner_unchanged {
             self.last_runner = Some(RunnerKey::from_observation(runner));
@@ -2090,6 +2188,59 @@ impl Builder {
                 .entry(entry.actor.clone())
                 .or_default()
                 .observe(seq, created, &entry.summary, self.seed_cursor);
+        }
+        if kind == "decision_rejected" && !target.is_empty() && target != "*" {
+            let reason = event["body"]["reason"]
+                .as_str()
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .map(|r| clip(r, 240));
+            if !work.is_empty() {
+                self.rejections_by_work
+                    .entry((work.to_owned(), target.to_owned()))
+                    .or_default()
+                    .observe_rejection(seq, reason.clone());
+            }
+            self.rejections_by_persona
+                .entry(target.to_owned())
+                .or_default()
+                .observe_rejection(seq, reason);
+        } else if matches!(kind, "user_message" | "explicit_resume")
+            && !target.is_empty()
+            && target != "*"
+        {
+            if !work.is_empty() {
+                self.rejections_by_work
+                    .entry((work.to_owned(), target.to_owned()))
+                    .or_default()
+                    .observe_reset(seq);
+            }
+            self.rejections_by_persona
+                .entry(target.to_owned())
+                .or_default()
+                .observe_reset(seq);
+        } else if !event["invocation"].is_null()
+            && !actor.is_empty()
+            && actor != "runtime"
+            && !matches!(
+                kind,
+                "appraisal_selected"
+                    | "decision_rejected"
+                    | "provider_failure"
+                    | "runner_failure"
+                    | "inference_recovery_scheduled"
+            )
+        {
+            if !work.is_empty() {
+                self.rejections_by_work
+                    .entry((work.to_owned(), actor.to_owned()))
+                    .or_default()
+                    .observe_reset(seq);
+            }
+            self.rejections_by_persona
+                .entry(actor.to_owned())
+                .or_default()
+                .observe_reset(seq);
         }
         if kind == "appraisal_selected" {
             if let Some(reason) = event["body"]["reason"]
@@ -2820,7 +2971,7 @@ impl Builder {
                 seq: d.issued_seq,
             });
         }
-        needs.sort_by_key(|n| (!n.urgent, n.kind, std::cmp::Reverse(n.seq)));
+        needs.sort_by_key(|n| (!n.urgent, n.kind.sort_rank(), std::cmp::Reverse(n.seq)));
         let mut need_idx: BTreeMap<String, usize> = BTreeMap::new();
         for (i, n) in needs.iter().enumerate() {
             need_idx.entry(n.reference.clone()).or_insert(i);
@@ -3704,6 +3855,38 @@ impl Builder {
                     .get(id)
                     .map(|trail| trail.iter().map(|(_, name)| name.clone()).collect())
                     .unwrap_or_default();
+                let rejection_acc: Option<&RejectionAcc> = work
+                    .as_deref()
+                    .and_then(|w| self.rejections_by_work.get(&(w.to_owned(), id.clone())))
+                    .filter(|acc| acc.count() > 0)
+                    .or_else(|| {
+                        works
+                            .iter()
+                            .map(String::as_str)
+                            .chain(
+                                mine.iter()
+                                    .filter(|p| {
+                                        p["declined"] != true
+                                            && p["departure"].is_null()
+                                            && p["closed_by_activity"].is_null()
+                                    })
+                                    .map(|p| s(p, "work"))
+                                    .filter(|w| !w.is_empty() && self.open_works.contains(*w)),
+                            )
+                            .filter_map(|w| {
+                                self.rejections_by_work.get(&(w.to_owned(), id.clone()))
+                            })
+                            .filter(|acc| acc.count() > 0)
+                            .max_by_key(|acc| (acc.count(), acc.last_seq()))
+                    })
+                    .or_else(|| {
+                        (work.is_none() && mine.is_empty())
+                            .then(|| self.rejections_by_persona.get(id))
+                            .flatten()
+                            .filter(|acc| acc.count() > 0)
+                    });
+                let (consecutive_rejections, last_rejection_seq, last_rejection_reason) =
+                    rejection_acc.map_or((0, None, None), RejectionAcc::snapshot);
                 let live = state.is_live();
                 let color = super::super::persona_color(id);
                 let mut sigil = design::PersonaSigilSpec::seeded(id);
@@ -3725,6 +3908,9 @@ impl Builder {
                     work,
                     waiting_on,
                     pause_reason,
+                    consecutive_rejections,
+                    last_rejection_seq,
+                    last_rejection_reason,
                     next_step,
                     remaining,
                     draft,

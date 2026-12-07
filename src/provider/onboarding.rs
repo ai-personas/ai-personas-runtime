@@ -130,6 +130,7 @@ pub(crate) fn request(
         effort,
         &prompt,
         None,
+        None,
         &[],
         None,
         &schema,

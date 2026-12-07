@@ -26,25 +26,52 @@ fn user_message(text: &str, images: &[ImageInput]) -> Value {
     }
 }
 
+/// Whether the local model's Jinja chat template supports consecutive `role: "user"`
+/// messages without throwing a strict-alternation error. Templates like Mistral/Mixtral
+/// and Gemma enforce strict user/assistant alternation, whereas Qwen/ChatML/Llama-3/Phi/GPT-OSS
+/// accept consecutive user messages so `llama.cpp` hybrid/recurrent KV checkpoints can
+/// preserve the stable persona/workspace prefix across turns.
+fn supports_consecutive_user_messages(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    !["mistral", "mixtral", "gemma"]
+        .iter()
+        .any(|strict| lower.contains(strict))
+}
+
 pub(super) fn current_messages(
     profile: &WireProfile,
+    model: &str,
     prompt: &str,
     reusable_prefix_bytes: Option<usize>,
+    stable_user_prefix_bytes: Option<usize>,
     images: &[ImageInput],
 ) -> Result<Vec<Value>, Failure> {
-    let mut out = Vec::with_capacity(2);
-    let changing_text = if let Some(boundary) = reusable_prefix_bytes {
+    let mut out = Vec::with_capacity(3);
+    let (prefix_offset, changing_text) = if let Some(boundary) = reusable_prefix_bytes {
         if boundary == 0 || boundary >= prompt.len() || !prompt.is_char_boundary(boundary) {
             return Err(Failure::Configuration);
         }
         let (prefix, changing) = prompt.split_at(boundary);
         let sys = format!("{}\n\n{prefix}", profile.instructions);
         out.push(json!({"role": "system", "content": sys}));
-        changing
+        (boundary, changing)
     } else {
         out.push(json!({"role": "system", "content": profile.instructions}));
-        prompt
+        (0, prompt)
     };
+    if images.is_empty() && supports_consecutive_user_messages(model) {
+        if let Some(split) = stable_user_prefix_bytes {
+            if split > prefix_offset && split < prompt.len() && prompt.is_char_boundary(split) {
+                let rel = split - prefix_offset;
+                let (stable_part, volatile_part) = changing_text.split_at(rel);
+                if !stable_part.is_empty() && !volatile_part.is_empty() {
+                    out.push(user_message(stable_part, images));
+                    out.push(user_message(volatile_part, images));
+                    return Ok(out);
+                }
+            }
+        }
+    }
     out.push(user_message(changing_text, images));
     Ok(out)
 }
@@ -56,17 +83,40 @@ pub(super) fn append_turn(
     reusable_prefix_bytes: Option<usize>,
     images: &[ImageInput],
 ) -> Result<(), Failure> {
-    let mut current = current_messages(profile, prompt, reusable_prefix_bytes, images)?;
+    append_turn_with_split(messages, profile, "", prompt, reusable_prefix_bytes, None, images)
+}
+
+fn append_turn_with_split(
+    messages: &mut Vec<Value>,
+    profile: &WireProfile,
+    model: &str,
+    prompt: &str,
+    reusable_prefix_bytes: Option<usize>,
+    stable_user_prefix_bytes: Option<usize>,
+    images: &[ImageInput],
+) -> Result<(), Failure> {
+    let mut current = current_messages(
+        profile,
+        model,
+        prompt,
+        reusable_prefix_bytes,
+        stable_user_prefix_bytes,
+        images,
+    )?;
     if messages.is_empty() {
         messages.extend(current);
     } else if messages[0]["role"] != "system" {
-        let user = current.pop().ok_or(Failure::Configuration)?;
-        let system = current.pop().ok_or(Failure::Configuration)?;
+        if current.len() < 2 {
+            return Err(Failure::Configuration);
+        }
+        let system = current.remove(0);
         messages.insert(0, system);
-        messages.push(user);
+        messages.extend(current);
     } else if messages[0] == current[0] {
-        let user = current.pop().ok_or(Failure::Configuration)?;
-        messages.push(user);
+        if current.len() < 2 {
+            return Err(Failure::Configuration);
+        }
+        messages.extend(current.into_iter().skip(1));
     } else {
         // System prompt or reusable prefix changed since turn 0: keep messages[0]
         // intact for KV cache reuse and send the full prompt in this user turn so
@@ -183,30 +233,36 @@ fn schema_property_rank(key: &str) -> usize {
         "leading_drives" => 4,
         "restrained_axes" => 5,
         "discretionary_effect" => 6,
-        // Work judgment & Appraisal fields
+        // Work judgment & Assessment probe fields
         "work" => 10,
         "status" => 11,
+        "judgment" => 11,
         "work_choice" => 12,
+        "proposed_action" => 12,
         "open_result" => 13,
+        "communication" => 13,
         "basis" => 14,
+        "remaining_uncertainty" => 14,
         "independent" => 15,
         "considered_experience" => 16,
-        "examining" => 17,
-        "behavior" => 18,
         // Model transition BEFORE operations & maintenance so activate vs preserve
         // drives whether operations are emitted on Turn 2+ bootstrap and active turns.
         "next_model" => 19,
         // Operations BEFORE maintenance so operation IDs exist before being cited
         "operations" => 20,
-        // Operation fields: id -> tool -> input (ALWAYS tool before input!)
+        // Operation & anchor fields: id -> tool -> input; decision -> outcome -> base -> question
         "id" => 21,
+        "decision" => 21,
         "tool" => 22,
+        "outcome" => 22,
         // peer.respond input: accept -> commitment -> reason
-        "accept" => 23,
-        "commitment" => 24,
         // persona.initialize input: package -> named_parameters
+        "accept" => 23,
         "package" => 23,
+        "base" => 23,
+        "commitment" => 24,
         "persona" => 24,
+        "question" => 24,
         "contract" => 25,
         "predecessor" => 26,
         "hidden_units" => 27,
@@ -221,28 +277,44 @@ fn schema_property_rank(key: &str) -> usize {
         "expected" => 35,
         "named_parameters" => 36,
         "parameters" => 37,
-        // Maintenance & model transition secondary fields
+        // Maintenance, trial, behavior plan, & model transition secondary fields
         "persona_maintenance" => 40,
+        "plan" => 40,
         "asset_maintenance" => 41,
+        "when" => 41,
+        "model" => 42,
+        "approach" => 42,
         "candidate" => 43,
+        "alternative" => 43,
         "expected_model" => 44,
+        "watch_for" => 44,
         "current_development" => 45,
+        "edits" => 45,
         "follow_up" => 46,
-        // Context & appraisal
+        "prediction" => 46,
+        "preserve" => 47,
+        "alternative_explanation" => 48,
+        "protect" => 49,
+        // Context, excerpt, & appraisal
         "next_context" => 50,
         "appraisal" => 51,
+        "reference" => 51,
         "axis" => 52,
+        "start" => 52,
         "value" => 53,
+        "end" => 53,
         "features" => 54,
         "alternatives" => 55,
         "evaluation" => 56,
         "tools" => 57,
         "references" => 58,
         "working_note" => 59,
-        // Reply & Continuation LAST
-        "reply_to" => 60,
-        "reply" => 61,
-        "continuation" => 62,
+        // Reply -> ReplyTo -> Examining -> Behavior -> Continuation LAST
+        "reply" => 60,
+        "reply_to" => 61,
+        "examining" => 62,
+        "behavior" => 63,
+        "continuation" => 65,
         // Common secondary fields
         "action" => 70,
         "purpose" => 71,
@@ -251,6 +323,7 @@ fn schema_property_rank(key: &str) -> usize {
         "interpretation" => 74,
         "remaining" => 75,
         "reconsideration" => 76,
+        "revisit" => 76,
         "condition" => 77,
         "at_unix" => 78,
         "event_kind" => 79,
@@ -317,12 +390,14 @@ pub(super) fn encode_body(body: &Value) -> Result<Vec<u8>, Failure> {
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn body(
     profile: &WireProfile,
     model: &str,
     effort: &str,
     prompt: &str,
     reusable_prefix_bytes: Option<usize>,
+    stable_user_prefix_bytes: Option<usize>,
     images: &[ImageInput],
     input_history: Option<&InputHistory>,
     schema: &Value,
@@ -335,7 +410,15 @@ pub(super) fn body(
         .map(|h| h.items(model, profile))
         .transpose()?
         .unwrap_or_default();
-    append_turn(&mut messages, profile, prompt, reusable_prefix_bytes, images)?;
+    append_turn_with_split(
+        &mut messages,
+        profile,
+        model,
+        prompt,
+        reusable_prefix_bytes,
+        stable_user_prefix_bytes,
+        images,
+    )?;
 
     let response_format = if schema == &json_object_schema() {
         json!({"type": "json_object"})

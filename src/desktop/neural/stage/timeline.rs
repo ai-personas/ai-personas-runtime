@@ -1783,6 +1783,11 @@ fn row(
             // Crisp truncated summary.
             let summary_color = if selected {
                 p.text
+            } else if matches!(
+                e.kind.as_str(),
+                "decision_rejected" | "provider_failure" | "runner_failure"
+            ) {
+                p.ink_on(CORAL, base_bg)
             } else {
                 p.text.lerp_to_gamma(p.muted, 0.35_f32)
             };
@@ -1844,13 +1849,18 @@ fn row(
 }
 
 fn kind_pill(e: &Entry, p: theme::Palette) -> (&'static str, Color32) {
-    if e.kind == "delivery_check" {
-        let tone = if e.summary.starts_with("Check failed") {
-            CORAL
-        } else {
-            theme::GREEN
-        };
-        return ("check", tone);
+    match e.kind.as_str() {
+        "decision_rejected" => return ("rejected", CORAL),
+        "provider_failure" | "runner_failure" => return ("error", CORAL),
+        "delivery_check" => {
+            let tone = if e.summary.starts_with("Check failed") {
+                CORAL
+            } else {
+                theme::GREEN
+            };
+            return ("check", tone);
+        }
+        _ => {}
     }
     match e.kind_group {
         EntryKind::Dialogue => ("msg", p.accent),

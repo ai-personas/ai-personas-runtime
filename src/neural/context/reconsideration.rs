@@ -6,7 +6,7 @@ use crate::neural::{
     protocol::{Continuation, Judgment, Participation},
     Result,
 };
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
 /// Only the owner's known input values, not the evidence bodies, interpretations
@@ -104,6 +104,12 @@ pub(super) fn frame(db: &Connection, part: &Participation, data: &Value) -> Resu
     // The roster already supplies outgoing desk reports. The reply index, in
     // contrast, supplies addresses only. Restore the incoming operator turn,
     // not just its last sentence, and only to its intended recipient.
+    let latest_own_user_reply_seq: i64 = db.query_row(
+        "SELECT COALESCE(MAX(seq), 0) FROM events
+         WHERE work=?1 AND actor=?2 AND target='user' AND kind IN ('reply','message')",
+        params![part.work, part.persona],
+        |r| r.get(0),
+    )?;
     let mut messages = Vec::new();
     for target in data["reply_targets"].as_array().into_iter().flatten() {
         let Some(r) = target["experience"]
@@ -112,8 +118,15 @@ pub(super) fn frame(db: &Connection, part: &Participation, data: &Value) -> Resu
         else {
             continue;
         };
-        for record in experience::operator_turn(db, &part.persona, &part.work, r)? {
+        for mut record in experience::operator_turn(db, &part.persona, &part.work, r)? {
             if !data["new_events"].as_array().into_iter().flatten().any(|e| e["experience"] == record["reference"]) {
+                let op_seq = record["reference"]
+                    .as_str()
+                    .and_then(|s| s.strip_prefix("experience:event-"))
+                    .and_then(|s| s.strip_suffix("@1"))
+                    .and_then(|s| s.parse::<i64>().ok());
+                record["already_replied_by_you"] =
+                    json!(op_seq.is_some_and(|seq| latest_own_user_reply_seq > seq));
                 messages.push(record);
             }
         }

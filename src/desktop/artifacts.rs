@@ -4949,8 +4949,9 @@ pub(super) fn paint_calm_arc(ui: &mut egui::Ui, diameter: f32, color: egui::Colo
             ));
         }
         painter.add(egui::Shape::line(pts, egui::Stroke::new(1.75_f32, color)));
+        ui.ctx()
+            .request_repaint_after(design::calm_animation_interval(83));
     }
-    ui.ctx().request_repaint_after(Duration::from_millis(83));
 }
 
 fn viewer_pill(ui: &mut egui::Ui, text: &str, color: egui::Color32, p: theme::Palette) {

@@ -84,6 +84,7 @@ pub fn run() -> eframe::Result {
         "Personas",
         native,
         Box::new(move |cc| {
+            design::init_gl_renderer(cc.gl.as_deref());
             // An explicitly opened historical desktop journal retains its own
             // viewer. New workspaces use the editable-model runtime directly.
             let app: Box<dyn eframe::App> = if options.progress.as_ref().is_some_and(|root| !root.join("neural.sqlite").is_file() && root.join("progress.json").is_file()) {

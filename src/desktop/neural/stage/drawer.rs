@@ -2864,6 +2864,75 @@ fn persona(
                 );
             });
     }
+    if person.consecutive_rejections > 0 {
+        ui.add_space(6.0_f32);
+        let rej_fill = dual_wash(p, dark, CORAL);
+        let rej_border = dual_border(p, dark, CORAL);
+        let rej_ink = p.ink_on(CORAL, rej_fill);
+        let count_line = if person.consecutive_rejections == 1 {
+            "1 consecutive rejected decision".to_owned()
+        } else {
+            format!(
+                "{} consecutive rejected decisions",
+                person.consecutive_rejections
+            )
+        };
+        egui::Frame::new()
+            .fill(rej_fill)
+            .stroke(Stroke::new(0.85_f32, rej_border))
+            .corner_radius(6)
+            .inner_margin(egui::Margin::symmetric(9, 7))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(if person.consecutive_rejections == 1 {
+                            "REJECTED DECISION"
+                        } else {
+                            "REJECTED DECISIONS"
+                        })
+                        .monospace()
+                        .size(9.0_f32)
+                        .strong()
+                        .extra_letter_spacing(0.8_f32)
+                        .color(rej_ink.gamma_multiply(0.88_f32)),
+                    )
+                    .selectable(false),
+                );
+                ui.add_space(2.0_f32);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(count_line)
+                            .size(12.0_f32)
+                            .strong()
+                            .color(rej_ink),
+                    )
+                    .wrap(),
+                );
+                if let Some(reason) = person
+                    .last_rejection_reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty())
+                {
+                    ui.add_space(3.0_f32);
+                    ui.add(
+                        egui::Label::new(RichText::new(reason).size(11.5_f32).color(p.text))
+                            .wrap()
+                            .selectable(true),
+                    );
+                }
+                if let Some(seq) = person.last_rejection_seq {
+                    ui.add_space(5.0_f32);
+                    if compact_action_button(ui, "Inspect rejection", CORAL, true)
+                        .on_hover_text(format!("Inspect rejected response at event #{seq}"))
+                        .clicked()
+                    {
+                        actions.push(Action::OpenRejection(seq));
+                    }
+                }
+            });
+    }
 
     // Doing Right Now card
     let doing_meta = if person.state.is_live() {
@@ -7882,6 +7951,16 @@ fn event(
         }
     });
 
+    if e.kind == "decision_rejected" {
+        ui.add_space(6.0_f32);
+        if compact_action_button(ui, "Inspect rejected response", CORAL, true)
+            .on_hover_text(format!("Inspect the rejected model response for event #{}", e.seq))
+            .clicked()
+        {
+            actions.push(Action::OpenRejection(e.seq));
+        }
+    }
+
     let body = non_empty(&e.full_text).unwrap_or(&e.summary);
 
     if let Some(relay) = flow_relay {
@@ -8082,7 +8161,8 @@ fn event(
                     );
                 });
         } else {
-            editorial_card(ui, None, |ui| {
+            let accent = (e.kind == "decision_rejected").then_some(CORAL);
+            editorial_card(ui, accent, |ui| {
                 drawer_markdown(ui, body);
             });
         }
@@ -8112,6 +8192,11 @@ fn event(
             let label = format!("Focus {}", model.label(&e.actor));
             if compact_action_button(ui, &label, view.color(&e.actor), true).clicked() {
                 *focus = Focus::Persona(e.actor.clone());
+            }
+        } else if model.persona(&e.target).is_some() {
+            let label = format!("Focus {}", model.label(&e.target));
+            if compact_action_button(ui, &label, view.color(&e.target), true).clicked() {
+                *focus = Focus::Persona(e.target.clone());
             }
         }
         if !e.work.is_empty() && secondary_link(ui, "Activity board ↗").clicked() {

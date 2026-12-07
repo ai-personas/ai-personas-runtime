@@ -495,14 +495,208 @@ pub async fn invoke(
     }
 }
 
+const REJECTION_BACKOFF_SECONDS: &[i64] = &[0, 2, 5, 15, 30];
+const REJECTION_SAME_REASON_PAUSE_THRESHOLD: usize = 4;
+const REJECTION_CONSECUTIVE_PAUSE_THRESHOLD: usize = 6;
+
+fn normalize_rejection_reason(reason: &str) -> String {
+    let mut collapsed = String::with_capacity(reason.len());
+    for word in reason.split_whitespace() {
+        if !collapsed.is_empty() {
+            collapsed.push(' ');
+        }
+        collapsed.push_str(word);
+    }
+    let bytes = collapsed.as_bytes();
+    let mut out = String::with_capacity(collapsed.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if collapsed[i..].starts_with("experience:") {
+            let mut j = i + "experience:".len();
+            let prefix_start = j;
+            while j < bytes.len() && bytes[j].is_ascii_lowercase() {
+                j += 1;
+            }
+            if j > prefix_start && j < bytes.len() && bytes[j] == b'-' {
+                j += 1;
+                let id_start = j;
+                while j < bytes.len()
+                    && (bytes[j].is_ascii_digit() || matches!(bytes[j], b'a'..=b'f'))
+                {
+                    j += 1;
+                }
+                if j > id_start && j < bytes.len() && bytes[j] == b'@' {
+                    j += 1;
+                    let rev_start = j;
+                    while j < bytes.len() && bytes[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    if j > rev_start {
+                        out.push_str("experience:*");
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = collapsed[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn clip_reason(reason: &str, max_chars: usize) -> String {
+    let collapsed = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}...")
+    } else {
+        prefix
+    }
+}
+
 fn reject(store: &mut Store, snapshot: &Snapshot, error: &str) -> Result<()> {
-    store.transaction(|db|{
-        let response:Option<String>=db.query_row("SELECT response FROM invocations WHERE id=?1",[&snapshot.invocation],|r|r.get(0))?;
-        let changed=db.execute("UPDATE invocations SET state='rejected',updated=?2 WHERE id=?1 AND state='responded'",params![snapshot.invocation,now()])?;
-        if changed==0 {return Ok(());}
-        store::event(db,&snapshot.work,"runtime",&snapshot.actor,"decision_rejected",&json!({"invocation":snapshot.invocation,"reason":error,"rejected_response":response.map(|r|format!("object:{r}")),"effects_adopted":false}),Some(&snapshot.invocation))?;
-        Ok(())
-    })
+    let paused_reason = store.transaction(|db| {
+        let rejected_at = now();
+        let response: Option<String> = db.query_row(
+            "SELECT response FROM invocations WHERE id=?1",
+            [&snapshot.invocation],
+            |r| r.get(0),
+        )?;
+        let changed = db.execute(
+            "UPDATE invocations SET state='rejected',updated=?2 WHERE id=?1 AND state='responded'",
+            params![snapshot.invocation, rejected_at],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let latest_accepted: Option<(String, i64)> = db
+            .query_row(
+                "SELECT id, rowid FROM invocations
+                 WHERE work=?1 AND actor=?2 AND state='accepted'
+                   AND id NOT LIKE 'appr-%' AND id NOT LIKE 'probe-%'
+                   AND state NOT GLOB 'probe_*'
+                 ORDER BY rowid DESC LIMIT 1",
+                params![snapshot.work, snapshot.actor],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (latest_accepted_rowid, accepted_event_seq) =
+            if let Some((acc_id, acc_rowid)) = latest_accepted {
+                let event_seq: i64 = db.query_row(
+                    "SELECT COALESCE(MAX(seq), 0) FROM events WHERE work=?1 AND invocation=?2",
+                    params![snapshot.work, acc_id],
+                    |r| r.get(0),
+                )?;
+                let effects_last_event: i64 = db
+                    .query_row(
+                        "SELECT COALESCE(CAST(json_extract(CAST(o.bytes AS TEXT), '$.last_event') AS INTEGER), 0)
+                         FROM heads h JOIN objects o ON o.digest = h.digest
+                         WHERE h.kind = 'decision_effects' AND h.id = ?1
+                           AND json_valid(CAST(o.bytes AS TEXT))",
+                        [&acc_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or(0);
+                (Some(acc_rowid), event_seq.max(effects_last_event))
+            } else {
+                (None, 0)
+            };
+        let operator_seq = recovery::operator_reset_seq(db, &snapshot.work, &snapshot.actor)?;
+        let last_reset_seq = accepted_event_seq.max(operator_seq);
+        let mut stmt = db.prepare(
+            "SELECT json_extract(CAST(o.bytes AS TEXT), '$.reason')
+             FROM events e
+             JOIN objects o ON o.digest = e.digest
+             LEFT JOIN invocations inv ON inv.id = e.invocation
+             WHERE e.work = ?1
+               AND e.actor = 'runtime'
+               AND e.target = ?2
+               AND e.kind = 'decision_rejected'
+               AND e.seq > ?3
+               AND (?4 IS NULL OR inv.rowid IS NULL OR inv.rowid > ?4)
+             ORDER BY e.seq ASC",
+        )?;
+        let prior_reasons: Vec<String> = stmt
+            .query_map(
+                params![
+                    snapshot.work,
+                    snapshot.actor,
+                    last_reset_seq,
+                    latest_accepted_rowid
+                ],
+                |r| Ok(r.get::<_, Option<String>>(0)?.unwrap_or_default()),
+            )?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        let normalized_current = normalize_rejection_reason(error);
+        let prior_same_streak = prior_reasons
+            .iter()
+            .rev()
+            .take_while(|prior| normalize_rejection_reason(prior) == normalized_current)
+            .count();
+        let consecutive_rejections = prior_reasons.len() + 1;
+        let same_reason_streak = prior_same_streak + 1;
+        let paused_by_circuit_breaker = same_reason_streak >= REJECTION_SAME_REASON_PAUSE_THRESHOLD
+            || consecutive_rejections >= REJECTION_CONSECUTIVE_PAUSE_THRESHOLD;
+        let delay_seconds = if paused_by_circuit_breaker {
+            0
+        } else {
+            REJECTION_BACKOFF_SECONDS
+                [(consecutive_rejections - 1).min(REJECTION_BACKOFF_SECONDS.len() - 1)]
+        };
+        let not_before_unix = (!paused_by_circuit_breaker && delay_seconds > 0)
+            .then(|| rejected_at.saturating_add(delay_seconds));
+
+        store::event(
+            db,
+            &snapshot.work,
+            "runtime",
+            &snapshot.actor,
+            "decision_rejected",
+            &json!({
+                "invocation": snapshot.invocation,
+                "reason": error,
+                "rejected_response": response.map(|r| format!("object:{r}")),
+                "effects_adopted": false,
+                "consecutive_rejections": consecutive_rejections,
+                "same_reason_streak": same_reason_streak,
+                "delay_seconds": delay_seconds,
+                "not_before_unix": not_before_unix,
+                "paused_by_circuit_breaker": paused_by_circuit_breaker,
+            }),
+            Some(&snapshot.invocation),
+        )?;
+
+        if paused_by_circuit_breaker {
+            let clipped_error = clip_reason(error, 240);
+            let pause_reason = format!(
+                "Paused after {consecutive_rejections} consecutive rejected decisions ({same_reason_streak}x same reason): {clipped_error}. Inspect recent decision_rejected events and resume when ready."
+            );
+            // Pass `invocation: None` so `control` version / `control_changed` event do not
+            // attach to the rejected invocation and break `provider_evidence::unadopted_reply`.
+            pause(db, &snapshot.actor, &pause_reason, None)?;
+            return Ok(Some(pause_reason));
+        }
+        Ok(None)
+    })?;
+    if let Some(pause_reason) = paused_reason {
+        eprintln!(
+            "{}",
+            json!({
+                "event": "persona_paused",
+                "work": snapshot.work,
+                "actor": snapshot.actor,
+                "invocation": snapshot.invocation,
+                "reason": pause_reason,
+            })
+        );
+    }
+    Ok(())
 }
 
 fn admission_paused(db: &rusqlite::Connection) -> Result<bool> {
@@ -676,6 +870,7 @@ async fn assess(
             let request = provider::ProviderRequest {
                 prompt,
                 reusable_prefix_bytes: Some(prefix.len()),
+                stable_user_prefix_bytes: None,
                 input_history: None,
                 images: images.clone(),
                 output_schema: schema.clone(),
@@ -1395,6 +1590,9 @@ fn participation_is_active_in_work(
                 return Ok(true);
             }
         }
+        if recovery::pending_rejection(db, wid, &part.persona)?.is_some() {
+            return Ok(true);
+        }
         if let Some(prefix) = ignore_waiting_only_on_prefix {
             if on_peer_settled.is_empty()
                 && on_peer_publication.is_empty()
@@ -1512,6 +1710,7 @@ fn detect_and_break_mutual_wait(
         let mut has_excluded_waiter = false;
         let mut room_has_producer = false;
         let mut open_human_request: Option<bool> = None;
+        let mut unanswered_user_comm: Option<bool> = None;
         let mut open_child_activity: Option<bool> = None;
         let mut open_parent_activity: Option<bool> = None;
         for p_rec in &all_parts {
@@ -1577,6 +1776,10 @@ fn detect_and_break_mutual_wait(
                     break;
                 }
             }
+            if recovery::pending_rejection(&store.db, wid, &part.persona)?.is_some() {
+                room_has_producer = true;
+                break;
+            }
             match &part.continuation {
                 Continuation::Ready { .. } => {
                     room_has_producer = true;
@@ -1630,13 +1833,14 @@ fn detect_and_break_mutual_wait(
                             break;
                         }
                     }
-                    let wants_human = on_events.iter().any(|e| {
-                        e.starts_with("human_request:")
-                            || e == "human_request_progress"
-                            || is_human_operator_wait_event(e)
-                    });
-                    if wants_human {
-                        let human_blocker = match open_human_request {
+                    let wants_human_request = on_events
+                        .iter()
+                        .any(|e| e.starts_with("human_request:") || e == "human_request_progress");
+                    let wants_operator_event = on_events
+                        .iter()
+                        .any(|e| is_human_operator_wait_event(e));
+                    if wants_human_request || wants_operator_event {
+                        let has_open_req = match open_human_request {
                             Some(open) => open,
                             None => {
                                 let open = store::in_work(&store.db, "human_request", wid)?
@@ -1651,7 +1855,21 @@ fn detect_and_break_mutual_wait(
                                 open
                             }
                         };
-                        if human_blocker {
+                        let has_unanswered_user = if !has_open_req && wants_operator_event {
+                            match unanswered_user_comm {
+                                Some(flag) => flag,
+                                None => {
+                                    let flag = store::has_unanswered_user_communication(
+                                        &store.db, wid, None,
+                                    )?;
+                                    unanswered_user_comm = Some(flag);
+                                    flag
+                                }
+                            }
+                        } else {
+                            false
+                        };
+                        if has_open_req || has_unanswered_user {
                             // Keep THIS participant waiting on the human without
                             // vetoing independent peers who have autonomous work.
                             has_excluded_waiter = true;
@@ -2078,6 +2296,14 @@ async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_a
                         ready = false;
                         next_wake = Some(next_wake.map_or(not_before, |prior| prior.min(not_before)));
                     }
+                }
+            }
+            if ready {
+                if let Some(not_before) =
+                    recovery::pending_rejection(&store.db, &part.work, &part.persona)?
+                {
+                    ready = false;
+                    next_wake = Some(next_wake.map_or(not_before, |prior| prior.min(not_before)));
                 }
             }
             if !shutting_down && (pending > 0 || ready) {

@@ -254,6 +254,13 @@ fn need_title(model: &StageModel, n: &Need) -> String {
                 }
             }
         }
+        NeedKind::RejectionLoop { count, .. } => {
+            if let Some(id) = n.persona.as_deref().filter(|id| !id.is_empty()) {
+                clip(&format!("{} · {} rejected", model.label(id), count), 54)
+            } else {
+                clip(&n.title, 54)
+            }
+        }
         NeedKind::Request | NeedKind::Review => clip(&n.title, 54),
     }
 }
@@ -311,6 +318,7 @@ fn build_results(view: &View, query: &str) -> (Vec<Row>, usize) {
             let kind_label = match n.kind {
                 NeedKind::Request => "request",
                 NeedKind::Paused => "paused",
+                NeedKind::RejectionLoop { .. } => "rejected",
                 NeedKind::Review => "review",
             };
             let title = need_title(model, n);
@@ -330,10 +338,10 @@ fn build_results(view: &View, query: &str) -> (Vec<Row>, usize) {
                 if rows.len() < MAX_RESULTS {
                     let status_tone = match n.kind {
                         NeedKind::Request => StatusTone::Amber,
-                        NeedKind::Paused => StatusTone::Coral,
+                        NeedKind::Paused | NeedKind::RejectionLoop { .. } => StatusTone::Coral,
                         NeedKind::Review => StatusTone::Teal,
                     };
-                    let detail = if n.kind == NeedKind::Paused {
+                    let detail = if matches!(n.kind, NeedKind::Paused | NeedKind::RejectionLoop { .. }) {
                         if n.detail.is_empty() {
                             String::new()
                         } else {
@@ -350,6 +358,15 @@ fn build_results(view: &View, query: &str) -> (Vec<Row>, usize) {
                     let pick = match n.kind {
                         NeedKind::Request => Pick::Focus(Focus::Request(n.reference.clone())),
                         NeedKind::Review => Pick::Focus(Focus::Delivery(n.reference.clone())),
+                        NeedKind::RejectionLoop { seq, .. } => match (persona_id, seq) {
+                            (Some(pid), Some(rej_seq)) => Pick::FocusAndAct(
+                                Focus::Persona(pid.to_owned()),
+                                Action::OpenRejection(rej_seq),
+                            ),
+                            (Some(pid), None) => Pick::Focus(Focus::Persona(pid.to_owned())),
+                            (None, Some(rej_seq)) => Pick::Act(Action::OpenRejection(rej_seq)),
+                            (None, None) => Pick::Focus(Focus::None),
+                        },
                         NeedKind::Paused => {
                             let enable = Action::Enable(n.reference.clone());
                             if let Some(pid) = persona_id {

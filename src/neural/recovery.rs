@@ -98,6 +98,86 @@ pub fn pending(db: &Connection, actor: &str) -> Result<Option<Value>> {
     }
 }
 
+/// Latest event seq representing an operator intervention for `(work, actor)`:
+/// an explicit resume/user message/amendment/acceptance targeting `actor` or `*`
+/// in `work`, or a non-runtime `control_changed` to `running` targeting `actor`
+/// or `*` in `work` (or global `work = ''`).
+pub(in crate::neural) fn operator_reset_seq(
+    db: &Connection,
+    work: &str,
+    actor: &str,
+) -> Result<i64> {
+    Ok(db.query_row(
+        "SELECT COALESCE(MAX(e.seq), 0)
+         FROM events e
+         JOIN objects o ON o.digest = e.digest
+         WHERE (
+           e.work = ?1
+           AND e.target IN (?2, '*')
+           AND e.kind IN ('explicit_resume', 'user_message', 'requirements_amended', 'user_acceptance')
+         ) OR (
+           e.kind = 'control_changed'
+           AND (e.work = ?1 OR e.work = '')
+           AND e.target IN (?2, '*')
+           AND e.actor != 'runtime'
+           AND json_valid(CAST(o.bytes AS TEXT))
+           AND json_extract(CAST(o.bytes AS TEXT), '$.state') = 'running'
+         )",
+        params![work, actor],
+        |row| row.get(0),
+    )?)
+}
+
+/// If the latest non-probe invocation for `(work, actor)` was rejected with a
+/// still-future backoff `not_before_unix` (and no subsequent operator reset
+/// event occurred), return `Some(not_before_unix)`.
+pub(in crate::neural) fn pending_rejection(
+    db: &Connection,
+    work: &str,
+    actor: &str,
+) -> Result<Option<i64>> {
+    let latest: Option<(String, String)> = db
+        .query_row(
+            "SELECT id, state FROM invocations
+             WHERE work=?1 AND actor=?2
+               AND id NOT LIKE 'appr-%' AND id NOT LIKE 'probe-%'
+               AND state NOT GLOB 'probe_*'
+             ORDER BY rowid DESC LIMIT 1",
+            params![work, actor],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((invocation, state)) = latest else {
+        return Ok(None);
+    };
+    if state != "rejected" {
+        return Ok(None);
+    }
+    let Some((seq, digest)): Option<(i64, String)> = db
+        .query_row(
+            "SELECT seq, digest FROM events
+             WHERE invocation=?1 AND kind='decision_rejected'
+             ORDER BY seq DESC LIMIT 1",
+            [&invocation],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let body: Value = store::object(db, &digest)?;
+    let Some(not_before) = body["not_before_unix"].as_i64() else {
+        return Ok(None);
+    };
+    if now() >= not_before {
+        return Ok(None);
+    }
+    if operator_reset_seq(db, work, actor)? > seq {
+        return Ok(None);
+    }
+    Ok(Some(not_before))
+}
+
 /// Called in the transaction that retains the failed attempt. Only an ordinary
 /// decision with no complete response qualifies. Authentication, provider refusals,
 /// malformed streams, binding errors, cancellation and probes keep their own

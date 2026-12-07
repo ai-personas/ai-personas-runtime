@@ -176,6 +176,8 @@ pub(crate) enum Action {
     InspectFlowRelay { relay_id: u64, expand: bool },
     ToggleFlowStage,
     OpenCommandReceipt(String),
+    /// Open the rejected response record inspector for a `decision_rejected` event sequence.
+    OpenRejection(i64),
     RequestFlowDetail(crate::desktop::flow::FlowDetailKey),
     LoadOlderFlow,
 }
@@ -498,17 +500,10 @@ impl App {
             self.close_tool_sheet(ctx);
         }
         self.apply_stage_actions(ctx, actions);
-        // Single Stage repaint coordinator (30 Hz only when live/settling or delta playback active; strict 0.0 Hz idle).
+        // Single Stage repaint coordinator (active animations only; delta playback schedules its own step timer; strict 0.0 Hz idle).
         let ui_now = ctx.input(|i| i.time);
-        if self.stage.stream.is_animating(&self.stage.model, ui_now)
-            || self.stage.delta_view.playing
-        {
-            let interval = if self.stage.delta_view.playing {
-                Duration::from_millis(33)
-            } else {
-                design::calm_animation_interval(33)
-            };
-            ctx.request_repaint_after(interval);
+        if self.stage.stream.is_animating(&self.stage.model, ui_now) {
+            ctx.request_repaint_after(design::calm_animation_interval(33));
         }
         self.tool_sheet(ctx);
     }
@@ -1805,6 +1800,9 @@ impl App {
                     let cmd = self.command_bench.locate(receipt);
                     self.command(ctx, cmd);
                     ctx.request_repaint();
+                }
+                Action::OpenRejection(seq) => {
+                    self.open_rejection(ctx, seq);
                 }
                 Action::RequestFlowDetail(key) => {
                     let _ = self.flow_details.get_or_request(key, &self.flow_worker);

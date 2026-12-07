@@ -28,6 +28,16 @@ fn channel(
     invoked: bool,
     tool: Option<&str>,
 ) -> Option<Channel> {
+    if matches!(
+        kind,
+        "decision_rejected"
+            | "provider_failure"
+            | "inference_recovery_scheduled"
+            | "recovered_invocation"
+            | "runner_failure"
+    ) {
+        return None;
+    }
     if kind == "tool_result" {
         let tool = tool?;
         return (invoked && author == owner && target == owner)
@@ -153,12 +163,15 @@ pub(in crate::neural) fn cues(
             && c["process_observed_then"]["timed_out"] != true
             && c["process_observed_then"]["cancelled"] != true
     };
+    const MAX_ARRIVALS_PER_GROUP: usize = 6;
     let mut cues = Vec::new();
     for (channel, group) in matches {
         let Some(first) = group.first else { continue };
+        let total_arrivals = group.arrivals.len();
         let arrivals: Vec<_> = group
             .arrivals
             .iter()
+            .skip(total_arrivals.saturating_sub(MAX_ARRIVALS_PER_GROUP))
             .map(|n| format!("experience:event-{n}@1"))
             .collect();
         let first_choice = offered(&first);
@@ -171,16 +184,23 @@ pub(in crate::neural) fn cues(
                 .is_none_or(|c| is_routine_own_tool_card(c));
         if compact {
             let latest_pair = latest.as_ref().unwrap_or(&first);
-            cues.push(json!({
+            let mut cue = json!({
                 "match": channel,
                 "arrivals": arrivals,
                 "prior_decision_event_pairs": group.count,
                 "latest": latest_pair,
-            }));
+            });
+            if total_arrivals > MAX_ARRIVALS_PER_GROUP {
+                cue["total_arrivals"] = json!(total_arrivals);
+            }
+            cues.push(cue);
             continue;
         }
         let mut cue = json!({"match":channel,"arrivals":arrivals,
             "prior_decision_event_pairs":group.count,"first":first,"first_choice":first_choice});
+        if total_arrivals > MAX_ARRIVALS_PER_GROUP {
+            cue["total_arrivals"] = json!(total_arrivals);
+        }
         if let (Some(latest), Some(latest_choice)) = (latest, latest_choice) {
             cue["latest_choice"] = latest_choice;
             cue["latest"] = json!(latest);
@@ -326,7 +346,21 @@ pub(in crate::neural) fn contains_event(s: &Snapshot, record: &Value) -> bool {
 pub(in crate::neural) fn matches_event(observed: &Value, record: &Value) -> bool {
     let Some(reference) = record["reference"].as_str() else { return false };
     if let Some(read) = observed.get("record") {
-        return read == record;
+        const CANONICAL_KEYS: [&str; 9] = [
+            "reference",
+            "source",
+            "work",
+            "actor",
+            "target",
+            "kind",
+            "time",
+            "invocation",
+            "body",
+        ];
+        return read.as_object().is_some_and(|obj| {
+            obj.keys()
+                .all(|k| CANONICAL_KEYS.contains(&k.as_str()) || k == "already_replied_by_you")
+        }) && CANONICAL_KEYS.iter().all(|k| read[k] == record[k]);
     }
     let e = &observed["event"];
     observed["work"] == record["work"]

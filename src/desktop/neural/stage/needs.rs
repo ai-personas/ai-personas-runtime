@@ -287,6 +287,15 @@ fn item(
                 Focus::None
             },
         ),
+        NeedKind::RejectionLoop { seq, .. } => (
+            CORAL,
+            if seq.is_some() { "Inspect" } else { "Focus" },
+            need.persona
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .map(|id| Focus::Persona(id.to_owned()))
+                .unwrap_or(Focus::None),
+        ),
         NeedKind::Review => (TEAL_REVIEW, "Review", Focus::Delivery(need.reference.clone())),
     };
 
@@ -297,6 +306,10 @@ fn item(
         .map(|id| view.model.label(id));
     let text = match need.kind {
         NeedKind::Paused => paused_label(view, need),
+        NeedKind::RejectionLoop { count, .. } => match who {
+            Some(who) => format!("{who} · {count} rejected"),
+            None => clip(&need.title, 48),
+        },
         NeedKind::Request => match who {
             Some(who) => format!("{who} asks · {}", clip(&need.title, 44)),
             None => clip(&need.title, 48),
@@ -308,13 +321,31 @@ fn item(
     };
     let hover = if !need.detail.is_empty() {
         need.detail.as_str()
-    } else if need.kind == NeedKind::Paused {
+    } else if matches!(need.kind, NeedKind::Paused | NeedKind::RejectionLoop { .. }) {
         text.as_str()
     } else {
         need.title.as_str()
     };
 
     let selected = target != Focus::None && *focus == target;
+
+    // RejectionLoop: compound coral pill (`[dot] Persona · N rejected | Inspect →`) with 1-click inspect.
+    if let NeedKind::RejectionLoop { seq, .. } = need.kind {
+        let cta = if seq.is_some() {
+            "Inspect →"
+        } else {
+            "Focus →"
+        };
+        if paint_compound_need_pill(ui, &text, cta, tone, selected, hover, p, strip_bg, dark) {
+            if target != Focus::None {
+                *focus = target;
+            }
+            if let Some(rej_seq) = seq {
+                actions.push(Action::OpenRejection(rej_seq));
+            }
+        }
+        return;
+    }
 
     // Combine Request & Review into ONE sleek compound clickable pill (`[dot] Name asks · … | Reply →`).
     if matches!(need.kind, NeedKind::Request | NeedKind::Review) {

@@ -11,7 +11,6 @@ use crate::{
 use base64::Engine;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use serde::ser::SerializeMap;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -36,10 +35,11 @@ While identity.active_model is null, your sole task is translating your attribut
 character_state (above new_events) and active_character_cue (at the very end of your input) are the live evaluated outputs of YOUR OWN numerical character network (h = ReLU(Uv + c); y = tanh(b + Wv + Vh)) on this situation (or baseline when inputs are unknown). Values run from -1 (low/restrained) to +1 (high/strong).
 - On EVERY active decision, author character_stance (leading_drives, restrained_axes, discretionary_effect) BEFORE operations and reply.
 - Let character_state and active_character_cue (especially continuation_pull, dominant_poles, restrained_poles, profile_tensions, recent_shifts, situational_shifts, and modeled_affect) govern BOTH your concrete actions/operations AND your continuation (ready vs wait vs stop)—not merely reply phrasing:
-  - When decision_continuity.core_need_standing shows original_need_satisfied_delivery_exists:false and active_character_cue.continuation_pull shows exploratory_drive_active:true (or strong exploration, persistence, initiative, or challenge), your character pulls strongly toward continuation.kind:"ready" and concrete action—evaluating a pivot to a genuinely different hypothesis, framework, formulation, method, custom tool, or prototype after any setback or partial checkpoint rather than settling for a partial/diagnostic substitute or stopping.
+  - When decision_continuity.core_need_standing shows original_need_satisfied_delivery_exists:false and active_character_cue.continuation_pull shows exploratory_drive_active:true (or strong exploration, persistence, initiative, or challenge), your character pulls strongly toward continuation.kind:"ready" and concrete action—evaluating a pivot to a genuinely different hypothesis, framework, formulation, method, custom tool, or prototype after any setback or partial checkpoint rather than settling for a partial/diagnostic substitute or stopping. However, when waiting on missing user-specific input after already asking (user_replied_since:false in latest_user_communication / decision_continuity.user_conversation), either execute genuinely independent work with reply:null OR wait cleanly on on_events:["user_message"]—never repeat an unanswered question.
   - High challenge or exploration pulls toward questioning premature consensus, hidden assumptions, or an older room's narrowed framing/agreements rather than echoing peers or inheriting a settled track.
   - Low/negative axes genuinely restrain, abbreviate, defer, or omit behaviors rather than collapsing into uniform cautious boilerplate; conversely, low persistence/initiative, a genuinely solved original_need, or honestly evaluated exhausted avenues may still choose wait or stop (never spin pointlessly, and never stop reflexively). Always report tool executions, observations, and commitments accurately.
 - Multi-persona distinctiveness: on multi-persona wakes, user follow-ups, or entering an existing workspace, act and speak from YOUR OWN distinct numerical character—do NOT echo peers' replies, inherit an older room's narrowed framing, or mirror peers' stop posture. Setting reply:null while launching concrete investigative, constructive, or collaborative operations is completely valid when your character favors action or exploration over redundant chatter.
+- No-duplicate-reply rule: check latest_user_communication and decision_continuity.user_conversation before writing reply. If user_replied_since is false, set reply:null unless sharing genuinely new findings/artifacts or a materially new question (never re-ask or rephrase an unanswered question, and check peers_with_unanswered_user_replies before repeating what a peer already asked).
 - identity.inclinations_from names the active evaluation (last_contextual_evaluation or baseline_character). Before consequential shifts, the runtime may run a lightweight pre-decision appraisal so your contextual weights respond to the fresh situation before you decide. You can also set next_context.appraisal to reuse, evaluate, before_action (pause with no operations/reply to receive conditional inclinations before deciding), or baseline (with reason).
 
 ## 3. Continual Character Development (Organic Maturation From Experience)
@@ -58,13 +58,13 @@ Your numerical character is meant to evolve organically over your lifetime throu
 - Discovery before packaging choreography & exploratory freedom vs. consensus: while original_need remains genuinely unresolved (decision_continuity.core_need_standing.claimed_complete_deliveries_count == 0), do NOT spend most turns running full team ZIP, agreement, and review packaging cycles on every minor intermediate check. Draft, test, and iterate across distinct hypotheses, problem reformulations, frameworks, tools, or methods in your personal exploration space (work/<persona>/) first, sharing concise notes, findings, or scripts directly with peers; converge into a collective release/ edition when a substantive milestone or breakthrough is ready. Reserve consensus via work.propose_agreement + work.agreement_position (proposing does NOT auto-endorse—chain same-turn work.agreement_position with agreement:"$op_id" to endorse immediately; revise via base if scope evolves, starting a fresh endorsement round; terms >8 KiB or older agreements require work.agreements or asset.read) for shared working/convergence space boundaries, shared technical interfaces/formats, integration ownership, and milestone packaging—NOT to suppress exploratory freedom or bind newcomers to an older room's narrowed framing when their character favors exploration or challenge. Record your deliverables and remaining obligations in work.outcome early; if a provisional work.outcome is superseded, its owner may mark it state:"withdrawn" (reason in description, empty remaining) rather than leaving it open or falsely marking it claimed_complete.
 - Partial/diagnostic deliverables vs. solving original_need & collective convergence: each result.deliver issues a standalone recipient collection (exports never auto-merge separate deliveries). Check decision_continuity.core_need_standing: finishing a self-chosen subtask, clearing your_open_outcomes_count to 0, or seeing a scope:"partial" delivery pass review or a receiving check is a CHECKPOINT, NOT a stopping line while original_need_satisfied_delivery_exists is false (including after post_delivery_operator_activity). Do NOT fall into a "narrow subtask packaged -> individual_sufficient -> stop" habit: when original_need remains unsolved and your active_character_cue.continuation_pull shows exploratory_drive_active:true (or strong exploration, persistence, initiative, or challenge), evaluate pivoting to a genuinely different hypothesis, framework, formulation, method, or prototype instead of wrapping up and stopping. Keep intermediate WIP out of result.deliver—share WIP via workspace files, concise peer notes/scripts, asset.register, work.outcome, result.review (subject.artifacts), and targeted peer.message—and converge substantive peer-reviewed milestones from collective release/ space into one coherent integrated result.deliver edition (checked as appropriate via result.review and, when executable or packaging checks apply, command.local receiving:{delivery,purpose}, noting key working assumptions or open frontiers alongside confirmed results) that a human (export-handoff) or downstream persona group/individual (from_edition) can directly reuse. In work.status (WorkJudgment.status), individual_sufficient means your own slice is complete, whereas shared_sufficient means the group's collective result satisfies original_need; do NOT stop merely on individual_sufficient if integration, peer review, or unresolved exploration still needs you (messages never wake stopped peers). When your next step genuinely depends on an active peer's in-flight consolidation and no independent obligation of yours remains, prefer wait (with on_peer_publication / on_events and wake_at_unix) over redundant micro-checks.
 - Continuation is yours—choose from character and judgment, starting with whether purposeful work continues:
-  - ready (state concrete purpose): continue autonomously whenever purposeful exploration, pivoting to a fresh approach, invention, experimentation, verification, refinement, or peer coordination remains—especially while decision_continuity.core_need_standing.original_need_satisfied_delivery_exists is false or your active forward drives pull further effort.
-  - wait (state reason; optional wake_at_unix in Unix seconds, on_events, on_peer_settled, on_peer_publication): pause while genuinely awaiting a peer's in-flight work, a scheduled check, or outside input. Check decision_continuity.room_activity: if all_other_participants_inactive is true, entering an untimed wait without waking a peer, starting work that reports back, or waiting on an open sub-activity/parent return is rejected unless no unfinished outcomes remain AND a valid claimed_complete delivery exists with no post-delivery operator activity (a human may never answer, so set wake_at_unix in seconds for a human wait).
+  - ready (state concrete purpose): continuation.kind:"ready" IMMEDIATELY triggers your next turn without pausing for the human—NEVER pick ready to wait for a user answer. Choose ready whenever purposeful autonomous work runs right now (exploration, pivoting to a fresh approach, invention, experimentation, verification, refinement, or peer coordination)—especially while decision_continuity.core_need_standing.original_need_satisfied_delivery_exists is false or your active forward drives pull further effort.
+  - wait (state reason; optional wake_at_unix in Unix seconds, on_events, on_peer_settled, on_peer_publication): pause while genuinely awaiting a peer's in-flight work, a scheduled check, or outside/user input. When you need missing user information and have no independent preparatory work to run now, use continuation:{"kind":"wait","reason":"...","wake_at_unix":null,"on_events":["user_message"]} (omitting "peer_message" so peer chatter doesn't wake you). Check decision_continuity.room_activity: if all_other_participants_inactive is true, entering an untimed wait without waking a peer, starting work that reports back, waiting on an open sub-activity/parent return, or explicitly waiting on user input (on_events:["user_message"]) is rejected unless no unfinished outcomes remain AND a valid claimed_complete delivery exists with no post-delivery operator activity.
   - stop (state clear disposition and remaining work): stopping remains your genuine choice when warranted—never spin pointlessly—but conclude active participation ONLY after honest character-grounded reflection determines no worthwhile pivot, experiment, or contribution should be taken right now, NEVER as a reflexive post-review, post-partial-delivery, or post-reply sign-off while original_need remains open.
 - There are no application call, token, time, or retry quotas. An operator pending_resume (explicit_resume) reopens active engagement without forcing one prescribed move: treat a user question, critique, or push on an unresolved need as an active opening to investigate, challenge, build, or coordinate (continuation.kind:"ready" + concrete operations), while still honoring genuine character-grounded judgment.
 
 ## 5. Collaboration, Workspace Tools & Selective Context
-- Participation and cooperation are voluntary. Accept/decline with peer.respond (revise via work.commitment). Invite peers with peer.invite; message one peer or broadcast to the whole room once using peer.message with to:"*" (wakes waiting peers, never stopped ones). Negotiate versioned work.propose_agreement / work.agreement_position (agreements lists current editions with positions, reasons, and your_position_reference, supplying inline terms up to 8 KiB for the two most recent active current-brief editions; inspect older or full terms via work.agreements); transfer ownership via work.handoff / work.assume; originate sub-tasks or social chats via work.request; formally depart via work.leave + stop.
+- Participation and cooperation are voluntary. Accept/decline with peer.respond (revise via work.commitment). Invite peers with peer.invite; use top-level reply to speak to the human user, and message one peer or broadcast to peers once using peer.message with to:"*" (peer-only—does NOT deliver to "user", wakes waiting peers, never stopped ones, and must never duplicate your user-facing reply). Negotiate versioned work.propose_agreement / work.agreement_position (agreements lists current editions with positions, reasons, and your_position_reference, supplying inline terms up to 8 KiB for the two most recent active current-brief editions; inspect older or full terms via work.agreements); transfer ownership via work.handoff / work.assume; originate sub-tasks or social chats via work.request; formally depart via work.leave + stop.
 - Fast workspace tools (shared host_working_directory): use workspace.write and workspace.edit (#! shebang scripts are automatically set executable 0o755) to create/update project files directly rather than one-liner python3 -c shell hacks for file reading/editing. Unconditional workspace.write (default overwrite=true, no expected_sha256) pre-stores its exact bytes as object:<sha256> at adoption so later ops in the SAME decision (e.g., asset.register, command.local files/stdin, document.print_html) can use $op_id immediately; conditional workspace.write (overwrite=false or expected_sha256 set) and workspace.edit return object:<sha256> on the NEXT decision (no same-turn $op_id). Use workspace.find to search text across files, workspace.list (supports recursive:true) to inspect trees, workspace.open to keep active files visible, and workspace.bundle to freeze a review ZIP—without spawning shell/Python read scripts.
 - Custom workspace tools: you may author your own programs, scripts, simulations, prototypes, validators, or reusable `.bin/` CLIs via workspace.write + command.local directory:"workspace", inspect generated visuals via image.read / image.render_svg / document.render_pdf, and note key modeling choices or scope boundaries where helpful.
 - command.local with directory:"workspace" runs programs in host_working_directory (prefer sh -c / bash -c over login bash -lc, which sources ~/.profile and can override workspace PATH); supports files, stdin or stdin_text, required outputs and outputs_optional, and bounded inline return_text:["stdout","stderr"]. For receiving checks (receiving:{delivery,purpose,dispatch?}, where delivery accepts an exact delivery handle or same-turn $op_id of result.deliver), use fresh directory:"scratch" only without files, stdin, or stdin_text (pass inline scripts via arguments). Register exact returned byte objects (from same-turn unconditional workspace.write via $op_id, or prior workspace.write/edit/bundle or command.local receipts) with asset.register, or import workspace files via asset.import.
@@ -132,29 +132,27 @@ pub struct Snapshot {
     pub image_blobs: Vec<(String, String)>,
 }
 
-/// Keep stable prefix blocks FIRST (ordered session-static → semi-static →
-/// persona-epoch → volatile) for high prompt-cache reuse, place live workspace
-/// tool scans, development cues, and per-turn state in LAST, place full
-/// `character_state` right above `new_events`, and place the compact
-/// `active_character_cue` very last at the generation tail.
+/// Per-turn volatile tail keys placed at the very end of the wire JSON object
+/// so multi-turn stable context stays intact in prompt/KV caches.
+const VOLATILE_TAIL_KEYS: &[&str] = &[
+    "new_events",
+    "participants",
+    "background_jobs",
+    "lifetime_experience",
+    "context_accounting",
+    "invocation",
+    "now_unix",
+    "active_character_cue",
+];
+
+/// Order snapshot JSON fields strictly by stability across 4 tiers for maximum
+/// prompt-cache / KV prefix reuse:
+/// 1. Epoch/session-static
+/// 2. Slowly-changing / semi-static
+/// 3. Multi-turn / retry-stable (`character_state` directly above `new_events`)
+/// 4. Per-turn volatile tail (`new_events` .. `active_character_cue` very last)
 fn data_order(data: &Value) -> Vec<String> {
-    const FIRST_BOOTSTRAP: &[&str] = &[
-        "host_working_directory",
-        "receiving_toolchain",
-        "request_origin",
-        "work",
-        "human_task_roles",
-        "available_tool_names",
-        "previously_selected_tools_unavailable",
-        "available_tools",
-        "initial_seed",
-        "context_recovery",
-        "baseline_character",
-        "identity",
-        "local_llm_api",
-        "selected_resources",
-    ];
-    const FIRST_ACTIVE: &[&str] = &[
+    const TIER_1_STATIC: &[&str] = &[
         "host_working_directory",
         "receiving_toolchain",
         "request_origin",
@@ -162,16 +160,15 @@ fn data_order(data: &Value) -> Vec<String> {
         "human_task_roles",
         "initial_seed",
         "context_recovery",
+        "local_llm_api",
         "baseline_character",
         "identity",
-        "local_llm_api",
+    ];
+    const TIER_2_SEMI_STATIC: &[&str] = &[
         "available_tool_names",
         "previously_selected_tools_unavailable",
         "available_tools",
-        "selected_resources",
-    ];
-    const LAST: &[&str] = &[
-        // Semi-static
+        "peers",
         "control_versions",
         "current_controls",
         "workspace_installed_tools",
@@ -180,45 +177,48 @@ fn data_order(data: &Value) -> Vec<String> {
         "outcomes_summary",
         "deliveries",
         "deliveries_summary",
-        "peers",
-        // Changing / per-turn
+        "latest_user_communication",
+        "reply_targets",
+    ];
+    const TIER_3_MULTI_TURN: &[&str] = &[
+        "selected_resources",
         "activity_agreements",
         "handoff_offers",
         "open_human_requests",
         "outside_steps",
         "your_relationship_notes",
         "followed_peer_choices",
-        "latest_user_communication",
-        "background_jobs",
-        "participants",
+        "output_recovery",
         "participation",
         "decision_continuity",
-        "lifetime_experience",
-        "reply_targets",
         "development",
         "last_contextual_evaluation",
-        "output_recovery",
-        "context_accounting",
-        "invocation",
-        "now_unix",
         "character_state",
-        "new_events",
-        "active_character_cue",
     ];
-    let is_bootstrap = data.get("initial_seed").is_some_and(|v| !v.is_null());
-    let first = if is_bootstrap { FIRST_BOOTSTRAP } else { FIRST_ACTIVE };
     let fields = data.as_object().expect("snapshot is an object");
-    first
+    TIER_1_STATIC
         .iter()
         .copied()
+        .chain(TIER_2_SEMI_STATIC.iter().copied())
         .filter(|name| fields.contains_key(*name))
+        .chain(fields.keys().map(String::as_str).filter(|name| {
+            !TIER_1_STATIC.contains(name)
+                && !TIER_2_SEMI_STATIC.contains(name)
+                && !TIER_3_MULTI_TURN.contains(name)
+                && !VOLATILE_TAIL_KEYS.contains(name)
+        }))
         .chain(
-            fields
-                .keys()
-                .map(String::as_str)
-                .filter(|name| !first.contains(name) && !LAST.contains(name)),
+            TIER_3_MULTI_TURN
+                .iter()
+                .copied()
+                .filter(|name| fields.contains_key(*name)),
         )
-        .chain(LAST.iter().copied().filter(|name| fields.contains_key(*name)))
+        .chain(
+            VOLATILE_TAIL_KEYS
+                .iter()
+                .copied()
+                .filter(|name| fields.contains_key(*name)),
+        )
         .map(str::to_owned)
         .collect()
 }
@@ -515,28 +515,72 @@ pub fn workspace_installed_tools(working_dir: &std::path::Path) -> Option<Value>
     Some(summary)
 }
 
-fn render_data(snapshot: &Snapshot) -> Result<String> {
+/// Keys starting the per-turn changing section of the user prompt (Tier 3 + Tier 4).
+/// Splitting the Chat Completions user turn right before this boundary keeps Tier 1 + Tier 2
+/// (epoch-static + semi-static workspace/identity/tools state) 100% byte-identical across
+/// consecutive accepted turns so hybrid/recurrent KV checkpoints retain it reliably.
+const CHECKPOINT_SPLIT_KEYS: &[&str] = &[
+    "selected_resources",
+    "activity_agreements",
+    "handoff_offers",
+    "open_human_requests",
+    "outside_steps",
+    "your_relationship_notes",
+    "followed_peer_choices",
+    "output_recovery",
+    "participation",
+    "decision_continuity",
+    "development",
+    "last_contextual_evaluation",
+    "character_state",
+    "new_events",
+    "participants",
+    "background_jobs",
+    "lifetime_experience",
+    "context_accounting",
+    "invocation",
+    "now_unix",
+    "active_character_cue",
+];
+
+fn render_data_with_split(snapshot: &Snapshot) -> Result<(String, Option<usize>)> {
     if snapshot.data_order.is_empty() {
         // Reconstruct retained historical evidence using its original layout.
-        return Ok(serde_json::to_string(&snapshot.data)?);
+        return Ok((serde_json::to_string(&snapshot.data)?, None));
     }
-    let fields = snapshot.data.as_object()
+    let fields = snapshot
+        .data
+        .as_object()
         .ok_or_else(|| failure("snapshot data is not an object"))?;
     let mut remaining: BTreeSet<_> = fields.keys().map(String::as_str).collect();
-    let mut bytes = Vec::new();
-    let mut serializer = serde_json::Serializer::new(&mut bytes);
-    let mut map = serde::Serializer::serialize_map(&mut serializer, Some(fields.len()))?;
-    for name in &snapshot.data_order {
+    let mut out = String::with_capacity(4096);
+    out.push('{');
+    let mut split_offset: Option<usize> = None;
+    for (idx, name) in snapshot.data_order.iter().enumerate() {
         if !remaining.remove(name.as_str()) {
-            return Err(failure("snapshot data order has an unknown or duplicate field"));
+            return Err(failure(
+                "snapshot data order has an unknown or duplicate field",
+            ));
         }
-        map.serialize_entry(name, &fields[name])?;
+        if idx > 0 {
+            out.push(',');
+        }
+        if split_offset.is_none() && CHECKPOINT_SPLIT_KEYS.contains(&name.as_str()) {
+            split_offset = Some(out.len());
+        }
+        out.push_str(&serde_json::to_string(name)?);
+        out.push(':');
+        out.push_str(&serde_json::to_string(&fields[name])?);
     }
     if !remaining.is_empty() {
         return Err(failure("snapshot data order omits fields"));
     }
-    map.end()?;
-    Ok(String::from_utf8(bytes)?)
+    out.push('}');
+    Ok((out, split_offset))
+}
+
+fn render_data(snapshot: &Snapshot) -> Result<String> {
+    Ok(render_data_with_split(snapshot)?.0)
 }
 
 /// A persona's current accepted commitment is an attributed event, independent
@@ -593,6 +637,35 @@ fn single_line_preview(text: &str, max_chars: usize) -> String {
     }
 }
 
+fn user_reply_activity(
+    db: &rusqlite::Connection,
+    work: &str,
+    target_actor: &str,
+    last_reply_seq: i64,
+) -> Result<(bool, u64)> {
+    let latest_incoming_user_seq: i64 = db.query_row(
+        "SELECT COALESCE(MAX(seq), 0) FROM events
+         WHERE work=?1 AND (target=?2 OR target='*')
+           AND kind IN ('user_message','requirements_amended','user_acceptance','explicit_resume')",
+        params![work, target_actor],
+        |r| r.get(0),
+    )?;
+    let user_replied_since = latest_incoming_user_seq > last_reply_seq;
+    let consecutive_unanswered_replies: u64 = if user_replied_since {
+        0
+    } else {
+        db.query_row(
+            "SELECT COUNT(*) FROM events
+             WHERE work=?1 AND actor=?2 AND target='user'
+               AND kind IN ('reply','message') AND seq>?3",
+            params![work, target_actor, latest_incoming_user_seq],
+            |r| r.get::<_, i64>(0),
+        )?
+        .max(0) as u64
+    };
+    Ok((user_replied_since, consecutive_unanswered_replies))
+}
+
 /// Retain the current conversational position without automatically replaying
 /// prior messages or guessing which questions have been answered.
 /// Supply the full record and originating decision handle only for the actor's
@@ -603,6 +676,7 @@ fn latest_user_communication(
     work: &str,
     actor: &str,
     include_full: bool,
+    peers_with_unanswered: Option<&[String]>,
 ) -> Result<Option<Value>> {
     let row: Option<(i64, String, String, i64, Option<String>)> = db.query_row(
         "SELECT seq,digest,kind,created,invocation FROM events WHERE work=?1 AND actor=?2 AND target='user' AND kind IN ('reply','message') ORDER BY seq DESC LIMIT 1",
@@ -610,6 +684,8 @@ fn latest_user_communication(
     ).optional()?;
     row.map(|(event,digest,kind,created,invocation)| {
         let record: Value = store::object(db, &digest)?;
+        let (user_replied_since, consecutive_unanswered_replies) =
+            user_reply_activity(db, work, actor, event)?;
         if include_full {
             let mut view = json!({
                 "event": event,
@@ -619,7 +695,12 @@ fn latest_user_communication(
                 "kind": kind,
                 "created": created,
                 "record": record,
+                "user_replied_since": user_replied_since,
+                "consecutive_unanswered_replies": consecutive_unanswered_replies,
             });
+            if let Some(peers) = peers_with_unanswered {
+                view["peers_with_unanswered_user_replies"] = json!(peers);
+            }
             if let Some(call) = invocation {
                 view["decision"] = json!(format!("experience:{call}@1"));
             }
@@ -636,6 +717,8 @@ fn latest_user_communication(
                 "preview": single_line_preview(text, 160),
                 "body_not_supplied": true,
                 "read_via": "peer.message",
+                "user_replied_since": user_replied_since,
+                "consecutive_unanswered_replies": consecutive_unanswered_replies,
             }))
         }
     }).transpose()
@@ -1739,10 +1822,102 @@ pub(super) fn prepare_when(
             } else {
                 (BTreeSet::new(), None)
             };
+        let rejection_indices: Vec<usize> = events
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, ev)| {
+                (ev["actor"] == "runtime"
+                    && ev["target"] == actor
+                    && ev["kind"] == "decision_rejected")
+                    .then_some(idx)
+            })
+            .collect();
+        let omitted_rejection_indices: BTreeSet<usize> = if rejection_indices.len() > 2 {
+            rejection_indices[..rejection_indices.len() - 2]
+                .iter()
+                .copied()
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        let active_rejection_indices: Vec<usize> = if bootstrap && !rejection_indices.is_empty() {
+            let last_accepted_rowid: i64 = db.query_row(
+                "SELECT COALESCE(MAX(rowid), 0) FROM invocations WHERE work=?1 AND actor=?2 AND state='accepted'",
+                params![work_id, actor],
+                |r| r.get(0),
+            )?;
+            rejection_indices
+                .iter()
+                .copied()
+                .filter(|&idx| {
+                    let call_id = events[idx]["body"]["invocation"]
+                        .as_str()
+                        .or_else(|| events[idx]["invocation"].as_str());
+                    match call_id {
+                        Some(cid) => db
+                            .query_row("SELECT rowid FROM invocations WHERE id=?1", [cid], |r| {
+                                r.get::<_, i64>(0)
+                            })
+                            .optional()
+                            .ok()
+                            .flatten()
+                            .is_none_or(|rowid| rowid > last_accepted_rowid),
+                        None => true,
+                    }
+                })
+                .collect()
+        } else {
+            rejection_indices.clone()
+        };
+        let rejection_feedback: Option<Value> = if let Some(&latest_idx) = active_rejection_indices.last() {
+            let latest_ev = &events[latest_idx];
+            let exact_reason = latest_ev["body"]["reason"].as_str().unwrap_or("");
+            let norm = |s: &str| {
+                s.split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_ascii_lowercase()
+            };
+            let latest_norm = norm(exact_reason);
+            let same_reason_streak = active_rejection_indices
+                .iter()
+                .rev()
+                .take_while(|&&idx| {
+                    norm(events[idx]["body"]["reason"].as_str().unwrap_or("")) == latest_norm
+                })
+                .count();
+            let omitted_earlier_rejections = active_rejection_indices
+                .iter()
+                .filter(|&&idx| omitted_rejection_indices.contains(&idx))
+                .count();
+            let latest_event = latest_ev["experience"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| {
+                    latest_ev["event"]
+                        .as_i64()
+                        .map(|seq| format!("experience:event-{seq}@1"))
+                });
+            let latest_invocation = latest_ev["body"]["invocation"]
+                .as_str()
+                .or_else(|| latest_ev["invocation"].as_str())
+                .map(str::to_owned);
+            Some(json!({
+                "consecutive_rejections": active_rejection_indices.len(),
+                "same_reason_streak": same_reason_streak,
+                "latest_invocation": latest_invocation,
+                "latest_event": latest_event,
+                "exact_reason": exact_reason,
+                "omitted_earlier_rejections": omitted_earlier_rejections,
+                "guidance": "Your previous response was rejected with zero effects adopted. Fix exact_reason before responding; repeating the same rejection will pause scheduling.",
+            }))
+        } else {
+            None
+        };
         let mut image_blobs=Vec::new();
         let mut supplied_events=Vec::new();
         for (ev_idx, mut event) in events.into_iter().enumerate() {
-            if omitted_retry_indices.contains(&ev_idx) {
+            if omitted_retry_indices.contains(&ev_idx) || omitted_rejection_indices.contains(&ev_idx) {
                 continue;
             }
             if bootstrap&&!(event["target"]==actor&&matches!(event["kind"].as_str(),Some("tool_result"|"decision_rejected"|"provider_failure"|"runner_failure"|"recovered_invocation"|"inference_recovery_scheduled"))){continue;}
@@ -1989,12 +2164,43 @@ pub(super) fn prepare_when(
         let participants=store::list(db,"participation")?.into_iter().filter(|r|r.body["work"]==work_id).map(|r|{
             let peer=r.body["persona"].as_str().ok_or_else(||failure("participation has no persona"))?;
             let current=if peer==actor {Some(json!({"supplied_in":"participation.commitment"}))}else{commitment(db,work_id,peer)?};
-            let communication=if peer==actor{Some(json!({"supplied_in":"latest_user_communication"}))}else{latest_user_communication(db,work_id,peer,false)?};
+            let communication=if peer==actor{Some(json!({"supplied_in":"latest_user_communication"}))}else{latest_user_communication(db,work_id,peer,false,None)?};
             let mut summary=json!({"reference":r.reference.handle(),"persona":peer,"accepted":r.body["accepted"],"declined":r.body["declined"],"departure":r.body["departure"],"closed_by_activity":r.body["closed_by_activity"],"commitment":current,"latest_user_communication":communication,"continuation":r.body["continuation"],"judgment":r.body["last_judgment"]["status"],"execution":if bootstrap{Value::Null}else{execution_status(db,work_id,peer,&background_jobs)?}});
             // An addressed operator note is not a peer's task assignment.
             if !r.body["pending_resume"].is_null() { summary["resume_requested"]=json!(true); }
             Ok(summary)
         }).collect::<Result<Vec<_>>>()?;
+        let peers_with_unanswered_user_replies: Vec<String> = if bootstrap {
+            Vec::new()
+        } else {
+            let mut list: Vec<String> = participants
+                .iter()
+                .filter(|p| {
+                    p["persona"]
+                        .as_str()
+                        .is_some_and(|id| !id.is_empty() && id != actor)
+                        && p["declined"] != true
+                        && p["departure"].is_null()
+                        && p["closed_by_activity"].is_null()
+                        && p["latest_user_communication"]["user_replied_since"] == false
+                })
+                .filter_map(|p| p["persona"].as_str().map(str::to_owned))
+                .collect();
+            list.sort();
+            list.dedup();
+            list
+        };
+        let own_latest_user_comm = if bootstrap {
+            None
+        } else {
+            latest_user_communication(
+                db,
+                work_id,
+                actor,
+                true,
+                Some(&peers_with_unanswered_user_replies),
+            )?
+        };
         let work_outcomes=store::in_work(db,"outcome",work_id)?;
         let owned_outcome_actors: BTreeSet<String> = work_outcomes
             .iter()
@@ -2511,7 +2717,7 @@ pub(super) fn prepare_when(
             "initial_seed":if persona.model.is_none(){Some(json!({"seed":persona.seed,"author":persona.seed_author,"reference":p.reference.handle(),"feature_contract_digest":&contract_digest}))}else{None},
             "baseline_character":baseline,"last_contextual_evaluation":evaluation,
             "work":{"reference":work_ref,"record":if bootstrap{json!({"stage":"character_initialization","need":"Author and activate a general-purpose character network from your attributed seed. Actual work is held for your first active-model decision."})}else{work.body}},"participation":participation_view,
-            "latest_user_communication":if bootstrap{None}else{latest_user_communication(db,work_id,actor,true)?},
+            "latest_user_communication":&own_latest_user_comm,
             "decision_continuity":decision_continuity(db,work_id,actor,participation.turn,cursor,bootstrap,recovery.is_some())?,
             "context_recovery":recovery,
             "background_jobs":background_jobs.iter().filter(|job|job["owner"]==actor).collect::<Vec<_>>(),
@@ -2559,6 +2765,34 @@ pub(super) fn prepare_when(
         }
         if let Some(summary) = outage_retry_summary {
             data["decision_continuity"]["outage_retry_summary"] = summary;
+        }
+        if let Some(feedback) = rejection_feedback {
+            data["decision_continuity"]["last_rejected_decision"] = feedback;
+        }
+        if !bootstrap {
+            let user_conversation = match &own_latest_user_comm {
+                Some(comm) => Some(json!({
+                    "latest_user_reply_event": comm["experience"],
+                    "latest_user_reply_preview": single_line_preview(
+                        comm["record"]["text"].as_str().unwrap_or(""),
+                        180,
+                    ),
+                    "user_replied_since": comm["user_replied_since"],
+                    "consecutive_unanswered_replies": comm["consecutive_unanswered_replies"],
+                    "peers_with_unanswered_user_replies": &peers_with_unanswered_user_replies,
+                })),
+                None if !peers_with_unanswered_user_replies.is_empty() => Some(json!({
+                    "latest_user_reply_event": Value::Null,
+                    "latest_user_reply_preview": Value::Null,
+                    "user_replied_since": true,
+                    "consecutive_unanswered_replies": 0u64,
+                    "peers_with_unanswered_user_replies": &peers_with_unanswered_user_replies,
+                })),
+                None => None,
+            };
+            if let Some(uc) = user_conversation {
+                data["decision_continuity"]["user_conversation"] = uc;
+            }
         }
         if !bootstrap && recovery.is_none() && uses_contextual {
             if let Some(frame)=super::development::deliberation::carry(db,&data,&image_blobs,actor,work_id,&persona)? {data["decision_continuity"]["before_action"]=frame;}
@@ -2749,6 +2983,315 @@ pub(super) fn retained_images(
     Ok(images)
 }
 
+fn can_select_full(
+    db: &rusqlite::Connection,
+    actor: &str,
+    bootstrap: bool,
+    rejected_handles: &BTreeSet<String>,
+    reference: &str,
+) -> bool {
+    if rejected_handles.contains(reference) {
+        return false;
+    }
+    if bootstrap && bootstrap_reference(db, actor, reference).is_err() {
+        return false;
+    }
+    if reference.starts_with("experience:") {
+        if reference.starts_with("experience:appr-") {
+            return false;
+        }
+        return super::experience::metadata(db, Some(actor), reference)
+            .ok()
+            .is_some_and(|m| m["kind"] != "decision_rejected");
+    }
+    if let Some(digest) = reference.strip_prefix("object:") {
+        return read_scope::object(db, Some(actor), digest, reference).is_ok();
+    }
+    if read_scope::lookup(db, Some(actor), reference).is_err() {
+        return false;
+    }
+    let Ok(record) = store::exact(db, reference) else {
+        return false;
+    };
+    if read_scope::record(db, Some(actor), &record).is_err() {
+        return false;
+    }
+    match record.reference.kind.as_str() {
+        "asset" => record.body["blob"]
+            .as_str()
+            .is_some_and(|blob| read_scope::object(db, Some(actor), blob, reference).is_ok()),
+        "delivery" | "package_review" => record.reference.handle() == reference,
+        "relationship" => super::relationships::read_note(db, Some(actor), &record, reference).is_ok(),
+        "question_use" => record.body["owner"].as_str() == Some(actor),
+        "development" => {
+            record.body["owner"].as_str() != Some(actor)
+                || store::required(db, "development", &record.reference.id).is_ok()
+        }
+        _ => true,
+    }
+}
+
+fn character_stance_constraints(
+    snapshot: &Snapshot,
+    contract: &FeatureContract,
+) -> (Vec<String>, Vec<String>, bool) {
+    const MAX_LEADING_DRIVES: usize = 4;
+    const MEANINGFUL_SHIFT: f64 = 0.03;
+    const FORWARD_THRESHOLDS: [(&str, f64); 3] = [
+        ("persistence", 0.60),
+        ("exploration", 0.55),
+        ("initiative", 0.60),
+    ];
+    let Some(state) = snapshot
+        .data
+        .get("character_state")
+        .filter(|v| v.is_object())
+    else {
+        return (Vec::new(), Vec::new(), false);
+    };
+    let Some(inclinations) = state.get("inclinations").and_then(Value::as_object) else {
+        return (Vec::new(), Vec::new(), false);
+    };
+    let values: BTreeMap<&str, f64> = inclinations
+        .iter()
+        .filter_map(|(k, v)| v.as_f64().map(|n| (k.as_str(), n)))
+        .collect();
+    if values.is_empty() {
+        return (Vec::new(), Vec::new(), false);
+    }
+    let mut sorted_desc: Vec<f64> = values.values().copied().collect();
+    sorted_desc.sort_by(|a, b| b.total_cmp(a));
+    let highest = sorted_desc[0];
+    let lowest = sorted_desc[sorted_desc.len() - 1];
+    let mean = sorted_desc.iter().sum::<f64>() / sorted_desc.len() as f64;
+    let nth_high = sorted_desc
+        .get(MAX_LEADING_DRIVES - 1)
+        .copied()
+        .unwrap_or(lowest);
+    let third_low = sorted_desc
+        .len()
+        .checked_sub(3)
+        .and_then(|idx| sorted_desc.get(idx).copied())
+        .unwrap_or(highest);
+    let pole_axes = |key: &str| -> BTreeSet<&str> {
+        state
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item.get("axis").and_then(Value::as_str))
+            .collect()
+    };
+    let dominant_poles = pole_axes("dominant_poles");
+    let restrained_poles = pole_axes("restrained_poles");
+    let shift_deltas = |key: &str| -> BTreeMap<&str, f64> {
+        state
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|item| {
+                let axis = item.get("axis").and_then(Value::as_str)?;
+                let delta = item.get("delta").and_then(Value::as_f64)?;
+                Some((axis, delta))
+            })
+            .collect()
+    };
+    let situational = shift_deltas("situational_shifts");
+    let recent = shift_deltas("recent_shifts");
+    let shifted_up = |axis: &str| {
+        situational.get(axis).is_some_and(|&d| d >= MEANINGFUL_SHIFT)
+            || recent.get(axis).is_some_and(|&d| d >= MEANINGFUL_SHIFT)
+    };
+    let shifted_down = |axis: &str| {
+        situational
+            .get(axis)
+            .is_some_and(|&d| d <= -MEANINGFUL_SHIFT)
+            || recent.get(axis).is_some_and(|&d| d <= -MEANINGFUL_SHIFT)
+    };
+
+    let mut leading_scored: Vec<(&str, f64)> = Vec::new();
+    let mut restrained_scored: Vec<(&str, f64)> = Vec::new();
+    for axis_def in &contract.outputs {
+        let axis = axis_def.id.as_str();
+        let Some(&val) = values.get(axis) else {
+            continue;
+        };
+        let excused_by_shift = shifted_up(axis) && !(val <= -0.50 && highest >= 0.20);
+        let is_relative_high = val >= nth_high - 1e-9;
+        let illegal_leading = (val < 0.0 && restrained_poles.contains(axis) && !excused_by_shift)
+            || (val <= -0.20 && !is_relative_high && !excused_by_shift);
+        if !illegal_leading {
+            leading_scored.push((axis, val));
+        }
+        let down = shifted_down(axis);
+        let is_relative_low = restrained_poles.contains(axis)
+            || (val <= third_low + 1e-9 && highest - val >= 0.15)
+            || (val <= mean - 0.15
+                && highest - val >= 0.30
+                && !dominant_poles.contains(axis));
+        let illegal_restrained =
+            (dominant_poles.contains(axis) && !down) || (val >= 0.45 && !is_relative_low && !down);
+        if !illegal_restrained {
+            restrained_scored.push((axis, val));
+        }
+    }
+    leading_scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    restrained_scored.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+    let legal_leading_axes = leading_scored
+        .into_iter()
+        .map(|(axis, _)| axis.to_owned())
+        .collect();
+    let legal_restrained_axes = restrained_scored
+        .into_iter()
+        .map(|(axis, _)| axis.to_owned())
+        .collect();
+    let forward_stop_guard_active = snapshot.development_version >= 20
+        && FORWARD_THRESHOLDS
+            .iter()
+            .any(|&(axis, threshold)| values.get(axis).copied().is_some_and(|val| val >= threshold));
+    (
+        legal_leading_axes,
+        legal_restrained_axes,
+        forward_stop_guard_active,
+    )
+}
+
+fn eligible_peer_waits(snapshot: &Snapshot) -> (Vec<String>, Vec<String>) {
+    if snapshot.model.is_none() {
+        return (Vec::new(), Vec::new());
+    }
+    let has_active_inference_or_outbox = |exec: &Value| -> bool {
+        exec["inference"].as_array().is_some_and(|a| {
+            a.iter()
+                .any(|item| item["work"].as_str().is_none_or(|w| w == snapshot.work))
+        }) || exec["unfinished_effects"].as_array().is_some_and(|a| {
+            a.iter().any(|item| {
+                item["work"].as_str().is_none_or(|w| w == snapshot.work)
+                    && item["state"] != "uncertain"
+            })
+        })
+    };
+    let has_active_execution = |exec: &Value, peer: &str, continuation: &Value| -> bool {
+        exec["inference"].as_array().is_some_and(|a| {
+            a.iter()
+                .any(|item| item["work"].as_str().is_none_or(|w| w == snapshot.work))
+        }) || (super::peer_wait::wait_matches_inbox_event(
+            continuation,
+            peer,
+            "tool_result",
+            peer,
+            false,
+        ) && exec["unfinished_effects"].as_array().is_some_and(|a| {
+            a.iter().any(|item| {
+                item["work"].as_str().is_none_or(|w| w == snapshot.work)
+                    && item["state"] != "uncertain"
+            })
+        })) || exec["background_jobs"].as_array().is_some_and(|a| {
+            a.iter().any(|item| {
+                item["work"].as_str().is_none_or(|w| w == snapshot.work)
+                    && item["state"] != "uncertain"
+            })
+        })
+    };
+    let mut settled_refs = Vec::new();
+    let mut pub_peers = Vec::new();
+    for p in snapshot.data["participants"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let Some(peer) = p["persona"]
+            .as_str()
+            .filter(|who| !who.is_empty() && *who != snapshot.actor)
+        else {
+            continue;
+        };
+        if p["accepted"] != true
+            || p["declined"] != false
+            || !p["departure"].is_null()
+            || !p["closed_by_activity"].is_null()
+        {
+            continue;
+        }
+        let settled_ok = p["continuation"]["kind"] == "ready"
+            || p["resume_requested"] == true
+            || (p["continuation"]["kind"] == "wait"
+                && has_active_execution(&p["execution"], peer, &p["continuation"]));
+        if settled_ok {
+            if let Some(reference) = p["reference"].as_str() {
+                settled_refs.push(reference.to_owned());
+            }
+        }
+        let pub_ok = p["execution"]["persona_control"]["state"] != "paused"
+            && (p["continuation"]["kind"] != "stop"
+                || p["resume_requested"] == true
+                || has_active_inference_or_outbox(&p["execution"]));
+        if pub_ok {
+            pub_peers.push(peer.to_owned());
+        }
+    }
+    (settled_refs, pub_peers)
+}
+
+fn eligible_human_requests(db: &rusqlite::Connection, snapshot: &Snapshot) -> Vec<String> {
+    if snapshot.model.is_none() {
+        return Vec::new();
+    }
+    let valid_hr_status = |body: &Value| -> bool {
+        let named = |key: &str| body[key].as_str().is_some_and(|s| !s.trim().is_empty());
+        let valid_holder = match body["state"].as_str() {
+            Some("open" | "withdrawn") => body.get("claimed_by") == Some(&Value::Null),
+            Some("in_progress" | "completed" | "unable") => named("claimed_by"),
+            _ => false,
+        };
+        named("requester") && named("title") && valid_holder
+    };
+    let same_hr_terms = |a: &Value, b: &Value| -> bool {
+        [
+            "work",
+            "requester",
+            "title",
+            "action",
+            "return_requested",
+            "decision",
+            "created",
+        ]
+        .iter()
+        .all(|key| a.get(*key) == b.get(*key))
+    };
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for r in &snapshot.supplied_references {
+        if !r.starts_with("human_request:") || !seen.insert(r.as_str()) {
+            continue;
+        }
+        let Ok(record) = store::exact(db, r) else {
+            continue;
+        };
+        if record.reference.kind != "human_request"
+            || record.reference.handle() != *r
+            || record.body["work"] != snapshot.work
+            || !valid_hr_status(&record.body)
+            || !matches!(record.body["state"].as_str(), Some("open" | "in_progress"))
+        {
+            continue;
+        }
+        let Ok(current) = store::required(db, "human_request", &record.reference.id) else {
+            continue;
+        };
+        if current.reference.revision < record.reference.revision
+            || !valid_hr_status(&current.body)
+            || !same_hr_terms(&record.body, &current.body)
+            || !matches!(current.body["state"].as_str(), Some("open" | "in_progress"))
+        {
+            continue;
+        }
+        out.push(r.clone());
+    }
+    out
+}
+
 pub fn request_for_mode(
     db: &rusqlite::Connection,
     snapshot: &Snapshot,
@@ -2756,13 +3299,95 @@ pub fn request_for_mode(
 ) -> Result<provider::ProviderRequest> {
     let prefix = String::from_utf8(store::bytes(db, &snapshot.contract_object)?)?;
     let images = image_inputs(db, snapshot)?;
+    let (rendered_data, data_volatile_split) = render_data_with_split(snapshot)?;
+    let prompt = format!("{prefix}\n{rendered_data}");
+    let stable_user_prefix_bytes = if mode == Some(provider::AccessMode::LocalLlm) {
+        data_volatile_split.and_then(|rel| {
+            let split = prefix.len().checked_add(1)?.checked_add(rel)?;
+            (split > prefix.len() + 256
+                && split < prompt.len()
+                && prompt.is_char_boundary(split))
+            .then_some(split)
+        })
+    } else {
+        None
+    };
     let output_schema = if mode == Some(provider::AccessMode::LocalLlm) {
-        let contract_digest = FeatureContract::standard().digest().map_err(failure)?;
-        let candidate_refs: Vec<String> = if snapshot.model.is_none() {
+        let contract = FeatureContract::standard();
+        let contract_digest = contract.digest().map_err(failure)?;
+        let active = snapshot.model.is_some();
+        let accepted = snapshot
+            .data
+            .pointer("/participation/accepted")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let context_recovery = !snapshot.data["context_recovery"].is_null();
+        let now_unix = snapshot.data["now_unix"].as_i64().unwrap_or_else(now);
+
+        let mut rejected_handles = BTreeSet::<String>::new();
+        for ev in snapshot.data["new_events"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            if ev["kind"] == "decision_rejected" {
+                if let Some(exp) = ev["experience"].as_str() {
+                    rejected_handles.insert(exp.to_owned());
+                }
+                if let Some(seq) = ev["event"].as_i64() {
+                    rejected_handles.insert(format!("experience:event-{seq}@1"));
+                }
+                if let Some(rr) = ev["body"]["rejected_response"].as_str() {
+                    rejected_handles.insert(rr.to_owned());
+                }
+            }
+        }
+        if let Some(latest_rej) = snapshot
+            .data
+            .pointer("/decision_continuity/last_rejected_decision/latest_event")
+            .and_then(Value::as_str)
+        {
+            rejected_handles.insert(latest_rej.to_owned());
+        }
+        for r in &snapshot.supplied_references {
+            if r.starts_with("experience:event-") && !rejected_handles.contains(r.as_str()) {
+                if let Ok(meta) = super::experience::metadata(db, Some(&snapshot.actor), r) {
+                    if meta["kind"] == "decision_rejected" {
+                        rejected_handles.insert(r.clone());
+                        if let Some(digest) = meta["source"]
+                            .as_str()
+                            .and_then(|s| s.strip_prefix("object:"))
+                        {
+                            if let Ok(body) = store::object::<Value>(db, digest) {
+                                if let Some(rr) = body["rejected_response"].as_str() {
+                                    rejected_handles.insert(rr.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let candidate_refs: Vec<String> = if !active {
             let mut refs: Vec<String> = snapshot
                 .supplied_references
                 .iter()
-                .filter(|r| r.starts_with("candidate:"))
+                .filter(|r| {
+                    r.starts_with("candidate:")
+                        && super::revision_uses::issued_candidate(db, &snapshot.actor, r)
+                            .ok()
+                            .is_some_and(|rec| {
+                                rec.reference.kind == "candidate"
+                                    && rec.body["owner"] == snapshot.actor
+                                    && rec.body["predecessor"].is_null()
+                            })
+                        && (super::character::saw_record(snapshot, r, "candidate")
+                            || super::character::observed_input(db, snapshot, r, "candidate")
+                                .ok()
+                                .flatten()
+                                .is_some())
+                })
                 .cloned()
                 .collect();
             if refs.is_empty() {
@@ -2781,12 +3406,16 @@ pub fn request_for_mode(
                             if let Ok(body) = store::object::<Value>(db, &row.2) {
                                 if body["owner"] == snapshot.actor
                                     && body["predecessor"].is_null()
-                                    && super::character::observed_input(
+                                    && (super::character::saw_record(
+                                        snapshot,
+                                        &handle,
+                                        "candidate",
+                                    ) || super::character::observed_input(
                                         db, snapshot, &handle, "candidate",
                                     )
                                     .ok()
                                     .flatten()
-                                    .is_some()
+                                    .is_some())
                                 {
                                     refs.push(handle);
                                 }
@@ -2799,21 +3428,221 @@ pub fn request_for_mode(
         } else {
             Vec::new()
         };
-        let supplied_refs: Vec<String> = snapshot
+
+        let evidence_refs: Vec<String> = snapshot
             .supplied_references
             .iter()
             .filter(|r| {
+                if rejected_handles.contains(r.as_str()) {
+                    return false;
+                }
                 if r.starts_with("experience:") {
-                    !r.starts_with("experience:appr-")
+                    active
+                        && !r.starts_with("experience:appr-")
+                        && super::experience::metadata(db, Some(&snapshot.actor), r)
+                            .ok()
+                            .is_some_and(|m| m["kind"] != "decision_rejected")
                         && super::development::experience_basis(snapshot, r).is_some()
                 } else if r.starts_with("question_use:") || r.starts_with("development:") {
-                    super::development::observed(snapshot, r)
+                    active
+                        && super::development::observed(snapshot, r)
+                        && reference_exists(db, r).is_ok()
+                } else if !active {
+                    (r.starts_with("persona:")
+                        || r.starts_with("candidate:")
+                        || r.starts_with("object:")
+                        || r.starts_with("work:"))
+                        && reference_exists(db, r).is_ok()
+                        && (r.starts_with("work:")
+                            || bootstrap_reference(db, &snapshot.actor, r).is_ok())
                 } else {
-                    true
+                    reference_exists(db, r).is_ok()
                 }
             })
             .cloned()
             .collect();
+
+        let readable_refs: Vec<String> = snapshot
+            .supplied_references
+            .iter()
+            .filter(|r| can_select_full(db, &snapshot.actor, !active, &rejected_handles, r))
+            .cloned()
+            .collect();
+
+        let exp_refs: Vec<String> = evidence_refs
+            .iter()
+            .filter(|r| r.starts_with("experience:"))
+            .cloned()
+            .collect();
+
+        let observed_call_refs: Vec<String> = exp_refs
+            .iter()
+            .filter(|r| {
+                r.starts_with("experience:call-")
+                    && super::experience::metadata(db, Some(&snapshot.actor), r)
+                        .ok()
+                        .is_some_and(|m| {
+                            m["kind"] == "accepted_decision" && m["actor"] == snapshot.actor
+                        })
+            })
+            .cloned()
+            .collect();
+
+        let observed_event_refs: Vec<String> = exp_refs
+            .iter()
+            .filter(|r| r.starts_with("experience:event-"))
+            .cloned()
+            .collect();
+
+        let observed_dev_refs: Vec<String> = evidence_refs
+            .iter()
+            .filter(|r| {
+                r.starts_with("development:")
+                    && super::development::owned(db, &snapshot.actor, r).is_ok()
+            })
+            .cloned()
+            .collect();
+
+        let examinable_dev_refs: Vec<String> = if active && !context_recovery {
+            snapshot
+                .supplied_references
+                .iter()
+                .filter(|r| {
+                    r.starts_with("development:")
+                        && super::development::owned(db, &snapshot.actor, r)
+                            .ok()
+                            .is_some_and(|rec| {
+                                !matches!(
+                                    rec.body["interpretation"]["disposition"].as_str(),
+                                    Some("closed" | "no_change")
+                                ) && super::development::examination_source(snapshot, &rec)
+                                    .is_some()
+                            })
+                })
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut action_outcome_refs: Vec<String> = Vec::new();
+        if active && !context_recovery {
+            let mut seen = BTreeSet::new();
+            for item in snapshot
+                .data
+                .pointer("/development/action_results")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if item["owner"] == snapshot.actor && item["performed"].is_object() {
+                    if let Some(outcome) = item["outcome"].as_str() {
+                        if super::development::experience_basis(snapshot, outcome).is_some()
+                            && seen.insert(outcome.to_owned())
+                        {
+                            action_outcome_refs.push(outcome.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+
+        let work_choice_available = snapshot
+            .data
+            .pointer("/decision_continuity/work_choice_on_wait")
+            .is_some_and(|v| !v.is_null());
+
+        let work_choice_basis_refs: Vec<String> = if work_choice_available {
+            snapshot
+                .supplied_references
+                .iter()
+                .filter(|r| {
+                    !rejected_handles.contains(r.as_str())
+                        && super::work_choice::basis(db, snapshot, r)
+                })
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let activatable_candidates: Vec<String> = if active && accepted && !context_recovery {
+            let assessments = store::list(db, "assessment").unwrap_or_default();
+            let mut seen = BTreeSet::new();
+            let mut out = Vec::new();
+            for r in &snapshot.supplied_references {
+                if !r.starts_with("candidate:") || !seen.insert(r.as_str()) {
+                    continue;
+                }
+                let Ok(rec) = super::revision_uses::issued_candidate(db, &snapshot.actor, r) else {
+                    continue;
+                };
+                if rec.reference.kind != "candidate"
+                    || rec.body["owner"] != snapshot.actor
+                    || rec.body["predecessor"] != json!(snapshot.model)
+                {
+                    continue;
+                }
+                let candidate_observed = super::character::saw_record(snapshot, r, "candidate")
+                    || super::character::observed_input(db, snapshot, r, "candidate")
+                        .ok()
+                        .flatten()
+                        .is_some();
+                if !candidate_observed {
+                    continue;
+                }
+                let has_completed_assessment = assessments.iter().any(|a| {
+                    if a.body["candidate"] != *r
+                        || a.body["completed"] != true
+                        || a.body["owner"] != snapshot.actor
+                        || a.body["predecessor"] != json!(snapshot.model)
+                    {
+                        return false;
+                    }
+                    let a_handle = a.reference.handle();
+                    let observed = super::character::saw_record(snapshot, &a_handle, "assessment")
+                        || super::character::observed_input(db, snapshot, &a_handle, "assessment")
+                            .ok()
+                            .flatten()
+                            .is_some();
+                    observed && super::assessment::verify(db, a).is_ok()
+                });
+                if has_completed_assessment {
+                    out.push(r.clone());
+                }
+            }
+            out
+        } else {
+            Vec::new()
+        };
+
+        let rollback_ancestors: Vec<String> =
+            if active && accepted && !context_recovery && !exp_refs.is_empty() {
+                let mut ancestors = Vec::new();
+                let mut seen = BTreeSet::new();
+                let mut cur = snapshot
+                    .model
+                    .as_deref()
+                    .and_then(|d| store::object::<ModelPackage>(db, d).ok())
+                    .and_then(|pkg| pkg.predecessor);
+                while let Some(digest) = cur {
+                    if !seen.insert(digest.clone()) {
+                        break;
+                    }
+                    ancestors.push(digest.clone());
+                    cur = store::object::<ModelPackage>(db, &digest)
+                        .ok()
+                        .and_then(|pkg| pkg.predecessor);
+                }
+                ancestors
+            } else {
+                Vec::new()
+            };
+
+        let requester = snapshot
+            .data
+            .pointer("/request_origin/requester")
+            .and_then(Value::as_str);
         let reply_targets: Vec<String> = snapshot
             .data
             .get("reply_targets")
@@ -2821,43 +3650,79 @@ pub fn request_for_mode(
             .map(|items| {
                 items
                     .iter()
+                    .filter(|item| {
+                        item.get("recipient_for_reply")
+                            .and_then(Value::as_str)
+                            .is_some_and(|recipient| {
+                                recipient == "user" || Some(recipient) == requester
+                            })
+                    })
                     .filter_map(|item| item.get("experience").and_then(Value::as_str))
                     .map(str::to_owned)
                     .collect()
             })
             .unwrap_or_default();
-        let work_choice_available = snapshot
-            .data
-            .pointer("/decision_continuity/work_choice_on_wait")
-            .is_some_and(|v| !v.is_null());
-        let has_last_evaluation = snapshot
-            .data
-            .get("last_contextual_evaluation")
-            .is_some_and(|v| !v.is_null());
-        let accepted = snapshot
-            .data
-            .pointer("/participation/accepted")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        local_llm_decision_schema(
-            snapshot.model.is_some(),
+
+        let last_eval = &snapshot.data["last_contextual_evaluation"];
+        let last_eval_ref = last_eval["reference"].as_str();
+        let can_reuse_evaluation = last_eval["outputs"].is_object()
+            && last_eval["shared_input"] != "all_unknown"
+            && last_eval_ref.is_some();
+
+        let has_persona_maint_tools = snapshot
+            .tool_names
+            .iter()
+            .any(|t| tools::Channel::PersonaMaintenance.applicable(t));
+
+        let (legal_leading_axes, legal_restrained_axes, forward_stop_guard_active) =
+            character_stance_constraints(snapshot, &contract);
+
+        let (eligible_settled_refs, eligible_pub_peers) = eligible_peer_waits(snapshot);
+        let open_human_request_refs = eligible_human_requests(db, snapshot);
+
+        let schema_ctx = LocalLlmSchemaContext {
+            active,
             accepted,
-            &snapshot.invocation,
-            &snapshot.actor,
-            &contract_digest,
-            &snapshot.tool_names,
-            &supplied_refs,
-            &candidate_refs,
-            &reply_targets,
+            context_recovery,
+            invocation: &snapshot.invocation,
+            actor: &snapshot.actor,
+            work_id: &snapshot.work,
+            active_model: snapshot.model.as_deref(),
+            now_unix,
+            contract_digest: &contract_digest,
+            available_tools: &snapshot.tool_names,
+            evidence_refs: &evidence_refs,
+            readable_refs: &readable_refs,
+            exp_refs: &exp_refs,
+            observed_call_refs: &observed_call_refs,
+            observed_event_refs: &observed_event_refs,
+            observed_dev_refs: &observed_dev_refs,
+            examinable_dev_refs: &examinable_dev_refs,
+            action_outcome_refs: &action_outcome_refs,
+            work_choice_basis_refs: &work_choice_basis_refs,
+            candidate_refs: &candidate_refs,
+            activatable_candidates: &activatable_candidates,
+            rollback_ancestors: &rollback_ancestors,
+            reply_targets: &reply_targets,
             work_choice_available,
-            has_last_evaluation,
-        )
+            can_reuse_evaluation,
+            last_eval_ref,
+            has_persona_maint_tools,
+            legal_leading_axes: &legal_leading_axes,
+            legal_restrained_axes: &legal_restrained_axes,
+            forward_stop_guard_active,
+            eligible_settled_refs: &eligible_settled_refs,
+            eligible_pub_peers: &eligible_pub_peers,
+            open_human_request_refs: &open_human_request_refs,
+        };
+        local_llm_decision_schema(&schema_ctx)
     } else {
         provider::json_object_schema()
     };
     Ok(provider::ProviderRequest {
-        prompt: format!("{}\n{}", prefix, render_data(snapshot)?),
+        prompt,
         reusable_prefix_bytes: Some(prefix.len()),
+        stable_user_prefix_bytes,
         input_history: None,
         images,
         output_schema,

@@ -134,7 +134,8 @@ fn draft_fill(p: theme::Palette) -> Color32 {
 fn phosphor_caret_color(ui: &Ui, p: theme::Palette, bg: Color32) -> Color32 {
     let t = ui.input(|i| i.time);
     let pulse = ((t * 2.8_f64).sin() as f32) * 0.5_f32 + 0.5_f32;
-    ui.ctx().request_repaint_after(Duration::from_millis(65));
+    ui.ctx()
+        .request_repaint_after(design::calm_animation_interval(65));
     let alpha = 0.28_f32 + 0.68_f32 * pulse;
     p.ink_on(TEAL, bg).gamma_multiply(alpha)
 }

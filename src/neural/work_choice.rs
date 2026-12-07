@@ -41,7 +41,7 @@ impl Offered {
 
 /// Bind the scope of a judgment, not the truth of its interpretation. Only an
 /// actual top-level observation qualifies, not every nested supplied_reference.
-fn basis(db: &Connection, s: &Snapshot, r: &str) -> bool {
+pub(in crate::neural) fn basis(db: &Connection, s: &Snapshot, r: &str) -> bool {
     if !s.supplied_references.iter().any(|x| x == r) {
         return false;
     }

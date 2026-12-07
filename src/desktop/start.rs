@@ -703,6 +703,7 @@ fn saved_workspaces() -> Vec<SavedWorkspace> {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, requested: Option<PathBuf>, operator: String) -> Self {
+        design::init_gl_renderer(cc.gl.as_deref());
         let ctx = &cc.egui_ctx;
         theme::install_fonts(ctx);
         egui_extras::install_image_loaders(ctx);
@@ -3671,12 +3672,20 @@ impl App {
                             "Closing… waiting for current workspace operation to finish safely…"
                         };
                         ui.horizontal_wrapped(|ui| {
-                            ui.spinner();
+                            let (spin_rect, _) = ui.allocate_exact_size(
+                                egui::Vec2::splat(14.0_f32),
+                                egui::Sense::hover(),
+                            );
+                            design::calm_spinner(ui, spin_rect, p.ink(theme::ACCENT));
                             ui.label(RichText::new(msg).strong().color(p.ink(theme::ACCENT)));
                         });
                     } else if self.busy {
                         ui.horizontal_wrapped(|ui| {
-                            ui.spinner();
+                            let (spin_rect, _) = ui.allocate_exact_size(
+                                egui::Vec2::splat(14.0_f32),
+                                egui::Sense::hover(),
+                            );
+                            design::calm_spinner(ui, spin_rect, p.accent);
                             ui.label(RichText::new("Working…").strong().color(p.text));
                             if self.cancellable && ui.button("Cancel connection").clicked() {
                                 self.cancellation.cancel();

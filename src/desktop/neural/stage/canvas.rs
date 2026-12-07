@@ -1320,10 +1320,15 @@ fn paint_persona_card(
         .flatten()
         .filter(|h| h.to == person.id);
 
+    let has_rejection_streak = person.consecutive_rejections >= 2;
+
     let fill = if selected {
         p.panel.lerp_to_gamma(persona_col, if dark { 0.14_f32 } else { 0.08_f32 })
     } else if hovered {
         p.panel.lerp_to_gamma(p.hover, if dark { 0.60_f32 } else { 0.45_f32 })
+    } else if has_rejection_streak {
+        p.panel
+            .lerp_to_gamma(CORAL_ISSUE, if dark { 0.075_f32 } else { 0.048_f32 })
     } else if person.state.is_live() {
         p.panel.lerp_to_gamma(TEAL, if dark { 0.055_f32 } else { 0.035_f32 })
     } else {
@@ -1339,6 +1344,12 @@ fn paint_persona_card(
             p.border.lerp_to_gamma(col, 0.55_f32),
             Some(Stroke::new(1.5_f32, col.gamma_multiply(0.82_f32))),
         )
+    } else if has_rejection_streak {
+        let col = p.border.lerp_to_gamma(
+            p.ink(CORAL_ISSUE),
+            if dark { 0.72_f32 } else { 0.62_f32 },
+        );
+        (col, Some(Stroke::new(1.35_f32, col)))
     } else if person.state.is_live() {
         let col = p.border.lerp_to_gamma(p.ink(TEAL), if dark { 0.65_f32 } else { 0.55_f32 });
         (col, Some(Stroke::new(1.25_f32, col)))
@@ -1364,6 +1375,7 @@ fn paint_persona_card(
         let mut expand_btn_hit: Option<(Rect, u64)> = None;
         let mut tool_tip_hit: Option<(Rect, String)> = None;
         let mut self_iter_tip_hit: Option<Rect> = None;
+        let mut rejection_pill_hit: Option<Rect> = None;
         let mut cmd_badge_hit: Option<(Rect, u64)> = None;
         let mut handoff_callout_hit: Option<(Rect, u64)> = None;
 
@@ -1472,8 +1484,8 @@ fn paint_persona_card(
                             ui.set_width(content_w);
                             ui.spacing_mut().item_spacing.y = 4.0_f32;
 
-                            // Row 1: Name · Epoch · optional `↻ N` Self-Iteration Badge · Unified Status Pill · subtle turn/folio counter
-                            self_iter_tip_hit = paint_persona_header(
+                            // Row 1: Name · Epoch · optional `↻ N` Self-Iteration Badge · Unified Status Pill · optional rejection pill · subtle turn/folio counter
+                            let (iter_hit, rej_hit) = paint_persona_header(
                                 ui,
                                 person,
                                 self_iter_streak,
@@ -1483,8 +1495,10 @@ fn paint_persona_card(
                                 p,
                                 dark,
                             );
+                            self_iter_tip_hit = iter_hit;
+                            rejection_pill_hit = rej_hit;
 
-                            // Row 2: Live streaming snippet (with phosphor caret) OR Hero "Doing Now" body
+                            // Row 2: Live streaming snippet (with phosphor caret) OR coral rejection reason OR Hero "Doing Now" body
                             let live_draft = person
                                 .state
                                 .is_live()
@@ -1500,6 +1514,27 @@ fn paint_persona_card(
                                     content_w,
                                     p,
                                     dark,
+                                );
+                            } else if let Some(reason) = has_rejection_streak
+                                .then(|| {
+                                    person
+                                        .last_rejection_reason
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|r| !r.is_empty())
+                                })
+                                .flatten()
+                            {
+                                let char_budget =
+                                    ((content_w / 7.2_f32).floor() as usize).clamp(24, 96);
+                                let line = format!("Rejected: {}", clip(reason, char_budget));
+                                let rej_col = p.ink_on(CORAL_ISSUE, fill);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(line).size(12.0_f32).color(rej_col),
+                                    )
+                                    .truncate()
+                                    .selectable(false),
                                 );
                             } else {
                                 let doing_src = if !person.doing.trim().is_empty() {
@@ -1844,12 +1879,16 @@ fn paint_persona_card(
         }
 
         // Left vertical accent spine (3px rounded bar)
-        let spine_col = match person.state {
-            NowState::Thinking | NowState::Acting => p.ink(TEAL),
-            NowState::Ready => p.ink(theme::GREEN),
-            NowState::Waiting | NowState::Invited => p.amber,
-            NowState::Paused => p.ink(CORAL_ISSUE),
-            NowState::Stopped | NowState::Idle => p.muted.gamma_multiply(0.45_f32),
+        let spine_col = if has_rejection_streak {
+            p.ink(CORAL_ISSUE)
+        } else {
+            match person.state {
+                NowState::Thinking | NowState::Acting => p.ink(TEAL),
+                NowState::Ready => p.ink(theme::GREEN),
+                NowState::Waiting | NowState::Invited => p.amber,
+                NowState::Paused => p.ink(CORAL_ISSUE),
+                NowState::Stopped | NowState::Idle => p.muted.gamma_multiply(0.45_f32),
+            }
         };
         let spine_inset = 10.0_f32.min(card_rect.height() * 0.25_f32);
         let spine_rect = Rect::from_min_max(
@@ -1894,6 +1933,42 @@ fn paint_persona_card(
                 .on_hover_text("Self-iterating · command/tool outputs feeding back into next turn");
             if resp.hovered() {
                 child_hovered = true;
+            }
+        }
+
+        if let Some(rej_rect) = rejection_pill_hit {
+            let rej_tip = match person
+                .last_rejection_reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+            {
+                Some(reason) => format!(
+                    "{} consecutive rejected decisions · Click to inspect\n{}",
+                    person.consecutive_rejections, reason
+                ),
+                None => format!(
+                    "{} consecutive rejected decisions · Click to inspect",
+                    person.consecutive_rejections
+                ),
+            };
+            let resp = ui
+                .interact(
+                    rej_rect,
+                    ui.id().with(("persona-rejection-pill", &person.id, in_delta_rail)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(rej_tip);
+            if resp.hovered() {
+                child_hovered = true;
+            }
+            if resp.clicked() {
+                *focus = Focus::Persona(person.id.clone());
+                if let Some(seq) = person.last_rejection_seq {
+                    actions.push(Action::OpenRejection(seq));
+                }
+                child_acted = true;
             }
         }
 
@@ -2929,7 +3004,7 @@ fn paint_persona_header(
     state_tone: Color32,
     p: theme::Palette,
     dark: bool,
-) -> Option<Rect> {
+) -> (Option<Rect>, Option<Rect>) {
     let epoch_text = format!("E{}", person.epoch);
     let epoch_galley =
         WidgetText::from(RichText::new(&epoch_text).monospace().size(9.5_f32).color(p.muted))
@@ -2978,7 +3053,24 @@ fn paint_persona_header(
     .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
     let status_w = status_galley.size().x + 23.0_f32;
 
-    let fixed_badges_w = status_w + epoch_w + self_iter_w + 14.0_f32;
+    let show_rejection = person.consecutive_rejections >= 2;
+    let rej_fill = widgets::dual_wash(p, dark, CORAL_ISSUE);
+    let rej_ink = p.ink_on(CORAL_ISSUE, rej_fill);
+    let rej_galley = show_rejection.then(|| {
+        WidgetText::from(
+            RichText::new(format!("{} rejected", person.consecutive_rejections))
+                .monospace()
+                .size(9.5_f32)
+                .strong()
+                .color(rej_ink),
+        )
+        .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small)
+    });
+    let rej_w = rej_galley
+        .as_ref()
+        .map_or(0.0_f32, |g| g.size().x + 12.0_f32 + 5.0_f32);
+
+    let fixed_badges_w = status_w + epoch_w + self_iter_w + rej_w + 14.0_f32;
     let counter_galley = if person.turn > 0 {
         let g = WidgetText::from(
             RichText::new(format!("{}t", person.turn))
@@ -3026,6 +3118,7 @@ fn paint_persona_header(
     let name_w = name_galley.size().x.min(name_max_w);
 
     let mut self_iter_rect: Option<Rect> = None;
+    let mut rejection_pill_rect: Option<Rect> = None;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0_f32;
         let (nr, _) = ui.allocate_exact_size(vec2(name_w, 18.0_f32), Sense::hover());
@@ -3062,6 +3155,29 @@ fn paint_persona_header(
             p,
         );
 
+        // Coral consecutive-rejection streak pill right next to the status pill
+        if let Some(galley) = rej_galley {
+            let sz = galley.size();
+            let (rect, _) = ui.allocate_exact_size(
+                vec2(sz.x + 12.0_f32, (sz.y + 4.0_f32).max(17.0_f32)),
+                Sense::hover(),
+            );
+            let painter = ui.painter();
+            painter.rect_filled(rect, CornerRadius::same(9), rej_fill);
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(9),
+                Stroke::new(0.85_f32, widgets::dual_border(p, dark, CORAL_ISSUE)),
+                StrokeKind::Inside,
+            );
+            painter.galley(
+                pos2(rect.center().x - sz.x * 0.5_f32, rect.center().y - sz.y * 0.5_f32),
+                galley,
+                rej_ink,
+            );
+            rejection_pill_rect = Some(rect);
+        }
+
         if let Some(galley) = counter_galley {
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 let sz = galley.size();
@@ -3070,7 +3186,7 @@ fn paint_persona_header(
             });
         }
     });
-    self_iter_rect
+    (self_iter_rect, rejection_pill_rect)
 }
 
 fn paint_persona_footer(ui: &mut Ui, person: &PersonaNow, content_w: f32, p: theme::Palette) {

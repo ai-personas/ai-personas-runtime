@@ -10,7 +10,7 @@ use super::{
     tools, Result,
 };
 use crate::persona_model::{Appraisal, FeatureContract, ModelPackage};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -497,6 +497,224 @@ pub(super) fn candidate(
     )
 }
 
+fn normalized_text_key(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for word in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        for ch in word.chars() {
+            for lower in ch.to_lowercase() {
+                out.push(lower);
+            }
+        }
+    }
+    out.trim_matches(|c: char| !c.is_alphanumeric()).to_owned()
+}
+
+fn normalized_tokens(key: &str) -> Vec<&str> {
+    key.split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+fn texts_substantially_duplicate(a: &str, b: &str) -> bool {
+    let ka = normalized_text_key(a);
+    let kb = normalized_text_key(b);
+    if ka.is_empty() || kb.is_empty() {
+        return false;
+    }
+    if ka == kb {
+        return true;
+    }
+    if ka.chars().count() < 80 || kb.chars().count() < 80 {
+        return false;
+    }
+    let ta = normalized_tokens(&ka);
+    let tb = normalized_tokens(&kb);
+    if ta.is_empty() || tb.is_empty() {
+        return false;
+    }
+    let mut counts_a: BTreeMap<&str, usize> = BTreeMap::new();
+    for tok in ta {
+        *counts_a.entry(tok).or_default() += 1;
+    }
+    let mut counts_b: BTreeMap<&str, usize> = BTreeMap::new();
+    for tok in tb {
+        *counts_b.entry(tok).or_default() += 1;
+    }
+    let mut shared = 0usize;
+    let mut union = 0usize;
+    for (&tok, &ca) in &counts_a {
+        let cb = counts_b.get(&tok).copied().unwrap_or(0);
+        shared += ca.min(cb);
+        union += ca.max(cb);
+    }
+    for (&tok, &cb) in &counts_b {
+        if !counts_a.contains_key(&tok) {
+            union += cb;
+        }
+    }
+    union > 0 && shared.saturating_mul(100) >= union.saturating_mul(85)
+}
+
+fn same_context_resource(a: &ContextResource, b: &ContextResource) -> bool {
+    match (a, b) {
+        (ContextResource::Full(ra), ContextResource::Full(rb)) => ra == rb,
+        (
+            ContextResource::Considered {
+                reference: ra,
+                considered: ca,
+            },
+            ContextResource::Considered {
+                reference: rb,
+                considered: cb,
+            },
+        ) => ra == rb && ca == cb,
+        (
+            ContextResource::Excerpt {
+                reference: ra,
+                start: sa,
+                end: ea,
+            },
+            ContextResource::Excerpt {
+                reference: rb,
+                start: sb,
+                end: eb,
+            },
+        ) => ra == rb && sa == sb && ea == eb,
+        _ => false,
+    }
+}
+
+fn same_context_resources(a: &[ContextResource], b: &[ContextResource]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(x, y)| same_context_resource(x, y))
+}
+
+fn check_duplicate_peer_message(
+    db: &Connection,
+    work: &str,
+    actor: &str,
+    target: &str,
+    text: &str,
+) -> Result<()> {
+    let prior: Option<(i64, i64, Option<String>, Option<String>)> = db
+        .query_row(
+            "SELECT e.seq, e.created, e.invocation, json_extract(CAST(o.bytes AS TEXT), '$.text')
+             FROM events e
+             JOIN objects o ON o.digest = e.digest
+             WHERE e.work = ?1
+               AND e.actor = ?2
+               AND e.target = ?3
+               AND e.kind = 'message'
+               AND json_valid(CAST(o.bytes AS TEXT))
+             ORDER BY e.seq DESC
+             LIMIT 1",
+            params![work, actor, target],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((prior_seq, prior_created, prior_invocation, Some(prior_text))) = prior else {
+        return Ok(());
+    };
+    if !texts_substantially_duplicate(text, &prior_text) {
+        return Ok(());
+    }
+    let has_substantive_event: bool = db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM events e
+            JOIN objects o ON o.digest = e.digest
+            WHERE e.work = ?1
+              AND e.seq > ?2
+              AND (
+                (e.target IN (?3, '*') AND e.kind IN ('user_message', 'requirements_amended', 'user_acceptance', 'explicit_resume'))
+                OR e.kind IN ('delivery', 'package_review', 'delivery_check', 'outcome_changed', 'asset_feedback')
+                OR (
+                  e.kind = 'tool_result'
+                  AND json_valid(CAST(o.bytes AS TEXT))
+                  AND COALESCE(json_extract(CAST(o.bytes AS TEXT), '$.tool'), '') != 'peer.message'
+                )
+              )
+        )",
+        params![work, prior_seq, actor],
+        |r| r.get(0),
+    )?;
+    if has_substantive_event {
+        return Ok(());
+    }
+    let has_substantive_version: bool = db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM versions v
+            JOIN objects o ON o.digest = v.digest
+            LEFT JOIN invocations inv ON inv.id = v.invocation
+            WHERE v.kind IN ('asset', 'outcome')
+              AND json_valid(CAST(o.bytes AS TEXT))
+              AND json_extract(CAST(o.bytes AS TEXT), '$.work') = ?1
+              AND (
+                v.created > ?2
+                OR (
+                  ?3 IS NOT NULL
+                  AND v.invocation IS NOT NULL
+                  AND v.invocation != ?3
+                  AND inv.rowid > (SELECT rowid FROM invocations WHERE id = ?3)
+                )
+              )
+        )",
+        params![work, prior_created, prior_invocation],
+        |r| r.get(0),
+    )?;
+    if has_substantive_version {
+        return Ok(());
+    }
+    Err(failure(
+        "Avoid repeating the same peer.message with no new tool results, artifacts, or user input since your last message to this target.",
+    ))
+}
+
+fn check_duplicate_user_reply(
+    db: &Connection,
+    work: &str,
+    actor: &str,
+    reply: &str,
+) -> Result<()> {
+    let last_operator_seq: i64 = db.query_row(
+        "SELECT COALESCE(MAX(seq), 0) FROM events
+         WHERE work = ?1
+           AND target IN (?2, '*')
+           AND kind IN ('user_message', 'requirements_amended', 'user_acceptance', 'explicit_resume')",
+        params![work, actor],
+        |r| r.get(0),
+    )?;
+    let last_outgoing: Option<Option<String>> = db
+        .query_row(
+            "SELECT json_extract(CAST(o.bytes AS TEXT), '$.text')
+             FROM events e
+             JOIN objects o ON o.digest = e.digest
+             WHERE e.work = ?1
+               AND e.actor = ?2
+               AND e.target = 'user'
+               AND e.kind IN ('reply', 'message')
+               AND e.seq > ?3
+               AND json_valid(CAST(o.bytes AS TEXT))
+             ORDER BY e.seq DESC
+             LIMIT 1",
+            params![work, actor, last_operator_seq],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(Some(prior_text)) = last_outgoing {
+        if texts_substantially_duplicate(reply, &prior_text) {
+            return Err(failure(
+                "You already sent an essentially identical reply to the user with no user response since. Do not repeat the same unanswered reply: set reply to null, and if you need user input before proceeding, use continuation kind 'wait' with wake_at_unix: null and on_events: [\"user_message\"].",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn internal(
     db: &Connection,
     snapshot: &Snapshot,
@@ -504,6 +722,7 @@ fn internal(
     part: &mut Participation,
     operation: &Operation,
     same_turn_writes: &BTreeSet<String>,
+    decision_reply: Option<&str>,
 ) -> Result<Value> {
     let input = &operation.input;
     let actor = &snapshot.actor;
@@ -1013,6 +1232,13 @@ fn internal(
             }
             check_references(db, &x.references)?;
             if x.to == "*" {
+                if let Some(reply_text) = decision_reply.filter(|t| !t.trim().is_empty()) {
+                    if texts_substantially_duplicate(&x.text, reply_text) {
+                        return Err(failure(
+                            "Do not duplicate your user-facing reply via peer.message to '*'. peer.message to '*' is peer-only (does not reach the user) and wakes waiting peers.",
+                        ));
+                    }
+                }
                 if x.references.iter().any(|r| r.starts_with("relationship:")) {
                     return Err(failure("Relationship notes are private to a named counterpart and cannot be attached to a room broadcast (to=\"*\")"));
                 }
@@ -1029,6 +1255,7 @@ fn internal(
                 if !others {
                     return Err(failure("Room broadcast (to=\"*\") requires at least one other invited or accepted participant in this activity"));
                 }
+                check_duplicate_peer_message(db, work, actor, "*", &x.text)?;
                 let event = store::event(db, work, actor, "*", "message", &x, Some(call))?;
                 let mut receipt = json!({"event":event,"broadcast":true,"delivered_to_room":true,"read_or_accepted":false});
                 if let Some(cue) = super::peer_timing::before_send(db, work, actor, "*",
@@ -1051,6 +1278,7 @@ fn internal(
             if let Some(parent) = &x.reply_to {
                 check_observed_reply(db,snapshot,&x.to,parent)?;
             }
+            check_duplicate_peer_message(db, work, actor, &x.to, &x.text)?;
             let event = store::event(db, work, actor, &x.to, "message", &x, Some(call))?;
             let notice = requester.map(|o| super::activity_requests::return_to_parent(
                 db, snapshot, o, event, "request_reply", &serde_json::to_value(&x)?,
@@ -1993,7 +2221,7 @@ fn validate_wait_can_end(
     }
     // Live transactional peer liveness check (prevents concurrent-wait races and
     // cross-activity execution false positives).
-    let mut wakeable_peer_ids = BTreeSet::new();
+    let mut waiting_peers: Vec<(String, Value)> = Vec::new();
     for record in store::list(db, "participation")? {
         if record.body["work"] != snapshot.work || record.body["persona"] == snapshot.actor {
             continue;
@@ -2029,7 +2257,7 @@ fn validate_wait_can_end(
             return Ok(());
         }
         if !matches!(p.continuation, Continuation::Stop { .. }) {
-            wakeable_peer_ids.insert(p.persona);
+            waiting_peers.push((p.persona, record.body["continuation"].clone()));
         }
     }
     let unfinished_outcomes = store::in_work(db, "outcome", &snapshot.work)?
@@ -2138,6 +2366,73 @@ fn validate_wait_can_end(
     if !unfinished_outcomes && has_claimed_complete_delivery {
         return Ok(());
     }
+    // First-class untimed wait on a pending human request or an unanswered
+    // outgoing communication to the user.
+    let has_same_turn_human_request = decision
+        .operations
+        .iter()
+        .any(|op| op.tool == "human.request");
+    let open_human_requests: Vec<store::Record> =
+        store::in_work(db, "human_request", &snapshot.work)?
+            .into_iter()
+            .filter(|r| matches!(r.body["state"].as_str(), Some("open" | "in_progress")))
+            .collect();
+    let waits_on_human_request = on_events.iter().any(|e| {
+        if let Some(alias) = e.strip_prefix('$') {
+            decision
+                .operations
+                .iter()
+                .any(|op| op.tool == "human.request" && op.id == alias)
+        } else if let Some(rest) = e.strip_prefix("human_request:") {
+            let req_id = rest.rsplit_once('@').map_or(rest, |(id, _)| id);
+            open_human_requests.iter().any(|r| r.reference.id == req_id)
+        } else if e == "human_request_progress" {
+            has_same_turn_human_request || !open_human_requests.is_empty()
+        } else {
+            false
+        }
+    });
+    if waits_on_human_request {
+        return Ok(());
+    }
+    let waits_on_user_event = on_events.iter().any(|e| {
+        matches!(
+            e.as_str(),
+            "user_message" | "requirements_amended" | "user_acceptance"
+        )
+    });
+    if waits_on_user_event {
+        let reply_targets_user = decision
+            .reply
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty())
+            && (super::activity_requests::origin(db, &snapshot.work)?.is_none()
+                || decision.reply_to.as_deref().is_some_and(|parent| {
+                    super::experience::check_reply(
+                        db,
+                        &snapshot.work,
+                        Some(&snapshot.actor),
+                        "user",
+                        parent,
+                    )
+                    .is_ok()
+                }));
+        let same_turn_user_message = decision.operations.iter().any(|op| {
+            op.tool == "peer.message"
+                && op.input["to"].as_str() == Some("user")
+                && op.input["text"]
+                    .as_str()
+                    .is_some_and(|t| !t.trim().is_empty())
+        });
+        if reply_targets_user
+            || same_turn_user_message
+            || has_same_turn_human_request
+            || !open_human_requests.is_empty()
+            || store::has_unanswered_user_communication(db, &snapshot.work, Some(&snapshot.actor))?
+        {
+            return Ok(());
+        }
+    }
     // Sub-activity / parent returns are owned by personas who will act only when
     // an open child or parent activity actually exists (or is opened right here).
     if on_events.iter().any(|e| e.starts_with("request_"))
@@ -2154,6 +2449,16 @@ fn validate_wait_can_end(
     {
         return Ok(());
     }
+    let peer_woken_by_event = |peer_id: &str, cont: &Value, kind: &str, target: &str| {
+        super::peer_wait::wait_matches_inbox_event(cont, peer_id, kind, target, true)
+    };
+    let peer_woken_by_pub = |cont: &Value, pub_kind: &str| {
+        cont["on_peer_publication"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|watch| watch["peer"] == snapshot.actor && watch["kind"] == pub_kind)
+    };
     let wakes_someone = decision.operations.iter().any(|op| {
         if tools::is_external(&op.tool) {
             return true;
@@ -2163,28 +2468,85 @@ fn validate_wait_can_end(
                 .as_array()
                 .is_some_and(|a| !a.is_empty()),
             "peer.invite" => op.input["persona"].as_str().is_some_and(|peer| {
-                peer != snapshot.actor
-                    && store::stopped(db, &snapshot.work, peer)
+                if peer == snapshot.actor
+                    || store::stopped(db, &snapshot.work, peer)
                         .ok()
                         .flatten()
-                        .is_none()
+                        .is_some()
+                {
+                    return false;
+                }
+                if let Some((_, cont)) = waiting_peers.iter().find(|(id, _)| id.as_str() == peer) {
+                    peer_woken_by_event(peer, cont, "contribution_proposal", peer)
+                } else {
+                    true
+                }
             }),
             "peer.message" => op.input["to"].as_str().is_some_and(|to| {
-                (to == "*" && !wakeable_peer_ids.is_empty())
-                    || (to != "user" && to != snapshot.actor && wakeable_peer_ids.contains(to))
+                if to == "*" {
+                    waiting_peers
+                        .iter()
+                        .any(|(id, cont)| peer_woken_by_event(id, cont, "message", "*"))
+                } else if to != "user" && to != snapshot.actor {
+                    waiting_peers
+                        .iter()
+                        .find(|(id, _)| id.as_str() == to)
+                        .is_some_and(|(id, cont)| peer_woken_by_event(id, cont, "message", to))
+                } else {
+                    false
+                }
             }),
             "work.respond" => super::activity_requests::has_open_child_activity(db, &snapshot.work)
                 .unwrap_or(false),
-            "peer.respond"
-            | "work.handoff"
-            | "work.propose_agreement"
-            | "work.agreement_position"
-            | "result.review"
-            | "result.deliver" => !wakeable_peer_ids.is_empty(),
+            "peer.respond" => waiting_peers
+                .iter()
+                .any(|(id, cont)| peer_woken_by_event(id, cont, "invitation_response", "*")),
+            "work.handoff" => match op.input["kind"].as_str() {
+                Some("offer") => op.input["to"].as_str().is_some_and(|to| {
+                    waiting_peers
+                        .iter()
+                        .find(|(id, _)| id.as_str() == to)
+                        .is_some_and(|(id, cont)| {
+                            peer_woken_by_event(id, cont, "handoff_offered", to)
+                        })
+                }),
+                _ => waiting_peers
+                    .iter()
+                    .any(|(id, cont)| peer_woken_by_event(id, cont, "handoff_resolved", "*")),
+            },
+            "work.propose_agreement" => waiting_peers
+                .iter()
+                .any(|(id, cont)| peer_woken_by_event(id, cont, "agreement_proposed", "*")),
+            "work.agreement_position" => waiting_peers
+                .iter()
+                .any(|(id, cont)| peer_woken_by_event(id, cont, "agreement_response", "*")),
+            "result.review" => waiting_peers.iter().any(|(id, cont)| {
+                peer_woken_by_event(id, cont, "package_review", "*")
+                    || peer_woken_by_pub(cont, "package_review")
+            }),
+            "result.deliver" => waiting_peers.iter().any(|(id, cont)| {
+                peer_woken_by_event(id, cont, "delivery", "*")
+                    || peer_woken_by_pub(cont, "delivery")
+            }),
             _ => false,
         }
     });
-    if wakes_someone {
+    let settlement_prefix = format!("participation:{}/{}@", snapshot.work, snapshot.actor);
+    let wakes_settled_watcher = !decision.operations.is_empty()
+        && waiting_peers.iter().any(|(_, cont)| {
+            cont["on_peer_settled"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|basis| {
+                    basis
+                        .strip_prefix(&settlement_prefix)
+                        .and_then(|rev| rev.parse::<i64>().ok())
+                        .is_some_and(|rev| rev > 0 && rev <= snapshot.participation_revision)
+                })
+        });
+    if wakes_someone || wakes_settled_watcher {
         return Ok(());
     }
     let has_work_job = store::job_index(db, true)?.iter().any(|job| {
@@ -2203,7 +2565,7 @@ fn validate_wait_can_end(
         return Ok(());
     }
     Err(failure(
-        "No other participant is active and work remains unfinished; an untimed wait without a waking operation has no scheduled wakeup and would leave the activity idle until external input arrives. Prefer continuing with ready to advance the remaining work, setting an explicit wake_at_unix for a timed wait, or waking a peer with a message/operation; only choose stop if your character and judgment genuinely conclude that no further participation is warranted.",
+        "No other participant is active and work remains unfinished; an untimed wait without a matching wakeup source would leave the activity idle. If you asked the user a question (via reply or peer.message to \"user\") and are awaiting their response, include \"user_message\" in on_events. Otherwise, continue with ready to advance the remaining work, set an explicit wake_at_unix for a timed wait, or choose stop if your character and judgment genuinely conclude that no further participation is warranted.",
     ))
 }
 
@@ -2289,6 +2651,23 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
         check_references(db,&decision.work.evidence)?;
         super::work_choice::validate(db, snapshot, decision)?;
         match &decision.continuation {Continuation::Ready{purpose} if purpose.trim().is_empty()=>return Err(failure("ready needs a purpose")),Continuation::Wait{reason,..}|Continuation::Stop{reason} if reason.trim().is_empty()=>return Err(failure("waiting/stopping needs a reason")),_=>{}}
+        if snapshot.model.is_some()
+            && matches!(decision.continuation, Continuation::Ready { .. })
+            && decision.operations.is_empty()
+            && decision.reply.as_deref().is_none_or(|s| s.trim().is_empty())
+            && matches!(decision.next_model, NextModel::Preserve)
+            && matches!(decision.persona_maintenance, PersonalMaintenance::Ordinary(_))
+            && same_context_resources(&decision.next_context.references, &part.context)
+            && decision.next_context.tools == part.tools
+            && !matches!(
+                decision.next_context.appraisal,
+                Some(AppraisalChoice::Evaluate { .. } | AppraisalChoice::BeforeAction { .. })
+            )
+        {
+            return Err(failure(
+                "Continuation 'ready' with zero operations, no reply, and unchanged context/tools would spin without progress. Include a concrete operation, use continuation 'wait' (e.g. on_events: [\"user_message\"]), or 'stop'.",
+            ));
+        }
         if let Continuation::Wait{wake_at_unix,on_events,on_peer_settled,on_peer_publication,..}=&decision.continuation {
             if snapshot.development_version >= 20 {
                 if let Some(t) = *wake_at_unix {
@@ -2379,7 +2758,7 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
                     }
                 }
             }else{
-                let result=internal(db,snapshot,&mut persona,&mut part,&op,&same_turn_writes)
+                let result=internal(db,snapshot,&mut persona,&mut part,&op,&same_turn_writes,decision.reply.as_deref())
                     .map_err(|error|failure(format!("Operation {} ({}): {error}",op.id,op.tool)))?;
                 if returns_alias(&op.tool) {if let Some(r)=result["reference"].as_str(){aliases.insert(op.id.clone(),r.to_owned());}}
                 let digest=store::put(db,&result)?;
@@ -2430,6 +2809,9 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
             check_observed_reply(db,snapshot,recipient,parent)?;
         }
         if let Some(reply)=&decision.reply{
+            if recipient == "user" && snapshot.model.is_some() && !reply.trim().is_empty() {
+                check_duplicate_user_reply(db, &snapshot.work, &snapshot.actor, reply)?;
+            }
             let kind=if snapshot.model.is_some(){"reply"}else{"initialization_note"};
             let mut body=json!({"text":reply,"operational_persona":snapshot.model.is_some()});
             if let Some(parent)=&decision.reply_to {body["reply_to"]=json!(parent);}

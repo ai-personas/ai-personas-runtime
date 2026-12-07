@@ -1683,16 +1683,60 @@ pub fn search_field(
     changed
 }
 
+static SOFTWARE_GL: OnceLock<bool> = OnceLock::new();
+
+fn env_forces_software_gl() -> bool {
+    std::env::var("LIBGL_ALWAYS_SOFTWARE")
+        .map(|v| {
+            let trimmed = v.trim();
+            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+        })
+        .unwrap_or(false)
+}
+
+/// Inspect the active OpenGL renderer once during app initialization so software
+/// rasterizers (Mesa `llvmpipe`/`softpipe`/`swrast`/`lavapipe`, SwiftShader, etc.)
+/// are detected even on CUDA-GPU hosts whose X11/Xvfb display uses software GL.
+pub fn init_gl_renderer(gl: Option<&eframe::glow::Context>) {
+    use eframe::glow::HasContext;
+    let _ = SOFTWARE_GL.get_or_init(|| {
+        if env_forces_software_gl() {
+            return true;
+        }
+        let Some(gl) = gl else {
+            return true;
+        };
+        let renderer = unsafe { gl.get_parameter_string(eframe::glow::RENDERER) };
+        let lower = renderer.to_ascii_lowercase();
+        lower.contains("llvmpipe")
+            || lower.contains("softpipe")
+            || lower.contains("swrast")
+            || lower.contains("swiftshader")
+            || lower.contains("lavapipe")
+            || lower.contains("software")
+    });
+}
+
+/// Returns `true` when the desktop UI is rendering via a software OpenGL rasterizer.
+pub fn is_software_gl() -> bool {
+    if let Some(&cached) = SOFTWARE_GL.get() {
+        return cached;
+    }
+    env_forces_software_gl()
+}
+
 /// Calm 12 Hz rotating 270° minimalist arc spinner painted inside `rect`.
 ///
-/// Returns `default_ms` on hardware-GPU hosts, or throttles animations to at
-/// least 300ms (~3.3 Hz) on CPU-only software-GL hosts so UI redraws do not
-/// starve a local CPU LLM server.
+/// Returns `default_ms` on hardware-GPU + hardware-GL hosts, or throttles
+/// animations to at least 300ms (~3.3 Hz) on software-GL or CPU-only hosts so
+/// UI redraws do not burn CPU cores or starve a local LLM server.
 pub fn calm_animation_interval(default_ms: u64) -> std::time::Duration {
-    let ms = if ai_personas::local_llm::LocalHardwareProfile::detect_cached().has_gpu() {
-        default_ms
-    } else {
+    let ms = if is_software_gl()
+        || !ai_personas::local_llm::LocalHardwareProfile::detect_cached().has_gpu()
+    {
         default_ms.max(300)
+    } else {
+        default_ms
     };
     std::time::Duration::from_millis(ms)
 }
@@ -1706,7 +1750,7 @@ pub fn calm_spinner(ui: &mut Ui, rect: Rect, color: Color32) {
     }
     let t = ui.input(|i| i.time);
     ui.ctx()
-        .request_repaint_after(std::time::Duration::from_millis(83));
+        .request_repaint_after(calm_animation_interval(83));
 
     let center = rect.center();
     let stroke_w = (size * 0.12_f32).clamp(1.25_f32, 2.5_f32);
