@@ -1,0 +1,362 @@
+name: CI & Platform Binaries
+
+on:
+  push:
+    branches:
+      - "**"
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build:
+    name: Build (${{ matrix.platform }})
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            check_headless: true
+          - platform: linux-aarch64
+            target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            check_headless: false
+          - platform: macos-arm64
+            target: aarch64-apple-darwin
+            os: macos-15
+            check_headless: false
+          - platform: macos-x86_64
+            target: x86_64-apple-darwin
+            os: macos-15-intel
+            check_headless: false
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build and document-printer dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            libgtk-3-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libgl1-mesa-dev \
+            libpango-1.0-0 \
+            libpangoft2-1.0-0 \
+            libharfbuzz0b \
+            libfontconfig1 \
+            fonts-dejavu-core
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.platform }}
+
+      - name: Restore cached document-printer
+        id: printer-cache
+        uses: actions/cache@v4
+        with:
+          path: .ci-cache/document-printer
+          key: document-printer-${{ matrix.target }}-${{ hashFiles('scripts/prepare-document-printer.sh') }}
+
+      - name: Install macOS Pango runtime for document-printer verification
+        if: runner.os == 'macOS' && steps.printer-cache.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          set -euo pipefail
+          brew install pango
+
+      - name: Prepare bundled document-printer (CPython 3.12 + WeasyPrint 70)
+        if: steps.printer-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .ci-cache
+          rm -rf .ci-cache/document-printer
+          sh scripts/prepare-document-printer.sh .ci-cache/document-printer
+
+      - name: Build release binaries (desktop + runtime helpers)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo --version
+          cargo build --locked --release --features desktop --bins
+
+      - name: Verify headless CLI-only build (default features)
+        if: matrix.check_headless
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo check --locked --release --bins
+
+      - name: Package native Persona Studio bundle
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          rm -rf target/release/document-printer dist
+          cp -RP .ci-cache/document-printer target/release/document-printer
+          mkdir -p dist
+          bundle_dir="dist/ai-personas-${PLATFORM}"
+          sh scripts/package-desktop.sh target/release "$bundle_dir"
+          # Remove document-printer from target/release so rust-cache does not duplicate it.
+          rm -rf target/release/document-printer
+
+      - name: Smoke-check packaged binaries and bundle layout
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          bundle_dir="dist/ai-personas-${PLATFORM}"
+          if [ "${RUNNER_OS}" = "macOS" ]; then
+            bin_dir="${bundle_dir}/Personas.app/Contents/MacOS"
+            test -f "${bundle_dir}/Personas.app/Contents/Info.plist"
+          else
+            bin_dir="${bundle_dir}/bin"
+            test -x "${bundle_dir}/Personas"
+            test -f "${bundle_dir}/share/applications/org.ai-personas.desktop.desktop"
+          fi
+
+          for bin in ai-personas personas-auth personas-provider personas-session; do
+            test -x "${bin_dir}/${bin}"
+            "${bin_dir}/${bin}" --help >/dev/null
+          done
+          "${bin_dir}/ai-personas" neural --help >/dev/null
+
+          test -x "${bin_dir}/personas-desktop"
+          file_desc="$(file "${bin_dir}/personas-desktop")"
+          echo "personas-desktop: ${file_desc}"
+          case "${PLATFORM}" in
+            linux-x86_64)  echo "${file_desc}" | grep -q "x86-64" ;;
+            linux-aarch64) echo "${file_desc}" | grep -qi "aarch64" ;;
+            macos-arm64)   echo "${file_desc}" | grep -q "arm64" ;;
+            macos-x86_64)  echo "${file_desc}" | grep -q "x86_64" ;;
+          esac
+
+          test -x "${bin_dir}/document-printer/bin/python3"
+          "${bin_dir}/document-printer/bin/python3" -I -B -c \
+            'import importlib.util; assert importlib.util.find_spec("weasyprint") is not None'
+
+      - name: Create release archive and SHA-256 checksum
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          archive="ai-personas-${PLATFORM}.tar.gz"
+          rm -rf artifacts
+          mkdir -p artifacts
+          COPYFILE_DISABLE=1 tar -C dist -czf "artifacts/${archive}" "ai-personas-${PLATFORM}"
+          (
+            cd artifacts
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "${archive}" > "${archive}.sha256"
+            else
+              shasum -a 256 "${archive}" > "${archive}.sha256"
+            fi
+            ls -lh "${archive}" "${archive}.sha256"
+            cat "${archive}.sha256"
+          )
+
+      - name: Upload platform bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-personas-${{ matrix.platform }}
+          path: artifacts/
+          retention-days: 30
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build
+    if: >-
+      github.event_name == 'push' &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository metadata
+        uses: actions/checkout@v4
+
+      - name: Download all platform bundles
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ai-personas-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Assemble and verify SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          for platform in linux-x86_64 linux-aarch64 macos-arm64 macos-x86_64; do
+            test -f "ai-personas-${platform}.tar.gz"
+            test -f "ai-personas-${platform}.tar.gz.sha256"
+          done
+          cat ai-personas-*.tar.gz.sha256 | sort -k2 > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          ls -lh ai-personas-*.tar.gz SHA256SUMS
+
+      - name: Publish rolling or versioned GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          short_sha="$(git rev-parse --short HEAD)"
+          commit_subject="$(git log -1 --format=%s)"
+          commit_date="$(git log -1 --format=%cI)"
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+
+          assets=(
+            release-assets/ai-personas-linux-x86_64.tar.gz
+            release-assets/ai-personas-linux-aarch64.tar.gz
+            release-assets/ai-personas-macos-arm64.tar.gz
+            release-assets/ai-personas-macos-x86_64.tar.gz
+            release-assets/SHA256SUMS
+          )
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            tag="${GITHUB_REF_NAME}"
+            title="AI Personas ${tag}"
+            is_prerelease=false
+            if [[ "${tag}" == *-* ]]; then
+              is_prerelease=true
+            fi
+
+            {
+              echo "Native Persona Studio and runtime bundles for **${tag}** (crate v${version}, commit \`${short_sha}\`)."
+              echo ""
+              echo "Each archive includes:"
+              echo "- \`personas-desktop\` (Persona Studio GUI), \`ai-personas\`, \`personas-auth\`, \`personas-provider\`, and \`personas-session\`"
+              echo "- Bundled offline \`document-printer\` (CPython 3.12 + WeasyPrint 70)"
+              echo "- Platform launcher (\`Personas\` + desktop entry on Linux; \`Personas.app\` on macOS) and terminal launcher scripts"
+              echo ""
+              echo "### SHA-256 Checksums"
+              echo '```'
+              cat release-assets/SHA256SUMS
+              echo '```'
+            } > release-notes.md
+
+            if gh release view "${tag}" >/dev/null 2>&1; then
+              gh release upload "${tag}" "${assets[@]}" --clobber
+              if [ "${is_prerelease}" = true ]; then
+                gh release edit "${tag}" --title "${title}" --notes-file release-notes.md --prerelease
+              else
+                gh release edit "${tag}" --title "${title}" --notes-file release-notes.md --prerelease=false --latest
+              fi
+            else
+              if [ "${is_prerelease}" = true ]; then
+                gh release create "${tag}" "${assets[@]}" \
+                  --verify-tag \
+                  --title "${title}" \
+                  --notes-file release-notes.md \
+                  --prerelease \
+                  --latest=false
+              else
+                gh release create "${tag}" "${assets[@]}" \
+                  --verify-tag \
+                  --title "${title}" \
+                  --notes-file release-notes.md \
+                  --latest
+              fi
+            fi
+          else
+            tag="latest-build"
+            title="Latest Build (main · ${short_sha})"
+
+            {
+              echo "Automated rolling pre-release built from \`main\` commit \`${GITHUB_SHA}\` (${commit_date})."
+              echo ""
+              printf '> %s\n' "${commit_subject}"
+              echo ""
+              echo "Each archive includes:"
+              echo "- \`personas-desktop\` (Persona Studio GUI), \`ai-personas\`, \`personas-auth\`, \`personas-provider\`, and \`personas-session\`"
+              echo "- Bundled offline \`document-printer\` (CPython 3.12 + WeasyPrint 70)"
+              echo "- Platform launcher (\`Personas\` + desktop entry on Linux; \`Personas.app\` on macOS) and terminal launcher scripts"
+              echo ""
+              echo "### Quick Usage"
+              echo "- **Linux (\`x86_64\` / \`aarch64\`)**: unpack and run \`./ai-personas-linux-<arch>/Personas\`"
+              echo "- **macOS (\`arm64\` / \`x86_64\`)**: unpack and open \`ai-personas-macos-<arch>/Personas.app\`"
+              echo ""
+              echo "### SHA-256 Checksums"
+              echo '```'
+              cat release-assets/SHA256SUMS
+              echo '```'
+            } > release-notes.md
+
+            # Keep the rolling tag aligned with the latest main commit.
+            if gh api "repos/${GITHUB_REPOSITORY}/git/refs/tags/${tag}" >/dev/null 2>&1; then
+              gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${tag}" \
+                -f sha="${GITHUB_SHA}" \
+                -F force=true >/dev/null
+            fi
+
+            if gh release view "${tag}" >/dev/null 2>&1; then
+              gh release upload "${tag}" "${assets[@]}" --clobber
+              gh release edit "${tag}" \
+                --title "${title}" \
+                --notes-file release-notes.md \
+                --prerelease
+            else
+              gh release create "${tag}" "${assets[@]}" \
+                --target "${GITHUB_SHA}" \
+                --title "${title}" \
+                --notes-file release-notes.md \
+                --prerelease \
+                --latest=false
+            fi
+          fi
+
+      - name: Write build summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "### Published Platform Bundles"
+            echo ""
+            echo "| Artifact | Size | SHA-256 |"
+            echo "| --- | --- | --- |"
+            while read -r hash file; do
+              size="$(du -h "release-assets/${file}" | cut -f1)"
+              echo "| \`${file}\` | ${size} | \`${hash}\` |"
+            done < release-assets/SHA256SUMS
+          } >> "${GITHUB_STEP_SUMMARY}"
