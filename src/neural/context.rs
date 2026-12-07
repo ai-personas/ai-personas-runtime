@@ -2799,7 +2799,21 @@ pub fn request_for_mode(
         } else {
             Vec::new()
         };
-        let supplied_refs: Vec<String> = snapshot.supplied_references.iter().cloned().collect();
+        let supplied_refs: Vec<String> = snapshot
+            .supplied_references
+            .iter()
+            .filter(|r| {
+                if r.starts_with("experience:") {
+                    !r.starts_with("experience:appr-")
+                        && super::development::experience_basis(snapshot, r).is_some()
+                } else if r.starts_with("question_use:") || r.starts_with("development:") {
+                    super::development::observed(snapshot, r)
+                } else {
+                    true
+                }
+            })
+            .cloned()
+            .collect();
         let reply_targets: Vec<String> = snapshot
             .data
             .get("reply_targets")

@@ -408,6 +408,26 @@ pub fn local_llm_decision_schema(
         );
     }
 
+    if let Some(feat_props) = schema
+        .get_mut(defs_key)
+        .and_then(|d| d.get_mut("FeatureValue"))
+        .and_then(|f| f.get_mut("properties"))
+        .and_then(Value::as_object_mut)
+    {
+        if evidence_refs.is_empty() {
+            feat_props.insert("evidence".into(), json!({"type": "array", "maxItems": 0}));
+        } else {
+            feat_props.insert(
+                "evidence".into(),
+                json!({
+                    "type": "array",
+                    "maxItems": 4,
+                    "items": {"type": "string", "enum": evidence_refs}
+                }),
+            );
+        }
+    }
+
     if let Some(op_def) = schema
         .get_mut(defs_key)
         .and_then(Value::as_object_mut)
