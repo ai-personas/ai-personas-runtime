@@ -48,6 +48,9 @@ impl Reader {
     }
 
     fn request(&mut self, request: &Value, cancel: &Cancel) -> Result<Value> {
+        if cancel.load(Ordering::Acquire) {
+            return Err("Workspace read superseded by a later action.".into());
+        }
         let stdin = self.child.stdin.as_mut().ok_or("Workspace reader input is unavailable.")?;
         serde_json::to_writer(&mut *stdin, request)
             .map_err(|_| "Could not send the workspace read request.")?;
@@ -56,7 +59,7 @@ impl Reader {
             if cancel.load(Ordering::Acquire) {
                 return Err("Workspace read superseded by a later action.".into());
             }
-            match self.responses.recv_timeout(Duration::from_millis(25)) {
+            match self.responses.recv_timeout(Duration::from_millis(10)) {
                 Ok(value) => return value,
                 Err(mpsc::RecvTimeoutError::Timeout) => (),
                 Err(mpsc::RecvTimeoutError::Disconnected) =>
@@ -70,7 +73,8 @@ impl Drop for Reader {
     fn drop(&mut self) {
         // This child only projects state. Cancelling its read cannot cancel a
         // model invocation or host command in the independent session worker.
-        let _ = self.child.kill();
+        let _ = self.child.stdin.take();
+        ai_personas::platform::kill_process_tree(&mut self.child);
         let _ = self.child.wait();
         if let Some(output) = self.output.take() { let _ = output.join(); }
     }
@@ -78,7 +82,13 @@ impl Drop for Reader {
 
 impl Helpers {
     pub fn snapshot(&self, args: &[String], request: &Value, cancel: &Cancel) -> Result<Value> {
+        if cancel.load(Ordering::Acquire) {
+            return Err("Workspace read superseded by a later action.".into());
+        }
         let mut slot = self.snapshots.lock().map_err(|_| "Workspace reader lock failed.")?;
+        if cancel.load(Ordering::Acquire) {
+            return Err("Workspace read superseded by a later action.".into());
+        }
         if slot.as_ref().is_some_and(|reader| reader.args != args) { slot.take(); }
         if slot.is_none() { *slot = Some(Reader::start(self, args)?); }
         let result = slot.as_mut().unwrap().request(request, cancel);

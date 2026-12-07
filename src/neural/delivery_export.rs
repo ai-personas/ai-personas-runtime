@@ -9,7 +9,7 @@ use std::{
     collections::BTreeMap,
     fs::File,
     io::Write,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 #[derive(Serialize)]
@@ -65,7 +65,19 @@ pub fn collection(
                 "The listed delivery differs from its exact issued edition: {reference}"
             )));
         }
-        let folder = PathBuf::from(reference.replace([':', '@'], "_"));
+        let folder_name = reference.replace([':', '@'], "_");
+        if folder_name.is_empty() || folder_name.contains(['/', '\\', '\0']) {
+            return Err(failure(format!(
+                "Invalid export folder name derived from delivery reference: {reference}"
+            )));
+        }
+        let folder = PathBuf::from(&folder_name);
+        let mut comps = folder.components();
+        if !matches!(comps.next(), Some(Component::Normal(_))) || comps.next().is_some() {
+            return Err(failure(format!(
+                "Invalid export folder name derived from delivery reference: {reference}"
+            )));
+        }
         // Use the same validated portable member tree as a single-package
         // export. Read and verify one file at a time, even across many issues.
         for (name, member) in human_requests::files(&db, edition.members())? {
@@ -73,7 +85,10 @@ pub fn collection(
             let asset = store::exact(&db, &member)?;
             let (source, bytes) = edition.read(&member, None)?;
             let path = stage.path().join(&relative);
-            std::fs::create_dir_all(path.parent().unwrap())?;
+            let parent_dir = path
+                .parent()
+                .ok_or_else(|| failure("Export artifact path has no parent directory"))?;
+            std::fs::create_dir_all(parent_dir)?;
             let mut file = File::create_new(path)?;
             file.write_all(&bytes)?;
             file.sync_all()?;

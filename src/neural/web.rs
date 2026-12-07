@@ -79,7 +79,9 @@ impl Signature {
 
 impl Fetch {
     pub fn validate(&self) -> Result<url::Url> {
-        crate::http_fetch::parse_url(&self.url).map_err(failure)
+        let url = crate::http_fetch::parse_url(&self.url).map_err(failure)?;
+        crate::http_fetch::validate_url_host(&url).map_err(failure)?;
+        Ok(url)
     }
 }
 
@@ -90,8 +92,8 @@ pub(super) struct Body {
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_TIMEOUT: Duration = Duration::from_secs(90);
-const MAX_REDIRECTS: usize = 15;
-const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_REDIRECTS: usize = 10;
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const INLINE_FETCH_EXCERPT_BYTES: usize = 2048;
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -336,34 +338,71 @@ pub(super) async fn fetch(
     mut stopped: impl FnMut() -> bool,
 ) -> Result<(Value, Option<Body>)> {
     let url = input.validate()?;
-    let client = Client::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .read_timeout(READ_TIMEOUT)
-        .retry(reqwest::retry::never())
-        .redirect(redirect::Policy::custom(|r| {
-            if r.previous().len() >= MAX_REDIRECTS || r.previous().contains(r.url()) {
-                r.stop()
-            } else {
-                r.follow()
-            }
-        }))
-        .build()?;
     let mut receipt = json!({"requested_url":input.url, "expected_signature":input.expect,
         "started":now(), "success":false, "body_complete":false, "received_bytes":0,
         "request_attempted":false, "automatic_retry":false});
     let operation = async {
-        receipt["request_attempted"] = json!(true);
-        let mut response = client
-            .get(url)
-            .header(
-                header::ACCEPT,
-                "application/pdf,text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            )
-            .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
-            .header(header::ACCEPT_ENCODING, "identity")
-            .header(header::USER_AGENT, DEFAULT_USER_AGENT)
-            .send()
-            .await?;
+        let mut current_url = url;
+        let mut visited = std::collections::BTreeSet::new();
+        visited.insert(current_url.as_str().to_owned());
+        let mut final_response = None;
+        for hops in 0..=MAX_REDIRECTS {
+            let addresses = crate::http_fetch::resolve_and_validate(&current_url)
+                .await
+                .map_err(failure)?;
+            let mut builder = Client::builder()
+                .connect_timeout(CONNECT_TIMEOUT)
+                .read_timeout(READ_TIMEOUT)
+                .retry(reqwest::retry::never())
+                .redirect(redirect::Policy::none());
+            if let Some(url::Host::Domain(host)) = current_url.host() {
+                builder = builder.resolve_to_addrs(host, &addresses);
+            }
+            let client = builder.build()?;
+            receipt["request_attempted"] = json!(true);
+            let resp = client
+                .get(current_url.clone())
+                .header(
+                    header::ACCEPT,
+                    "application/pdf,text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                )
+                .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+                .header(header::ACCEPT_ENCODING, "identity")
+                .header(header::USER_AGENT, DEFAULT_USER_AGENT)
+                .send()
+                .await?;
+            if let Some(peer) = resp.remote_addr() {
+                if crate::http_fetch::is_non_public_ip(peer.ip()) {
+                    return Err(failure("Blocked connection to non-public IP address"));
+                }
+            }
+            if matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+                if let Some(location) = resp.headers().get(header::LOCATION) {
+                    if hops == MAX_REDIRECTS {
+                        return Err(failure(format!(
+                            "Exceeded maximum of {MAX_REDIRECTS} HTTP redirects"
+                        )));
+                    }
+                    let loc = location
+                        .to_str()
+                        .map_err(|_| failure("Redirect Location header is not valid ASCII"))?;
+                    let next = current_url
+                        .join(loc)
+                        .map_err(|e| failure(format!("Invalid redirect URL: {e}")))?;
+                    let next = crate::http_fetch::parse_url(next.as_str()).map_err(failure)?;
+                    crate::http_fetch::validate_url_host(&next).map_err(failure)?;
+                    if !visited.insert(next.as_str().to_owned()) {
+                        return Err(failure("HTTP redirect loop detected"));
+                    }
+                    current_url = next;
+                    continue;
+                }
+            }
+            final_response = Some(resp);
+            break;
+        }
+        let mut response = final_response
+            .ok_or_else(|| failure(format!("Exceeded maximum of {MAX_REDIRECTS} HTTP redirects")))?;
         let status = response.status();
         let field = |name| {
             response

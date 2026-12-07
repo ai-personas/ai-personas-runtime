@@ -61,6 +61,14 @@ const ANTHROPIC_HEADERS: &[(&str, &str)] = &[
     ("user-agent", USER_AGENT),
     ("anthropic-version", "2026-10-21"),
 ];
+const OPENROUTER_HEADERS: &[(&str, &str)] = &[
+    ("content-type", "application/json"),
+    ("accept", "text/event-stream"),
+    ("accept-encoding", "identity"),
+    ("user-agent", USER_AGENT),
+    ("http-referer", "https://github.com/ai-personas"),
+    ("x-title", "AI Personas"),
+];
 
 /// Immutable wire contract. Change its versioned ID whenever any field changes.
 /// Credential values are excluded; their header placement is explicit.
@@ -135,7 +143,7 @@ impl AccessMode {
                 PUBLIC_HEADERS,
                 None,
             ),
-            Self::OpenRouterApiKey => ("openrouter_responses_v1", "https://openrouter.ai/api/v1/responses", PUBLIC_HEADERS, None),
+            Self::OpenRouterApiKey => ("openrouter_responses_v1", "https://openrouter.ai/api/v1/responses", OPENROUTER_HEADERS, None),
             Self::AnthropicApiKey => ("anthropic_messages_v1", "https://api.anthropic.com/v1/messages", ANTHROPIC_HEADERS, None),
             Self::OpenCodeApiKey => ("opencode_responses_v1", "https://opencode.ai/inference/openai/v1/responses", PUBLIC_HEADERS, None),
             Self::LocalLlm => ("local_llm_chat_v1", "http://127.0.0.1:18080/v1/chat/completions", PUBLIC_HEADERS, None),
@@ -470,6 +478,7 @@ impl DirectSettings {
     /// Builds a client without reading credentials or making a request.
     pub fn connect(&self) -> Result<DirectProvider, ProviderError> {
         self.validate()?;
+        let transport = ReqwestTransport::shared()?;
         if self.mode == AccessMode::LocalLlm {
             let base = self
                 .endpoint_url
@@ -478,14 +487,14 @@ impl DirectSettings {
             return DirectProvider::new(
                 self.clone(),
                 Arc::new(LocalLlmCredentialSource::new(base)),
-                Arc::new(ReqwestTransport::new()?),
+                transport,
                 Arc::new(SystemClock),
             );
         }
         DirectProvider::new(
             self.clone(),
             Arc::new(EnvironmentCredentialSource),
-            Arc::new(ReqwestTransport::new()?),
+            transport,
             Arc::new(SystemClock),
         )
     }
@@ -775,6 +784,10 @@ pub struct Usage {
     pub input_tokens: Option<u64>,
     pub cached_input_tokens: Option<u64>,
     pub cache_write_input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_5m_input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_1h_input_tokens: Option<u64>,
     pub cache_write_30m_input_tokens: Option<u64>,
     pub cache_write_12h_input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
@@ -792,6 +805,14 @@ pub struct RequestAudit {
     /// their distinct message roles are bound by the wire profile and body hash.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reusable_prefix_bytes: Option<usize>,
+    /// Optional secondary UTF-8 boundary inside `prompt` separating multi-turn
+    /// stable persona/workspace context from per-turn volatile tail fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_user_prefix_bytes: Option<usize>,
+    /// Deterministic, content-free cache affinity key derived from the stable prefix
+    /// for OpenAI/OpenRouter/ChatGPT/SIWC prompt-cache routing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_key: Option<String>,
     /// Metadata for exact explicitly supplied prior input/output items.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_history: Option<Value>,
@@ -901,15 +922,11 @@ pub struct StreamDiagnostic {
 pub struct RetainedResponseId(String);
 impl RetainedResponseId {
     fn from_wire(value: &str) -> Option<Self> {
-        ((value.starts_with("resp_")
-            || value.starts_with("msg_")
-            || value.starts_with("gen-")
-            || value.starts_with("chatcmpl-")
-            || value.starts_with("chatcmpl_"))
-            && value.len() > 5
+        (!value.is_empty()
+            && value.len() <= 128
             && value
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')))
         .then(|| Self(value.into()))
     }
 }
@@ -934,6 +951,10 @@ pub enum ReportedTerminalStatus {
 pub struct RateLimitDiagnostic {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_seconds: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit_requests: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -951,6 +972,8 @@ pub struct RateLimitDiagnostic {
 impl RateLimitDiagnostic {
     fn is_empty(&self) -> bool {
         self.retry_after.is_none()
+            && self.retry_after_ms.is_none()
+            && self.retry_after_seconds.is_none()
             && self.limit_requests.is_none()
             && self.remaining_requests.is_none()
             && self.reset_requests.is_none()
@@ -975,9 +998,107 @@ fn bounded_header(headers: &reqwest::header::HeaderMap, names: &[&str]) -> Optio
     None
 }
 
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+fn parse_imf_fixdate_unix(raw: &str) -> Option<i64> {
+    // Example: "Wed, 21 Oct 2015 07:28:00 GMT"
+    let after_comma = raw.split_once(',').map_or(raw, |(_, rest)| rest).trim();
+    let mut parts = after_comma.split_whitespace();
+    let day: u32 = parts.next()?.parse().ok()?;
+    let month: u32 = match parts.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts.next()?.parse().ok()?;
+    let hms = parts.next()?;
+    let tz = parts.next()?;
+    if parts.next().is_some() || !tz.eq_ignore_ascii_case("GMT") {
+        return None;
+    }
+    let mut hms_parts = hms.split(':');
+    let hour: u32 = hms_parts.next()?.parse().ok()?;
+    let minute: u32 = hms_parts.next()?.parse().ok()?;
+    let second: u32 = hms_parts.next()?.parse().ok()?;
+    if hms_parts.next().is_some()
+        || !(1970..=9999).contains(&year)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    days.checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))
+}
+
+fn parse_retry_after_ms_seconds(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if let Ok(ms) = trimmed.parse::<u64>() {
+        return Some(if ms == 0 { 0 } else { ms.saturating_add(999) / 1000 });
+    }
+    let ms = trimmed.parse::<f64>().ok()?;
+    if !ms.is_finite() || ms < 0.0 {
+        return None;
+    }
+    Some((ms / 1000.0).ceil().min(u64::MAX as f64) as u64)
+}
+
+fn parse_retry_after_seconds(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Some(secs);
+    }
+    if let Ok(secs) = trimmed.parse::<f64>() {
+        if secs.is_finite() && secs >= 0.0 {
+            return Some(secs.ceil().min(u64::MAX as f64) as u64);
+        }
+    }
+    let target = parse_imf_fixdate_unix(trimmed)?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())?;
+    Some(target.saturating_sub(now).max(0) as u64)
+}
+
 fn extract_rate_limit_headers(headers: &reqwest::header::HeaderMap) -> Option<RateLimitDiagnostic> {
+    let retry_after = bounded_header(headers, &["retry-after"]);
+    let retry_after_ms = bounded_header(headers, &["retry-after-ms"]);
+    let from_secs = retry_after.as_deref().and_then(parse_retry_after_seconds);
+    let from_ms = retry_after_ms
+        .as_deref()
+        .and_then(parse_retry_after_ms_seconds);
+    let retry_after_seconds = match (from_secs, from_ms) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
     let diag = RateLimitDiagnostic {
-        retry_after: bounded_header(headers, &["retry-after", "retry-after-ms"]),
+        retry_after,
+        retry_after_ms,
+        retry_after_seconds,
         limit_requests: bounded_header(
             headers,
             &[
@@ -1151,7 +1272,13 @@ impl ProviderOutput {
         if self.audit != *audit
             || self.attempt.audit != *audit
             || self.requested_model != intent.model
-            || self.reported_model.as_deref() != Some(intent.model.as_str())
+            || !self.reported_model.as_deref().is_some_and(|reported| {
+                model_matches_requested_for_profile(
+                    &audit.transport_profile,
+                    &intent.model,
+                    reported,
+                )
+            })
             || self.requested_effort != intent.effort
             || self
                 .attempt
@@ -1199,9 +1326,8 @@ pub struct ProviderRequest {
     pub reusable_prefix_bytes: Option<usize>,
     /// Optional secondary byte boundary inside `prompt` (strictly after `reusable_prefix_bytes`)
     /// separating multi-turn stable persona/workspace context from per-turn volatile tail fields.
-    /// Local Chat Completions runtimes whose chat template supports consecutive user messages
-    /// (e.g. Qwen/ChatML/Llama-3) split at this boundary so hybrid/recurrent KV checkpoints retain
-    /// the stable prefix across turns. Other transports ignore it.
+    /// Used by Local Chat Completions (for consecutive-user KV checkpoints), Anthropic Messages
+    /// (for prompt-cache breakpoints), and Responses prompt-cache key derivation.
     pub stable_user_prefix_bytes: Option<usize>,
     pub input_history: Option<InputHistory>,
     pub images: Vec<ImageInput>,
@@ -1367,6 +1493,17 @@ pub struct ReqwestTransport {
     local_client: reqwest::Client,
 }
 impl ReqwestTransport {
+    /// Returns a process-shared `ReqwestTransport` so TLS root certificates and
+    /// HTTP client configuration are initialized once instead of per call.
+    pub fn shared() -> Result<Arc<Self>, ProviderError> {
+        static SHARED: std::sync::OnceLock<Arc<ReqwestTransport>> = std::sync::OnceLock::new();
+        if let Some(transport) = SHARED.get() {
+            return Ok(Arc::clone(transport));
+        }
+        let built = Arc::new(Self::new()?);
+        Ok(Arc::clone(SHARED.get_or_init(|| built)))
+    }
+
     pub fn new() -> Result<Self, ProviderError> {
         let client = reqwest::Client::builder()
             .https_only(true)
@@ -1706,6 +1843,55 @@ fn current_input(
     Ok(input)
 }
 
+fn supports_prompt_cache_key(profile: &WireProfile) -> bool {
+    profile.id == AccessMode::PlatformApiKey.profile()
+        || profile.id == AccessMode::OpenRouterApiKey.profile()
+        || profile.id == AccessMode::ChatgptOAuth.profile()
+        || profile.id == AccessMode::SiwcOAuth.profile()
+}
+
+fn derive_prompt_cache_key(
+    profile: &WireProfile,
+    model: &str,
+    prompt: &str,
+    reusable_prefix_bytes: Option<usize>,
+    stable_user_prefix_bytes: Option<usize>,
+) -> Option<String> {
+    if !supports_prompt_cache_key(profile) {
+        return None;
+    }
+    let boundary = stable_user_prefix_bytes
+        .filter(|&n| n > 0 && n < prompt.len() && prompt.is_char_boundary(n))
+        .or_else(|| {
+            reusable_prefix_bytes
+                .filter(|&n| n > 0 && n < prompt.len() && prompt.is_char_boundary(n))
+        })?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"ai-personas-prompt-cache-key-v1\0");
+    hasher.update(profile.id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(model.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(&prompt.as_bytes()[..boundary]);
+    let hex_digest = hex::encode(hasher.finalize());
+    Some(format!("ai-personas-v1-{}", &hex_digest[..32]))
+}
+
+fn is_llama_cpp_endpoint(endpoint_url: Option<&str>) -> bool {
+    let Some(base) = endpoint_url else {
+        return true;
+    };
+    if let Some(state) = crate::local_llm::load_live_server_state() {
+        if crate::local_llm::endpoint_matches_managed(&state, base) {
+            return true;
+        }
+    }
+    url::Url::parse(base)
+        .ok()
+        .and_then(|u| u.port())
+        .is_some_and(|port| port == crate::local_llm::DEFAULT_LOCAL_LLM_PORT)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn response_only_body(
     profile: &WireProfile,
@@ -1714,6 +1900,9 @@ fn response_only_body(
     prompt: &str,
     reusable_prefix_bytes: Option<usize>,
     stable_user_prefix_bytes: Option<usize>,
+    prompt_cache_key: Option<&str>,
+    include_openrouter_cache_control: bool,
+    include_llama_cpp_extensions: bool,
     images: &[ImageInput],
     input_history: Option<&InputHistory>,
     schema: &Value,
@@ -1728,6 +1917,9 @@ fn response_only_body(
         prompt,
         reusable_prefix_bytes,
         stable_user_prefix_bytes,
+        prompt_cache_key,
+        include_openrouter_cache_control,
+        include_llama_cpp_extensions,
         images,
         input_history,
         schema,
@@ -1744,6 +1936,9 @@ fn response_only_body_for_contract(
     prompt: &str,
     reusable_prefix_bytes: Option<usize>,
     stable_user_prefix_bytes: Option<usize>,
+    prompt_cache_key: Option<&str>,
+    include_openrouter_cache_control: bool,
+    include_llama_cpp_extensions: bool,
     images: &[ImageInput],
     input_history: Option<&InputHistory>,
     schema: &Value,
@@ -1751,7 +1946,18 @@ fn response_only_body_for_contract(
     ordinary: bool,
 ) -> Result<Value, Failure> {
     if profile.id == AccessMode::AnthropicApiKey.profile() {
-        return messages::body(profile, model, effort, prompt, reusable_prefix_bytes, images, input_history, schema, max_output_tokens);
+        return messages::body(
+            profile,
+            model,
+            effort,
+            prompt,
+            reusable_prefix_bytes,
+            stable_user_prefix_bytes,
+            images,
+            input_history,
+            schema,
+            max_output_tokens,
+        );
     }
     if profile.id == AccessMode::LocalLlm.profile() {
         return chat_completions::body(
@@ -1765,6 +1971,7 @@ fn response_only_body_for_contract(
             input_history,
             schema,
             max_output_tokens,
+            include_llama_cpp_extensions,
         );
     }
     let format = if schema == &json_object_schema() {
@@ -1780,6 +1987,12 @@ fn response_only_body_for_contract(
         "reasoning":{"effort":effort},
         "text":{"format":format}});
     if effort == "default" && !grammar_supported(profile) { body.as_object_mut().unwrap().remove("reasoning"); }
+    if include_openrouter_cache_control && profile.id == AccessMode::OpenRouterApiKey.profile() {
+        body["cache_control"] = json!({"type": "ephemeral"});
+    }
+    if let Some(cache_key) = prompt_cache_key.filter(|k| !k.is_empty()) {
+        body["prompt_cache_key"] = json!(cache_key);
+    }
     if ordinary && profile.id == AccessMode::PlatformApiKey.profile() {
         body["tools"] = json!([{"type":"web_search"}]);
     }
@@ -1853,6 +2066,18 @@ pub(crate) fn response_only_request_matches(
     if !common_matches {
         return false;
     }
+    let stable_user_prefix_bytes = match audit.get("stable_user_prefix_bytes") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
+            Some(n) => Some(n),
+            None => return false,
+        },
+    };
+    let audited_cache_key = match audit.get("prompt_cache_key") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.is_empty() && s.len() <= 64 => Some(s.as_str()),
+        Some(_) => return false,
+    };
     let body_matches = |profile: &WireProfile, body: Result<Value, Failure>| -> bool {
         let Ok(body) = body else { return false };
         let matches_bytes = |bytes: &[u8]| {
@@ -1879,6 +2104,9 @@ pub(crate) fn response_only_request_matches(
         }
         let max_output_tokens = audit["max_output_tokens"].as_u64();
         if mode == AccessMode::AnthropicApiKey {
+            if audited_cache_key.is_some() {
+                return false;
+            }
             return body_matches(
                 &profile,
                 messages::body(
@@ -1887,6 +2115,7 @@ pub(crate) fn response_only_request_matches(
                     effort,
                     prompt,
                     reusable_prefix_bytes,
+                    stable_user_prefix_bytes,
                     images,
                     input_history,
                     schema,
@@ -1907,26 +2136,77 @@ pub(crate) fn response_only_request_matches(
                 ),
             );
         }
+        if mode == AccessMode::LocalLlm {
+            if audited_cache_key.is_some() {
+                return false;
+            }
+            return [true, false].into_iter().any(|include_llama_cpp_extensions| {
+                body_matches(
+                    &profile,
+                    response_only_body_for_contract(
+                        &profile,
+                        model,
+                        effort,
+                        prompt,
+                        reusable_prefix_bytes,
+                        stable_user_prefix_bytes,
+                        None,
+                        false,
+                        include_llama_cpp_extensions,
+                        images,
+                        input_history,
+                        schema,
+                        max_output_tokens,
+                        false,
+                    ),
+                )
+            });
+        }
+        let derived_key = derive_prompt_cache_key(
+            &profile,
+            model,
+            prompt,
+            reusable_prefix_bytes,
+            stable_user_prefix_bytes,
+        );
+        if let Some(key) = audited_cache_key {
+            if derived_key.as_deref() != Some(key) {
+                return false;
+            }
+        }
+        let openrouter_cache_variants: &[bool] = if mode == AccessMode::OpenRouterApiKey {
+            &[true, false]
+        } else {
+            &[false]
+        };
         // Reconstruct from the exact audited schema, not equality with today's
         // generated schema. Both supported response contracts are checked by
         // the complete original request hash; no old payload is dispatched.
         [false, true].into_iter().any(|ordinary| {
-            body_matches(
-                &profile,
-                response_only_body_for_contract(
-                    &profile,
-                    model,
-                    effort,
-                    prompt,
-                    reusable_prefix_bytes,
-                    None,
-                    images,
-                    input_history,
-                    schema,
-                    max_output_tokens,
-                    ordinary,
-                ),
-            )
+            openrouter_cache_variants
+                .iter()
+                .copied()
+                .any(|include_openrouter_cache_control| {
+                    body_matches(
+                        &profile,
+                        response_only_body_for_contract(
+                            &profile,
+                            model,
+                            effort,
+                            prompt,
+                            reusable_prefix_bytes,
+                            stable_user_prefix_bytes,
+                            audited_cache_key,
+                            include_openrouter_cache_control,
+                            false,
+                            images,
+                            input_history,
+                            schema,
+                            max_output_tokens,
+                            ordinary,
+                        ),
+                    )
+                })
         })
     })
 }
@@ -1952,6 +2232,15 @@ impl ModelProvider for DirectProvider {
             let schema = schema_bytes(&request.output_schema)?;
             let (_, account) = self.inner.credentials(None)?;
             let profile = settings.mode.wire_profile();
+            let prompt_cache_key = derive_prompt_cache_key(
+                &profile,
+                &settings.model,
+                &request.prompt,
+                request.reusable_prefix_bytes,
+                request.stable_user_prefix_bytes,
+            );
+            let include_llama_cpp_extensions = settings.mode == AccessMode::LocalLlm
+                && is_llama_cpp_endpoint(settings.endpoint_url.as_deref());
             let body_value = response_only_body(
                 &profile,
                 &settings.model,
@@ -1959,6 +2248,9 @@ impl ModelProvider for DirectProvider {
                 &request.prompt,
                 request.reusable_prefix_bytes,
                 request.stable_user_prefix_bytes,
+                prompt_cache_key.as_deref(),
+                true,
+                include_llama_cpp_extensions,
                 &request.images,
                 request.input_history.as_ref(),
                 &request.output_schema,
@@ -1974,6 +2266,8 @@ impl ModelProvider for DirectProvider {
                 prompt_sha256: digest(request.prompt.as_bytes()),
                 prompt_bytes: request.prompt.len() as u64,
                 reusable_prefix_bytes: request.reusable_prefix_bytes,
+                stable_user_prefix_bytes: request.stable_user_prefix_bytes,
+                prompt_cache_key,
                 input_history: request.input_history.as_ref().map(InputHistory::metadata).transpose()?,
                 schema_sha256: digest(&schema),
                 schema_bytes: schema.len() as u64,
@@ -2087,6 +2381,11 @@ impl DirectCall {
             let mut http_error_capture: Option<(http_error::Capture, bool)> = None;
             let diagnostics = TransportDiagnostics::default();
             let started = tokio::time::Instant::now();
+            let is_local = settings.mode == AccessMode::LocalLlm;
+            let idle_timeout = std::time::Duration::from_secs(if is_local { 300 } else { 180 });
+            let total_timeout = std::time::Duration::from_secs(if is_local { 1800 } else { 900 });
+            let error_body_timeout = std::time::Duration::from_secs(15);
+            let total_deadline = started + total_timeout;
             let result = {
                 let running = async {
                     if cancellation.is_cancelled() {
@@ -2103,9 +2402,18 @@ impl DirectCall {
                     if intake_guard.is_none() {
                         receipt.dispatch_may_have_begun = true;
                     }
-                    let response = inner.transport.post_observed(
-                        request, intake_guard.clone(), diagnostics.clone(),
-                    ).await?;
+                    let header_deadline =
+                        (tokio::time::Instant::now() + idle_timeout).min(total_deadline);
+                    let response = tokio::time::timeout_at(
+                        header_deadline,
+                        inner.transport.post_observed(
+                            request,
+                            intake_guard.clone(),
+                            diagnostics.clone(),
+                        ),
+                    )
+                    .await
+                    .map_err(|_| Failure::Timeout)??;
                     receipt.http_status = Some(response.status);
                     receipt.rate_limit = response.rate_limit;
                     if response.status != 200 {
@@ -2117,38 +2425,84 @@ impl DirectCall {
                             false,
                         ));
                         let mut body = response.body;
+                        let err_deadline =
+                            (tokio::time::Instant::now() + error_body_timeout).min(total_deadline);
                         loop {
                             tokio::task::yield_now().await;
-                            match body.read().await? {
-                                Some(bytes) => {
+                            match tokio::time::timeout_at(err_deadline, body.read()).await {
+                                Ok(Ok(Some(bytes))) => {
                                     if !capture.0.push(&bytes) {
                                         return Err(Failure::HttpStatus);
                                     }
                                 }
-                                None => {
+                                Ok(Ok(None)) => {
                                     capture.1 = true;
                                     return Err(Failure::HttpStatus);
                                 }
+                                Ok(Err(err)) => return Err(err),
+                                Err(_) => return Err(Failure::HttpStatus),
                             }
                         }
                     }
                     if !response.is_unencoded_sse {
+                        let capture = http_error_capture.insert((
+                            http_error::Capture::new(
+                                error_secrets.clone(),
+                                audit.input_history.is_some(),
+                            ),
+                            false,
+                        ));
+                        let mut body = response.body;
+                        let ct_deadline =
+                            (tokio::time::Instant::now() + error_body_timeout).min(total_deadline);
+                        loop {
+                            tokio::task::yield_now().await;
+                            match tokio::time::timeout_at(ct_deadline, body.read()).await {
+                                Ok(Ok(Some(bytes))) => {
+                                    if !capture.0.push(&bytes) {
+                                        break;
+                                    }
+                                }
+                                Ok(Ok(None)) => {
+                                    capture.1 = true;
+                                    break;
+                                }
+                                Ok(Err(_)) | Err(_) => break,
+                            }
+                        }
                         return Err(Failure::ContentType);
                     }
                     let mut body = response.body;
+                    let mut idle_deadline = tokio::time::Instant::now() + idle_timeout;
+                    let mut last_progress = collector.substantive_progress();
                     loop {
                         // Even an always-ready body must allow explicit
                         // cancellation, including on empty chunks.
                         tokio::task::yield_now().await;
-                        match body.read().await? {
-                            Some(bytes) => {
-                                cancellation.stream_bytes.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                        let step_deadline = idle_deadline.min(total_deadline);
+                        match tokio::time::timeout_at(step_deadline, body.read()).await {
+                            Ok(Ok(Some(bytes))) => {
+                                cancellation.stream_bytes.fetch_add(
+                                    bytes.len() as u64,
+                                    std::sync::atomic::Ordering::Relaxed,
+                                );
                                 collector.push(&bytes)?;
+                                let progress = collector.substantive_progress();
+                                if progress > last_progress {
+                                    last_progress = progress;
+                                    idle_deadline = tokio::time::Instant::now() + idle_timeout;
+                                } else if tokio::time::Instant::now()
+                                    >= idle_deadline.min(total_deadline)
+                                {
+                                    return Err(Failure::Timeout);
+                                }
                             }
-                            None => {
+                            Ok(Ok(None)) => {
                                 receipt.stream_eof = true;
                                 return collector.finish();
                             }
+                            Ok(Err(err)) => return Err(err),
+                            Err(_) => return Err(Failure::Timeout),
                         }
                     }
                 };
@@ -2226,6 +2580,66 @@ fn secret_valid(secret: &Secret, _historical_maximum: usize) -> bool {
 }
 fn identifier(s: &str) -> bool {
     !s.is_empty() && !s.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+fn is_date_pinned_snapshot(base: &str, reported: &str) -> bool {
+    let Some(rest) = reported.strip_prefix(base).and_then(|s| s.strip_prefix('-')) else {
+        return false;
+    };
+    rest.starts_with("20")
+        && rest.len() >= 6
+        && rest.len() <= 16
+        && !rest.ends_with('-')
+        && rest.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+        && rest.bytes().filter(u8::is_ascii_digit).count() >= 6
+}
+fn strip_openrouter_routing_suffixes(mut model: &str) -> &str {
+    loop {
+        let stripped = [":nitro", ":floor", ":online", ":exacto", ":extended"]
+            .iter()
+            .find_map(|suffix| model.strip_suffix(suffix));
+        match stripped {
+            Some(next) if !next.is_empty() => model = next,
+            _ => return model,
+        }
+    }
+}
+pub(super) fn model_matches_requested(mode: AccessMode, requested: &str, reported: &str) -> bool {
+    if !identifier(reported) {
+        return false;
+    }
+    if reported == requested {
+        return true;
+    }
+    match mode {
+        AccessMode::OpenRouterApiKey => {
+            let base = strip_openrouter_routing_suffixes(requested);
+            if matches!(requested, "openrouter/auto" | "openrouter/free")
+                || matches!(base, "openrouter/auto" | "openrouter/free")
+            {
+                return true;
+            }
+            reported == base || is_date_pinned_snapshot(base, reported)
+        }
+        AccessMode::AnthropicApiKey
+        | AccessMode::PlatformApiKey
+        | AccessMode::ChatgptOAuth
+        | AccessMode::SiwcOAuth
+        | AccessMode::OpenCodeApiKey => is_date_pinned_snapshot(requested, reported),
+        AccessMode::LocalLlm => false,
+    }
+}
+fn model_matches_requested_for_profile(
+    transport_profile: &str,
+    requested: &str,
+    reported: &str,
+) -> bool {
+    if let Some(mode) = AccessMode::ALL
+        .into_iter()
+        .find(|mode| mode.profile() == transport_profile)
+    {
+        return model_matches_requested(mode, requested, reported);
+    }
+    identifier(reported) && reported == requested
 }
 // Preserve the exact reported label without a host-maintained vocabulary gate.
 // The request/response binding still checks it against the selected effort.

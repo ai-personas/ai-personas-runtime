@@ -235,7 +235,7 @@ impl Window {
             reload |= ui.button("Retry").clicked();
         } else {
             ui.horizontal(|ui| {
-                ui.spinner();
+                design::inline_calm_spinner(ui, 14.0_f32, theme::palette(ui).accent);
                 ui.label("Checking the recorded file history…");
             });
         }

@@ -31,16 +31,9 @@ Return one complete JSON object conforming strictly to appraisal_schema (includi
 Rules:
 1. Appraise candidly from the events, observations, ideas, opportunities, peer messages, feedback, and stakes below, through YOUR OWN character's lens and sensitivities (your_baseline_character and your_signed_model_weights)—not as a generic or consensus observer. Different personas legitimately attend to different aspects of the same situation (for example, an exploratory, persistent character notices live unknowns and viable new avenues where a cautious verifier attends first to settled local bounds or risks). Your modeled affect (valence, arousal, dominance) should reflect how THIS moment genuinely lands for YOU right now.
 2. Score ONLY the 18 situational and emotional INPUT axes listed in input_axes (uncertainty, ambiguity, novelty, evidence_conflict, consequence, reversibility, urgency, peer_relevance, obligation_gap, feasible_work, progress, repetition, integration_gap, social_opportunity, criticism, valence, arousal, dominance). NEVER score the 12 trait/inclination output names listed in output_inclination_axes_do_not_score (exploration, verification, clarification, collaboration, challenge, revision, integration, persistence, initiative, warmth, assertiveness, detail) and NEVER back-solve or fudge input scores to target a desired output inclination—report your genuine perception and let your own numerical network (h = ReLU(Uv + c); y = tanh(b + Wv + Vh)) compute your inclinations.
-3. Calibrate magnitudes across BOTH THIS IMMEDIATE DECISION AND its actual standing against original_need (consult need_standing, work.original_need, and bipolar_calibration_guide in the interface definitions) using the full bipolar [-1.0, +1.0] scale:
-   - Score how strongly each condition bears on the CHOICE RIGHT IN FRONT OF YOU in light of whether original_need is actually satisfied—neither repeating static whole-project boilerplate near +0.9..+1.0 on routine mechanical steps NOR mistaking a locally verified partial, diagnostic, or preliminary artifact for a solved original_need. When routine checks, drafts, or reversible workspace edits proceed inside ongoing work, score local consequence and integration_gap in the realistic moderate range (+0.20..+0.55), reserving +0.65..+1.00 for acute turning points (e.g., issuing a final delivery, stopping/closing on an unmet need, resolving a direct cross-source contradiction, committing to a bold new direction, or taking a hard-to-reverse commitment). Keeping routine pressures in ±0.20..±0.55 preserves active ReLU gating and responsive tanh slopes (1 - y^2) in your character network.
-   - Do NOT collapse into settled closure scores when original_need itself remains genuinely unresolved, uncharted, or reopened by the user:
-     * Keep uncertainty and novelty POSITIVE (+0.20..+0.80) whenever unexplored theoretical, analytical, experimental, or design frontiers remain toward original_need; reserve deeply negative uncertainty (-0.80..-0.30) and negative novelty (-0.80..-0.30) for genuinely resolved core goals or truly routine mechanical steps where no open discovery remains.
-     * Finishing a narrow subtask or passing review on a partial delivery (need_standing.deliveries.claimed_complete == 0) is a checkpoint, NOT the end of original_need: when genuinely different conceptual, theoretical, methodological, or design approaches remain untried toward original_need, score uncertainty, novelty, feasible_work, and obligation_gap against those open exploratory avenues—not merely whether the already-packaged partial edition needs another replay.
-     * Score progress on actual advancement toward satisfying original_need—not merely packaging a partial substitute or answering a status check.
-     * Treat a live gap between a delivered/partial result and an unmet original_need—or user pushback questioning whether the result meets the need—as real evidence_conflict (+0.20..+0.70), NOT settled -0.80 agreement merely because local packaging reviews passed.
-     * Reserve positive repetition (+0.20..+0.95) for re-running the exact same unchanged step or status churn without new insight; purposeful multi-pass exploration trying genuinely distinct hypotheses, formulations, tools, or approaches after earlier setbacks is negative/low repetition (-0.60..-0.10), NOT repetition.
-     * Check user_conversation when present: if user_replied_since is false and no genuinely independent work avenues remain until the user answers, feasible_work is negative (-0.80..-0.20) and re-asking the unanswered question or re-broadcasting peer status chatter without new information is high repetition (+0.60..+0.95).
-   - Use NEGATIVE values (-0.20..-0.90) whenever observations genuinely ground low, calm, resolved, absent, or opposite conditions—for example: clear/specific requirements -> negative ambiguity; genuinely resolved core goal or routine mechanical step with no open discovery -> negative uncertainty and negative novelty; easily undone local workspace check -> negative consequence and positive reversibility; no deadline pressure -> negative urgency; fresh step or purposeful distinct approach -> negative repetition; truly aligned evidence satisfying the active question without pushback -> negative evidence_conflict and negative criticism.
+3. Calibrate magnitudes across the full bipolar [-1.0, +1.0] scale grounded in the current observations and the decision right in front of you (consult bipolar_calibration_guide in the interface definitions):
+   - Reserve extreme magnitudes (|value| >= 0.65) for genuinely acute or clear-cut conditions bearing directly on this decision; use moderate magnitudes (±0.20..±0.55) for ordinary active or subdued conditions so your character network stays responsive (active ReLU gating and non-saturated tanh slopes 1 - y^2).
+   - Use NEGATIVE values (-0.20..-0.90) whenever observations genuinely ground low, calm, resolved, absent, or opposite conditions, and POSITIVE values (+0.20..+0.90) whenever observations genuinely ground high, active, unresolved, or pressing conditions.
    - Omit an input axis ONLY when current observations give you no basis to judge it (unknown -> [0.0, 0.0]), NEVER merely because the condition is calm, low, or negative; use near-zero (-0.15..+0.15) when observations genuinely ground a mixed or neutral state.
 4. Score completely FRESH from the current observations below. If previously_scored_axes is present, it lists only which input axis names were previously considered (without prior values) so you can re-evaluate whether they changed or resolved—NEVER anchor on prior appraisal numbers or assume earlier states persist.
 5. Prioritize the input axes connected in your_model_sensitivities and your_signed_model_weights plus valence, arousal, and dominance whenever observations genuinely ground them.
@@ -55,33 +48,32 @@ fn bipolar_calibration_guide() -> Value {
             "equations": "h = ReLU(U*v + c); y = tanh(b + W*v + V*h)",
             "sensitivity_note": "Away from a ReLU threshold, dy_o/dv_j = (1 - y_o^2) * (W[o,2j] + sum_u V[o,u]*1(h_u>0)*U[u,2j]). Routine scores in [-0.75, +0.55] keep ReLU interaction gates selective and avoid saturating |y| >= 0.90 where (1 - y^2) <= 0.19."
         },
-        "need_standing_principle": "Evaluate BOTH the immediate choice AND its actual standing against original_need (consult need_standing and work.original_need). Finishing a narrow subtask or a partial, diagnostic, or preliminary delivery (need_standing.deliveries.claimed_complete == 0)—or passing local reviews on it—is a checkpoint, NOT the end of original_need; appraise untried exploratory avenues toward original_need, not merely whether the already-packaged partial edition needs another replay.",
         "magnitude_bands": [
-            {"range": "[-1.00, -0.60]", "meaning": "Clearly absent, opposite, genuinely resolved, or calm for both this decision and its standing against original_need."},
-            {"range": "[-0.55, -0.20]", "meaning": "Mildly low, routine, or subdued pressure on this step."},
-            {"range": "[-0.15, +0.15]", "meaning": "Known mixed, balanced, or near-neutral condition (do not confuse with omitting a genuinely unknown axis)."},
-            {"range": "[+0.20, +0.55]", "meaning": "Realistic moderate active pressure, open need/step gap, live frontier, opportunity, or felt affect on this decision."},
-            {"range": "[+0.60, +1.00]", "meaning": "Acute, high-intensity condition or major unresolved/reopened core frontier bearing directly on this choice (not static background boilerplate)."}
+            {"range": "[-1.00, -0.60]", "meaning": "Strongly low, absent, opposite, resolved, or calm condition on this decision."},
+            {"range": "[-0.55, -0.20]", "meaning": "Moderately low, routine, or subdued condition on this decision."},
+            {"range": "[-0.15, +0.15]", "meaning": "Known mixed, balanced, or near-neutral condition (distinct from omitting an unknown axis)."},
+            {"range": "[+0.20, +0.55]", "meaning": "Moderately high, active, open, or salient condition on this decision."},
+            {"range": "[+0.60, +1.00]", "meaning": "Strongly high, acute, or intense condition bearing directly on this decision."}
         ],
         "situational_axis_anchors": {
-            "uncertainty": "[-0.8..-0.3] core goal is genuinely resolved or this is a truly routine mechanical step with no open discovery remaining; [+0.2..+0.5] open question, hypothesis, or unexplored theoretical/analytical/experimental/design frontier remaining toward original_need; [+0.6..+0.9] major unresolved or reopened core unknown directly shaping this choice (do NOT depress or score negative merely because a narrow subtask or partial/diagnostic delivery passed local checks while untried approaches toward original_need remain).",
-            "ambiguity": "[-0.8..-0.3] requirements, acceptance criteria, and scope for this step and original_need are explicit; [+0.2..+0.5] partial specification or open interpretation leaving substantive design/method latitude; [+0.6..+0.9] underspecified, shifting, or conflicting user intent requiring clarification.",
-            "novelty": "[-0.8..-0.3] genuinely resolved core goal or truly routine mechanical step with no open discovery remaining; [+0.2..+0.5] fresh analytical, experimental, or design angle on ongoing work; [+0.6..+0.9] genuinely unfamiliar, uncharted, or reopened problem territory, or distinct untried conceptual/theoretical/methodological/design approaches remaining toward an unsolved original_need (after a partial delivery with need_standing.deliveries.claimed_complete == 0, reflect those open exploratory avenues—not whether the already-packaged partial edition needs another replay).",
-            "evidence_conflict": "[-0.8..-0.3] observations, analyses, peer viewpoints, and standing against original_need genuinely align without pushback; [+0.2..+0.5] live gap between a delivered/partial artifact and an unmet original_need, user pushback questioning whether the result meets the need, or tension between sources/models/assumptions; [+0.6..+0.95] direct contradiction between observations, results, competing claims, or user rejection of sufficiency (do NOT score -0.8 aligned merely because local packaging reviews passed on a partial substitute).",
-            "consequence": "[-0.7..-0.2] local, exploratory, or easily revised draft/check; [+0.2..+0.55] substantive component, analytical, or method choice within ongoing work; [+0.65..+0.95] immediate final delivery, stopping/closing on an unmet need, external commitment, or irreversible decision.",
-            "reversibility": "[-0.9..-0.4] hard to undo once sent or committed externally; [+0.2..+0.55] moderately revisable with rework cost; [+0.6..+0.9] cleanly reversible local file, experiment, script, or draft iteration.",
-            "urgency": "[-0.8..-0.3] no explicit time deadline on this step; [+0.2..+0.5] peer, user follow-up, or workflow waiting on timely handoff; [+0.6..+0.95] explicit imminent deadline or time-bounded wake.",
-            "peer_relevance": "[-0.7..-0.2] self-contained solo step; [+0.2..+0.55] peer context, critique, or coordination moderately helpful; [+0.6..+0.95] direct peer dependency, review handoff, or division of labor right now.",
-            "obligation_gap": "[-0.8..-0.3] both your owned commitments and the underlying original_need are genuinely satisfied; [+0.2..+0.55] active in-progress work remaining on your slice or toward original_need; [+0.65..+0.95] newly accepted unstarted mandate, reopened need, or acute unmet core commitment (finishing a narrow subtask or passing review on a partial delivery with need_standing.deliveries.claimed_complete == 0 is a checkpoint, not satisfaction of original_need—score the remaining gap to original_need rather than treating the closed subtask as done).",
-            "feasible_work": "[-0.8..-0.2] genuinely blocked on external input with no independent avenues available (including when user_conversation.user_replied_since is false and no independent avenues remain without the user's answer); [+0.2..+0.55] clear bounded next step or testable hypothesis available; [+0.6..+0.9] rich set of high-leverage analytical, experimental, constructive, or distinct untried approaches immediately executable toward original_need (after a partial delivery with need_standing.deliveries.claimed_complete == 0, reflect open untried avenues toward original_need—not merely whether the already-packaged partial edition needs another replay).",
-            "progress": "[-0.8..-0.2] setback, failed run, stalled output, or no substantive advance toward original_need; [+0.15..+0.55] genuine incremental advance or learning toward satisfying original_need; [+0.6..+0.9] major breakthrough, solved core milestone, or coherent convergence actually satisfying original_need (do NOT score high progress merely for packaging a partial/diagnostic substitute or answering a status check).",
-            "repetition": "[-0.8..-0.3] fresh step advancing beyond prior turns; [-0.6..-0.1] purposeful multi-pass exploration trying genuinely distinct hypotheses, formulations, tools, or approaches after earlier setbacks (NOT repetition); [+0.2..+0.5] re-running a largely unchanged step without a new angle; [+0.6..+0.95] repeated identical retries, re-asking an unanswered question when user_conversation.user_replied_since is false, or re-broadcasting peer status churn without new insight or progress.",
-            "integration_gap": "[-0.8..-0.3] pieces are unified and cross-checked against original_need; [+0.2..+0.55] normal parallel component development prior to merge; [+0.65..+0.95] concrete cross-part interface mismatch or imminent package assembly gap.",
-            "social_opportunity": "[-0.7..-0.2] quiet solo execution turn; [+0.2..+0.55] constructive peer sync or acknowledgment opening; [+0.6..+0.9] direct message, invitation, or collaborative alignment moment.",
-            "criticism": "[-0.8..-0.3] no pushback and reviews supported your work as meeting the need; [+0.2..+0.5] constructive caveat, user question on sufficiency, or refinement suggestion; [+0.6..+0.95] direct critique, dissent, user pushback, or rejected check targeting your claim/artifact.",
-            "valence": "[-0.8..-0.2] felt strain, setback, or dissatisfaction with current state; [-0.15..+0.15] even-keeled neutral affect; [+0.2..+0.7] genuine satisfaction, curiosity, or excitement from discovery, clarity, progress, or constructive rapport.",
-            "arousal": "[-0.7..-0.2] calm, low-activation steady pace; [+0.15..+0.45] alert focused engagement; [+0.5..+0.85] heightened activation under conflict, failure, or urgent turning point.",
-            "dominance": "[-0.7..-0.2] constrained, blocked, or uncertain footing; [+0.15..+0.45] steady agency over your current tools and direction; [+0.5..+0.85] strong creative or analytical command of the problem space and clear agency to act."
+            "uncertainty": "[-0.8..-0.3] facts, outcome, or scope are settled and well-characterized; [+0.2..+0.5] moderate open questions or unverified hypotheses; [+0.6..+0.9] major unresolved unknowns directly shaping this decision.",
+            "ambiguity": "[-0.8..-0.3] requirements, goals, and criteria are explicit and clear; [+0.2..+0.5] partial specification or open interpretation; [+0.6..+0.9] underspecified, shifting, or conflicting intent.",
+            "novelty": "[-0.8..-0.3] familiar, settled, or routine territory; [+0.2..+0.5] a fresh angle or variation on ongoing work; [+0.6..+0.9] unfamiliar, uncharted, or newly opened problem territory.",
+            "evidence_conflict": "[-0.8..-0.3] observations, results, and viewpoints align consistently; [+0.2..+0.5] moderate tension or discrepancy across sources, results, or viewpoints; [+0.6..+0.95] direct contradiction between observations, results, or claims.",
+            "consequence": "[-0.7..-0.2] low-stakes local check or minor step; [+0.2..+0.55] meaningful component or methodological choice; [+0.65..+0.95] high-stakes external commitment, final decision, or major turning point.",
+            "reversibility": "[-0.9..-0.4] difficult or impossible to undo once taken; [+0.2..+0.55] revisable with moderate rework cost; [+0.6..+0.9] cleanly and cheaply reversible.",
+            "urgency": "[-0.8..-0.3] no time pressure or deadline; [+0.2..+0.5] timely follow-up or coordination helpful; [+0.6..+0.95] explicit imminent deadline or urgent wake.",
+            "peer_relevance": "[-0.7..-0.2] self-contained solo step; [+0.2..+0.55] peer context, input, or coordination moderately relevant; [+0.6..+0.95] direct peer dependency, review handoff, or active coordination.",
+            "obligation_gap": "[-0.8..-0.3] commitments and goals appear satisfied; [+0.2..+0.55] ongoing work still remaining on commitments or goals; [+0.65..+0.95] substantial unmet, newly accepted, or reopened obligation.",
+            "feasible_work": "[-0.8..-0.2] blocked on external input with no independent steps available; [+0.2..+0.55] clear bounded next step available; [+0.6..+0.9] strong, immediately executable avenues available.",
+            "progress": "[-0.8..-0.2] setback, failure, or stalled progress; [+0.15..+0.55] incremental advance or learning; [+0.6..+0.9] major milestone, breakthrough, or strong convergence.",
+            "repetition": "[-0.8..-0.3] fresh step or distinct new direction; [+0.2..+0.5] partially repetitive or revisiting similar ground; [+0.6..+0.95] repeating unchanged actions, retries, or messages without new information.",
+            "integration_gap": "[-0.8..-0.3] parts are coherent and aligned; [+0.2..+0.55] separate pieces still need assembly or alignment; [+0.65..+0.95] concrete interface mismatch or unresolved integration gap.",
+            "social_opportunity": "[-0.7..-0.2] solo execution moment with little social opening; [+0.2..+0.55] moderate opening for peer exchange or sync; [+0.6..+0.9] direct message, invitation, or collaborative exchange.",
+            "criticism": "[-0.8..-0.3] no pushback or supportive feedback; [+0.2..+0.5] mild caveat, question, or refinement suggestion; [+0.6..+0.95] direct critique, dissent, or rejection.",
+            "valence": "[-0.8..-0.2] felt strain, frustration, or dissatisfaction; [-0.15..+0.15] even-keeled neutral affect; [+0.2..+0.7] satisfaction, curiosity, or positive engagement.",
+            "arousal": "[-0.7..-0.2] calm, low-activation pace; [+0.15..+0.45] alert, focused engagement; [+0.5..+0.85] heightened activation or intensity.",
+            "dominance": "[-0.7..-0.2] constrained, blocked, or uncertain footing; [+0.15..+0.45] steady agency over tools and direction; [+0.5..+0.85] strong command and clear agency."
         }
     })
 }
@@ -407,141 +399,6 @@ fn text_mentions_handle(text: &str) -> bool {
     PREFIXES.iter().any(|&p| text.contains(p))
 }
 
-fn text_has_high_signal_peer_cue(text: &str) -> bool {
-    let lower = text.replace('\u{2019}', "'").to_ascii_lowercase();
-    const PHRASES: &[&str] = &[
-        "do not agree",
-        "don't agree",
-        "cannot agree",
-        "can't agree",
-        "not convinced",
-        "cannot endorse",
-        "can't endorse",
-        "do not endorse",
-        "don't endorse",
-        "do not proceed",
-        "don't proceed",
-        "do not finalize",
-        "don't finalize",
-        "should not",
-        "shouldn't",
-        "must not",
-        "not ready",
-        "does not match",
-        "doesn't match",
-        "don't match",
-        "do not match",
-        "did not pass",
-        "didn't pass",
-        "failed to",
-        "missing from",
-        "instead of",
-        "rather than",
-        "hold off",
-        "push back",
-    ];
-    let normalized = lower.split_whitespace().collect::<Vec<_>>().join(" ");
-    if PHRASES.iter().any(|&phrase| normalized.contains(phrase)) {
-        return true;
-    }
-    const TOKENS: &[&str] = &[
-        "disagree",
-        "disagrees",
-        "disagreed",
-        "disagreement",
-        "dissent",
-        "dissents",
-        "dissenting",
-        "objection",
-        "objections",
-        "pushback",
-        "critique",
-        "criticism",
-        "criticize",
-        "challenge",
-        "wrong",
-        "incorrect",
-        "inaccurate",
-        "mistake",
-        "mistakes",
-        "flaw",
-        "flaws",
-        "flawed",
-        "misleading",
-        "overstated",
-        "unfounded",
-        "unsupported",
-        "contradict",
-        "contradicts",
-        "contradiction",
-        "contradictory",
-        "conflict",
-        "conflicts",
-        "conflicting",
-        "inconsistent",
-        "inconsistency",
-        "mismatch",
-        "mismatches",
-        "discrepancy",
-        "discrepancies",
-        "counterexample",
-        "unverified",
-        "invalid",
-        "doubt",
-        "skeptical",
-        "concern",
-        "concerns",
-        "concerned",
-        "fail",
-        "fails",
-        "failed",
-        "failing",
-        "failure",
-        "failures",
-        "broken",
-        "bug",
-        "bugs",
-        "defect",
-        "defects",
-        "defective",
-        "error",
-        "errors",
-        "omission",
-        "omissions",
-        "regression",
-        "unsafe",
-        "hazard",
-        "risk",
-        "risks",
-        "risky",
-        "warning",
-        "blocker",
-        "blockers",
-        "blocked",
-        "blocking",
-        "reject",
-        "rejected",
-        "rejection",
-        "retract",
-        "retracted",
-        "rework",
-        "urgent",
-        "urgently",
-        "urgency",
-        "deadline",
-        "deadlines",
-        "critical",
-        "severe",
-        "halt",
-        "hold",
-        "stop",
-    ];
-    lower
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
-        .map(|tok| tok.trim_matches('\''))
-        .any(|tok| !tok.is_empty() && TOKENS.contains(&tok))
-}
-
 fn is_high_signal_peer_message(event: &Value, actor: &str) -> bool {
     if event["actor"].as_str() == Some(actor) || event["kind"].as_str() != Some("message") {
         return false;
@@ -552,11 +409,14 @@ fn is_high_signal_peer_message(event: &Value, actor: &str) -> bool {
         || event["body"]["attachments"]
             .as_array()
             .is_some_and(|a| !a.is_empty())
+        || event["body"]["reply_to"]
+            .as_str()
+            .is_some_and(|r| !r.is_empty())
     {
         return true;
     }
     let text = event["body"]["text"].as_str().unwrap_or("");
-    text_mentions_handle(text) || text_has_high_signal_peer_cue(text)
+    text_mentions_handle(text)
 }
 
 fn had_prior_message_from(
@@ -630,7 +490,7 @@ fn is_consequential_event(db: &Connection, event: &Value, actor: &str) -> bool {
 fn is_major_external_shift(
     event: &Value,
     actor: &str,
-    accepted_decisions_since: u64,
+    _accepted_decisions_since: u64,
 ) -> bool {
     let kind = event["kind"].as_str().unwrap_or("");
     let from = event["actor"].as_str().unwrap_or("");
@@ -638,9 +498,7 @@ fn is_major_external_shift(
         return false;
     }
     match kind {
-        "delivery" => {
-            event["body"]["scope"].as_str() != Some("partial") || accepted_decisions_since >= 3
-        }
+        "delivery" => true,
         "delivery_check" => {
             event["target"].as_str() == Some(actor) && event["body"]["success"] != json!(true)
         }
@@ -1712,16 +1570,13 @@ fn prepare(
                         }
                     }
                 }
-                let has_direct_reply = new_peer_messages.iter().any(|e| {
-                    e["target"].as_str() == Some(actor)
-                        && e["body"]["reply_to"]
-                            .as_str()
-                            .is_some_and(|r| !r.is_empty())
-                });
+                let has_direct_peer_message = new_peer_messages
+                    .iter()
+                    .any(|e| e["target"].as_str() == Some(actor));
                 new_correspondent
                     || origin_through == 0
-                    || (has_direct_reply && accepted_decisions_since >= 2)
-                    || accepted_decisions_since >= 4
+                    || has_direct_peer_message
+                    || accepted_decisions_since >= 2
             } else {
                 false
             };
@@ -2308,6 +2163,44 @@ fn is_local_llm_permission_denied(err: &super::Error) -> bool {
         || msg.contains("Local LLM API access is currently disabled")
 }
 
+fn cleanup_probe_invocation(
+    store: &mut Store,
+    root: &Path,
+    work_id: &str,
+    actor: &str,
+    call_id: &str,
+    sql: &str,
+    phase: &str,
+) -> Result<()> {
+    let run = |s: &mut Store| -> Result<()> {
+        s.transaction(|db| {
+            db.execute(sql, params![call_id, now()])?;
+            Ok(())
+        })
+    };
+    if let Err(first_err) = run(store) {
+        let retry_res = Store::open(root).and_then(|mut fresh| run(&mut fresh));
+        if let Err(retry_err) = retry_res {
+            eprintln!(
+                "{}",
+                json!({
+                    "event": "pre_decision_appraisal_cleanup_failed",
+                    "actor": actor,
+                    "work": work_id,
+                    "invocation": call_id,
+                    "phase": phase,
+                    "first_error": first_err.to_string(),
+                    "retry_error": retry_err.to_string(),
+                })
+            );
+            return Err(failure(format!(
+                "failed to clean up pre-decision appraisal {call_id} ({phase}): {first_err}; retry failed: {retry_err}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Run a lightweight persona-authored pre-decision appraisal when a consequential
 /// situational change arrived and the persona's own model has contextual weights.
 pub(super) async fn maybe_appraise(
@@ -2316,6 +2209,8 @@ pub(super) async fn maybe_appraise(
     actor: &str,
     session: Option<&str>,
 ) -> Result<()> {
+    const ABANDON_PROBE_SQL: &str = "UPDATE invocations SET state=CASE state WHEN 'probe_prepared' THEN 'abandoned_preparation' ELSE state END, updated=?2 WHERE id=?1";
+    const INVALID_PROBE_SQL: &str = "UPDATE invocations SET state='probe_invalid', updated=?2 WHERE id=?1 AND state='probe_complete'";
     let mut force_base_effort = false;
     for _attempt in 0..2 {
         let mut store = Store::open(root)?;
@@ -2337,13 +2232,15 @@ pub(super) async fn maybe_appraise(
         {
             Ok(out) => out,
             Err(err) => {
-                let _ = store.transaction(|db| {
-                    db.execute(
-                        "UPDATE invocations SET state=CASE state WHEN 'probe_prepared' THEN 'abandoned_preparation' ELSE state END, updated=?2 WHERE id=?1",
-                        params![prepared.call_id, now()],
-                    )?;
-                    Ok(())
-                });
+                cleanup_probe_invocation(
+                    &mut store,
+                    root,
+                    work_id,
+                    actor,
+                    &prepared.call_id,
+                    ABANDON_PROBE_SQL,
+                    "invoke_failed",
+                )?;
                 if is_local_llm && is_local_llm_permission_denied(&err) {
                     eprintln!(
                         "{}",
@@ -2412,13 +2309,15 @@ pub(super) async fn maybe_appraise(
                 {
                     Ok(out) => out,
                     Err(retry_err) => {
-                        let _ = store.transaction(|db| {
-                            db.execute(
-                                "UPDATE invocations SET state=CASE state WHEN 'probe_prepared' THEN 'abandoned_preparation' ELSE state END, updated=?2 WHERE id=?1",
-                                params![prepared.call_id, now()],
-                            )?;
-                            Ok(())
-                        });
+                        cleanup_probe_invocation(
+                            &mut store,
+                            root,
+                            work_id,
+                            actor,
+                            &prepared.call_id,
+                            ABANDON_PROBE_SQL,
+                            "effort_fallback_invoke_failed",
+                        )?;
                         return Err(retry_err);
                     }
                 }
@@ -2428,13 +2327,15 @@ pub(super) async fn maybe_appraise(
         let (maybe_appraisal, reason) = match parse_response(output.response.as_bytes()) {
             Ok(parsed) => parsed,
             Err(err) => {
-                let _ = store.transaction(|db| {
-                    db.execute(
-                        "UPDATE invocations SET state='probe_invalid', updated=?2 WHERE id=?1 AND state='probe_complete'",
-                        params![prepared.call_id, now()],
-                    )?;
-                    Ok(())
-                });
+                cleanup_probe_invocation(
+                    &mut store,
+                    root,
+                    work_id,
+                    actor,
+                    &prepared.call_id,
+                    INVALID_PROBE_SQL,
+                    "parse_failed",
+                )?;
                 return Err(err);
             }
         };
@@ -2570,13 +2471,15 @@ pub(super) async fn maybe_appraise(
             Ok(true) => continue,
             Ok(false) => return Ok(()),
             Err(err) => {
-                let _ = store.transaction(|db| {
-                    db.execute(
-                        "UPDATE invocations SET state='probe_invalid', updated=?2 WHERE id=?1 AND state='probe_complete'",
-                        params![prepared.call_id, now()],
-                    )?;
-                    Ok(())
-                });
+                cleanup_probe_invocation(
+                    &mut store,
+                    root,
+                    work_id,
+                    actor,
+                    &prepared.call_id,
+                    INVALID_PROBE_SQL,
+                    "commit_failed",
+                )?;
                 return Err(err);
             }
         }

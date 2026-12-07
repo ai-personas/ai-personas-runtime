@@ -2616,7 +2616,7 @@ impl FileRenderer for XmlTreeRenderer {
         let doc = roxmltree::Document::parse_with_options(
             &text,
             roxmltree::ParsingOptions {
-                allow_dtd: true,
+                allow_dtd: false,
                 nodes_limit: 500_000,
             },
         )
@@ -5855,9 +5855,27 @@ impl FileRenderer for KicadSexprRenderer {
 
 // --- Zero-recursion borrowed-slice S-expression parser ---
 
+const MAX_SEXPR_DEPTH: usize = 128;
+
 enum Sexpr<'a> {
     Atom(Cow<'a, str>),
     List(Vec<Sexpr<'a>>),
+}
+
+impl Drop for Sexpr<'_> {
+    fn drop(&mut self) {
+        if let Self::List(items) = self {
+            if items.is_empty() {
+                return;
+            }
+            let mut stack = std::mem::take(items);
+            while let Some(mut node) = stack.pop() {
+                if let Self::List(children) = &mut node {
+                    stack.append(children);
+                }
+            }
+        }
+    }
 }
 
 impl<'a> Sexpr<'a> {
@@ -5913,6 +5931,11 @@ fn parse_sexpr_root(input: &str) -> Result<Sexpr<'_>, String> {
             continue;
         }
         if b == b'(' {
+            if stack.len() >= MAX_SEXPR_DEPTH {
+                return Err(format!(
+                    "KiCad S-expression nesting depth exceeds limit ({MAX_SEXPR_DEPTH})."
+                ));
+            }
             pos += 1;
             stack.push(Vec::new());
             continue;
@@ -5939,10 +5962,24 @@ fn parse_sexpr_root(input: &str) -> Result<Sexpr<'_>, String> {
                 match bytes[pos] {
                     b'\\' => {
                         has_escape = true;
-                        pos = (pos + 2).min(len);
+                        pos += 1;
+                        if pos < len {
+                            if let Some(ch) = input[pos..].chars().next() {
+                                pos += ch.len_utf8();
+                            } else {
+                                pos = len;
+                            }
+                        }
                     }
                     b'"' => break,
-                    _ => pos += 1,
+                    b if b < 128 => pos += 1,
+                    _ => {
+                        if let Some(ch) = input[pos..].chars().next() {
+                            pos += ch.len_utf8();
+                        } else {
+                            pos = len;
+                        }
+                    }
                 }
             }
             let end = pos;

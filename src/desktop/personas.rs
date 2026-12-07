@@ -171,7 +171,7 @@ impl App {
                                 ui.set_min_width(ui.available_width());
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 10.0_f32;
-                                    ui.spinner();
+                                    design::inline_calm_spinner(ui, 14.0_f32, p.accent);
                                     ui.label(
                                         RichText::new("Loading retained profile…")
                                             .strong()

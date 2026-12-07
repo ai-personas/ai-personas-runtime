@@ -162,45 +162,93 @@ impl Roster {
                 (self.tag_buf.as_str(), ink)
             };
             ui.push_id(id, |ui| {
-                egui::Frame::new()
+                let mut prepared = egui::Frame::new()
                     .fill(fill)
                     .stroke(Stroke::new(0.85_f32, border))
                     .corner_radius(6)
                     .inner_margin(egui::Margin::symmetric(8, 5))
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 7.0_f32;
-                            let (sig_rect, sig_resp) = ui.allocate_exact_size(
-                                egui::Vec2::splat(26.0_f32),
-                                egui::Sense::click(),
+                    .begin(ui);
+                {
+                    let ui = &mut prepared.content_ui;
+                    ui.set_min_width(ui.available_width());
+                    ui.style_mut().interaction.selectable_labels = false;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 7.0_f32;
+                        // Painted checkbox indicator (whole card handles click so zero double-toggle)
+                        let (chk_rect, _) = ui.allocate_exact_size(
+                            egui::Vec2::splat(16.0_f32),
+                            egui::Sense::hover(),
+                        );
+                        let chk_fill = if chosen {
+                            ink
+                        } else {
+                            p.panel
+                        };
+                        let chk_stroke = if chosen {
+                            Stroke::new(1.0_f32, ink)
+                        } else {
+                            Stroke::new(1.1_f32, p.muted)
+                        };
+                        ui.painter().rect(
+                            chk_rect,
+                            3.5_f32,
+                            chk_fill,
+                            chk_stroke,
+                            egui::StrokeKind::Inside,
+                        );
+                        if chosen {
+                            let check_ink = if dark {
+                                Color32::from_rgb(24, 25, 27)
+                            } else {
+                                Color32::from_rgb(255, 253, 248)
+                            };
+                            theme::paint_icon(
+                                ui.painter(),
+                                chk_rect.shrink(3.0_f32),
+                                Icon::Check,
+                                check_ink,
                             );
-                            app.paint_persona_sigil(ui, sig_rect, id, None);
-                            if sig_resp
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_ui(|ui| {
-                                    ui.strong(people::starting_profile_credit(person));
-                                    ui.label(s(person, "seed"));
-                                })
-                                .clicked()
-                            {
-                                chosen = !chosen;
-                            }
-                            let label_color = if chosen { p.text } else { ink };
-                            ui.checkbox(
-                                &mut chosen,
-                                RichText::new(label).strong().color(label_color),
-                            );
-                            ui.scope(|ui| {
-                                modal_pill(ui, tag, tag_tone);
-                            })
-                            .response
-                            .on_hover_ui(|ui| {
-                                ui.strong(people::starting_profile_credit(person));
-                                ui.label(s(person, "seed"));
-                            });
-                        });
+                        }
+                        let (sig_rect, _) = ui.allocate_exact_size(
+                            egui::Vec2::splat(26.0_f32),
+                            egui::Sense::hover(),
+                        );
+                        app.paint_persona_sigil(ui, sig_rect, id, None);
+                        let label_color = if chosen { p.text } else { ink };
+                        ui.label(RichText::new(label).strong().color(label_color));
+                        modal_pill(ui, tag, tag_tone);
                     });
+                }
+                let card_resp = prepared.allocate_space(ui);
+                let interact = ui
+                    .interact(
+                        card_resp.rect,
+                        ui.id().with("roster-card-click"),
+                        egui::Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_ui(|ui| {
+                        ui.strong(people::starting_profile_credit(person));
+                        ui.label(s(person, "seed"));
+                    });
+                interact.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::Checkbox,
+                        ui.is_enabled(),
+                        chosen,
+                        label,
+                    )
+                });
+                if interact.hovered() && !chosen {
+                    prepared.frame.fill = p.hover;
+                    prepared.frame.stroke = Stroke::new(1.0_f32, p.border_for(hue));
+                } else if interact.has_focus() {
+                    prepared.frame.stroke = Stroke::new(1.25_f32, p.accent);
+                }
+                prepared.paint(ui);
+                if interact.clicked() {
+                    chosen = !chosen;
+                }
             });
             if chosen != was_chosen {
                 if chosen {
@@ -288,6 +336,7 @@ pub(super) fn show_body(
     roster: &mut Roster,
     sources: &mut SourceFiles,
     edition: Option<&SourceEdition>,
+    fresh: bool,
 ) -> FooterState {
     let accent = if social { TEAL } else { theme::ACCENT };
     let can_submit_shortcut = !sources.picker.busy()
@@ -379,7 +428,7 @@ pub(super) fn show_body(
     } else {
         "Task brief"
     });
-    multiline(
+    let brief_resp = multiline(
         ui,
         brief,
         if social {
@@ -388,6 +437,9 @@ pub(super) fn show_body(
             "Describe the problem, goal, or exploration you want the team to pursue..."
         },
     );
+    if fresh {
+        brief_resp.request_focus();
+    }
     sources.picker.show(ui, &mut sources.files);
     ui.add_space(7.0_f32);
     roster.show(ui, app);

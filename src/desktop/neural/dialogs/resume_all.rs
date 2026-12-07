@@ -173,6 +173,7 @@ pub(in crate::desktop::neural) struct Form {
     needs_inspect: bool,
     rx: Option<std::sync::mpsc::Receiver<(u64, Result<LoadedPlan, String>)>>,
     reason: String,
+    focused_once: bool,
     pub start_runner_now: bool,
 }
 
@@ -202,8 +203,13 @@ impl Form {
             needs_inspect,
             rx: None,
             reason: String::new(),
+            focused_once: false,
             start_runner_now: true,
         }
+    }
+
+    pub(super) fn is_clean(&self) -> bool {
+        self.reason.trim().is_empty()
     }
 
     fn switch_work(&mut self, ctx: &egui::Context, app: &mut App, work: String) {
@@ -257,7 +263,10 @@ impl Form {
         }
     }
 
-    pub(super) fn show_body(&mut self, ui: &mut Ui, app: &mut App) -> BodyState {
+    pub(super) fn show_body(&mut self, ui: &mut Ui, app: &mut App, fresh: bool) -> BodyState {
+        if fresh {
+            self.focused_once = false;
+        }
         let p = theme::palette(ui);
         let open_works = open_work_options(app);
         if open_works.is_empty() {
@@ -375,7 +384,7 @@ impl Form {
                     let pal = theme::palette(ui);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0_f32;
-                        ui.spinner();
+                        design::inline_calm_spinner(ui, 14.0_f32, pal.accent);
                         ui.label(
                             RichText::new("Checking waiting and stopped participants...")
                                 .size(theme::SMALL_TEXT)
@@ -495,15 +504,20 @@ impl Form {
         ui.add_space(8.0_f32);
         let dir_label = ui.strong("Direction or follow-up for waking personas");
         let shortcut_submit = consume_submit_shortcut(ui, app, true);
-        ui.add(
-            egui::TextEdit::multiline(&mut self.reason)
-                .hint_text(
-                    "Ask a question, redirect the approach, or push for deeper exploration...",
-                )
-                .desired_rows(3)
-                .desired_width(f32::INFINITY),
-        )
-        .labelled_by(dir_label.id);
+        let reason_resp = ui
+            .add(
+                egui::TextEdit::multiline(&mut self.reason)
+                    .hint_text(
+                        "Ask a question, redirect the approach, or push for deeper exploration...",
+                    )
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY),
+            )
+            .labelled_by(dir_label.id);
+        if !self.focused_once {
+            self.focused_once = true;
+            reason_resp.request_focus();
+        }
         ui.add_space(6.0_f32);
         ui.checkbox(
             &mut self.start_runner_now,

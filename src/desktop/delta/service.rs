@@ -7,19 +7,20 @@
 //! and never hold locks across UI frames. All CPU result caching and budgeted
 //! GPU texture uploads live strictly on the UI thread.
 
-use super::engines::compute_delta;
+use super::engines::compute_delta_checked;
 use super::{DeltaKey, DeltaResult, DeltaVisual};
 use eframe::egui::{self, Color32, ColorImage, TextureHandle, TextureOptions};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, InterruptHandle, OpenFlags};
 use std::borrow::Borrow;
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::hash::Hash;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const WORKER_COUNT: usize = 2;
 const CPU_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -29,6 +30,8 @@ const GPU_POOL_MAX_TEXTURES: usize = 64;
 const MAX_POLL_RESULTS_PER_FRAME: usize = 8;
 const MAX_TEXTURE_UPLOADS_PER_FRAME: usize = 2;
 const MAX_QUEUE_LEN: usize = 1024;
+const TRANSIENT_ERROR_TTL: Duration = Duration::from_secs(2);
+const TRANSIENT_ERROR_CAP: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Priority {
@@ -90,6 +93,12 @@ struct SharedQueue {
     cvar: Condvar,
     viewport_epoch: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
+    interrupts: Mutex<Vec<Option<InterruptHandle>>>,
+}
+
+struct WorkerOutcome {
+    result: Arc<DeltaResult>,
+    cacheable: bool,
 }
 
 struct LruNode<K, V> {
@@ -132,6 +141,15 @@ impl<K: Eq + Hash + Clone, V> ByteLru<K, V> {
         Q: Hash + Eq + ?Sized,
     {
         self.index.contains_key(key)
+    }
+
+    pub(crate) fn peek<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let idx = *self.index.get(key)?;
+        self.nodes[idx].as_ref().map(|n| &n.value)
     }
 
     pub(crate) fn get<Q>(&mut self, key: &Q) -> Option<&V>
@@ -300,7 +318,7 @@ impl TexturePool {
         &mut self,
         ctx: &egui::Context,
         cache_id: &str,
-        image: &ColorImage,
+        image: &Arc<ColorImage>,
         deferred_repaint: &mut bool,
     ) -> Option<TextureHandle> {
         if let Some(handle) = self.lru.get(cache_id) {
@@ -318,7 +336,11 @@ impl TexturePool {
             .saturating_mul(image.size[1])
             .saturating_mul(4)
             .max(4);
-        let handle = ctx.load_texture(cache_id.to_owned(), image.clone(), TextureOptions::LINEAR);
+        let handle = ctx.load_texture(
+            cache_id.to_owned(),
+            egui::ImageData::Color(Arc::clone(image)),
+            TextureOptions::LINEAR,
+        );
         self.lru.insert(cache_id.to_owned(), handle.clone(), tex_bytes);
         Some(handle)
     }
@@ -330,8 +352,9 @@ impl TexturePool {
 pub struct DeltaService {
     ctx: egui::Context,
     shared: Arc<SharedQueue>,
-    result_rx: mpsc::Receiver<Arc<DeltaResult>>,
+    result_rx: mpsc::Receiver<WorkerOutcome>,
     cache: ByteLru<DeltaKey, Arc<DeltaResult>>,
+    transient_errors: HashMap<DeltaKey, (Instant, Arc<DeltaResult>)>,
     textures: TexturePool,
     deferred_repaint_requested: bool,
     workers: Vec<JoinHandle<()>>,
@@ -344,8 +367,9 @@ impl DeltaService {
             cvar: Condvar::new(),
             viewport_epoch: Arc::new(AtomicU64::new(0)),
             shutdown: Arc::new(AtomicBool::new(false)),
+            interrupts: Mutex::new((0..WORKER_COUNT).map(|_| None).collect()),
         });
-        let (result_tx, result_rx) = mpsc::channel::<Arc<DeltaResult>>();
+        let (result_tx, result_rx) = mpsc::channel::<WorkerOutcome>();
 
         let mut workers = Vec::with_capacity(WORKER_COUNT);
         for worker_idx in 0..WORKER_COUNT {
@@ -355,7 +379,7 @@ impl DeltaService {
             let tx_ref = result_tx.clone();
             let spawned = thread::Builder::new()
                 .name(format!("delta-worker-{worker_idx}"))
-                .spawn(move || worker_loop(shared_ref, root_ref, ctx_ref, tx_ref));
+                .spawn(move || worker_loop(worker_idx, shared_ref, root_ref, ctx_ref, tx_ref));
             if let Ok(handle) = spawned {
                 workers.push(handle);
             }
@@ -366,6 +390,7 @@ impl DeltaService {
             shared,
             result_rx,
             cache: ByteLru::new(CPU_CACHE_MAX_BYTES, CPU_CACHE_MAX_ENTRIES),
+            transient_errors: HashMap::new(),
             textures: TexturePool::new(),
             deferred_repaint_requested: false,
             workers,
@@ -382,14 +407,36 @@ impl DeltaService {
     pub fn poll_results(&mut self) {
         let mut drained_keys: Vec<DeltaKey> = Vec::new();
         let mut drained_count = 0usize;
+        let now = Instant::now();
 
         while drained_count < MAX_POLL_RESULTS_PER_FRAME {
             match self.result_rx.try_recv() {
-                Ok(result) => {
+                Ok(outcome) => {
                     drained_count += 1;
-                    let key = result.key.clone();
-                    let heap_bytes = result.heap_bytes.max(64);
-                    self.cache.insert(key.clone(), result, heap_bytes);
+                    let key = outcome.result.key.clone();
+                    if outcome.cacheable {
+                        let heap_bytes = outcome.result.heap_bytes.max(64);
+                        self.transient_errors.remove(&key);
+                        self.cache.insert(key.clone(), outcome.result, heap_bytes);
+                    } else {
+                        // Do NOT permanently cache transient I/O / "Store unavailable" errors in LRU.
+                        // Retain a tiny bounded short-TTL cooldown entry to avoid 60Hz retry spin loops.
+                        self.transient_errors.retain(|_, (until, _)| *until > now);
+                        if self.transient_errors.len() >= TRANSIENT_ERROR_CAP {
+                            if let Some(oldest) = self
+                                .transient_errors
+                                .iter()
+                                .min_by_key(|(_, (until, _))| *until)
+                                .map(|(k, _)| k.clone())
+                            {
+                                self.transient_errors.remove(&oldest);
+                            }
+                        }
+                        self.transient_errors.insert(
+                            key.clone(),
+                            (now + TRANSIENT_ERROR_TTL, outcome.result),
+                        );
+                    }
                     drained_keys.push(key);
                 }
                 Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => break,
@@ -416,13 +463,28 @@ impl DeltaService {
 
     /// O(1) UI-thread cache lookup with zero lock contention. Bumps LRU recency on hit.
     pub fn get(&mut self, key: &DeltaKey) -> Option<Arc<DeltaResult>> {
-        self.cache.get(key).map(Arc::clone)
+        if let Some(hit) = self.cache.get(key) {
+            return Some(Arc::clone(hit));
+        }
+        if let Some((until, res)) = self.transient_errors.get(key) {
+            if Instant::now() < *until {
+                return Some(Arc::clone(res));
+            }
+            self.transient_errors.remove(key);
+        }
+        None
     }
 
     /// Enqueues a delta computation at `priority` unless already cached or in-flight.
     pub fn request(&mut self, key: DeltaKey, priority: Priority) {
         if self.cache.contains_key(&key) {
             return;
+        }
+        if let Some((until, _)) = self.transient_errors.get(&key) {
+            if Instant::now() < *until {
+                return;
+            }
+            self.transient_errors.remove(&key);
         }
         if self.shared.shutdown.load(Ordering::Acquire) {
             return;
@@ -452,19 +514,30 @@ impl DeltaService {
                         seq,
                     },
                 );
-                state.heap.push(QueuedJob {
-                    key,
-                    priority,
-                    enqueued_epoch: epoch,
-                    seq,
-                });
-                self.shared.cvar.notify_one();
+                // Enforce MAX_QUEUE_LEN even on priority promotion by compacting superseded entries.
+                if state.heap.len() >= MAX_QUEUE_LEN {
+                    compact_queue_heap(&mut state);
+                }
+                if state.heap.len() < MAX_QUEUE_LEN {
+                    state.heap.push(QueuedJob {
+                        key,
+                        priority,
+                        enqueued_epoch: epoch,
+                        seq,
+                    });
+                    self.shared.cvar.notify_one();
+                }
             }
             return;
         }
 
-        if state.heap.len() >= MAX_QUEUE_LEN && priority == Priority::Prefetch {
-            return;
+        if state.heap.len() >= MAX_QUEUE_LEN {
+            compact_queue_heap(&mut state);
+        }
+        if state.heap.len() >= MAX_QUEUE_LEN {
+            if priority == Priority::Prefetch || !evict_lower_priority(&mut state, priority) {
+                return;
+            }
         }
 
         let seq = state.next_seq;
@@ -506,11 +579,12 @@ impl DeltaService {
     }
 
     /// Returns a cached GPU texture or uploads it (budgeted at max 2 uploads per frame).
+    /// Accepts `&Arc<ColorImage>` to upload with zero pixel-buffer cloning.
     pub fn get_or_upload_texture(
         &mut self,
         ctx: &egui::Context,
         cache_id: &str,
-        image: &ColorImage,
+        image: &Arc<ColorImage>,
     ) -> Option<TextureHandle> {
         self.textures.get_or_upload(
             ctx,
@@ -520,9 +594,20 @@ impl DeltaService {
         )
     }
 
-    /// Signals all workers to stop, wakes them, and joins every worker thread cleanly.
+    /// Signals all workers to stop, interrupts active SQLite queries, wakes workers,
+    /// and detaches any in-progress worker without blocking the UI thread.
     pub fn shutdown(&mut self) {
         self.shared.shutdown.store(true, Ordering::Release);
+        {
+            let slots = self
+                .shared
+                .interrupts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for handle in slots.iter().flatten() {
+                handle.interrupt();
+            }
+        }
         {
             let mut state = self
                 .shared
@@ -535,7 +620,11 @@ impl DeltaService {
             self.shared.cvar.notify_all();
         }
         for handle in self.workers.drain(..) {
-            let _ = handle.join();
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
+            // Otherwise detach cleanly so workspace switches / shutdown never freeze the UI thread;
+            // the shutdown flag + SQLite InterruptHandle abort workers immediately.
         }
     }
 }
@@ -544,6 +633,39 @@ impl Drop for DeltaService {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// Drops obsolete superseded entries from `state.heap` so heap size matches live `queued` entries.
+fn compact_queue_heap(state: &mut QueueState) {
+    let mut live = Vec::with_capacity(state.queued.len().min(MAX_QUEUE_LEN));
+    for job in state.heap.drain() {
+        if state
+            .queued
+            .get(&job.key)
+            .is_some_and(|meta| meta.seq == job.seq)
+        {
+            live.push(job);
+        }
+    }
+    state.heap = BinaryHeap::from(live);
+}
+
+/// Evicts one strictly lower-priority queued job so higher-priority work can enter without
+/// exceeding `MAX_QUEUE_LEN`. Returns `true` if a slot was freed.
+fn evict_lower_priority(state: &mut QueueState, incoming: Priority) -> bool {
+    let victim = state
+        .queued
+        .iter()
+        .filter(|(_, meta)| meta.priority > incoming)
+        .max_by(|(_, a), (_, b)| a.priority.cmp(&b.priority).then_with(|| b.seq.cmp(&a.seq)))
+        .map(|(k, _)| k.clone());
+    let Some(victim_key) = victim else {
+        return false;
+    };
+    state.queued.remove(&victim_key);
+    state.in_flight.remove(&victim_key);
+    compact_queue_heap(state);
+    state.heap.len() < MAX_QUEUE_LEN
 }
 
 fn open_readonly_db(root: &Path) -> Result<Connection, rusqlite::Error> {
@@ -559,6 +681,7 @@ fn open_readonly_db(root: &Path) -> Result<Connection, rusqlite::Error> {
     let _ = conn.busy_timeout(Duration::from_millis(2500));
     let _ = conn.execute_batch(
         "PRAGMA query_only = ON;\n\
+         PRAGMA trusted_schema = OFF;\n\
          PRAGMA temp_store = MEMORY;\n\
          PRAGMA cache_size = -16384;\n\
          PRAGMA mmap_size = 2147418112;",
@@ -566,13 +689,87 @@ fn open_readonly_db(root: &Path) -> Result<Connection, rusqlite::Error> {
     Ok(conn)
 }
 
+/// RAII guard ensuring `key` is always removed from `in_flight` on panic, shutdown,
+/// or send failure unless explicitly disarmed after handing off to the UI channel.
+struct InFlightGuard {
+    shared: Arc<SharedQueue>,
+    key: Option<DeltaKey>,
+}
+
+impl InFlightGuard {
+    fn new(shared: Arc<SharedQueue>, key: DeltaKey) -> Self {
+        Self {
+            shared,
+            key: Some(key),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.key = None;
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            let mut state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.in_flight.remove(&key);
+            state.queued.remove(&key);
+        }
+    }
+}
+
+struct InterruptSlotGuard {
+    shared: Arc<SharedQueue>,
+    worker_idx: usize,
+}
+
+impl InterruptSlotGuard {
+    fn set(&self, handle: Option<InterruptHandle>) {
+        let mut slots = self
+            .shared
+            .interrupts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(slot) = slots.get_mut(self.worker_idx) {
+            *slot = handle;
+        }
+    }
+}
+
+impl Drop for InterruptSlotGuard {
+    fn drop(&mut self) {
+        self.set(None);
+    }
+}
+
+fn transient_summary(key: &DeltaKey, headline: &str, badge: &str, detail: String) -> DeltaResult {
+    let heap_bytes = key.path.len() + key.curr_digest.len() + detail.len() + 192;
+    DeltaResult {
+        key: key.clone(),
+        headline: headline.to_owned(),
+        chips: vec![(badge.to_owned(), Color32::from_rgb(160, 166, 172))],
+        visual: DeltaVisual::SummaryOnly { detail },
+        heap_bytes,
+    }
+}
+
 fn worker_loop(
+    worker_idx: usize,
     shared: Arc<SharedQueue>,
     root: PathBuf,
     ctx: egui::Context,
-    tx: mpsc::Sender<Arc<DeltaResult>>,
+    tx: mpsc::Sender<WorkerOutcome>,
 ) {
     let mut conn: Option<Connection> = None;
+    let interrupt_guard = InterruptSlotGuard {
+        shared: Arc::clone(&shared),
+        worker_idx,
+    };
 
     loop {
         let job = {
@@ -615,34 +812,97 @@ fn worker_loop(
             }
         };
 
+        let mut in_flight_guard = InFlightGuard::new(Arc::clone(&shared), job.key.clone());
+
         if shared.shutdown.load(Ordering::Acquire) {
             return;
         }
 
         if conn.is_none() {
-            if let Ok(opened) = open_readonly_db(&root) {
-                conn = Some(opened);
+            match open_readonly_db(&root) {
+                Ok(opened) => {
+                    interrupt_guard.set(Some(opened.get_interrupt_handle()));
+                    conn = Some(opened);
+                    if shared.shutdown.load(Ordering::Acquire) {
+                        return;
+                    }
+                }
+                Err(_) => {
+                    interrupt_guard.set(None);
+                }
             }
         }
 
-        let result = match conn.as_ref() {
-            Some(db) => compute_delta(db, &job.key),
-            None => {
-                let detail = "Workspace SQLite store is not available yet.".to_owned();
-                let heap_bytes = job.key.path.len() + job.key.curr_digest.len() + detail.len() + 192;
-                DeltaResult {
-                    key: job.key.clone(),
-                    headline: "Store unavailable".to_owned(),
-                    chips: vec![("Unavailable".to_owned(), Color32::from_rgb(160, 166, 172))],
-                    visual: DeltaVisual::SummaryOnly { detail },
-                    heap_bytes,
+        let job_key = job.key.clone();
+        let outcome = catch_unwind(AssertUnwindSafe(|| match conn.as_ref() {
+            Some(db) => match compute_delta_checked(db, &job_key) {
+                Ok(res) => Ok((res, true)),
+                Err(err) => Err(err),
+            },
+            None => Ok((
+                transient_summary(
+                    &job_key,
+                    "Store unavailable",
+                    "Unavailable",
+                    "Workspace SQLite store is not available yet.".to_owned(),
+                ),
+                false,
+            )),
+        }));
+
+        let (result, cacheable) = match outcome {
+            Ok(Ok((res, cacheable))) => (res, cacheable),
+            Ok(Err(sqlite_err)) => {
+                // Reset connection so the worker reconnects cleanly on the next job.
+                conn = None;
+                interrupt_guard.set(None);
+                if shared.shutdown.load(Ordering::Acquire) {
+                    return;
                 }
+                (
+                    transient_summary(
+                        &job_key,
+                        "Store unavailable",
+                        "Retry",
+                        format!("Temporary SQLite read error (will retry): {sqlite_err}"),
+                    ),
+                    false,
+                )
+            }
+            Err(_panic) => {
+                conn = None;
+                interrupt_guard.set(None);
+                if shared.shutdown.load(Ordering::Acquire) {
+                    return;
+                }
+                (
+                    transient_summary(
+                        &job_key,
+                        "Delta unavailable",
+                        "Recovered",
+                        "Visual diff worker recovered from an unexpected error while inspecting this revision."
+                            .to_owned(),
+                    ),
+                    false,
+                )
             }
         };
 
-        if tx.send(Arc::new(result)).is_err() {
+        if shared.shutdown.load(Ordering::Acquire) {
             return;
         }
+
+        if tx
+            .send(WorkerOutcome {
+                result: Arc::new(result),
+                cacheable,
+            })
+            .is_err()
+        {
+            return;
+        }
+        // Handed off cleanly to the UI channel; `poll_results` will remove `key` from `in_flight`.
+        in_flight_guard.disarm();
         // Only wake the UI when a freshly computed DeltaResult is actually delivered.
         ctx.request_repaint();
     }

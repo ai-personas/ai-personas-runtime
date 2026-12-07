@@ -4,13 +4,15 @@ use super::{
     benchmarks::cached_community_benchmarks,
     hardware::{LocalHardwareProfile, ModelHardwareEstimate},
 };
+use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    fs::{self, OpenOptions},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 fn default_supports_tools() -> bool {
@@ -24,8 +26,17 @@ pub struct LocalModelSpec {
     pub display_name: String,
     /// Hugging Face repository ID (e.g. `unsloth/Qwen3-4B-Instruct-2507-GGUF`).
     pub hf_repo: String,
-    /// Exact `.gguf` file path within the repository.
+    /// Exact `.gguf` file path within the repository (shard 1 for multi-part split GGUFs).
     pub hf_file: String,
+    /// Additional shard `.gguf` file paths for multi-part split GGUFs (ordered 2..=N).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hf_extra_files: Vec<String>,
+    /// Optional SHA-256 hex digest of `hf_file` (from Hugging Face `lfs.oid`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// Optional per-shard SHA-256 hex digests aligned with `hf_extra_files`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hf_extra_sha256s: Vec<Option<String>>,
     /// Quantization tag (e.g. `Q4_K_M`, `MXFP4`, `Q8_0`).
     pub quant: String,
     /// Exact GGUF file size in bytes.
@@ -62,9 +73,9 @@ impl LocalModelSpec {
         (self.size_bytes as f64) / (1024.0 * 1024.0 * 1024.0)
     }
 
-    /// Windows-safe local filename that preserves parent subdirectory disambiguation
-    /// (e.g. `Q4_K_M/model.gguf` vs `Q8_0/model.gguf`) and sanitizes `:`.
-    pub fn local_filename(&self) -> String {
+    /// Windows-safe local filename for a specific file within `self.hf_repo`, preserving
+    /// parent subdirectory disambiguation and sanitizing `:`.
+    pub fn local_filename_for(&self, hf_file: &str) -> String {
         let sanitize = |s: &str| -> String {
             s.chars()
                 .map(|c| {
@@ -77,8 +88,7 @@ impl LocalModelSpec {
                 .collect()
         };
         let safe_repo = sanitize(&self.hf_repo);
-        let safe_file = self
-            .hf_file
+        let safe_file = hf_file
             .split(['/', '\\'])
             .filter(|seg| !seg.is_empty() && *seg != "." && *seg != "..")
             .map(sanitize)
@@ -92,17 +102,45 @@ impl LocalModelSpec {
         format!("{safe_repo}__{safe_file}")
     }
 
-    /// Safe Hugging Face resolve URL with each path segment RFC-3986 percent-encoded.
-    pub fn hf_download_url(&self) -> String {
-        let repo = self.hf_repo.trim_matches('/');
-        let encoded_file = self
-            .hf_file
+    /// Windows-safe local filename that preserves parent subdirectory disambiguation
+    /// (e.g. `Q4_K_M/model.gguf` vs `Q8_0/model.gguf`) and sanitizes `:`.
+    pub fn local_filename(&self) -> String {
+        self.local_filename_for(&self.hf_file)
+    }
+
+    /// Safe Hugging Face resolve URL for any validated file within `self.hf_repo`,
+    /// rejecting path traversal or URL injection characters before percent-encoding.
+    pub fn hf_download_url_for_file(&self, hf_file: &str) -> Result<String, String> {
+        let repo = self.hf_repo.trim();
+        validate_hf_repo(repo)?;
+        let file = hf_file.trim();
+        validate_hf_file(file)?;
+        let encoded_repo = repo
             .split('/')
-            .filter(|seg| !seg.is_empty())
             .map(percent_encode_path_segment)
             .collect::<Vec<_>>()
             .join("/");
-        format!("https://huggingface.co/{repo}/resolve/main/{encoded_file}")
+        let encoded_file = file
+            .split('/')
+            .map(percent_encode_path_segment)
+            .collect::<Vec<_>>()
+            .join("/");
+        let url = format!("https://huggingface.co/{encoded_repo}/resolve/main/{encoded_file}");
+        let parsed = url::Url::parse(&url)
+            .map_err(|_| "Constructed Hugging Face download URL is invalid.".to_owned())?;
+        if parsed.scheme() != "https"
+            || parsed.host_str() != Some("huggingface.co")
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
+            return Err("Refusing unsafe Hugging Face download URL.".to_owned());
+        }
+        Ok(url)
+    }
+
+    /// Safe Hugging Face resolve URL for `self.hf_file`.
+    pub fn hf_download_url(&self) -> Result<String, String> {
+        self.hf_download_url_for_file(&self.hf_file)
     }
 
     /// Construct a fallback spec for a user-supplied custom `(hf_repo, hf_file)` pair.
@@ -129,6 +167,9 @@ impl LocalModelSpec {
             display_name: format!("{hf_repo} ({hf_file})"),
             hf_repo: hf_repo.to_owned(),
             hf_file: hf_file.to_owned(),
+            hf_extra_files: Vec::new(),
+            sha256: None,
+            hf_extra_sha256s: Vec::new(),
             quant,
             size_bytes: est_bytes.max(1_000_000_000),
             total_params_b: total_b,
@@ -141,6 +182,100 @@ impl LocalModelSpec {
             supports_tools: tools,
             notes: notes.to_owned(),
         }
+    }
+}
+
+/// Strictly validate a Hugging Face repository ID (`owner/repo`), rejecting traversal,
+/// backslashes, query/fragment injection, or unsafe characters before URL interpolation.
+pub fn validate_hf_repo(repo: &str) -> Result<(), String> {
+    if repo.is_empty()
+        || repo.starts_with('/')
+        || repo.ends_with('/')
+        || repo.contains("..")
+        || repo.contains('\\')
+        || repo.contains('?')
+        || repo.contains('#')
+        || repo.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(format!(
+            "Invalid Hugging Face repository ID '{repo}'. Expected owner/repo."
+        ));
+    }
+    let mut parts = repo.split('/');
+    let Some(owner) = parts.next() else {
+        return Err("Enter a Hugging Face repository ID in the form owner/repo.".into());
+    };
+    let Some(name) = parts.next() else {
+        return Err("Enter a Hugging Face repository ID in the form owner/repo.".into());
+    };
+    if parts.next().is_some() {
+        return Err(format!(
+            "Invalid Hugging Face repository ID '{repo}'. Expected exactly owner/repo."
+        ));
+    }
+    for seg in [owner, name] {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || seg.starts_with('.')
+            || seg.ends_with('.')
+            || !seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(format!(
+                "Invalid Hugging Face repository ID '{repo}'."
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Strictly validate a Hugging Face file path within a repository before percent-encoding.
+pub fn validate_hf_file(file: &str) -> Result<(), String> {
+    if file.is_empty()
+        || file.starts_with('/')
+        || file.ends_with('/')
+        || file.contains('\\')
+        || file.contains('?')
+        || file.contains('#')
+        || file.chars().any(char::is_control)
+    {
+        return Err(format!("Invalid Hugging Face file path '{file}'."));
+    }
+    for seg in file.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains("..") {
+            return Err(format!("Invalid Hugging Face file path '{file}'."));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn hf_http_error(context: &str, status: u16) -> String {
+    match status {
+        401 => format!(
+            "{context}: Hugging Face returned HTTP 401 Unauthorized. Check that HF_TOKEN is valid and not expired."
+        ),
+        403 => format!(
+            "{context}: Hugging Face returned HTTP 403 Forbidden (gated or private repo). Accept the model license on huggingface.co and set HF_TOKEN."
+        ),
+        404 => format!(
+            "{context}: Hugging Face returned HTTP 404 Not Found. Verify the repository ID and filename."
+        ),
+        429 => format!(
+            "{context}: Hugging Face rate limit reached (HTTP 429). Wait briefly or set HF_TOKEN for higher limits."
+        ),
+        _ => format!("{context}: Hugging Face returned HTTP {status}."),
+    }
+}
+
+fn parse_valid_sha256(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    let s = s.strip_prefix("sha256:").unwrap_or(s).trim();
+    if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(s.to_ascii_lowercase())
+    } else {
+        None
     }
 }
 
@@ -185,6 +320,8 @@ pub struct BenchmarkStore {
     pub measured_decode_tok_s: BTreeMap<String, f64>,
 }
 
+static BENCHMARK_STORE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
 impl BenchmarkStore {
     pub fn path() -> Option<PathBuf> {
         super::state_dir().map(|d| d.join("benchmarks.json"))
@@ -200,6 +337,51 @@ impl BenchmarkStore {
         serde_json::from_slice(&bytes).unwrap_or_default()
     }
 
+    /// Locked cross-process read-modify-write helper to persist a measured decode speed (tok/s).
+    pub fn record_measured_speed(model_id: &str, tok_per_sec: f64) {
+        if model_id.trim().is_empty()
+            || !tok_per_sec.is_finite()
+            || tok_per_sec <= 0.0
+            || tok_per_sec > 5000.0
+        {
+            return;
+        }
+        let _in_proc = BENCHMARK_STORE_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let file_lock = super::state_dir().and_then(|dir| {
+            let _ = crate::platform::create_private_dir_all(&dir);
+            let lock_path = dir.join("benchmarks.lock");
+            let mut opts = OpenOptions::new();
+            opts.create(true).read(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let file = opts.open(&lock_path).ok()?;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match crate::platform::try_lock_exclusive(&file) {
+                    Ok(true) => return Some(file),
+                    Ok(false) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    _ => return None,
+                }
+            }
+        });
+
+        let mut store = Self::load();
+        store.record(model_id, tok_per_sec);
+
+        if let Some(lock_file) = file_lock {
+            crate::platform::unlock_file(&lock_file);
+        }
+    }
+
     pub fn record(&mut self, model_id: &str, tok_s: f64) {
         if !tok_s.is_finite() || tok_s <= 0.0 || tok_s > 5000.0 {
             return;
@@ -213,7 +395,7 @@ impl BenchmarkStore {
         *entry = (((*entry * 0.4) + (rounded * 0.6)) * 10.0).round() / 10.0;
         if let Some(p) = Self::path() {
             if let Some(parent) = p.parent() {
-                let _ = fs::create_dir_all(parent);
+                let _ = crate::platform::create_private_dir_all(parent);
             }
             if let Ok(bytes) = serde_json::to_vec_pretty(self) {
                 let pid = std::process::id();
@@ -222,8 +404,20 @@ impl BenchmarkStore {
                     .map(|d| d.as_nanos())
                     .unwrap_or(0);
                 let tmp = p.with_file_name(format!("benchmarks.{pid}.{nanos}.tmp"));
-                if fs::write(&tmp, bytes).is_ok() && fs::rename(&tmp, &p).is_err() {
-                    let _ = fs::remove_file(&tmp);
+                if fs::write(&tmp, bytes).is_ok() {
+                    if fs::rename(&tmp, &p).is_err() {
+                        #[cfg(windows)]
+                        {
+                            let _ = fs::remove_file(&p);
+                            if fs::rename(&tmp, &p).is_err() {
+                                let _ = fs::remove_file(&tmp);
+                            }
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            let _ = fs::remove_file(&tmp);
+                        }
+                    }
                 }
             }
         }
@@ -239,6 +433,9 @@ pub fn curated_catalog() -> Vec<LocalModelSpec> {
             display_name: "Qwen3 4B Instruct (2507)".into(),
             hf_repo: "unsloth/Qwen3-4B-Instruct-2507-GGUF".into(),
             hf_file: "Qwen3-4B-Instruct-2507-Q4_K_M.gguf".into(),
+            hf_extra_files: Vec::new(),
+            sha256: None,
+            hf_extra_sha256s: Vec::new(),
             quant: "Q4_K_M".into(),
             size_bytes: 2_497_280_000,
             total_params_b: 4.0,
@@ -256,6 +453,9 @@ pub fn curated_catalog() -> Vec<LocalModelSpec> {
             display_name: "Qwen3 30B-A3B Instruct MoE (2507)".into(),
             hf_repo: "unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF".into(),
             hf_file: "Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf".into(),
+            hf_extra_files: Vec::new(),
+            sha256: None,
+            hf_extra_sha256s: Vec::new(),
             quant: "Q4_K_M".into(),
             size_bytes: 18_556_690_000,
             total_params_b: 30.5,
@@ -273,6 +473,9 @@ pub fn curated_catalog() -> Vec<LocalModelSpec> {
             display_name: "Qwen2.5 7B Instruct".into(),
             hf_repo: "bartowski/Qwen2.5-7B-Instruct-GGUF".into(),
             hf_file: "Qwen2.5-7B-Instruct-Q4_K_M.gguf".into(),
+            hf_extra_files: Vec::new(),
+            sha256: None,
+            hf_extra_sha256s: Vec::new(),
             quant: "Q4_K_M".into(),
             size_bytes: 4_683_075_000,
             total_params_b: 7.6,
@@ -290,6 +493,9 @@ pub fn curated_catalog() -> Vec<LocalModelSpec> {
             display_name: "Qwen2.5 3B Instruct".into(),
             hf_repo: "Qwen/Qwen2.5-3B-Instruct-GGUF".into(),
             hf_file: "qwen2.5-3b-instruct-q4_k_m.gguf".into(),
+            hf_extra_files: Vec::new(),
+            sha256: None,
+            hf_extra_sha256s: Vec::new(),
             quant: "Q4_K_M".into(),
             size_bytes: 2_104_933_000,
             total_params_b: 3.1,
@@ -307,6 +513,9 @@ pub fn curated_catalog() -> Vec<LocalModelSpec> {
             display_name: "Qwen3.5 4B".into(),
             hf_repo: "unsloth/Qwen3.5-4B-GGUF".into(),
             hf_file: "Qwen3.5-4B-Q4_K_M.gguf".into(),
+            hf_extra_files: Vec::new(),
+            sha256: None,
+            hf_extra_sha256s: Vec::new(),
             quant: "Q4_K_M".into(),
             size_bytes: 2_740_000_000,
             total_params_b: 4.0,
@@ -324,6 +533,9 @@ pub fn curated_catalog() -> Vec<LocalModelSpec> {
             display_name: "Qwen3 8B".into(),
             hf_repo: "Qwen/Qwen3-8B-GGUF".into(),
             hf_file: "Qwen3-8B-Q4_K_M.gguf".into(),
+            hf_extra_files: Vec::new(),
+            sha256: None,
+            hf_extra_sha256s: Vec::new(),
             quant: "Q4_K_M".into(),
             size_bytes: 5_027_784_000,
             total_params_b: 8.2,
@@ -341,6 +553,9 @@ pub fn curated_catalog() -> Vec<LocalModelSpec> {
             display_name: "Qwen3.5 9B".into(),
             hf_repo: "unsloth/Qwen3.5-9B-GGUF".into(),
             hf_file: "Qwen3.5-9B-Q4_K_M.gguf".into(),
+            hf_extra_files: Vec::new(),
+            sha256: None,
+            hf_extra_sha256s: Vec::new(),
             quant: "Q4_K_M".into(),
             size_bytes: 5_680_000_000,
             total_params_b: 9.0,
@@ -358,6 +573,9 @@ pub fn curated_catalog() -> Vec<LocalModelSpec> {
             display_name: "Llama 3.1 8B Instruct".into(),
             hf_repo: "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF".into(),
             hf_file: "Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf".into(),
+            hf_extra_files: Vec::new(),
+            sha256: None,
+            hf_extra_sha256s: Vec::new(),
             quant: "Q4_K_M".into(),
             size_bytes: 4_920_739_000,
             total_params_b: 8.0,
@@ -375,6 +593,9 @@ pub fn curated_catalog() -> Vec<LocalModelSpec> {
             display_name: "Llama 3.2 3B Instruct".into(),
             hf_repo: "bartowski/Llama-3.2-3B-Instruct-GGUF".into(),
             hf_file: "Llama-3.2-3B-Instruct-Q4_K_M.gguf".into(),
+            hf_extra_files: Vec::new(),
+            sha256: None,
+            hf_extra_sha256s: Vec::new(),
             quant: "Q4_K_M".into(),
             size_bytes: 2_019_377_000,
             total_params_b: 3.2,
@@ -392,6 +613,9 @@ pub fn curated_catalog() -> Vec<LocalModelSpec> {
             display_name: "Gemma 3 4B Instruct".into(),
             hf_repo: "unsloth/gemma-3-4b-it-GGUF".into(),
             hf_file: "gemma-3-4b-it-Q4_K_M.gguf".into(),
+            hf_extra_files: Vec::new(),
+            sha256: None,
+            hf_extra_sha256s: Vec::new(),
             quant: "Q4_K_M".into(),
             size_bytes: 2_489_757_000,
             total_params_b: 4.0,
@@ -409,6 +633,9 @@ pub fn curated_catalog() -> Vec<LocalModelSpec> {
             display_name: "Phi-4 Mini Instruct (3.8B)".into(),
             hf_repo: "unsloth/Phi-4-mini-instruct-GGUF".into(),
             hf_file: "Phi-4-mini-instruct-Q4_K_M.gguf".into(),
+            hf_extra_files: Vec::new(),
+            sha256: None,
+            hf_extra_sha256s: Vec::new(),
             quant: "Q4_K_M".into(),
             size_bytes: 2_491_875_000,
             total_params_b: 3.8,
@@ -426,6 +653,9 @@ pub fn curated_catalog() -> Vec<LocalModelSpec> {
             display_name: "Qwen2.5 1.5B Instruct (Ultra-Fast)".into(),
             hf_repo: "Qwen/Qwen2.5-1.5B-Instruct-GGUF".into(),
             hf_file: "qwen2.5-1.5b-instruct-q4_k_m.gguf".into(),
+            hf_extra_files: Vec::new(),
+            sha256: None,
+            hf_extra_sha256s: Vec::new(),
             quant: "Q4_K_M".into(),
             size_bytes: 1_117_320_000,
             total_params_b: 1.5,
@@ -443,6 +673,9 @@ pub fn curated_catalog() -> Vec<LocalModelSpec> {
             display_name: "Gemma 3 12B Instruct".into(),
             hf_repo: "unsloth/gemma-3-12b-it-GGUF".into(),
             hf_file: "gemma-3-12b-it-Q4_K_M.gguf".into(),
+            hf_extra_files: Vec::new(),
+            sha256: None,
+            hf_extra_sha256s: Vec::new(),
             quant: "Q4_K_M".into(),
             size_bytes: 7_300_580_000,
             total_params_b: 12.2,
@@ -460,6 +693,9 @@ pub fn curated_catalog() -> Vec<LocalModelSpec> {
             display_name: "Qwen2.5 14B Instruct".into(),
             hf_repo: "bartowski/Qwen2.5-14B-Instruct-GGUF".into(),
             hf_file: "Qwen2.5-14B-Instruct-Q4_K_M.gguf".into(),
+            hf_extra_files: Vec::new(),
+            sha256: None,
+            hf_extra_sha256s: Vec::new(),
             quant: "Q4_K_M".into(),
             size_bytes: 8_988_124_000,
             total_params_b: 14.8,
@@ -477,6 +713,9 @@ pub fn curated_catalog() -> Vec<LocalModelSpec> {
             display_name: "Qwen3 14B".into(),
             hf_repo: "Qwen/Qwen3-14B-GGUF".into(),
             hf_file: "Qwen3-14B-Q4_K_M.gguf".into(),
+            hf_extra_files: Vec::new(),
+            sha256: None,
+            hf_extra_sha256s: Vec::new(),
             quant: "Q4_K_M".into(),
             size_bytes: 9_001_754_000,
             total_params_b: 14.8,
@@ -494,6 +733,9 @@ pub fn curated_catalog() -> Vec<LocalModelSpec> {
             display_name: "GPT-OSS 20B MoE (3.6B Active)".into(),
             hf_repo: "ggml-org/gpt-oss-20b-GGUF".into(),
             hf_file: "gpt-oss-20b-MXFP4.gguf".into(),
+            hf_extra_files: Vec::new(),
+            sha256: None,
+            hf_extra_sha256s: Vec::new(),
             quant: "MXFP4".into(),
             size_bytes: 12_109_566_624,
             total_params_b: 20.9,
@@ -511,6 +753,9 @@ pub fn curated_catalog() -> Vec<LocalModelSpec> {
             display_name: "Mistral Small 3.2 24B Instruct".into(),
             hf_repo: "unsloth/Mistral-Small-3.2-24B-Instruct-2506-GGUF".into(),
             hf_file: "Mistral-Small-3.2-24B-Instruct-2506-Q4_K_M.gguf".into(),
+            hf_extra_files: Vec::new(),
+            sha256: None,
+            hf_extra_sha256s: Vec::new(),
             quant: "Q4_K_M".into(),
             size_bytes: 14_334_000_000,
             total_params_b: 24.0,
@@ -528,6 +773,9 @@ pub fn curated_catalog() -> Vec<LocalModelSpec> {
             display_name: "Qwen3 Coder 30B-A3B MoE".into(),
             hf_repo: "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF".into(),
             hf_file: "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf".into(),
+            hf_extra_files: Vec::new(),
+            sha256: None,
+            hf_extra_sha256s: Vec::new(),
             quant: "Q4_K_M".into(),
             size_bytes: 18_556_690_000,
             total_params_b: 30.5,
@@ -545,6 +793,9 @@ pub fn curated_catalog() -> Vec<LocalModelSpec> {
             display_name: "Gemma 3 27B Instruct".into(),
             hf_repo: "unsloth/gemma-3-27b-it-GGUF".into(),
             hf_file: "gemma-3-27b-it-Q4_K_M.gguf".into(),
+            hf_extra_files: Vec::new(),
+            sha256: None,
+            hf_extra_sha256s: Vec::new(),
             quant: "Q4_K_M".into(),
             size_bytes: 16_553_400_000,
             total_params_b: 27.0,
@@ -562,6 +813,9 @@ pub fn curated_catalog() -> Vec<LocalModelSpec> {
             display_name: "Qwen3 32B".into(),
             hf_repo: "Qwen/Qwen3-32B-GGUF".into(),
             hf_file: "Qwen3-32B-Q4_K_M.gguf".into(),
+            hf_extra_files: Vec::new(),
+            sha256: None,
+            hf_extra_sha256s: Vec::new(),
             quant: "Q4_K_M".into(),
             size_bytes: 19_762_150_000,
             total_params_b: 32.8,
@@ -579,6 +833,9 @@ pub fn curated_catalog() -> Vec<LocalModelSpec> {
             display_name: "Qwen3.5 35B-A3B MoE".into(),
             hf_repo: "unsloth/Qwen3.5-35B-A3B-GGUF".into(),
             hf_file: "Qwen3.5-35B-A3B-Q4_K_M.gguf".into(),
+            hf_extra_files: Vec::new(),
+            sha256: None,
+            hf_extra_sha256s: Vec::new(),
             quant: "Q4_K_M".into(),
             size_bytes: 22_020_000_000,
             total_params_b: 35.0,
@@ -596,6 +853,9 @@ pub fn curated_catalog() -> Vec<LocalModelSpec> {
             display_name: "Llama 3.3 70B Instruct".into(),
             hf_repo: "unsloth/Llama-3.3-70B-Instruct-GGUF".into(),
             hf_file: "Llama-3.3-70B-Instruct-Q4_K_M.gguf".into(),
+            hf_extra_files: Vec::new(),
+            sha256: None,
+            hf_extra_sha256s: Vec::new(),
             quant: "Q4_K_M".into(),
             size_bytes: 42_520_400_000,
             total_params_b: 70.6,
@@ -638,7 +898,14 @@ pub fn rank_models_for_hardware(
                 .as_ref()
                 .map(|d| d.join(spec.local_filename()))
                 .filter(|p| p.is_file());
-            let downloaded = local_path.is_some();
+            let all_shards_present = local_path.is_some()
+                && models_dir.as_ref().is_some_and(|d| {
+                    spec.hf_extra_files
+                        .iter()
+                        .all(|extra| d.join(spec.local_filename_for(extra)).is_file())
+                });
+            let downloaded = all_shards_present;
+            let local_path = if downloaded { local_path } else { None };
             let running = running_model_id.is_some_and(|r| r == spec.model_id);
             let measured_decode_tok_s = benchmarks.measured_decode_tok_s.get(&spec.model_id).copied();
             if let Some(measured) = measured_decode_tok_s {
@@ -945,10 +1212,7 @@ pub async fn search_huggingface_gguf(
         .await
         .map_err(|e| format!("Hugging Face search failed: {e}"))?;
     if !resp.status().is_success() {
-        return Err(format!(
-            "Hugging Face search returned HTTP {}",
-            resp.status().as_u16()
-        ));
+        return Err(hf_http_error("Hugging Face search failed", resp.status().as_u16()));
     }
     let raw = resp
         .bytes()
@@ -958,18 +1222,40 @@ pub async fn search_huggingface_gguf(
         .map_err(|e| format!("Invalid Hugging Face search JSON: {e}"))?;
 
     let authed = has_hf_token();
+    let repo_jobs: Vec<(usize, String, HfGgufMeta)> = items
+        .into_iter()
+        .take(limit.clamp(1, 12))
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            if !authed && is_hf_repo_gated(&item) {
+                return None;
+            }
+            let repo_id = item["id"].as_str()?;
+            if validate_hf_repo(repo_id).is_err() {
+                return None;
+            }
+            let meta = parse_hf_gguf_meta(&item);
+            Some((idx, repo_id.to_owned(), meta))
+        })
+        .collect();
+
+    let mut fetched: Vec<(usize, Vec<LocalModelSpec>)> = stream::iter(repo_jobs)
+        .map(|(idx, repo_id, meta)| {
+            let client = client.clone();
+            async move {
+                let specs = fetch_repo_gguf_specs(&client, &repo_id, 2, Some(&meta))
+                    .await
+                    .unwrap_or_default();
+                (idx, specs)
+            }
+        })
+        .buffer_unordered(4)
+        .collect()
+        .await;
+    fetched.sort_by_key(|(idx, _)| *idx);
     let mut out = Vec::new();
-    for item in items.into_iter().take(limit.clamp(1, 12)) {
-        if !authed && is_hf_repo_gated(&item) {
-            continue;
-        }
-        let Some(repo_id) = item["id"].as_str().filter(|s| s.contains('/')) else {
-            continue;
-        };
-        let meta = parse_hf_gguf_meta(&item);
-        if let Ok(mut specs) = fetch_repo_gguf_specs(&client, repo_id, 2, Some(&meta)).await {
-            out.append(&mut specs);
-        }
+    for (_, mut specs) in fetched {
+        out.append(&mut specs);
     }
     Ok(out)
 }
@@ -979,9 +1265,7 @@ pub async fn search_huggingface_gguf(
 /// with exact byte sizes and metadata.
 pub async fn inspect_huggingface_repo(repo_id: &str) -> Result<Vec<LocalModelSpec>, String> {
     let (repo, _) = parse_hf_selector_quant(repo_id);
-    if !repo.contains('/') {
-        return Err("Enter a Hugging Face repository ID in the form owner/repo.".into());
-    }
+    validate_hf_repo(repo)?;
     let client = hf_client()?;
 
     // Fetch model metadata (/api/models/{repo}) for exact GGUF param count, context, chat template, and gated check.
@@ -990,7 +1274,8 @@ pub async fn inspect_huggingface_repo(repo_id: &str) -> Result<Vec<LocalModelSpe
     );
     let mut meta = None::<HfGgufMeta>;
     if let Ok(resp) = add_hf_auth(client.get(&meta_url)).send().await {
-        if resp.status().is_success() {
+        let status = resp.status();
+        if status.is_success() {
             if let Ok(bytes) = resp.bytes().await {
                 if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
                     if is_hf_repo_gated(&val) && !has_hf_token() {
@@ -1001,6 +1286,11 @@ pub async fn inspect_huggingface_repo(repo_id: &str) -> Result<Vec<LocalModelSpe
                     meta = Some(parse_hf_gguf_meta(&val));
                 }
             }
+        } else if matches!(status.as_u16(), 401 | 403 | 404 | 429) {
+            return Err(hf_http_error(
+                &format!("Could not inspect repo {repo}"),
+                status.as_u16(),
+            ));
         }
     }
 
@@ -1012,6 +1302,7 @@ async fn fetch_tree_entries(
     repo_id: &str,
     recursive: bool,
 ) -> Result<Vec<Value>, String> {
+    validate_hf_repo(repo_id)?;
     let url = if recursive {
         format!("https://huggingface.co/api/models/{repo_id}/tree/main?recursive=true")
     } else {
@@ -1022,9 +1313,9 @@ async fn fetch_tree_entries(
         .await
         .map_err(|e| format!("Could not inspect Hugging Face repo {repo_id}: {e}"))?;
     if !resp.status().is_success() {
-        return Err(format!(
-            "Hugging Face repo {repo_id} returned HTTP {}",
-            resp.status().as_u16()
+        return Err(hf_http_error(
+            &format!("Could not list files for repo {repo_id}"),
+            resp.status().as_u16(),
         ));
     }
     let raw = resp
@@ -1035,9 +1326,21 @@ async fn fetch_tree_entries(
         .map_err(|e| format!("Invalid Hugging Face file list JSON: {e}"))
 }
 
-fn collect_gguf_candidates(files: &[Value]) -> (Vec<(String, u64, String, u8)>, bool) {
+struct GgufCandidate {
+    file: String,
+    extra_files: Vec<String>,
+    sha256: Option<String>,
+    extra_sha256s: Vec<Option<String>>,
+    size: u64,
+    quant: String,
+    priority: u8,
+}
+
+fn collect_gguf_candidates(files: &[Value]) -> (Vec<GgufCandidate>, bool) {
     let mut candidates = Vec::new();
     let mut has_dirs = false;
+    let mut shard_groups: BTreeMap<(String, u32), BTreeMap<u32, (String, u64, Option<String>)>> =
+        BTreeMap::new();
 
     for f in files {
         if f["type"].as_str() == Some("directory") {
@@ -1047,26 +1350,79 @@ fn collect_gguf_candidates(files: &[Value]) -> (Vec<(String, u64, String, u8)>, 
         let Some(path) = f["path"].as_str() else {
             continue;
         };
-        let lower = path.to_ascii_lowercase();
-        if !lower.ends_with(".gguf") {
+        if validate_hf_file(path).is_err() {
             continue;
         }
-        if is_auxiliary_or_draft_gguf(&lower) || is_sharded_gguf(&lower) {
+        let lower = path.to_ascii_lowercase();
+        if !lower.ends_with(".gguf") || lower.ends_with(".part") {
+            continue;
+        }
+        if is_auxiliary_or_draft_gguf(&lower) {
             continue;
         }
         let size = f["lfs"]["size"]
             .as_u64()
             .or_else(|| f["size"].as_u64())
             .unwrap_or(0);
+        let sha256 = parse_valid_sha256(f["lfs"]["oid"].as_str());
+
+        if let Some((prefix, part, total)) = parse_gguf_shard_pattern(path) {
+            shard_groups
+                .entry((prefix, total))
+                .or_default()
+                .insert(part, (path.to_owned(), size, sha256));
+            continue;
+        }
+
         if size < 100_000_000 {
             continue;
         }
         let quant = infer_quant_tag(path);
         let priority = quant_priority(&quant);
-        candidates.push((path.to_owned(), size, quant, priority));
+        candidates.push(GgufCandidate {
+            file: path.to_owned(),
+            extra_files: Vec::new(),
+            sha256,
+            extra_sha256s: Vec::new(),
+            size,
+            quant,
+            priority,
+        });
     }
 
-    candidates.sort_by(|a, b| a.3.cmp(&b.3).then_with(|| a.1.cmp(&b.1)));
+    for ((_, total), mut parts) in shard_groups {
+        if parts.len() != total as usize || !(1..=total).all(|p| parts.contains_key(&p)) {
+            continue;
+        }
+        let total_size: u64 = parts.values().map(|(_, sz, _)| *sz).sum();
+        if total_size < 100_000_000 {
+            continue;
+        }
+        let Some((first_file, _, first_sha)) = parts.remove(&1) else {
+            continue;
+        };
+        let mut extra_files = Vec::with_capacity((total as usize).saturating_sub(1));
+        let mut extra_sha256s = Vec::with_capacity((total as usize).saturating_sub(1));
+        for p in 2..=total {
+            if let Some((shard_path, _, shard_sha)) = parts.remove(&p) {
+                extra_files.push(shard_path);
+                extra_sha256s.push(shard_sha);
+            }
+        }
+        let quant = infer_quant_tag(&first_file);
+        let priority = quant_priority(&quant);
+        candidates.push(GgufCandidate {
+            file: first_file,
+            extra_files,
+            sha256: first_sha,
+            extra_sha256s,
+            size: total_size,
+            quant,
+            priority,
+        });
+    }
+
+    candidates.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.size.cmp(&b.size)));
     (candidates, has_dirs)
 }
 
@@ -1093,35 +1449,28 @@ fn is_auxiliary_or_draft_gguf(lower_path: &str) -> bool {
     false
 }
 
-/// Detect multi-part split GGUF shards like `-00001-of-00004.gguf`, `-00012-of-00016.gguf`,
-/// or `-of-00...`.
-fn is_sharded_gguf(lower_path: &str) -> bool {
-    if lower_path.contains("-of-00") || lower_path.ends_with(".part") {
-        return true;
+/// Parse multi-part split GGUF shard filenames like `foo-00001-of-00004.gguf` into
+/// `(lowercase_prefix, part_number, total_parts)`.
+fn parse_gguf_shard_pattern(path: &str) -> Option<(String, u32, u32)> {
+    let lower = path.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".gguf")?;
+    let of_pos = stem.rfind("-of-")?;
+    let total_str = &stem[of_pos + 4..];
+    if total_str.len() < 4 || !total_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
-    let bytes = lower_path.as_bytes();
-    let mut i = 0;
-    while i + 8 < bytes.len() {
-        if bytes[i] == b'-' && bytes[i + 1].is_ascii_digit() {
-            let mut j = i + 1;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                j += 1;
-            }
-            let part_digits = j - (i + 1);
-            if part_digits >= 4 && lower_path[j..].starts_with("-of-") {
-                let k_start = j + 4;
-                let mut k = k_start;
-                while k < bytes.len() && bytes[k].is_ascii_digit() {
-                    k += 1;
-                }
-                if k - k_start >= 4 {
-                    return true;
-                }
-            }
-        }
-        i += 1;
+    let before_of = &stem[..of_pos];
+    let dash_pos = before_of.rfind('-')?;
+    let part_str = &before_of[dash_pos + 1..];
+    if part_str.len() < 4 || !part_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
-    false
+    let part = part_str.parse::<u32>().ok()?;
+    let total = total_str.parse::<u32>().ok()?;
+    if total < 2 || part == 0 || part > total {
+        return None;
+    }
+    Some((before_of[..dash_pos].to_owned(), part, total))
 }
 
 async fn fetch_repo_gguf_specs(
@@ -1133,7 +1482,7 @@ async fn fetch_repo_gguf_specs(
     let root_files = fetch_tree_entries(client, repo_id, false).await?;
     let (mut candidates, has_dirs) = collect_gguf_candidates(&root_files);
 
-    // Fallback to recursive tree scan when root has subdirectories and no root single-file GGUFs.
+    // Fallback to recursive tree scan when root has subdirectories and no root GGUF sets.
     if candidates.is_empty() && has_dirs {
         if let Ok(rec_files) = fetch_tree_entries(client, repo_id, true).await {
             let (rec_candidates, _) = collect_gguf_candidates(&rec_files);
@@ -1162,7 +1511,16 @@ async fn fetch_repo_gguf_specs(
 
     let mut out = Vec::new();
     let mut seen_ids = BTreeSet::new();
-    for (idx, (file, size, quant, _)) in candidates.into_iter().take(max_files).enumerate() {
+    for (idx, cand) in candidates.into_iter().take(max_files).enumerate() {
+        let GgufCandidate {
+            file,
+            extra_files,
+            sha256,
+            extra_sha256s,
+            size,
+            quant,
+            ..
+        } = cand;
         let (file_total_b, file_active_b) = infer_params_from_name(&file);
         let total_b = meta_total_b
             .or(name_total_b)
@@ -1194,11 +1552,20 @@ async fn fetch_repo_gguf_specs(
             }
         };
 
+        let shard_note = if !extra_files.is_empty() {
+            format!(" ({} shards)", extra_files.len() + 1)
+        } else {
+            String::new()
+        };
+
         out.push(LocalModelSpec {
             model_id,
             display_name: format!("{short_name} ({quant})"),
             hf_repo: repo_id.to_owned(),
             hf_file: file,
+            hf_extra_files: extra_files,
+            sha256,
+            hf_extra_sha256s: extra_sha256s,
             quant,
             size_bytes: size,
             total_params_b: (total_b * 10.0).round() / 10.0,
@@ -1209,7 +1576,7 @@ async fn fetch_repo_gguf_specs(
             quality_tier: quality_tier_for_params(total_b),
             supports_thinking,
             supports_tools,
-            notes: format!("Hugging Face GGUF{arch_note} from {repo_id}"),
+            notes: format!("Hugging Face GGUF{arch_note}{shard_note} from {repo_id}"),
         });
     }
     Ok(out)

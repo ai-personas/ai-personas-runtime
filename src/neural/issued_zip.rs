@@ -19,6 +19,28 @@ use std::{
 };
 use zip::ZipArchive;
 
+const MAX_TOTAL_DECOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_MEMBER_DECOMPRESSED_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_INSPECT_MEMBER_BYTES: u64 = 16 * 1024 * 1024;
+const RATIO_GUARD_THRESHOLD_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_COMPRESSION_RATIO: u64 = 200;
+
+fn check_compression_ratio(
+    name: &str,
+    compressed_size: u64,
+    decompressed_bytes: u64,
+) -> Result<()> {
+    if decompressed_bytes > RATIO_GUARD_THRESHOLD_BYTES {
+        let compressed = compressed_size.max(1);
+        if decompressed_bytes / compressed > MAX_COMPRESSION_RATIO {
+            return Err(failure(format!(
+                "ZIP member {name} exceeds safe compression ratio limit ({decompressed_bytes} bytes from {compressed_size} compressed bytes)"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// zip 4 indexes by decoded name and can silently collapse two directory records.
 /// A recipient using a different reader need not see the same member in that case.
 pub fn directory(bytes: &[u8]) -> Result<ZipArchive<Cursor<&[u8]>>> {
@@ -86,6 +108,7 @@ pub struct Entry {
 fn fingerprint(bytes: &[u8]) -> Result<paths::Files> {
     let mut zip = directory(bytes)?;
     let mut members = BTreeMap::new();
+    let mut total_decompressed = 0u64;
     for i in 0..zip.len() {
         let mut file = zip.by_index(i)?;
         let kind = file.unix_mode().unwrap_or(0) & 0o170000;
@@ -95,14 +118,62 @@ fn fingerprint(bytes: &[u8]) -> Result<paths::Files> {
         if !file.is_file() || !matches!(kind, 0 | 0o100000) {
             return Err(failure(format!("Not a regular file: {}", file.name())));
         }
+        let name = file.name().to_owned();
         let size = file.size();
+        let compressed_size = file.compressed_size();
+        if size > MAX_MEMBER_DECOMPRESSED_BYTES {
+            return Err(failure(format!(
+                "ZIP member {name} exceeds the {} MiB per-member decompressed limit",
+                MAX_MEMBER_DECOMPRESSED_BYTES / (1024 * 1024)
+            )));
+        }
+        if total_decompressed
+            .checked_add(size)
+            .is_none_or(|projected| projected > MAX_TOTAL_DECOMPRESSED_BYTES)
+        {
+            return Err(failure(format!(
+                "ZIP archive exceeds the {} MiB total decompressed limit",
+                MAX_TOTAL_DECOMPRESSED_BYTES / (1024 * 1024)
+            )));
+        }
+        check_compression_ratio(&name, compressed_size, size)?;
         let mut hash = Sha256::new();
-        let count = io::copy(&mut file.by_ref().take(size), &mut hash)?;
-        if count != size || file.read(&mut [0])? != 0 {
-            return Err(failure(format!("ZIP length differs for {}", file.name())));
+        let mut count = 0u64;
+        let mut buf = [0u8; 32 * 1024];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            count = count
+                .checked_add(n as u64)
+                .ok_or_else(|| failure(format!("ZIP length overflow for {name}")))?;
+            if count > size {
+                return Err(failure(format!("ZIP length differs for {name}")));
+            }
+            if count > MAX_MEMBER_DECOMPRESSED_BYTES {
+                return Err(failure(format!(
+                    "ZIP member {name} exceeds the {} MiB per-member decompressed limit",
+                    MAX_MEMBER_DECOMPRESSED_BYTES / (1024 * 1024)
+                )));
+            }
+            total_decompressed = total_decompressed
+                .checked_add(n as u64)
+                .filter(|&total| total <= MAX_TOTAL_DECOMPRESSED_BYTES)
+                .ok_or_else(|| {
+                    failure(format!(
+                        "ZIP archive exceeds the {} MiB total decompressed limit",
+                        MAX_TOTAL_DECOMPRESSED_BYTES / (1024 * 1024)
+                    ))
+                })?;
+            check_compression_ratio(&name, compressed_size, count)?;
+            hash.update(&buf[..n]);
+        }
+        if count != size {
+            return Err(failure(format!("ZIP length differs for {name}")));
         }
         members.insert(
-            file.name().into(),
+            name,
             Entry {
                 index: i,
                 fingerprint: Fingerprint {

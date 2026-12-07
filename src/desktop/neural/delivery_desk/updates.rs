@@ -298,7 +298,7 @@ impl App {
             panel(ui).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.spinner();
+                    design::inline_calm_spinner(ui, 14.0, colors.accent);
                     ui.weak("Looking for verification findings and later citations…");
                 });
             });

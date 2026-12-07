@@ -14,16 +14,17 @@ use crate::desktop::providers::{
     fetch_openrouter_key_quota, fetch_openrouter_market_pricing, locate_openrouter_keys,
     OpenRouterKeyQuota,
 };
+use eframe::egui;
 use pricing::{
     chatgpt_plan_details, now_unix, utc_billing_month, AccountPlanSnapshot, AccountPlanStore,
     CodexAccountInfo, EconomicsConfig, PricingCatalogCache,
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
-        mpsc::{self, Receiver, Sender},
-        Arc, Mutex,
+        mpsc::{self, Receiver, Sender, TryRecvError},
+        Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -35,6 +36,50 @@ const POLL_INTERVAL_ACTIVE: Duration = Duration::from_millis(1800);
 const POLL_INTERVAL_IDLE: Duration = Duration::from_secs(5);
 const POLL_INTERVAL_LIBRARY_IDLE: Duration = Duration::from_secs(10);
 const QUOTA_REFRESH_TTL: Duration = Duration::from_secs(90);
+const VITALS_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const VITALS_INITIAL_DELTA_INTERVAL: Duration = Duration::from_millis(450);
+const LIVE_VITALS_MAX_SAMPLES: usize = 60;
+
+static SHARED_REPAINT_CTX: OnceLock<Mutex<Option<egui::Context>>> = OnceLock::new();
+
+/// Register the active desktop `egui::Context` once per window so background
+/// tracker workers can request a repaint strictly when fresh telemetry arrives.
+pub(crate) fn register_repaint_ctx(ctx: &egui::Context) {
+    let reg_id = egui::Id::new("llm-tracker/repaint-ctx-registered");
+    if ctx.data(|d| d.get_temp::<bool>(reg_id)).unwrap_or(false) {
+        return;
+    }
+    let lock = SHARED_REPAINT_CTX.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(ctx.clone());
+    }
+    ctx.data_mut(|d| d.insert_temp(reg_id, true));
+}
+
+fn request_tracker_repaint(local_ctx: &Arc<Mutex<Option<egui::Context>>>) {
+    if let Ok(guard) = local_ctx.lock() {
+        if let Some(ctx) = guard.as_ref() {
+            ctx.request_repaint();
+            return;
+        }
+    }
+    if let Some(lock) = SHARED_REPAINT_CTX.get() {
+        if let Ok(guard) = lock.lock() {
+            if let Some(ctx) = guard.as_ref() {
+                ctx.request_repaint();
+            }
+        }
+    }
+}
+
+fn pricing_backoff_duration(failure_streak: u32) -> Duration {
+    match failure_streak {
+        0 => Duration::ZERO,
+        1 => Duration::from_secs(60),
+        2 => Duration::from_secs(5 * 60),
+        _ => Duration::from_secs(30 * 60),
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum TrackerTab {
@@ -76,6 +121,15 @@ pub enum CallFilter {
     Cached,
 }
 
+/// Memoized filter results for the Calls & Quotas tab so steady-state frames do O(1) work.
+#[derive(Default)]
+pub struct CallFilterCache {
+    pub rollup_seq: u64,
+    pub filter: CallFilter,
+    pub query_lower: String,
+    pub indices: Vec<usize>,
+}
+
 /// Actions emitted by the LLM API Tracker UI for its host (Stage or Library) to execute.
 #[derive(Clone, Debug)]
 pub enum TrackerAction {
@@ -97,13 +151,436 @@ pub struct TopBarSummary {
     pub calls: u64,
 }
 
+enum LocalCmd {
+    DetectHardware,
+    Scan {
+        full: bool,
+        force_emit: bool,
+        extra_workspace: Option<PathBuf>,
+    },
+    ComputeRollup {
+        gen: u64,
+        console_open: bool,
+        current_workspace: Option<PathBuf>,
+        current_work: Option<String>,
+        scope: TrackerScope,
+        window: TimeWindow,
+        filter_account: Option<String>,
+        filter_day_utc: Option<u64>,
+        workspaces: Vec<Arc<WorkspaceTelemetry>>,
+        catalog: PricingCatalogCache,
+        config: EconomicsConfig,
+        plan_store: AccountPlanStore,
+        openrouter_quotas: Vec<OpenRouterKeyQuota>,
+    },
+    SaveConfig(EconomicsConfig),
+    SavePlanStore(AccountPlanStore),
+    SampleVitals {
+        hw: Option<hardware::LocalHardwareProfile>,
+    },
+}
+
+enum NetCmd {
+    FetchPricing,
+    FetchQuotas {
+        extra_files: Vec<PathBuf>,
+    },
+    FetchCodexAccounts {
+        seen_routes: BTreeSet<(PathBuf, PathBuf, PathBuf)>,
+    },
+}
+
 enum WorkerEvent {
+    HardwareDetected(hardware::LocalHardwareProfile),
     WorkspacesLoaded(Vec<Arc<WorkspaceTelemetry>>),
     SingleWorkspaceLoaded(Arc<WorkspaceTelemetry>),
     ScanUnchanged { full: bool },
-    PricingLoaded(PricingCatalogCache),
+    RollupComputed {
+        gen: u64,
+        rollup: Option<Arc<TrackerRollup>>,
+        workspace_summary: Option<TopBarSummary>,
+        global_summary: Option<TopBarSummary>,
+        resolved_scope: Option<TrackerScope>,
+    },
+    ConfigSaved(Result<(), String>),
+    PricingLoaded(Option<PricingCatalogCache>),
     QuotaLoaded(Vec<OpenRouterKeyQuota>),
     CodexAccountLoaded(Vec<CodexAccountInfo>),
+    VitalsSampled(hardware::LiveVitalsSnapshot),
+}
+
+fn spawn_local_worker(
+    cmd_rx: Receiver<LocalCmd>,
+    ev_tx: Sender<WorkerEvent>,
+    repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("llm-tracker-local".into())
+        .spawn(move || {
+            let mut scan_cache = TelemetryCache::default();
+            let mut prev_cpu: Option<(u64, u64)> = None;
+            let mut queue: VecDeque<LocalCmd> = VecDeque::new();
+
+            loop {
+                if queue.is_empty() {
+                    match cmd_rx.recv() {
+                        Ok(cmd) => queue.push_back(cmd),
+                        Err(_) => break,
+                    }
+                }
+                loop {
+                    match cmd_rx.try_recv() {
+                        Ok(cmd) => queue.push_back(cmd),
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            if queue.is_empty() {
+                                return;
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                // Coalesce bursty duplicate commands (e.g. slider drags or rapid tab clicks).
+                if queue.len() > 1 {
+                    let mut coalesced: VecDeque<LocalCmd> = VecDeque::with_capacity(queue.len());
+                    let mut latest_rollup: Option<LocalCmd> = None;
+                    let mut latest_save_cfg: Option<LocalCmd> = None;
+                    let mut latest_save_plan: Option<LocalCmd> = None;
+                    let mut latest_vitals: Option<LocalCmd> = None;
+                    while let Some(item) = queue.pop_front() {
+                        match item {
+                            LocalCmd::ComputeRollup { .. } => latest_rollup = Some(item),
+                            LocalCmd::SaveConfig(_) => latest_save_cfg = Some(item),
+                            LocalCmd::SavePlanStore(_) => latest_save_plan = Some(item),
+                            LocalCmd::SampleVitals { .. } => latest_vitals = Some(item),
+                            other => coalesced.push_back(other),
+                        }
+                    }
+                    if let Some(c) = latest_save_cfg {
+                        coalesced.push_back(c);
+                    }
+                    if let Some(c) = latest_save_plan {
+                        coalesced.push_back(c);
+                    }
+                    if let Some(c) = latest_rollup {
+                        coalesced.push_back(c);
+                    }
+                    if let Some(c) = latest_vitals {
+                        coalesced.push_back(c);
+                    }
+                    queue = coalesced;
+                }
+
+                let Some(cmd) = queue.pop_front() else {
+                    continue;
+                };
+
+                match cmd {
+                    LocalCmd::DetectHardware => {
+                        let hw = hardware::LocalHardwareProfile::detect_cached();
+                        if ev_tx.send(WorkerEvent::HardwareDetected(hw)).is_ok() {
+                            request_tracker_repaint(&repaint_ctx);
+                        }
+                    }
+                    LocalCmd::Scan {
+                        full,
+                        force_emit,
+                        extra_workspace,
+                    } => {
+                        if !full {
+                            if let Some(active) = extra_workspace.as_deref() {
+                                let ev = match scan_cache.load_single(active, force_emit) {
+                                    Some(ws) => {
+                                        let sent =
+                                            ev_tx.send(WorkerEvent::SingleWorkspaceLoaded(ws));
+                                        if sent.is_ok() {
+                                            request_tracker_repaint(&repaint_ctx);
+                                        }
+                                        continue;
+                                    }
+                                    None => WorkerEvent::ScanUnchanged { full: false },
+                                };
+                                let _ = ev_tx.send(ev);
+                                continue;
+                            }
+                        }
+                        match scan_cache.load_all(extra_workspace.as_deref(), force_emit) {
+                            Some(list) => {
+                                if ev_tx.send(WorkerEvent::WorkspacesLoaded(list)).is_ok() {
+                                    request_tracker_repaint(&repaint_ctx);
+                                }
+                            }
+                            None => {
+                                let _ = ev_tx.send(WorkerEvent::ScanUnchanged { full: true });
+                            }
+                        }
+                    }
+                    LocalCmd::ComputeRollup {
+                        gen,
+                        console_open,
+                        current_workspace,
+                        current_work,
+                        mut scope,
+                        window,
+                        filter_account,
+                        filter_day_utc,
+                        workspaces,
+                        catalog,
+                        config,
+                        plan_store,
+                        openrouter_quotas,
+                    } => {
+                        let mut resolved_scope = None;
+                        if !console_open {
+                            let (rollup, workspace_summary, global_summary) =
+                                if let Some(ws) = &current_workspace {
+                                    let ws_rollup = compute_rollup(
+                                        &workspaces,
+                                        &TrackerScope::Workspace(ws.clone()),
+                                        TimeWindow::AllTime,
+                                        None,
+                                        None,
+                                        &catalog,
+                                        &config,
+                                        &plan_store,
+                                        &openrouter_quotas,
+                                    );
+                                    (None, Some(summary_from_rollup(&ws_rollup)), None)
+                                } else {
+                                    let gl_rollup = compute_rollup(
+                                        &workspaces,
+                                        &TrackerScope::Global,
+                                        TimeWindow::AllTime,
+                                        None,
+                                        None,
+                                        &catalog,
+                                        &config,
+                                        &plan_store,
+                                        &openrouter_quotas,
+                                    );
+                                    let summary = summary_from_rollup(&gl_rollup);
+                                    let keep = scope == TrackerScope::Global
+                                        && window == TimeWindow::AllTime
+                                        && filter_account.is_none()
+                                        && filter_day_utc.is_none();
+                                    (keep.then(|| Arc::new(gl_rollup)), None, Some(summary))
+                                };
+                            if ev_tx
+                                .send(WorkerEvent::RollupComputed {
+                                    gen,
+                                    rollup,
+                                    workspace_summary,
+                                    global_summary,
+                                    resolved_scope,
+                                })
+                                .is_ok()
+                            {
+                                request_tracker_repaint(&repaint_ctx);
+                            }
+                            continue;
+                        }
+
+                        if let TrackerScope::Task {
+                            ref workspace,
+                            ref mut work_id,
+                        } = scope
+                        {
+                            if let Some(ws) = workspaces.iter().find(|w| &w.dir == workspace) {
+                                if !ws.works.contains_key(work_id) {
+                                    if let Some(cw) = current_work
+                                        .as_ref()
+                                        .filter(|id| ws.works.contains_key(*id))
+                                    {
+                                        *work_id = cw.clone();
+                                        resolved_scope = Some(scope.clone());
+                                    } else if let Some(first) = ws.works.keys().next() {
+                                        *work_id = first.clone();
+                                        resolved_scope = Some(scope.clone());
+                                    }
+                                }
+                            }
+                        }
+
+                        let rollup = Arc::new(compute_rollup(
+                            &workspaces,
+                            &scope,
+                            window,
+                            filter_account.as_deref(),
+                            filter_day_utc,
+                            &catalog,
+                            &config,
+                            &plan_store,
+                            &openrouter_quotas,
+                        ));
+
+                        let mut workspace_summary = None;
+                        let mut global_summary = None;
+                        if let Some(ws) = &current_workspace {
+                            if scope == TrackerScope::Workspace(ws.clone())
+                                && window == TimeWindow::AllTime
+                                && filter_account.is_none()
+                                && filter_day_utc.is_none()
+                            {
+                                workspace_summary = Some(summary_from_rollup(&rollup));
+                            } else {
+                                let ws_rollup = compute_rollup(
+                                    &workspaces,
+                                    &TrackerScope::Workspace(ws.clone()),
+                                    TimeWindow::AllTime,
+                                    None,
+                                    None,
+                                    &catalog,
+                                    &config,
+                                    &plan_store,
+                                    &openrouter_quotas,
+                                );
+                                workspace_summary = Some(summary_from_rollup(&ws_rollup));
+                            }
+                            if scope == TrackerScope::Global
+                                && window == TimeWindow::AllTime
+                                && filter_account.is_none()
+                                && filter_day_utc.is_none()
+                            {
+                                global_summary = Some(summary_from_rollup(&rollup));
+                            }
+                        } else if scope == TrackerScope::Global
+                            && window == TimeWindow::AllTime
+                            && filter_account.is_none()
+                            && filter_day_utc.is_none()
+                        {
+                            global_summary = Some(summary_from_rollup(&rollup));
+                        } else {
+                            let gl_rollup = compute_rollup(
+                                &workspaces,
+                                &TrackerScope::Global,
+                                TimeWindow::AllTime,
+                                None,
+                                None,
+                                &catalog,
+                                &config,
+                                &plan_store,
+                                &openrouter_quotas,
+                            );
+                            global_summary = Some(summary_from_rollup(&gl_rollup));
+                        }
+
+                        if ev_tx
+                            .send(WorkerEvent::RollupComputed {
+                                gen,
+                                rollup: Some(rollup),
+                                workspace_summary,
+                                global_summary,
+                                resolved_scope,
+                            })
+                            .is_ok()
+                        {
+                            request_tracker_repaint(&repaint_ctx);
+                        }
+                    }
+                    LocalCmd::SaveConfig(cfg) => {
+                        let res = cfg.save();
+                        if ev_tx.send(WorkerEvent::ConfigSaved(res)).is_ok() {
+                            request_tracker_repaint(&repaint_ctx);
+                        }
+                    }
+                    LocalCmd::SavePlanStore(store) => {
+                        store.save();
+                    }
+                    LocalCmd::SampleVitals { hw } => {
+                        let snap = hardware::sample_live_vitals(&mut prev_cpu, hw.as_ref());
+                        if ev_tx.send(WorkerEvent::VitalsSampled(snap)).is_ok() {
+                            request_tracker_repaint(&repaint_ctx);
+                        }
+                    }
+                }
+            }
+        });
+}
+
+fn spawn_net_worker(
+    cmd_rx: Receiver<NetCmd>,
+    ev_tx: Sender<WorkerEvent>,
+    repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("llm-tracker-net".into())
+        .spawn(move || {
+            while let Ok(cmd) = cmd_rx.recv() {
+                match cmd {
+                    NetCmd::FetchPricing => {
+                        if let Ok(models) = fetch_openrouter_market_pricing() {
+                            let cache = PricingCatalogCache {
+                                fetched_at_unix: pricing::now_unix(),
+                                models,
+                            };
+                            cache.save();
+                            if ev_tx.send(WorkerEvent::PricingLoaded(Some(cache))).is_ok() {
+                                request_tracker_repaint(&repaint_ctx);
+                            }
+                        } else {
+                            // Do NOT call request_repaint on failed/offline fetch (strict 0 Hz idle).
+                            let _ = ev_tx.send(WorkerEvent::PricingLoaded(None));
+                        }
+                    }
+                    NetCmd::FetchQuotas { extra_files } => {
+                        let keys = locate_openrouter_keys(&extra_files);
+                        let mut out = Vec::new();
+                        for key in keys {
+                            if let Ok(q) = fetch_openrouter_key_quota(&key) {
+                                out.push(q);
+                            }
+                        }
+                        let has_fresh = !out.is_empty();
+                        if ev_tx.send(WorkerEvent::QuotaLoaded(out)).is_ok() && has_fresh {
+                            request_tracker_repaint(&repaint_ctx);
+                        }
+                    }
+                    NetCmd::FetchCodexAccounts { mut seen_routes } => {
+                        if let Some(c) = crate::desktop::helpers::codex(None) {
+                            seen_routes.insert((
+                                PathBuf::from(c.executable),
+                                PathBuf::from(c.host_home),
+                                PathBuf::from(c.codex_home),
+                            ));
+                        }
+                        let mut out = Vec::new();
+                        for (exe, host_home, codex_home) in seen_routes {
+                            if let Ok(val) = ai_personas::auth::codex_account_snapshot(
+                                &exe,
+                                &host_home,
+                                &codex_home,
+                                ai_personas::provider::Cancellation::default(),
+                            ) {
+                                out.push(CodexAccountInfo {
+                                    connected: val["connected"].as_bool().unwrap_or(false),
+                                    account_sha256: val["account_sha256"]
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToOwned::to_owned),
+                                    email: val["email"]
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToOwned::to_owned),
+                                    plan_slug: val["plan"]
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToOwned::to_owned),
+                                    retrieved_unix: now_unix(),
+                                });
+                            }
+                        }
+                        let has_fresh = out.iter().any(|i| i.connected);
+                        if ev_tx.send(WorkerEvent::CodexAccountLoaded(out)).is_ok() && has_fresh {
+                            request_tracker_repaint(&repaint_ctx);
+                        }
+                    }
+                }
+            }
+        });
 }
 
 pub struct TrackerController {
@@ -114,6 +591,7 @@ pub struct TrackerController {
     pub breakdown: BreakdownKind,
     pub call_filter: CallFilter,
     pub call_search: String,
+    pub call_filter_cache: CallFilterCache,
     pub model_search: String,
     /// Interactive cross-filter set by clicking an Account node in the Flow Ribbon or Accounts tab.
     pub filter_account: Option<String>,
@@ -123,20 +601,28 @@ pub struct TrackerController {
     pub catalog: PricingCatalogCache,
     /// Persisted store of live-retrieved account plan snapshots per provider & billing month (`YYYY-MM`).
     pub plan_store: AccountPlanStore,
-    pub openrouter_quota: Option<OpenRouterKeyQuota>,
+    /// All live-fetched OpenRouter key quotas (matched to accounts via `account_sha256`).
+    pub openrouter_quotas: Vec<OpenRouterKeyQuota>,
     pub workspaces: Vec<Arc<WorkspaceTelemetry>>,
-    pub rollup: Option<TrackerRollup>,
+    pub rollup: Option<Arc<TrackerRollup>>,
+    /// Monotonic sequence bumped whenever `rollup` changes (keys `CallFilterCache`).
+    pub rollup_seq: u64,
     pub workspace_summary: TopBarSummary,
     pub global_summary: TopBarSummary,
     pub status_notice: Option<String>,
     pub editing_model: Option<String>,
     pub edit_in_str: String,
     pub edit_cached_str: String,
+    pub edit_write_str: String,
+    pub edit_write_1h: Option<f64>,
     pub edit_out_str: String,
     pub renaming_account: Option<String>,
     pub rename_account_buf: String,
     /// Detected local workstation CPU / RAM / GPU specs used to drive realistic Local Rig economics.
     pub local_hw: hardware::LocalHardwareProfile,
+    pub local_hw_ready: bool,
+    /// Bounded 60-sample ring buffer of live host vitals (polled at 0.5 Hz ONLY while Local Rig is open).
+    pub live_vitals: VecDeque<hardware::LiveVitalsSnapshot>,
     /// Inline "Add Cloud Credit Source" form state inside Economics & Hosting.
     pub adding_credit_source: bool,
     pub new_credit_account: String,
@@ -155,16 +641,22 @@ pub struct TrackerController {
     current_workspace: Option<PathBuf>,
     last_raw_workspace: Option<PathBuf>,
     current_work: Option<String>,
-    scan_cache: Arc<Mutex<TelemetryCache>>,
-    tx: Sender<WorkerEvent>,
-    rx: Receiver<WorkerEvent>,
+    local_cmd_tx: Sender<LocalCmd>,
+    net_cmd_tx: Sender<NetCmd>,
+    ev_rx: Receiver<WorkerEvent>,
+    repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
     scan_in_flight: bool,
+    rollup_in_flight: bool,
     pricing_in_flight: bool,
     quota_in_flight: bool,
     codex_account_in_flight: bool,
+    vitals_in_flight: bool,
     last_scan: Option<Instant>,
+    last_pricing_attempt: Option<Instant>,
+    pricing_failure_streak: u32,
     last_quota_fetch: Option<Instant>,
     last_codex_fetch: Option<Instant>,
+    last_vitals_sample: Option<Instant>,
     quota_attempted_once: bool,
     codex_attempted_once: bool,
     was_console_open: bool,
@@ -174,6 +666,8 @@ pub struct TrackerController {
     seen_or_key_files: BTreeSet<PathBuf>,
     seen_codex_routes: BTreeSet<(PathBuf, PathBuf, PathBuf)>,
     dirty_rollup: bool,
+    rollup_gen: u64,
+    rollup_gen_applied: u64,
 }
 
 impl Default for TrackerController {
@@ -184,14 +678,29 @@ impl Default for TrackerController {
 
 impl TrackerController {
     pub fn new(current_workspace: Option<PathBuf>, current_work: Option<String>) -> Self {
-        let (tx, rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let (local_cmd_tx, local_cmd_rx) = mpsc::channel();
+        let (net_cmd_tx, net_cmd_rx) = mpsc::channel();
+        let repaint_ctx = Arc::new(Mutex::new(None));
+
+        spawn_local_worker(local_cmd_rx, ev_tx.clone(), Arc::clone(&repaint_ctx));
+        spawn_net_worker(net_cmd_rx, ev_tx, Arc::clone(&repaint_ctx));
+
         let mut config = EconomicsConfig::load();
-        let local_hw = hardware::LocalHardwareProfile::detect_cached();
-        if !config.local_hosting.user_customized {
-            config.local_hosting.hardware_label = local_hw.recommended_rig_label.clone();
-            config.local_hosting.load_watts = local_hw.estimated_load_watts;
-            config.local_hosting.electricity_usd_per_kwh = local_hw.electricity_usd_per_kwh;
-        }
+        hardware::spawn_background_detect();
+        let (local_hw, local_hw_ready) = if hardware::try_cached_has_gpu().is_some() {
+            let hw = hardware::LocalHardwareProfile::detect_cached();
+            if !config.local_hosting.user_customized {
+                config.local_hosting.hardware_label = hw.recommended_rig_label.clone();
+                config.local_hosting.load_watts = hw.estimated_load_watts;
+                config.local_hosting.electricity_usd_per_kwh = hw.electricity_usd_per_kwh;
+            }
+            (hw, true)
+        } else {
+            let _ = local_cmd_tx.send(LocalCmd::DetectHardware);
+            (hardware::placeholder_profile(), false)
+        };
+
         let catalog = PricingCatalogCache::load();
         let plan_store = AccountPlanStore::load();
         let canon_ws = current_workspace
@@ -213,25 +722,31 @@ impl TrackerController {
             breakdown: BreakdownKind::Tasks,
             call_filter: CallFilter::All,
             call_search: String::new(),
+            call_filter_cache: CallFilterCache::default(),
             model_search: String::new(),
             filter_account: None,
             filter_day_utc: None,
             config,
             catalog,
             plan_store,
-            openrouter_quota: None,
+            openrouter_quotas: Vec::new(),
             workspaces: Vec::new(),
             rollup: None,
+            rollup_seq: 0,
             workspace_summary: TopBarSummary::default(),
             global_summary: TopBarSummary::default(),
             status_notice: None,
             editing_model: None,
             edit_in_str: String::new(),
             edit_cached_str: String::new(),
+            edit_write_str: String::new(),
+            edit_write_1h: None,
             edit_out_str: String::new(),
             renaming_account: None,
             rename_account_buf: String::new(),
             local_hw,
+            local_hw_ready,
+            live_vitals: VecDeque::with_capacity(LIVE_VITALS_MAX_SAMPLES),
             adding_credit_source: false,
             new_credit_account: String::new(),
             new_credit_label: String::new(),
@@ -247,16 +762,22 @@ impl TrackerController {
             current_workspace: canon_ws,
             last_raw_workspace: current_workspace,
             current_work,
-            scan_cache: Arc::new(Mutex::new(TelemetryCache::default())),
-            tx,
-            rx,
+            local_cmd_tx,
+            net_cmd_tx,
+            ev_rx,
+            repaint_ctx,
             scan_in_flight: false,
+            rollup_in_flight: false,
             pricing_in_flight: false,
             quota_in_flight: false,
             codex_account_in_flight: false,
+            vitals_in_flight: false,
             last_scan: None,
+            last_pricing_attempt: None,
+            pricing_failure_streak: 0,
             last_quota_fetch: None,
             last_codex_fetch: None,
+            last_vitals_sample: None,
             quota_attempted_once: false,
             codex_attempted_once: false,
             was_console_open: false,
@@ -266,7 +787,23 @@ impl TrackerController {
             seen_or_key_files: BTreeSet::new(),
             seen_codex_routes: BTreeSet::new(),
             dirty_rollup: true,
+            rollup_gen: 0,
+            rollup_gen_applied: 0,
         }
+    }
+
+    pub(crate) fn bind_repaint_ctx(&self, ctx: &egui::Context) {
+        register_repaint_ctx(ctx);
+        if let Ok(mut guard) = self.repaint_ctx.lock() {
+            if guard.is_none() {
+                *guard = Some(ctx.clone());
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn is_scanning(&self) -> bool {
+        self.scan_in_flight || self.rollup_in_flight
     }
 
     pub fn set_context(&mut self, workspace: Option<&Path>, focused_work: Option<&str>) {
@@ -323,6 +860,8 @@ impl TrackerController {
 
     pub fn force_refresh(&mut self) {
         self.last_scan = None;
+        self.last_pricing_attempt = None;
+        self.pricing_failure_streak = 0;
         self.last_quota_fetch = None;
         self.last_codex_fetch = None;
         self.needs_full_scan = true;
@@ -363,8 +902,20 @@ impl TrackerController {
             self.dirty_rollup = true;
         }
 
-        while let Ok(ev) = self.rx.try_recv() {
+        while let Ok(ev) = self.ev_rx.try_recv() {
             match ev {
+                WorkerEvent::HardwareDetected(hw) => {
+                    if !self.config.local_hosting.user_customized {
+                        self.config.local_hosting.hardware_label = hw.recommended_rig_label.clone();
+                        self.config.local_hosting.load_watts = hw.estimated_load_watts;
+                        self.config.local_hosting.electricity_usd_per_kwh =
+                            hw.electricity_usd_per_kwh;
+                    }
+                    self.local_hw = hw;
+                    self.local_hw_ready = true;
+                    self.dirty_rollup = true;
+                    changed = true;
+                }
                 WorkerEvent::WorkspacesLoaded(list) => {
                     self.scan_in_flight = false;
                     self.has_full_scan = true;
@@ -430,51 +981,101 @@ impl TrackerController {
                         self.has_full_scan = true;
                     }
                 }
-                WorkerEvent::PricingLoaded(cat) => {
+                WorkerEvent::RollupComputed {
+                    gen,
+                    rollup,
+                    workspace_summary,
+                    global_summary,
+                    resolved_scope,
+                } => {
+                    if gen >= self.rollup_gen {
+                        self.rollup_in_flight = false;
+                    }
+                    if gen >= self.rollup_gen_applied {
+                        self.rollup_gen_applied = gen;
+                        if let Some(s) = resolved_scope {
+                            self.scope = s;
+                        }
+                        if let Some(r) = rollup {
+                            self.rollup = Some(r);
+                            self.rollup_seq = self.rollup_seq.wrapping_add(1).max(1);
+                        }
+                        if let Some(ws) = workspace_summary {
+                            self.workspace_summary = ws;
+                        }
+                        if let Some(gl) = global_summary {
+                            self.global_summary = gl;
+                        }
+                        changed = true;
+                    }
+                }
+                WorkerEvent::ConfigSaved(res) => {
+                    match res {
+                        Ok(()) => {
+                            self.status_notice =
+                                Some("Economics & account settings saved.".to_owned());
+                        }
+                        Err(e) => {
+                            self.status_notice = Some(format!("Save error: {e}"));
+                        }
+                    }
+                    changed = true;
+                }
+                WorkerEvent::PricingLoaded(maybe_cat) => {
                     self.pricing_in_flight = false;
-                    if !cat.models.is_empty() {
+                    self.last_pricing_attempt = Some(Instant::now());
+                    if let Some(cat) = maybe_cat.filter(|c| !c.models.is_empty()) {
+                        self.pricing_failure_streak = 0;
                         self.catalog = cat;
                         self.dirty_rollup = true;
                         changed = true;
+                    } else {
+                        self.pricing_failure_streak = self.pricing_failure_streak.saturating_add(1);
                     }
                 }
                 WorkerEvent::QuotaLoaded(quotas) => {
                     self.quota_in_flight = false;
-                    let ts = now_unix();
-                    for q in &quotas {
-                        let (plan_slug, plan_label, list_monthly) = if q.is_free_tier {
-                            (
-                                "openrouter_free".to_owned(),
-                                "OpenRouter Free Tier".to_owned(),
-                                Some(0.0),
-                            )
-                        } else {
-                            (
-                                "openrouter_paid".to_owned(),
-                                "OpenRouter Pay-Per-Token".to_owned(),
-                                None,
-                            )
-                        };
-                        self.plan_store.record(AccountPlanSnapshot {
-                            provider_kind: "openrouter".to_owned(),
-                            account_hashes: q.matched_account_hashes.clone(),
-                            account_identity: q.label.clone(),
-                            plan_slug,
-                            plan_label,
-                            list_monthly_usd: list_monthly,
-                            billing_month: utc_billing_month(ts),
-                            retrieved_unix: ts,
-                            source: "OpenRouter /api/v1/key".to_owned(),
-                        });
+                    self.last_quota_fetch = Some(Instant::now());
+                    if !quotas.is_empty() {
+                        let ts = now_unix();
+                        for q in &quotas {
+                            let (plan_slug, plan_label, list_monthly) = if q.is_free_tier {
+                                (
+                                    "openrouter_free".to_owned(),
+                                    "OpenRouter Free Tier".to_owned(),
+                                    Some(0.0),
+                                )
+                            } else {
+                                (
+                                    "openrouter_paid".to_owned(),
+                                    "OpenRouter Pay-Per-Token".to_owned(),
+                                    None,
+                                )
+                            };
+                            self.plan_store.record_in_memory(AccountPlanSnapshot {
+                                provider_kind: "openrouter".to_owned(),
+                                account_hashes: q.matched_account_hashes.clone(),
+                                account_identity: q.label.clone(),
+                                plan_slug,
+                                plan_label,
+                                list_monthly_usd: list_monthly,
+                                billing_month: utc_billing_month(ts),
+                                retrieved_unix: ts,
+                                source: "OpenRouter /api/v1/key".to_owned(),
+                            });
+                        }
+                        let _ = self
+                            .local_cmd_tx
+                            .send(LocalCmd::SavePlanStore(self.plan_store.clone()));
+                        self.openrouter_quotas = quotas;
+                        self.dirty_rollup = true;
+                        changed = true;
                     }
-                    if let Some(first) = quotas.into_iter().next() {
-                        self.openrouter_quota = Some(first);
-                    }
-                    self.dirty_rollup = true;
-                    changed = true;
                 }
                 WorkerEvent::CodexAccountLoaded(infos) => {
                     self.codex_account_in_flight = false;
+                    self.last_codex_fetch = Some(Instant::now());
+                    let mut recorded = false;
                     for info in infos {
                         if info.connected {
                             let slug = info
@@ -484,7 +1085,7 @@ impl TrackerController {
                                 .trim()
                                 .to_ascii_lowercase();
                             let (plan_label, list_monthly) = chatgpt_plan_details(&slug);
-                            self.plan_store.record(AccountPlanSnapshot {
+                            self.plan_store.record_in_memory(AccountPlanSnapshot {
                                 provider_kind: "chatgpt_oauth".to_owned(),
                                 account_hashes: info.account_sha256.into_iter().collect(),
                                 account_identity: info.email.clone(),
@@ -499,10 +1100,25 @@ impl TrackerController {
                                 retrieved_unix: info.retrieved_unix,
                                 source: "Codex account/read".to_owned(),
                             });
-                            self.dirty_rollup = true;
-                            changed = true;
+                            recorded = true;
                         }
                     }
+                    if recorded {
+                        let _ = self
+                            .local_cmd_tx
+                            .send(LocalCmd::SavePlanStore(self.plan_store.clone()));
+                        self.dirty_rollup = true;
+                        changed = true;
+                    }
+                }
+                WorkerEvent::VitalsSampled(snap) => {
+                    self.vitals_in_flight = false;
+                    self.last_vitals_sample = Some(Instant::now());
+                    if self.live_vitals.len() >= LIVE_VITALS_MAX_SAMPLES {
+                        self.live_vitals.pop_front();
+                    }
+                    self.live_vitals.push_back(snap);
+                    changed = true;
                 }
             }
         }
@@ -525,8 +1141,13 @@ impl TrackerController {
             self.trigger_scan(want_full_scan, force_emit);
         }
 
+        let pricing_backoff = pricing_backoff_duration(self.pricing_failure_streak);
+        let pricing_due = self
+            .last_pricing_attempt
+            .is_none_or(|t| t.elapsed() >= pricing_backoff);
         if (console_open || self.catalog.models.is_empty())
             && self.catalog.is_stale()
+            && pricing_due
             && !self.pricing_in_flight
         {
             self.trigger_pricing_fetch(false);
@@ -557,181 +1178,75 @@ impl TrackerController {
             self.trigger_codex_account_fetch();
         }
 
-        if self.dirty_rollup || (console_open && self.rollup.is_none()) {
-            self.recompute_inner(console_open);
-            changed = true;
+        // Poll live host vitals at 0.5 Hz ONLY while the console is open on the Local Rig tab.
+        // Strictly 0 Hz when console is closed or another tab is active.
+        let local_rig_visible = console_open
+            && self.tab == TrackerTab::Economics
+            && self.econ_tab == EconomicsSubTab::LocalRig;
+        if local_rig_visible && !self.vitals_in_flight {
+            let need_initial_cpu_delta = self.live_vitals.len() == 1
+                && self.live_vitals[0].cpu_percent.is_none();
+            let vitals_interval = if need_initial_cpu_delta {
+                VITALS_INITIAL_DELTA_INTERVAL
+            } else {
+                VITALS_POLL_INTERVAL
+            };
+            let vitals_due = self
+                .last_vitals_sample
+                .is_none_or(|t| t.elapsed() >= vitals_interval);
+            if vitals_due {
+                self.vitals_in_flight = true;
+                self.last_vitals_sample = Some(Instant::now());
+                let hw = self.local_hw_ready.then(|| self.local_hw.clone());
+                let _ = self.local_cmd_tx.send(LocalCmd::SampleVitals { hw });
+            }
+        }
+
+        if self.dirty_rollup || (console_open && self.rollup.is_none() && !self.rollup_in_flight) {
+            self.dispatch_rollup(console_open);
         }
         changed
     }
 
     pub fn recompute(&mut self) {
-        self.recompute_inner(true);
+        self.dispatch_rollup(true);
     }
 
-    fn recompute_inner(&mut self, console_open: bool) {
+    fn dispatch_rollup(&mut self, console_open: bool) {
         self.dirty_rollup = false;
-        if !console_open {
-            if let Some(ws) = &self.current_workspace {
-                let ws_rollup = compute_rollup(
-                    &self.workspaces,
-                    &TrackerScope::Workspace(ws.clone()),
-                    TimeWindow::AllTime,
-                    None,
-                    None,
-                    &self.catalog,
-                    &self.config,
-                    &self.plan_store,
-                    self.openrouter_quota.as_ref(),
-                );
-                self.workspace_summary = summary_from_rollup(&ws_rollup);
-            } else {
-                let gl_rollup = compute_rollup(
-                    &self.workspaces,
-                    &TrackerScope::Global,
-                    TimeWindow::AllTime,
-                    None,
-                    None,
-                    &self.catalog,
-                    &self.config,
-                    &self.plan_store,
-                    self.openrouter_quota.as_ref(),
-                );
-                self.global_summary = summary_from_rollup(&gl_rollup);
-                if self.scope == TrackerScope::Global
-                    && self.window == TimeWindow::AllTime
-                    && self.filter_account.is_none()
-                    && self.filter_day_utc.is_none()
-                {
-                    self.rollup = Some(gl_rollup);
-                }
-            }
-            return;
-        }
-
-        if let TrackerScope::Task {
-            ref workspace,
-            ref mut work_id,
-        } = self.scope
-        {
-            if let Some(ws) = self.workspaces.iter().find(|w| &w.dir == workspace) {
-                if !ws.works.contains_key(work_id) {
-                    if let Some(cw) = self
-                        .current_work
-                        .as_ref()
-                        .filter(|id| ws.works.contains_key(*id))
-                    {
-                        *work_id = cw.clone();
-                    } else if let Some(first) = ws.works.keys().next() {
-                        *work_id = first.clone();
-                    }
-                }
-            }
-        }
-
-        let rollup = compute_rollup(
-            &self.workspaces,
-            &self.scope,
-            self.window,
-            self.filter_account.as_deref(),
-            self.filter_day_utc,
-            &self.catalog,
-            &self.config,
-            &self.plan_store,
-            self.openrouter_quota.as_ref(),
-        );
-
-        if let Some(ws) = &self.current_workspace {
-            if self.scope == TrackerScope::Workspace(ws.clone())
-                && self.window == TimeWindow::AllTime
-                && self.filter_account.is_none()
-                && self.filter_day_utc.is_none()
-            {
-                self.workspace_summary = summary_from_rollup(&rollup);
-            } else {
-                let ws_rollup = compute_rollup(
-                    &self.workspaces,
-                    &TrackerScope::Workspace(ws.clone()),
-                    TimeWindow::AllTime,
-                    None,
-                    None,
-                    &self.catalog,
-                    &self.config,
-                    &self.plan_store,
-                    self.openrouter_quota.as_ref(),
-                );
-                self.workspace_summary = summary_from_rollup(&ws_rollup);
-            }
-            if self.scope == TrackerScope::Global
-                && self.window == TimeWindow::AllTime
-                && self.filter_account.is_none()
-                && self.filter_day_utc.is_none()
-            {
-                self.global_summary = summary_from_rollup(&rollup);
-            }
-        } else if self.scope == TrackerScope::Global
-            && self.window == TimeWindow::AllTime
-            && self.filter_account.is_none()
-            && self.filter_day_utc.is_none()
-        {
-            self.global_summary = summary_from_rollup(&rollup);
-        } else {
-            let gl_rollup = compute_rollup(
-                &self.workspaces,
-                &TrackerScope::Global,
-                TimeWindow::AllTime,
-                None,
-                None,
-                &self.catalog,
-                &self.config,
-                &self.plan_store,
-                self.openrouter_quota.as_ref(),
-            );
-            self.global_summary = summary_from_rollup(&gl_rollup);
-        }
-
-        self.rollup = Some(rollup);
+        self.rollup_gen = self.rollup_gen.wrapping_add(1).max(1);
+        self.rollup_in_flight = true;
+        let _ = self.local_cmd_tx.send(LocalCmd::ComputeRollup {
+            gen: self.rollup_gen,
+            console_open,
+            current_workspace: self.current_workspace.clone(),
+            current_work: self.current_work.clone(),
+            scope: self.scope.clone(),
+            window: self.window,
+            filter_account: self.filter_account.clone(),
+            filter_day_utc: self.filter_day_utc,
+            workspaces: self.workspaces.clone(),
+            catalog: self.catalog.clone(),
+            config: self.config.clone(),
+            plan_store: self.plan_store.clone(),
+            openrouter_quotas: self.openrouter_quotas.clone(),
+        });
     }
 
     pub fn save_config(&mut self) {
         self.dirty_rollup = true;
-        match self.config.save() {
-            Ok(()) => self.status_notice = Some("Economics & account settings saved.".to_owned()),
-            Err(e) => self.status_notice = Some(format!("Save error: {e}")),
-        }
+        let _ = self
+            .local_cmd_tx
+            .send(LocalCmd::SaveConfig(self.config.clone()));
     }
 
     fn trigger_scan(&mut self, full: bool, force_emit: bool) {
         self.scan_in_flight = true;
         self.last_scan = Some(Instant::now());
-        let tx = self.tx.clone();
-        let extra = self.current_workspace.clone();
-        let cache = Arc::clone(&self.scan_cache);
-        std::thread::spawn(move || {
-            if !full {
-                if let Some(active) = extra.as_deref() {
-                    let loaded = if let Ok(mut guard) = cache.lock() {
-                        guard.load_single(active, force_emit)
-                    } else {
-                        TelemetryCache::default().load_single(active, true)
-                    };
-                    let ev = match loaded {
-                        Some(ws) => WorkerEvent::SingleWorkspaceLoaded(ws),
-                        None => WorkerEvent::ScanUnchanged { full: false },
-                    };
-                    let _ = tx.send(ev);
-                    return;
-                }
-            }
-            let loaded = if let Ok(mut guard) = cache.lock() {
-                guard.load_all(extra.as_deref(), force_emit)
-            } else {
-                TelemetryCache::default().load_all(extra.as_deref(), true)
-            };
-            let ev = match loaded {
-                Some(list) => WorkerEvent::WorkspacesLoaded(list),
-                None => WorkerEvent::ScanUnchanged { full: true },
-            };
-            let _ = tx.send(ev);
+        let _ = self.local_cmd_tx.send(LocalCmd::Scan {
+            full,
+            force_emit,
+            extra_workspace: self.current_workspace.clone(),
         });
     }
 
@@ -740,96 +1255,24 @@ impl TrackerController {
             return;
         }
         self.pricing_in_flight = true;
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            if let Ok(models) = fetch_openrouter_market_pricing() {
-                let cache = PricingCatalogCache {
-                    fetched_at_unix: pricing::now_unix(),
-                    models,
-                };
-                cache.save();
-                let _ = tx.send(WorkerEvent::PricingLoaded(cache));
-            } else {
-                let _ = tx.send(WorkerEvent::PricingLoaded(PricingCatalogCache::default()));
-            }
-        });
+        self.last_pricing_attempt = Some(Instant::now());
+        let _ = self.net_cmd_tx.send(NetCmd::FetchPricing);
     }
 
     fn trigger_quota_fetch(&mut self, _force: bool) {
-        let extra_files: Vec<PathBuf> = self.seen_or_key_files.iter().cloned().collect();
-        let keys = locate_openrouter_keys(&extra_files);
-        if keys.is_empty() {
-            self.last_quota_fetch = Some(Instant::now());
-            return;
-        }
         self.quota_in_flight = true;
         self.last_quota_fetch = Some(Instant::now());
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let mut out = Vec::new();
-            for key in keys {
-                if let Ok(q) = fetch_openrouter_key_quota(&key) {
-                    out.push(q);
-                }
-            }
-            let _ = tx.send(WorkerEvent::QuotaLoaded(out));
-        });
+        let extra_files: Vec<PathBuf> = self.seen_or_key_files.iter().cloned().collect();
+        let _ = self.net_cmd_tx.send(NetCmd::FetchQuotas { extra_files });
     }
 
-    #[cfg(unix)]
     fn trigger_codex_account_fetch(&mut self) {
-        let mut routes: BTreeSet<(PathBuf, PathBuf, PathBuf)> = self.seen_codex_routes.clone();
-        if let Some(c) = crate::desktop::helpers::codex(None) {
-            routes.insert((
-                PathBuf::from(c.executable),
-                PathBuf::from(c.host_home),
-                PathBuf::from(c.codex_home),
-            ));
-        }
-        if routes.is_empty() {
-            self.last_codex_fetch = Some(Instant::now());
-            return;
-        }
         self.codex_account_in_flight = true;
         self.last_codex_fetch = Some(Instant::now());
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let mut out = Vec::new();
-            for (exe, host_home, codex_home) in routes {
-                if let Ok(val) = ai_personas::auth::codex_account_snapshot(
-                    &exe,
-                    &host_home,
-                    &codex_home,
-                    ai_personas::provider::Cancellation::default(),
-                ) {
-                    out.push(CodexAccountInfo {
-                        connected: val["connected"].as_bool().unwrap_or(false),
-                        account_sha256: val["account_sha256"]
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToOwned::to_owned),
-                        email: val["email"]
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToOwned::to_owned),
-                        plan_slug: val["plan"]
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToOwned::to_owned),
-                        retrieved_unix: now_unix(),
-                    });
-                }
-            }
-            let _ = tx.send(WorkerEvent::CodexAccountLoaded(out));
-        });
-    }
-
-    #[cfg(not(unix))]
-    fn trigger_codex_account_fetch(&mut self) {
-        self.last_codex_fetch = Some(Instant::now());
+        let seen_routes = self.seen_codex_routes.clone();
+        let _ = self
+            .net_cmd_tx
+            .send(NetCmd::FetchCodexAccounts { seen_routes });
     }
 }
 

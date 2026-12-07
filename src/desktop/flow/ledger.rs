@@ -17,16 +17,17 @@
 
 use super::{
     format_directory_label, meaningful_output_line, CommandRunSummary, FlowDetail, FlowDetailKey,
-    FlowLedger, FlowRelay, FlowRelayKind, HottestHandoff, NextTurnReaction, PersonaFlowSummary,
-    RelayTarget, TurnResponseSummary,
+    FlowLedger, FlowRelay, FlowRelayKind, HottestHandoff, NextTurnReaction, PairFlowEdge,
+    PersonaFlowSummary, RelayTarget, TurnResponseSummary,
 };
 use eframe::egui;
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, Connection, InterruptHandle, OpenFlags, OptionalExtension};
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -35,6 +36,8 @@ const MAX_SUMMARY_OBJECT_BYTES: i64 = 262_144;
 const MAX_RESPONSE_SUMMARY_BYTES: i64 = 524_288;
 const MAX_DETAIL_OBJECT_BYTES: i64 = 1_048_576;
 const MAX_PORTABLE_EXCERPT_BYTES: i64 = 65_536;
+const PORTABLE_EXCERPT_CACHE_MAX_ENTRIES: usize = 512;
+const INSTALLATION_NAME_CACHE_MAX_ENTRIES: usize = 512;
 
 const INITIAL_COMMANDS_LIMIT: usize = 100;
 const INITIAL_TURNS_LIMIT: usize = 120;
@@ -82,16 +85,31 @@ pub struct FlowWorker {
     cmd_tx: Mutex<Option<mpsc::Sender<WorkerCommand>>>,
     out_rx: Mutex<mpsc::Receiver<WorkerOutput>>,
     handle: Mutex<Option<JoinHandle<()>>>,
+    shutdown: Arc<AtomicBool>,
+    interrupt_handle: Arc<Mutex<Option<InterruptHandle>>>,
 }
 
 impl FlowWorker {
     pub fn spawn(root: PathBuf, ctx: egui::Context) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
         let (out_tx, out_rx) = mpsc::channel::<WorkerOutput>();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let interrupt_handle = Arc::new(Mutex::new(None));
+        let worker_shutdown = Arc::clone(&shutdown);
+        let worker_interrupt = Arc::clone(&interrupt_handle);
 
         let spawned = thread::Builder::new()
             .name("flow-ledger".to_owned())
-            .spawn(move || worker_loop(root, ctx, cmd_rx, out_tx));
+            .spawn(move || {
+                worker_loop(
+                    root,
+                    ctx,
+                    cmd_rx,
+                    out_tx,
+                    worker_shutdown,
+                    worker_interrupt,
+                )
+            });
 
         let (cmd_tx_opt, handle_opt) = match spawned {
             Ok(handle) => {
@@ -105,6 +123,8 @@ impl FlowWorker {
             cmd_tx: Mutex::new(cmd_tx_opt),
             out_rx: Mutex::new(out_rx),
             handle: Mutex::new(handle_opt),
+            shutdown,
+            interrupt_handle,
         }
     }
 
@@ -168,8 +188,18 @@ impl FlowWorker {
         (latest_ledger, details)
     }
 
-    /// Cleanly terminates the worker thread and joins it. Idempotent.
+    /// Cleanly signals and interrupts the worker thread without blocking the UI thread. Idempotent.
     pub fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        {
+            let guard = self
+                .interrupt_handle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(ih) = guard.as_ref() {
+                ih.interrupt();
+            }
+        }
         let tx = {
             let mut guard = self
                 .cmd_tx
@@ -188,7 +218,11 @@ impl FlowWorker {
             guard.take()
         };
         if let Some(handle) = handle {
-            let _ = handle.join();
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
+            // Otherwise drop the JoinHandle to detach cleanly so the UI thread never blocks
+            // waiting on SQLite I/O; the interrupt handle + shutdown flag unwind the worker.
         }
     }
 }
@@ -204,17 +238,25 @@ fn worker_loop(
     ctx: egui::Context,
     cmd_rx: mpsc::Receiver<WorkerCommand>,
     out_tx: mpsc::Sender<WorkerOutput>,
+    shutdown_flag: Arc<AtomicBool>,
+    interrupt_slot: Arc<Mutex<Option<InterruptHandle>>>,
 ) {
-    let mut engine = FlowEngine::new(root);
+    let mut engine = FlowEngine::new(root, Arc::clone(&shutdown_flag), interrupt_slot);
 
-    while let Ok(first_cmd) = cmd_rx.recv() {
+    while !shutdown_flag.load(Ordering::Acquire) {
+        let Ok(first_cmd) = cmd_rx.recv() else {
+            break;
+        };
         let mut need_nudge = false;
         let mut load_older_limit: Option<usize> = None;
         let mut detail_keys: Vec<FlowDetailKey> = Vec::new();
-        let mut shutdown = false;
+        let mut shutdown = shutdown_flag.load(Ordering::Acquire);
 
         let mut pending_cmd = Some(first_cmd);
-        while let Some(cmd) = pending_cmd.take() {
+        while !shutdown {
+            let Some(cmd) = pending_cmd.take() else {
+                break;
+            };
             match cmd {
                 WorkerCommand::Nudge => need_nudge = true,
                 WorkerCommand::RequestDetail(key) => {
@@ -240,13 +282,19 @@ fn worker_loop(
                 }
             }
         }
-        if shutdown {
+        if shutdown || shutdown_flag.load(Ordering::Acquire) {
             break;
         }
 
         // Prioritize interactive detail requests for minimal click-to-expand latency.
         for key in detail_keys {
+            if shutdown_flag.load(Ordering::Acquire) {
+                return;
+            }
             let detail = engine.fetch_detail(&key);
+            if shutdown_flag.load(Ordering::Acquire) {
+                return;
+            }
             if out_tx
                 .send(WorkerOutput::Detail(key, Arc::new(detail)))
                 .is_err()
@@ -256,8 +304,14 @@ fn worker_loop(
             ctx.request_repaint();
         }
 
+        if shutdown_flag.load(Ordering::Acquire) {
+            break;
+        }
         if let Some(limit) = load_older_limit {
             if let Some(ledger) = engine.load_older(limit) {
+                if shutdown_flag.load(Ordering::Acquire) {
+                    return;
+                }
                 if out_tx.send(WorkerOutput::Ledger(ledger)).is_err() {
                     return;
                 }
@@ -265,8 +319,14 @@ fn worker_loop(
             }
         }
 
+        if shutdown_flag.load(Ordering::Acquire) {
+            break;
+        }
         if need_nudge {
             if let Some(ledger) = engine.refresh() {
+                if shutdown_flag.load(Ordering::Acquire) {
+                    return;
+                }
                 if out_tx.send(WorkerOutput::Ledger(ledger)).is_err() {
                     return;
                 }
@@ -318,6 +378,7 @@ fn open_ro_connection(root: &Path) -> rusqlite::Result<Connection> {
     conn.busy_timeout(Duration::from_millis(2500))?;
     conn.execute_batch(
         "PRAGMA query_only = ON;
+         PRAGMA trusted_schema = OFF;
          PRAGMA temp_store = MEMORY;
          PRAGMA cache_size = -12000;
          PRAGMA mmap_size = 2147418112;",
@@ -1845,6 +1906,8 @@ struct RawEvent {
 struct FlowEngine {
     root: PathBuf,
     conn: Option<Connection>,
+    shutdown_flag: Arc<AtomicBool>,
+    interrupt_slot: Arc<Mutex<Option<InterruptHandle>>>,
     last_data_version: Option<i64>,
     initialized: bool,
     generation: u64,
@@ -1877,17 +1940,31 @@ struct FlowEngine {
     review_versions: BTreeMap<i64, PackageReviewMeta>,
 
     portable_excerpt_cache: HashMap<String, (String, bool)>,
+    portable_excerpt_order: VecDeque<String>,
     installation_name_cache: HashMap<String, String>,
+    installation_name_order: VecDeque<String>,
 
     live_commands: Vec<(Option<String>, Arc<CommandRunSummary>)>,
     live_signature: Vec<(String, String)>,
 }
 
+impl Drop for FlowEngine {
+    fn drop(&mut self) {
+        self.clear_interrupt_handle();
+    }
+}
+
 impl FlowEngine {
-    fn new(root: PathBuf) -> Self {
+    fn new(
+        root: PathBuf,
+        shutdown_flag: Arc<AtomicBool>,
+        interrupt_slot: Arc<Mutex<Option<InterruptHandle>>>,
+    ) -> Self {
         Self {
             root,
             conn: None,
+            shutdown_flag,
+            interrupt_slot,
             last_data_version: None,
             initialized: false,
             generation: 0,
@@ -1914,16 +1991,41 @@ impl FlowEngine {
             reviews_by_handle: HashMap::new(),
             review_versions: BTreeMap::new(),
             portable_excerpt_cache: HashMap::new(),
+            portable_excerpt_order: VecDeque::new(),
             installation_name_cache: HashMap::new(),
+            installation_name_order: VecDeque::new(),
             live_commands: Vec::new(),
             live_signature: Vec::new(),
         }
     }
 
+    fn clear_interrupt_handle(&self) {
+        let mut guard = self
+            .interrupt_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
+    }
+
     fn ensure_connection(&mut self) -> Option<&Connection> {
+        if self.shutdown_flag.load(Ordering::Acquire) {
+            return None;
+        }
         if self.conn.is_none() {
             match open_ro_connection(&self.root) {
                 Ok(conn) => {
+                    let ih = conn.get_interrupt_handle();
+                    {
+                        let mut guard = self
+                            .interrupt_slot
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        *guard = Some(ih);
+                    }
+                    if self.shutdown_flag.load(Ordering::Acquire) {
+                        self.clear_interrupt_handle();
+                        return None;
+                    }
                     self.conn = Some(conn);
                     self.last_data_version = None;
                 }
@@ -1934,6 +2036,7 @@ impl FlowEngine {
     }
 
     fn reset_connection(&mut self) {
+        self.clear_interrupt_handle();
         self.conn = None;
         self.last_data_version = None;
     }
@@ -1972,6 +2075,7 @@ impl FlowEngine {
             }
             Err(_) => {
                 // Drop connection on unexpected error so next nudge reconnects cleanly.
+                self.clear_interrupt_handle();
                 self.last_data_version = None;
                 None
             }
@@ -2091,6 +2195,7 @@ impl FlowEngine {
                 None
             }
             Err(_) => {
+                self.clear_interrupt_handle();
                 self.last_data_version = None;
                 None
             }
@@ -3323,6 +3428,12 @@ impl FlowEngine {
                     let text = String::from_utf8_lossy(&raw);
                     let preview = truncate_chars(&text, STREAM_PREVIEW_MAX_CHARS);
                     let complete = preview.len() >= raw.len();
+                    if self.portable_excerpt_cache.len() >= PORTABLE_EXCERPT_CACHE_MAX_ENTRIES {
+                        if let Some(evicted) = self.portable_excerpt_order.pop_front() {
+                            self.portable_excerpt_cache.remove(&evicted);
+                        }
+                    }
+                    self.portable_excerpt_order.push_back(hex.clone());
                     self.portable_excerpt_cache
                         .insert(hex.clone(), (preview.clone(), complete));
                     return (preview, bytes, complete, obj_hex);
@@ -3650,6 +3761,12 @@ impl FlowEngine {
                     .or_else(|| non_empty_trimmed(parsed.engine.as_deref()))
             })
             .unwrap_or_else(|| "command.run".to_owned());
+        if self.installation_name_cache.len() >= INSTALLATION_NAME_CACHE_MAX_ENTRIES {
+            if let Some(evicted) = self.installation_name_order.pop_front() {
+                self.installation_name_cache.remove(&evicted);
+            }
+        }
+        self.installation_name_order.push_back(handle.to_owned());
         self.installation_name_cache
             .insert(handle.to_owned(), resolved.clone());
         resolved
@@ -4340,6 +4457,7 @@ impl FlowEngine {
         let mut relay_indices_by_persona: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         let mut relay_indices_by_work: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         let mut by_persona: BTreeMap<String, PersonaFlowSummary> = BTreeMap::new();
+        let mut pair_edges: BTreeMap<(String, String), PairFlowEdge> = BTreeMap::new();
         let mut streak_by_persona: HashMap<String, u32> = HashMap::new();
 
         let mut total_commands = 0usize;
@@ -4448,6 +4566,50 @@ impl FlowEngine {
                                 .recv_by_peer
                                 .entry(item.relay.from_actor.clone())
                                 .or_insert(0) += 1;
+                        }
+                        let pair_key = (item.relay.from_actor.clone(), peer.to_owned());
+                        let edge = pair_edges.entry(pair_key).or_insert_with(|| PairFlowEdge {
+                            from: item.relay.from_actor.clone(),
+                            to: peer.to_owned(),
+                            ..Default::default()
+                        });
+                        edge.total = edge.total.saturating_add(1);
+                        match item.relay.kind {
+                            FlowRelayKind::Message => {
+                                edge.messages = edge.messages.saturating_add(1);
+                            }
+                            FlowRelayKind::Handoff | FlowRelayKind::FileHandoff => {
+                                edge.handoffs = edge.handoffs.saturating_add(1);
+                            }
+                            FlowRelayKind::Delivery => {
+                                edge.deliveries = edge.deliveries.saturating_add(1);
+                            }
+                            FlowRelayKind::Review => {
+                                edge.reviews = edge.reviews.saturating_add(1);
+                            }
+                            FlowRelayKind::Agreement => {
+                                edge.agreements = edge.agreements.saturating_add(1);
+                            }
+                            FlowRelayKind::Command => {}
+                        }
+                        if item.relay.problem {
+                            edge.problem_count = edge.problem_count.saturating_add(1);
+                        }
+                        edge.file_count = edge
+                            .file_count
+                            .saturating_add(item.relay.file_paths.len() as u32);
+                        if edge.latest_relay_id.is_none() || item.relay.created >= edge.latest_created
+                        {
+                            edge.latest_relay_id = Some(item.relay.id);
+                            edge.latest_created = item.relay.created;
+                            edge.latest_kind = Some(item.relay.kind);
+                            let headline_src = if !item.relay.headline.trim().is_empty() {
+                                item.relay.headline.as_str()
+                            } else {
+                                item.relay.body_preview.as_str()
+                            };
+                            edge.latest_headline = non_empty_trimmed(Some(headline_src))
+                                .map(|s| collapse_single_line(&s, 140));
                         }
                     }
                 }
@@ -4588,6 +4750,7 @@ impl FlowEngine {
             has_older: self.has_older_cmds || self.has_older_events || self.has_older_turns,
             relays: Arc::new(relays),
             by_persona,
+            pair_edges,
             relay_indices_by_persona,
             relay_indices_by_work,
             hottest_handoff,
@@ -5282,6 +5445,7 @@ impl FlowEngine {
                 detail
             }
             Err(_) => {
+                self.clear_interrupt_handle();
                 self.last_data_version = None;
                 empty_detail(key, "Unable to load record from SQLite.")
             }

@@ -5895,6 +5895,7 @@ impl Runtime {
                     provider::ProviderError::Attempt { failure, receipt } => json!({
                         "kind":if receipt.dispatch_may_have_begun { "provider_attempt_failed" } else { "provider_prelaunch_rejection" },
                         "synthetic":false,"failure":failure,"attempt_receipt":receipt,
+                        "usage":receipt.usage,
                         "requested_effort":prepared.requested_effort,
                         "reported_effort":receipt.reported_effort,
                         "dispatch_may_have_begun":receipt.dispatch_may_have_begun,
@@ -5920,7 +5921,26 @@ impl Runtime {
                 self.store
                     .record_invocation_failure(&prepared.request.id, evidence)?;
                 let inv = self.store.trusted_host().invocation(&prepared.request.id)?;
-                self.store.settle(&inv.reservation, s::Usage::Unknown)?;
+                let settlement_usage = match &error {
+                    provider::ProviderError::Attempt { receipt, .. }
+                        if receipt.usage.input_tokens.is_some()
+                            || receipt.usage.output_tokens.is_some()
+                            || receipt.usage.total_tokens.is_some()
+                            || receipt.usage.actual_cost_microusd.is_some() =>
+                    {
+                        let navigation_bytes = (prepared.navigation.scanned_bytes as u64)
+                            .saturating_add(prepared.navigation.result_bytes as u64);
+                        s::Usage::Measured(s::Resources {
+                            attempts: 1,
+                            input_bytes: receipt.audit.prompt_bytes,
+                            output_bytes: receipt.stream_bytes_observed,
+                            navigation_bytes,
+                            retained_bytes: 0,
+                        })
+                    }
+                    _ => s::Usage::Unknown,
+                };
+                self.store.settle(&inv.reservation, settlement_usage)?;
                 return Err(error.into());
             }
         };
@@ -11132,6 +11152,17 @@ fn apply_work_actions(
     if registered_message_wait {
         for message in decision_scope::deferred_peer_messages(pre_response, prepared) {
             satisfy_message_wait(state, message, Some(&prepared.request.id), now)?;
+        }
+        for (observation_id, requester) in
+            decision_scope::deferred_requester_observations(pre_response, prepared)
+        {
+            if state
+                .observations
+                .get(observation_id)
+                .is_some_and(|obs| obs.at_unix <= now)
+            {
+                requester_wait::satisfy(state, observation_id, requester, now)?;
+            }
         }
     }
     // An accepted exact handoff ends the sender's participation. Synchronize

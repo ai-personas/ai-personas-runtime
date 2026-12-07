@@ -72,7 +72,8 @@ pub struct Browse {
 
 impl Browse {
     pub fn validate(&self) -> Result<()> {
-        crate::http_fetch::parse_url(&self.url).map_err(failure)?;
+        let url = crate::http_fetch::parse_url(&self.url).map_err(failure)?;
+        crate::http_fetch::validate_url_host(&url).map_err(failure)?;
         if self.actions.len() > MAX_ACTIONS {
             return Err(failure(format!(
                 "web.browse supports at most {MAX_ACTIONS} actions per call (got {})",
@@ -81,7 +82,8 @@ impl Browse {
         }
         for act in &self.actions {
             if let Action::Goto { url } = act {
-                crate::http_fetch::parse_url(url).map_err(failure)?;
+                let parsed = crate::http_fetch::parse_url(url).map_err(failure)?;
+                crate::http_fetch::validate_url_host(&parsed).map_err(failure)?;
             }
         }
         Ok(())

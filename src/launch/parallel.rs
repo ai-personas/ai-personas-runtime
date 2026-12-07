@@ -20,10 +20,47 @@ fn failed_call_allows_progress(app: &mut Runtime, id: &str, owned: &BTreeSet<Str
     app.invocation_leases_owned(&state, owned)
 }
 
+const MAX_CONSECUTIVE_FAILED_STEPS: u32 = 8;
+const FAILURE_BACKOFF_BASE_SECS: u64 = 1;
+const FAILURE_BACKOFF_MAX_SECS: u64 = 60;
+
+fn record_recoverable_failure(
+    consecutive_failures: &mut u32,
+    failure_backoff_until: &mut Option<std::time::Instant>,
+    stop: &mut Option<&'static str>,
+) {
+    *consecutive_failures = consecutive_failures.saturating_add(1);
+    if *consecutive_failures >= MAX_CONSECUTIVE_FAILED_STEPS {
+        stop.get_or_insert("consecutive_failure_limit");
+    } else {
+        let shift = consecutive_failures.saturating_sub(1).min(6);
+        let delay_secs = FAILURE_BACKOFF_BASE_SECS
+            .saturating_mul(1u64 << shift)
+            .min(FAILURE_BACKOFF_MAX_SECS);
+        *failure_backoff_until =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(delay_secs));
+    }
+}
+
+async fn wait_for_backoff(until: Option<std::time::Instant>) {
+    let Some(deadline) = until else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    while std::time::Instant::now() < deadline {
+        if crate::process_control::signal().is_some() {
+            return;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        tokio::time::sleep(remaining.min(std::time::Duration::from_millis(200))).await;
+    }
+}
+
 enum Wake {
     Call(provider_calls::Completion),
     Jobs(Result<()>),
     Clock(Result<()>),
+    Backoff,
 }
 
 fn maintenance_state(app: &mut Runtime) -> Result<State> {
@@ -75,6 +112,8 @@ async fn run_with_subtree<D: Driver>(
     let mut visited = BTreeSet::new();
     let mut round_started = false;
     let mut pending_exclusive: VecDeque<foreground::Candidate> = VecDeque::new();
+    let mut consecutive_failures: u32 = 0;
+    let mut failure_backoff_until: Option<std::time::Instant> = None;
 
     loop {
         if crate::process_control::signal().is_some() {
@@ -86,6 +125,7 @@ async fn run_with_subtree<D: Driver>(
         if pending.is_empty() {
             handover_barrier.clear();
             for (id, work, status) in std::mem::take(&mut deferred) {
+                let mut recovered_failure = false;
                 let follow_up = (|| {
                     driver.before_step(app)?;
                     if status == AdoptionStatus::CharacterOnly {
@@ -96,6 +136,8 @@ async fn run_with_subtree<D: Driver>(
                         && !quiescent_call_allows_peer_progress(app, &id)?
                     {
                         return Ok(Some("held"));
+                    } else {
+                        recovered_failure = true;
                     }
                     Ok::<_, RuntimeError>(None)
                 })();
@@ -106,10 +148,30 @@ async fn run_with_subtree<D: Driver>(
                     Err(error) => {
                         stop.get_or_insert(stop_for_error(&error));
                     }
-                    Ok(None) => (),
+                    Ok(None) => {
+                        if recovered_failure {
+                            record_recoverable_failure(
+                                &mut consecutive_failures,
+                                &mut failure_backoff_until,
+                                &mut stop,
+                            );
+                        }
+                    }
                 }
             }
             pending_handovers.clear();
+            if stop.is_none() {
+                if let Some(deadline) = failure_backoff_until {
+                    wait_for_backoff(Some(deadline)).await;
+                    if crate::process_control::signal().is_some() {
+                        stop.get_or_insert("interrupted");
+                    } else {
+                        failure_backoff_until = None;
+                    }
+                }
+            }
+        } else if failure_backoff_until.is_some_and(|d| std::time::Instant::now() >= d) {
+            failure_backoff_until = None;
         }
 
         // All fallible work after admission is caught here or below. A local
@@ -176,6 +238,7 @@ async fn run_with_subtree<D: Driver>(
         let mut next_scheduled_at = None;
         let mut ready_completion = None;
         while stop.is_none()
+            && failure_backoff_until.is_none()
             // A completed character unit waits for a settled handover, but
             // does not hold independent initial-character attempts or ordinary
             // peers. Selection still excludes held actors and drains before
@@ -283,7 +346,14 @@ async fn run_with_subtree<D: Driver>(
                         .map(|id| failed_call_allows_progress(app, id, &owned))
                         .transpose();
                     match peer_progress {
-                        Ok(Some(true)) => (),
+                        Ok(Some(true)) => {
+                            record_recoverable_failure(
+                                &mut consecutive_failures,
+                                &mut failure_backoff_until,
+                                &mut stop,
+                            );
+                            break;
+                        }
                         Err(binding_error) => {
                             stop = Some(stop_for_error(&binding_error));
                         }
@@ -305,6 +375,8 @@ async fn run_with_subtree<D: Driver>(
                     jobs = app.wait_for_host_command(), if wait_for_jobs => Wake::Jobs(jobs),
                     clock = foreground::wait_for_scheduled_time(next_scheduled_at),
                         if stop.is_none() => Wake::Clock(clock),
+                    () = wait_for_backoff(failure_backoff_until),
+                        if stop.is_none() && failure_backoff_until.is_some() => Wake::Backoff,
                 }
             };
             if crate::process_control::signal().is_some() {
@@ -315,6 +387,11 @@ async fn run_with_subtree<D: Driver>(
                     stop.get_or_insert(stop_for_error(&error));
                 }
                 Wake::Jobs(Ok(())) | Wake::Clock(Ok(())) => (),
+                Wake::Backoff => {
+                    if failure_backoff_until.is_some_and(|d| std::time::Instant::now() >= d) {
+                        failure_backoff_until = None;
+                    }
+                }
                 Wake::Call(completion) => {
                     let id = completion.prepared.request.id.clone();
                     let work = completion.prepared.request.work.clone();
@@ -325,6 +402,8 @@ async fn run_with_subtree<D: Driver>(
                     handover_barrier.remove(&id);
                     match phase_timing::measure("launch.finish_candidate", || driver.finish(app, completion)) {
                         Ok(report) if report.status == AdoptionStatus::CharacterOnly => {
+                            consecutive_failures = 0;
+                            failure_backoff_until = None;
                             // The accepted unit has released its call lease, but
                             // its handover still binds this actor and work.
                             pending_handovers.insert(persona, work.clone());
@@ -339,14 +418,29 @@ async fn run_with_subtree<D: Driver>(
                         Ok(report) if report.status == AdoptionStatus::Held => {
                             match unix_now().and_then(|now|
                                 app.retire_rejected_continuation_owned(&id, now, &owned)) {
-                                Ok(true) => (),
+                                Ok(true) => {
+                                    record_recoverable_failure(
+                                        &mut consecutive_failures,
+                                        &mut failure_backoff_until,
+                                        &mut stop,
+                                    );
+                                }
                                 Ok(false) => deferred.push((id, work, report.status)),
                                 Err(error) => { stop.get_or_insert(stop_for_error(&error)); }
                             }
                         }
-                        Ok(_) => (),
+                        Ok(_) => {
+                            consecutive_failures = 0;
+                            failure_backoff_until = None;
+                        }
                         Err(error) => match failed_call_allows_progress(app, &id, &owned) {
-                            Ok(true) => (),
+                            Ok(true) => {
+                                record_recoverable_failure(
+                                    &mut consecutive_failures,
+                                    &mut failure_backoff_until,
+                                    &mut stop,
+                                );
+                            }
                             Ok(false) => {
                                 stop.get_or_insert(stop_for_error(&error));
                             }

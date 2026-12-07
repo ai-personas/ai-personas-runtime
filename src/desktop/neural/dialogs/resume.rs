@@ -317,7 +317,11 @@ impl Form {
         })
     }
 
-    pub(super) fn show_body(&mut self, ui: &mut Ui, app: &App) -> BodyState {
+    pub(super) fn is_clean(&self) -> bool {
+        self.targets.iter().all(|t| t.draft.trim().is_empty())
+    }
+
+    pub(super) fn show_body(&mut self, ui: &mut Ui, app: &App, fresh: bool) -> BodyState {
         let p = theme::palette(ui);
         ui.add(
             egui::Label::new(RichText::new(&self.title).small().color(p.muted)).truncate(),
@@ -384,7 +388,7 @@ impl Form {
                                     if target.choice.stop {
                                         theme::ACCENT
                                     } else {
-                                        pal.amber
+                                        TEAL
                                     },
                                 );
                                 if sr_resp
@@ -402,7 +406,7 @@ impl Form {
                 modal_pill(
                     ui,
                     if current_stop { "STOPPED" } else { "WAITING" },
-                    if current_stop { theme::ACCENT } else { p.amber },
+                    if current_stop { theme::ACCENT } else { TEAL },
                 );
             });
             self.selected = next_selected;
@@ -427,14 +431,14 @@ impl Form {
                 modal_pill(
                     ui,
                     if stop { "STOPPED" } else { "WAITING" },
-                    if stop { theme::ACCENT } else { p.amber },
+                    if stop { theme::ACCENT } else { TEAL },
                 );
             });
         }
 
         let target = &mut self.targets[self.selected];
         let choice = &target.choice;
-        let status_tone = if choice.stop { theme::ACCENT } else { p.amber };
+        let status_tone = if choice.stop { theme::ACCENT } else { TEAL };
         ui.add_space(6.0_f32);
         modal_plate(ui, Some(status_tone), |ui| {
             let pal = theme::palette(ui);
@@ -513,11 +517,14 @@ impl Form {
         ui.add_space(4.0_f32);
         let can_submit_before = current && !deciding && !target.draft.trim().is_empty();
         let shortcut_submit = consume_submit_shortcut(ui, app, can_submit_before);
-        multiline(
+        let draft_resp = multiline(
             ui,
             &mut target.draft,
             "Your reason for requesting another decision...",
         );
+        if fresh {
+            draft_resp.request_focus();
+        }
         let target_work = target.choice.work.clone();
         let target_person = target.choice.person.clone();
         let can_submit = current && !deciding && !target.draft.trim().is_empty();

@@ -101,13 +101,12 @@ pub(crate) fn capture(
         if metadata.is_dir() {
             for entry in directory_entries(&file)? {
                 check()?;
-                let entry = entry?;
                 let part = entry
-                    .file_name()
+                    .name
                     .into_string()
                     .map_err(|_| failure(format!("Non-UTF-8 member under {name:?}")))?;
                 let child = format!("{name}/{part}");
-                if part == "__pycache__" && entry.file_type()?.is_dir() {
+                if part == "__pycache__" && entry.kind.is_dir() {
                     let child_path = Path::new(&child);
                     exclusions.retain(|excluded| {
                         let excluded_path = Path::new(excluded);

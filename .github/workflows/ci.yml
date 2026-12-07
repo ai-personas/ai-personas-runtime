@@ -55,7 +55,7 @@ jobs:
             os: macos-15
             archive_ext: tar.gz
             bundle_printer: true
-            check_headless: false
+            check_headless: true
           - platform: macos-x86_64
             arch: x86_64
             deb_arch: ""
@@ -86,7 +86,6 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential \
             pkg-config \
-            libgtk-3-dev \
             libxkbcommon-dev \
             libwayland-dev \
             libgl1-mesa-dev \

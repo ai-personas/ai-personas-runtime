@@ -30,48 +30,91 @@ fn mode_constants(mode: AccessMode) -> Result<(&'static str, &'static str, &'sta
 }
 
 pub(super) fn canonical(path: &Path, working_directory: &Path) -> Result<PathBuf> {
-    let path = path.canonicalize()?;
-    if path.starts_with(working_directory.canonicalize()?) {
+    let path = crate::platform::canonicalize(path)?;
+    if path.starts_with(crate::platform::canonicalize(working_directory)?) {
         return Err(failure("Keep the private key file outside the shared working directory"));
     }
     Ok(path)
 }
 
+fn reject_inside_working_directory(path: &Path, working_directory: &Path) -> Result<()> {
+    let wd_canon = crate::platform::canonicalize(working_directory)?;
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    for ancestor in abs.ancestors() {
+        if ancestor.exists() {
+            let anc_canon = crate::platform::canonicalize(ancestor)?;
+            if anc_canon.starts_with(&wd_canon) {
+                return Err(failure(
+                    "Keep the private key file outside the shared working directory",
+                ));
+            }
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Write a single API key atomically to a private file with 0600 permissions
 /// (creating parent directories with 0700 if needed).
 pub fn save_private_key(path: &Path, key: &str) -> Result<PathBuf> {
+    save_private_key_outside(path, key, None)
+}
+
+/// Write a single API key atomically to a private file with 0600 permissions,
+/// rejecting any path inside `working_directory` when provided.
+pub fn save_private_key_outside(
+    path: &Path,
+    key: &str,
+    working_directory: Option<&Path>,
+) -> Result<PathBuf> {
     let key = key.trim();
     if key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(failure("Enter a nonempty API key without spaces"));
     }
-    let parent = path
-        .parent()
+    let file_name = path
+        .file_name()
+        .filter(|name| !name.is_empty())
         .ok_or_else(|| failure("Choose a valid path for the private key file"))?;
-    crate::platform::create_private_dir_all(parent)?;
-    let tmp = parent.join(format!(
-        ".key-tmp-{}-{}",
-        std::process::id(),
-        super::now()
-    ));
-    let mut options = std::fs::OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        Some(_) => Path::new("."),
+        None => return Err(failure("Choose a valid path for the private key file")),
+    };
+    if let Some(wd) = working_directory {
+        reject_inside_working_directory(path, wd)?;
     }
-    let mut file = options.open(&tmp)?;
-    file.write_all(key.as_bytes())?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
-    drop(file);
+    crate::platform::create_private_dir_all(parent)?;
+    let parent_canon = crate::platform::canonicalize(parent)?;
+    if let Some(wd) = working_directory {
+        let wd_canon = crate::platform::canonicalize(wd)?;
+        if parent_canon.starts_with(&wd_canon) {
+            return Err(failure(
+                "Keep the private key file outside the shared working directory",
+            ));
+        }
+    }
+    let target = parent_canon.join(file_name);
+    if let Ok(meta) = std::fs::symlink_metadata(&target) {
+        if crate::platform::is_reparse_or_symlink(&meta) || meta.is_dir() {
+            return Err(failure("Choose a regular private key file path"));
+        }
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(&parent_canon)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        temp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
-    std::fs::rename(&tmp, path)?;
-    Ok(path.canonicalize()?)
+    temp.write_all(key.as_bytes())?;
+    temp.write_all(b"\n")?;
+    temp.as_file().sync_all()?;
+    temp.persist(&target).map_err(|e| e.error)?;
+    Ok(crate::platform::canonicalize(&target)?)
 }
 
 pub(super) struct FileSource {
@@ -100,7 +143,7 @@ impl FileSource {
             use std::os::unix::fs::OpenOptionsExt;
             options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
-        let mut file = options.open(&self.path)?;
+        let file = options.open(&self.path)?;
         let meta = file.metadata()?;
         #[cfg(unix)]
         {
@@ -119,7 +162,7 @@ impl FileSource {
             return Err(failure("Choose a regular private key file"));
         }
         let mut raw = String::new();
-        file.read_to_string(&mut raw)?;
+        file.take(64 * 1024).read_to_string(&mut raw)?;
         let value = raw.trim();
         let key = if value.starts_with('{') {
             let data: serde_json::Value =

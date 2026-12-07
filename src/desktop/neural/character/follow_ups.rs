@@ -166,7 +166,7 @@ impl App {
         match read.get() {
             None => {
                 ui.horizontal(|ui| {
-                    ui.spinner();
+                    design::inline_calm_spinner(ui, 15.0_f32, theme::palette(ui).accent);
                     ui.weak("Checking the recorded choice and outcome…");
                 });
             }

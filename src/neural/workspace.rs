@@ -8,19 +8,24 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
     ffi::{OsStr, OsString},
     fs::File,
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
     process::Stdio,
+    sync::{Arc, Mutex, OnceLock},
 };
 #[cfg(unix)]
 use std::{
-    ffi::CString,
+    ffi::{CStr, CString},
     fs::Permissions,
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::{ffi::OsStrExt, fs::PermissionsExt},
+        unix::{
+            ffi::{OsStrExt, OsStringExt},
+            fs::PermissionsExt,
+        },
     },
 };
 
@@ -196,27 +201,370 @@ pub(crate) fn mkdir_child(parent: &WorkspaceEntry, part: &OsStr) -> io::Result<(
     }
 }
 
-// Enumerate through the open directory rather than resolving its name again.
-fn descriptor_path(opened: &WorkspaceEntry) -> PathBuf {
-    #[cfg(target_os = "linux")]
-    {
-        Path::new("/proc/self/fd").join(opened.as_raw_fd().to_string())
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum EntryKind {
+    File,
+    Dir,
+    Symlink,
+    Other,
+}
+
+impl EntryKind {
+    pub(super) fn is_dir(self) -> bool {
+        self == Self::Dir
     }
-    #[cfg(all(unix, not(target_os = "linux")))]
-    {
-        Path::new("/dev/fd").join(opened.as_raw_fd().to_string())
+
+    pub(super) fn is_file(self) -> bool {
+        self == Self::File
     }
-    #[cfg(not(unix))]
+
+    pub(super) fn is_symlink(self) -> bool {
+        self == Self::Symlink
+    }
+}
+
+pub(super) struct DirEntry {
+    pub(super) name: OsString,
+    pub(super) kind: EntryKind,
+}
+
+#[cfg(unix)]
+unsafe fn clear_errno() {
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
     {
-        match opened {
-            WorkspaceEntry::Dir(path) => path.clone(),
-            WorkspaceEntry::File(_) => PathBuf::new(),
+        *libc::__error() = 0;
+    }
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "dragonfly",
+        target_os = "emscripten",
+        target_os = "hurd",
+    ))]
+    {
+        *libc::__errno_location() = 0;
+    }
+    #[cfg(any(target_os = "android", target_os = "netbsd", target_os = "openbsd"))]
+    {
+        *libc::__errno() = 0;
+    }
+}
+
+#[cfg(unix)]
+fn fstatat_nofollow(parent: &WorkspaceEntry, name: &CStr) -> io::Result<Option<libc::stat>> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    let rc = unsafe {
+        libc::fstatat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            st.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+    Ok(Some(unsafe { st.assume_init() }))
+}
+
+// Enumerate directly through the open directory descriptor via fdopendir(dup(fd))
+// so macOS never attempts read_dir("/dev/fd/<n>") (which fails with ENOTDIR).
+#[cfg(unix)]
+pub(super) fn directory_entries(opened: &WorkspaceEntry) -> io::Result<Vec<DirEntry>> {
+    struct DirGuard(*mut libc::DIR);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    libc::closedir(self.0);
+                }
+            }
+        }
+    }
+
+    let dup_fd = unsafe { libc::dup(opened.as_raw_fd()) };
+    if dup_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    unsafe {
+        libc::fcntl(dup_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+    let dir = unsafe { libc::fdopendir(dup_fd) };
+    if dir.is_null() {
+        let err = io::Error::last_os_error();
+        unsafe {
+            libc::close(dup_fd);
+        }
+        return Err(err);
+    }
+    let guard = DirGuard(dir);
+    unsafe {
+        libc::rewinddir(guard.0);
+    }
+    let mut entries = Vec::new();
+    loop {
+        unsafe {
+            clear_errno();
+        }
+        let entry = unsafe { libc::readdir(guard.0) };
+        if entry.is_null() {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error().unwrap_or(0) != 0 {
+                return Err(err);
+            }
+            break;
+        }
+        let c_name = unsafe {
+            let name_ptr = std::ptr::addr_of!((*entry).d_name).cast::<libc::c_char>();
+            CStr::from_ptr(name_ptr)
+        };
+        let name_bytes = c_name.to_bytes();
+        if name_bytes == b"." || name_bytes == b".." {
+            continue;
+        }
+        let d_type = unsafe { (*entry).d_type };
+        let kind = match d_type {
+            libc::DT_REG => EntryKind::File,
+            libc::DT_DIR => EntryKind::Dir,
+            libc::DT_LNK => EntryKind::Symlink,
+            libc::DT_UNKNOWN => match fstatat_nofollow(opened, c_name)? {
+                Some(st) => match st.st_mode & libc::S_IFMT {
+                    libc::S_IFREG => EntryKind::File,
+                    libc::S_IFDIR => EntryKind::Dir,
+                    libc::S_IFLNK => EntryKind::Symlink,
+                    _ => EntryKind::Other,
+                },
+                None => continue,
+            },
+            _ => EntryKind::Other,
+        };
+        entries.push(DirEntry {
+            name: OsString::from_vec(name_bytes.to_vec()),
+            kind,
+        });
+    }
+    Ok(entries)
+}
+
+#[cfg(unix)]
+fn entry_file_len(parent: &WorkspaceEntry, name: &OsStr) -> io::Result<Option<u64>> {
+    let c_name = CString::new(name.as_bytes())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    Ok(fstatat_nofollow(parent, &c_name)?.map(|st| u64::try_from(st.st_size).unwrap_or(0)))
+}
+
+#[cfg(not(unix))]
+pub(super) fn directory_entries(opened: &WorkspaceEntry) -> io::Result<Vec<DirEntry>> {
+    let path = match opened {
+        WorkspaceEntry::Dir(path) => path,
+        WorkspaceEntry::File(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "not a directory",
+            ));
+        }
+    };
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let kind = if file_type.is_symlink() {
+            EntryKind::Symlink
+        } else if file_type.is_dir() {
+            EntryKind::Dir
+        } else if file_type.is_file() {
+            EntryKind::File
+        } else {
+            EntryKind::Other
+        };
+        entries.push(DirEntry {
+            name: entry.file_name(),
+            kind,
+        });
+    }
+    Ok(entries)
+}
+
+#[cfg(not(unix))]
+fn entry_file_len(parent: &WorkspaceEntry, name: &OsStr) -> io::Result<Option<u64>> {
+    let path = match parent {
+        WorkspaceEntry::Dir(dir) => dir.join(name),
+        WorkspaceEntry::File(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "not a directory",
+            ));
+        }
+    };
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => Ok(Some(meta.len())),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(unix)]
+pub(super) struct StagedFile {
+    parent: File,
+    tmp_name: CString,
+    armed: bool,
+}
+
+#[cfg(unix)]
+impl StagedFile {
+    pub(super) fn create(
+        parent: &WorkspaceEntry,
+        bytes: &[u8],
+        mode: Option<u32>,
+    ) -> io::Result<Self> {
+        for _ in 0..64 {
+            let mut rand_bytes = [0u8; 12];
+            getrandom::fill(&mut rand_bytes)
+                .map_err(|e| io::Error::other(format!("randomness unavailable: {e}")))?;
+            let tmp_name = CString::new(format!(".personas-tmp-{}", hex::encode(rand_bytes)))
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            let fd = unsafe {
+                libc::openat(
+                    parent.as_raw_fd(),
+                    tmp_name.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    0o600 as libc::c_uint,
+                )
+            };
+            if fd < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::AlreadyExists {
+                    continue;
+                }
+                return Err(err);
+            }
+            let mut file = unsafe { File::from_raw_fd(fd) };
+            let parent_clone = match parent.try_clone() {
+                Ok(p) => p,
+                Err(err) => {
+                    unsafe {
+                        libc::unlinkat(parent.as_raw_fd(), tmp_name.as_ptr(), 0);
+                    }
+                    return Err(err);
+                }
+            };
+            let staged = Self {
+                parent: parent_clone,
+                tmp_name,
+                armed: true,
+            };
+            if let Some(m) = mode {
+                file.set_permissions(Permissions::from_mode(m))?;
+            }
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+            return Ok(staged);
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate unique temporary file in directory",
+        ))
+    }
+
+    pub(super) fn commit(mut self, leaf: &OsStr, overwrite: bool) -> io::Result<()> {
+        let leaf_c = CString::new(leaf.as_bytes())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        if overwrite {
+            if unsafe {
+                libc::renameat(
+                    self.parent.as_raw_fd(),
+                    self.tmp_name.as_ptr(),
+                    self.parent.as_raw_fd(),
+                    leaf_c.as_ptr(),
+                )
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            self.armed = false;
+            Ok(())
+        } else {
+            if unsafe {
+                libc::linkat(
+                    self.parent.as_raw_fd(),
+                    self.tmp_name.as_ptr(),
+                    self.parent.as_raw_fd(),
+                    leaf_c.as_ptr(),
+                    0,
+                )
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            self.armed = false;
+            if unsafe { libc::unlinkat(self.parent.as_raw_fd(), self.tmp_name.as_ptr(), 0) } != 0
+            {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::NotFound {
+                    return Err(err);
+                }
+            }
+            Ok(())
         }
     }
 }
 
-fn directory_entries(opened: &WorkspaceEntry) -> std::io::Result<std::fs::ReadDir> {
-    std::fs::read_dir(descriptor_path(opened))
+#[cfg(unix)]
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if self.armed {
+            unsafe {
+                libc::unlinkat(self.parent.as_raw_fd(), self.tmp_name.as_ptr(), 0);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub(super) struct StagedFile {
+    dir: PathBuf,
+    temp: tempfile::NamedTempFile,
+}
+
+#[cfg(not(unix))]
+impl StagedFile {
+    pub(super) fn create(
+        parent: &WorkspaceEntry,
+        bytes: &[u8],
+        _mode: Option<u32>,
+    ) -> io::Result<Self> {
+        let dir = match parent {
+            WorkspaceEntry::Dir(path) => path.clone(),
+            WorkspaceEntry::File(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    "parent is not a directory",
+                ));
+            }
+        };
+        let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
+        temp.write_all(bytes)?;
+        temp.as_file().sync_all()?;
+        Ok(Self { dir, temp })
+    }
+
+    pub(super) fn commit(self, leaf: &OsStr, overwrite: bool) -> io::Result<()> {
+        let target = self.dir.join(leaf);
+        if overwrite {
+            self.temp.persist(target).map_err(|e| e.error)?;
+        } else {
+            self.temp.persist_noclobber(target).map_err(|e| e.error)?;
+        }
+        Ok(())
+    }
 }
 
 fn is_hidden_name(name: &OsStr) -> bool {
@@ -230,7 +578,7 @@ fn is_hidden_name(name: &OsStr) -> bool {
     }
 }
 
-fn is_pycache_dir(name: &OsStr, kind: std::fs::FileType) -> bool {
+fn is_pycache_dir(name: &OsStr, kind: EntryKind) -> bool {
     kind.is_dir() && name == OsStr::new("__pycache__")
 }
 
@@ -245,7 +593,7 @@ pub(crate) fn open_root_dir(root: &Path) -> Result<WorkspaceEntry> {
     }
     #[cfg(not(unix))]
     {
-        let canon = root.canonicalize()?;
+        let canon = crate::platform::canonicalize(root)?;
         let meta = std::fs::symlink_metadata(&canon)?;
         if !meta.is_dir() || crate::platform::is_reparse_or_symlink(&meta) {
             return Err(failure("Workspace root is not a directory"));
@@ -394,22 +742,20 @@ fn walk_list(
     depth: usize,
     ctx: &mut ListCtx,
 ) -> Result<()> {
-    let mut items: Vec<(OsString, std::fs::FileType, Option<u64>)> = Vec::new();
+    let mut items: Vec<(OsString, EntryKind, Option<u64>)> = Vec::new();
     for entry in directory_entries(dir_fd)? {
-        let entry = entry?;
-        let name = entry.file_name();
+        let name = entry.name;
         if !ctx.include_hidden && is_hidden_name(&name) {
             continue;
         }
-        let kind = entry.file_type()?;
+        let kind = entry.kind;
         if !ctx.include_hidden && is_pycache_dir(&name, kind) {
             continue;
         }
         let bytes = if kind.is_file() {
-            match entry.metadata() {
-                Ok(meta) => Some(meta.len()),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                Err(err) => return Err(err.into()),
+            match entry_file_len(dir_fd, &name)? {
+                Some(len) => Some(len),
+                None => continue,
             }
         } else {
             None
@@ -516,31 +862,49 @@ pub fn list(
     Ok(result)
 }
 
-#[cfg(unix)]
-fn is_shebang_script(bytes: &[u8]) -> bool {
-    let Some(rest) = bytes.strip_prefix(b"#!") else {
-        return false;
-    };
-    let line = rest
-        .split(|&b| b == b'\n' || b == b'\r')
-        .next()
-        .unwrap_or(&[]);
-    !line.trim_ascii().is_empty()
+fn file_write_locks() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<()>>>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-#[cfg(unix)]
-fn file_write_mode(bytes: &[u8], existing_mode: Option<u32>) -> u32 {
-    if is_shebang_script(bytes) {
-        match existing_mode {
-            Some(mode) if mode & 0o111 != 0 => mode,
-            // Grant +x only to classes that already have read access (plus owner)
-            // so adding a `#!` header never widens a private `0o600` file to `0o755`.
-            Some(mode) => mode | ((mode & 0o444) >> 2) | 0o100,
-            None => 0o755,
-        }
-    } else {
-        existing_mode.unwrap_or(0o644)
+fn with_file_write_lock<T>(
+    root: &Path,
+    rel_path: &str,
+    f: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let canon_root = crate::platform::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let key = canon_root.join(rel_path);
+    let file_lock = {
+        let mut map = file_write_locks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(key.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    };
+    struct Cleanup {
+        key: PathBuf,
+        lock: Arc<Mutex<()>>,
     }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let mut map = file_write_locks()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = map.get(&self.key) {
+                if Arc::ptr_eq(entry, &self.lock) && Arc::strong_count(entry) == 2 {
+                    map.remove(&self.key);
+                }
+            }
+        }
+    }
+    let cleanup = Cleanup {
+        key,
+        lock: file_lock,
+    };
+    let _guard = cleanup.lock.lock().unwrap_or_else(|e| e.into_inner());
+    f()
 }
 
 /// Write UTF-8 text atomically strictly inside `root` (creating missing parent
@@ -554,91 +918,86 @@ pub fn write_file(
     expected_sha256: Option<&str>,
 ) -> Result<Value> {
     let (parents, leaf) = split_parent_leaf(path)?;
-    let root_fd = open_root_dir(root)?;
-    let (existed, existing_mode) = match open_relative(&root_fd, Path::new(path)) {
-        Ok(mut file) => {
-            let meta = file.metadata()?;
-            if !meta.is_file() {
-                return Err(failure(
-                    "The selected workspace entry is not a regular file",
-                ));
-            }
-            if !overwrite {
-                return Err(failure(format!(
-                    "File {path:?} already exists; set overwrite=true to replace it"
-                )));
-            }
-            if let Some(expected) = expected_sha256 {
-                let mut current = Vec::new();
-                file.read_to_end(&mut current)?;
-                let actual = crate::store::sha256_bytes(&current);
-                if actual != expected {
+    with_file_write_lock(root, path, || {
+        let root_fd = open_root_dir(root)?;
+        let (existed, existing_mode) = match open_relative(&root_fd, Path::new(path)) {
+            Ok(mut file) => {
+                let meta = file.metadata()?;
+                if !meta.is_file() {
+                    return Err(failure(
+                        "The selected workspace entry is not a regular file",
+                    ));
+                }
+                if !overwrite {
                     return Err(failure(format!(
-                        "File {path:?} changed on disk (expected sha256 {expected}, found {actual})"
+                        "File {path:?} already exists; set overwrite=true to replace it"
                     )));
                 }
+                if let Some(expected) = expected_sha256 {
+                    let mut current = Vec::new();
+                    file.read_to_end(&mut current)?;
+                    let actual = crate::store::sha256_bytes(&current);
+                    if actual != expected {
+                        return Err(failure(format!(
+                            "File {path:?} changed on disk (expected sha256 {expected}, found {actual})"
+                        )));
+                    }
+                }
+                #[cfg(unix)]
+                let mode = Some(meta.permissions().mode() & 0o777);
+                #[cfg(not(unix))]
+                let mode: Option<u32> = None;
+                (true, mode)
             }
-            #[cfg(unix)]
-            let mode = Some(meta.permissions().mode() & 0o777);
-            #[cfg(not(unix))]
-            let mode: Option<u32> = None;
-            (true, mode)
-        }
-        Err(err)
-            if err
-                .downcast_ref::<io::Error>()
-                .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
-        {
-            if expected_sha256.is_some() {
-                return Err(failure(format!(
-                    "File {path:?} does not exist to match expected_sha256"
-                )));
+            Err(err)
+                if err
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+            {
+                if expected_sha256.is_some() {
+                    return Err(failure(format!(
+                        "File {path:?} does not exist to match expected_sha256"
+                    )));
+                }
+                (false, None)
             }
-            (false, None)
-        }
-        Err(err) => return Err(err),
-    };
-    let mut parent = root_fd;
-    for part in parents {
-        // A concurrent creator may win; open_relative refuses symlinks.
-        if let Err(err) = mkdir_child(&parent, OsStr::new(part)) {
-            if err.kind() != io::ErrorKind::AlreadyExists {
-                return Err(err.into());
+            Err(err) => return Err(err),
+        };
+        let mut parent = root_fd;
+        for part in parents {
+            // A concurrent creator may win; open_relative refuses symlinks.
+            if let Err(err) = mkdir_child(&parent, OsStr::new(part)) {
+                if err.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(err.into());
+                }
+            }
+            parent = open_relative(&parent, Path::new(part))?;
+            if !parent.metadata()?.is_dir() {
+                return Err(failure(format!("Not a directory: {part:?}")));
             }
         }
-        parent = open_relative(&parent, Path::new(part))?;
-        if !parent.metadata()?.is_dir() {
-            return Err(failure(format!("Not a directory: {part:?}")));
-        }
-    }
-    let bytes = text.as_bytes();
-    let dir = descriptor_path(&parent);
-    let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
-    #[cfg(unix)]
-    {
-        let mode = file_write_mode(bytes, existing_mode);
-        temp.as_file()
-            .set_permissions(Permissions::from_mode(mode))?;
-    }
-    #[cfg(not(unix))]
-    let _ = existing_mode;
-    temp.write_all(bytes)?;
-    temp.as_file().sync_all()?;
-    if existed {
-        temp.persist(dir.join(leaf)).map_err(|e| e.error)?;
-    } else {
-        temp.persist_noclobber(dir.join(leaf))
-            .map_err(|e| e.error)?;
-    }
-    parent.sync_all()?;
-    let digest = store::put_bytes(db, "text/plain; charset=utf-8", bytes)?;
-    Ok(json!({
-        "path": path,
-        "bytes": bytes.len(),
-        "sha256": digest,
-        "object": format!("object:{digest}"),
-        "created_or_updated": if existed { "updated" } else { "created" },
-    }))
+        let bytes = text.as_bytes();
+        #[cfg(unix)]
+        let mode = Some(existing_mode.unwrap_or(0o644));
+        #[cfg(not(unix))]
+        let mode = {
+            let _ = existing_mode;
+            None
+        };
+        let staged = StagedFile::create(&parent, bytes, mode)?;
+        // Persist bytes into SQLite before replacing the host file so DB errors
+        // never leave workspace files mutated out of sync with the store.
+        let digest = store::put_bytes(db, "text/plain; charset=utf-8", bytes)?;
+        staged.commit(OsStr::new(leaf), existed)?;
+        parent.sync_all()?;
+        Ok(json!({
+            "path": path,
+            "bytes": bytes.len(),
+            "sha256": digest,
+            "object": format!("object:{digest}"),
+            "created_or_updated": if existed { "updated" } else { "created" },
+        }))
+    })
 }
 
 /// Replace exact UTF-8 text atomically strictly inside `root` (no symlink or
@@ -656,63 +1015,60 @@ pub fn edit_file(
         return Err(failure("old_text must be non-empty"));
     }
     let (parents, leaf) = split_parent_leaf(path)?;
-    let mut parent = open_root_dir(root)?;
-    for part in parents {
-        parent = open_relative(&parent, Path::new(part))?;
-        if !parent.metadata()?.is_dir() {
-            return Err(failure(format!("Not a directory: {part:?}")));
+    with_file_write_lock(root, path, || {
+        let mut parent = open_root_dir(root)?;
+        for part in parents {
+            parent = open_relative(&parent, Path::new(part))?;
+            if !parent.metadata()?.is_dir() {
+                return Err(failure(format!("Not a directory: {part:?}")));
+            }
         }
-    }
-    let mut file = open_relative(&parent, Path::new(leaf))?;
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(failure(
-            "The selected workspace entry is not a regular file",
-        ));
-    }
-    #[cfg(unix)]
-    let existing_mode = meta.permissions().mode() & 0o777;
-    let mut raw = Vec::new();
-    file.read_to_end(&mut raw)?;
-    // Drop the open read handle before replacing the file (required on Windows).
-    drop(file);
-    let content =
-        String::from_utf8(raw).map_err(|_| failure(format!("File {path:?} is not valid UTF-8")))?;
-    let count = content.matches(old_text).count();
-    if count == 0 {
-        return Err(failure(format!("old_text not found in {path:?}")));
-    }
-    if !replace_all && count > 1 {
-        return Err(failure(format!(
-            "old_text matched {count} times in {path:?}; provide more surrounding context or set replace_all=true"
-        )));
-    }
-    let (updated, replacements) = if replace_all {
-        (content.replace(old_text, new_text), count)
-    } else {
-        (content.replacen(old_text, new_text, 1), 1)
-    };
-    let bytes = updated.as_bytes();
-    let dir = descriptor_path(&parent);
-    let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
-    #[cfg(unix)]
-    {
-        let mode = file_write_mode(bytes, Some(existing_mode));
-        temp.as_file()
-            .set_permissions(Permissions::from_mode(mode))?;
-    }
-    temp.write_all(bytes)?;
-    temp.as_file().sync_all()?;
-    temp.persist(dir.join(leaf)).map_err(|e| e.error)?;
-    parent.sync_all()?;
-    let digest = store::put_bytes(db, "text/plain; charset=utf-8", bytes)?;
-    Ok(json!({
-        "path": path,
-        "replacements": replacements,
-        "bytes": bytes.len(),
-        "sha256": digest,
-        "object": format!("object:{digest}"),
-    }))
+        let mut file = open_relative(&parent, Path::new(leaf))?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(failure(
+                "The selected workspace entry is not a regular file",
+            ));
+        }
+        #[cfg(unix)]
+        let mode = Some(meta.permissions().mode() & 0o777);
+        #[cfg(not(unix))]
+        let mode: Option<u32> = None;
+        let mut raw = Vec::new();
+        file.read_to_end(&mut raw)?;
+        // Drop the open read handle before replacing the file (required on Windows).
+        drop(file);
+        let content = String::from_utf8(raw)
+            .map_err(|_| failure(format!("File {path:?} is not valid UTF-8")))?;
+        let count = content.matches(old_text).count();
+        if count == 0 {
+            return Err(failure(format!("old_text not found in {path:?}")));
+        }
+        if !replace_all && count > 1 {
+            return Err(failure(format!(
+                "old_text matched {count} times in {path:?}; provide more surrounding context or set replace_all=true"
+            )));
+        }
+        let (updated, replacements) = if replace_all {
+            (content.replace(old_text, new_text), count)
+        } else {
+            (content.replacen(old_text, new_text, 1), 1)
+        };
+        let bytes = updated.as_bytes();
+        let staged = StagedFile::create(&parent, bytes, mode)?;
+        // Persist bytes into SQLite before replacing the host file so DB errors
+        // never leave workspace files mutated out of sync with the store.
+        let digest = store::put_bytes(db, "text/plain; charset=utf-8", bytes)?;
+        staged.commit(OsStr::new(leaf), true)?;
+        parent.sync_all()?;
+        Ok(json!({
+            "path": path,
+            "replacements": replacements,
+            "bytes": bytes.len(),
+            "sha256": digest,
+            "object": format!("object:{digest}"),
+        }))
+    })
 }
 
 fn utf8_floor_boundary(s: &str, max_index: usize) -> usize {
@@ -806,14 +1162,13 @@ fn walk_find(
     depth: usize,
     ctx: &mut FindCtx<'_>,
 ) -> Result<()> {
-    let mut items: Vec<(OsString, std::fs::FileType)> = Vec::new();
+    let mut items: Vec<(OsString, EntryKind)> = Vec::new();
     for entry in directory_entries(dir_fd)? {
-        let entry = entry?;
-        let name = entry.file_name();
+        let name = entry.name;
         if !ctx.include_hidden && is_hidden_name(&name) {
             continue;
         }
-        let kind = entry.file_type()?;
+        let kind = entry.kind;
         if kind.is_symlink() || (!ctx.include_hidden && is_pycache_dir(&name, kind)) {
             continue;
         }
@@ -993,7 +1348,14 @@ pub(super) async fn compute(
     #[cfg(not(target_os = "linux"))]
     let executable = std::env::current_exe()?;
     let mut command = tokio::process::Command::new(executable);
+    crate::platform::configure_tokio_no_window(&mut command);
     command.env_clear().env("LC_ALL", "C");
+    #[cfg(windows)]
+    for key in ["SystemRoot", "WINDIR", "SYSTEMDRIVE", "TEMP", "TMP"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
     if let Some(path) = std::env::var_os("PATH") {
         command.env("PATH", path);
     }
@@ -1094,11 +1456,10 @@ pub(super) async fn controlled<T>(
 }
 
 pub(super) fn node_executable() -> Result<PathBuf> {
-    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+    let path = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .filter(|p| p.is_absolute())
         .flat_map(|p| crate::platform::executable_candidates(&p, "node"))
         .find(|p| crate::platform::is_executable_file(p))
-        .ok_or_else(|| failure("A Node.js host with --permission is required on PATH"))?
-        .canonicalize()
-        .map_err(Into::into)
+        .ok_or_else(|| failure("A Node.js host with --permission is required on PATH"))?;
+    crate::platform::canonicalize(&path).map_err(Into::into)
 }

@@ -139,58 +139,144 @@ fn has_active_execution(exec: &Value, work: &str, peer: &str, continuation: &Val
         })
 }
 
-fn op_event_for_peer<'a>(
-    op: &'a Operation,
-    peer: &'a str,
-) -> Option<(&'static str, &'a str, Option<&'static str>)> {
+/// True when `op` mutates shared/workspace/persona state or emits a peer-visible
+/// effect, rather than being a pure read-only query (`tools.search`, `asset.list`,
+/// `work.outcomes`, `experience.search`, etc.).
+pub(super) fn is_mutating_or_peer_visible_op(op: &Operation) -> bool {
+    matches!(
+        op.tool.as_str(),
+        "asset.save"
+            | "asset.register"
+            | "asset.organize"
+            | "asset.feedback"
+            | "asset.import"
+            | "workspace.write"
+            | "workspace.edit"
+            | "workspace.bundle"
+            | "peer.message"
+            | "peer.invite"
+            | "peer.respond"
+            | "work.commitment"
+            | "work.propose_agreement"
+            | "work.agreement_position"
+            | "work.leave"
+            | "work.assume"
+            | "work.handoff"
+            | "work.outcome"
+            | "work.request"
+            | "work.respond"
+            | "result.review"
+            | "result.deliver"
+            | "human.request"
+            | "human.issue_packet"
+            | "human.withdraw"
+            | "persona.create"
+            | "persona.initialize"
+            | "persona.patch"
+            | "persona.assess"
+            | "development.update"
+            | "development.close"
+            | "relationship.record"
+            | "relationship.retire"
+            | "command.local"
+            | "command.run"
+            | "command.install"
+            | "geometry.install"
+            | "geometry.render"
+            | "document.print_html"
+            | "compute.run"
+    )
+}
+
+fn asset_feedback_recipient(db: &Connection, op: &Operation) -> Option<String> {
+    if let Some(parent_ref) = op.input["reply_to"].as_str() {
+        let report = store::exact(db, parent_ref).ok()?;
+        if report.reference.kind == "asset_feedback"
+            && report.body["author_kind"].as_str() != Some("operator")
+        {
+            return report.body["author"].as_str().map(str::to_owned);
+        }
+        return None;
+    }
+    let asset_ref = op.input["reference"].as_str()?;
+    let asset = store::exact(db, asset_ref).ok()?;
+    if asset.reference.kind != "asset" {
+        return None;
+    }
+    asset.body["last_content_author"]
+        .as_str()
+        .or_else(|| asset.body["owner"].as_str())
+        .map(str::to_owned)
+}
+
+pub(super) fn op_event_for_peer(
+    db: &Connection,
+    op: &Operation,
+    peer: &str,
+) -> Option<(&'static str, String, Option<&'static str>)> {
     match op.tool.as_str() {
         "peer.message" => match op.input["to"].as_str() {
-            Some(to) if to == peer || to == "*" => Some(("message", to, None)),
+            Some(to) if to == peer || to == "*" => Some(("message", to.to_owned(), None)),
             _ => None,
         },
         "work.handoff" => match op.input["kind"].as_str() {
             Some("offer") if op.input["to"].as_str() == Some(peer) => {
-                Some(("handoff_offered", peer, None))
+                Some(("handoff_offered", peer.to_owned(), None))
             }
-            Some("answer" | "withdraw") => Some(("handoff_resolved", "*", None)),
+            Some("answer" | "withdraw") => Some(("handoff_resolved", "*".to_owned(), None)),
             _ => None,
         },
-        "work.propose_agreement" => Some(("agreement_proposed", "*", None)),
-        "work.agreement_position" => Some(("agreement_response", "*", None)),
+        "work.propose_agreement" => Some(("agreement_proposed", "*".to_owned(), None)),
+        "work.agreement_position" => Some(("agreement_response", "*".to_owned(), None)),
         "peer.invite" if op.input["persona"].as_str() == Some(peer) => {
-            Some(("contribution_proposal", peer, None))
+            Some(("contribution_proposal", peer.to_owned(), None))
         }
-        "result.deliver" => Some(("delivery", "*", Some("delivery"))),
-        "result.review" => Some(("package_review", "*", Some("package_review"))),
-        "work.outcome" => Some(("outcome_changed", "*", None)),
-        "work.commitment" => Some(("commitment_changed", "*", None)),
-        "work.assume" => Some(("responsibility_accepted", "*", None)),
-        "peer.respond" if op.input["accept"] == true => Some(("invitation_response", "*", None)),
+        "result.deliver" => Some(("delivery", "*".to_owned(), Some("delivery"))),
+        "result.review" => Some(("package_review", "*".to_owned(), Some("package_review"))),
+        "work.outcome" => Some(("outcome_changed", "*".to_owned(), None)),
+        "work.commitment" => Some(("commitment_changed", "*".to_owned(), None)),
+        "work.assume" => Some(("responsibility_accepted", "*".to_owned(), None)),
+        "asset.feedback"
+            if asset_feedback_recipient(db, op).as_deref() == Some(peer) =>
+        {
+            Some(("asset_feedback", peer.to_owned(), None))
+        }
+        "peer.respond" if op.input["accept"] == true => {
+            Some(("invitation_response", "*".to_owned(), None))
+        }
         _ => None,
     }
 }
 
-fn wakes_peer(ops: &[Operation], snapshot: &Snapshot, peer: &str, continuation: &Value) -> bool {
+fn wakes_peer(
+    db: &Connection,
+    ops: &[Operation],
+    snapshot: &Snapshot,
+    peer: &str,
+    continuation: &Value,
+) -> bool {
     if ops.is_empty() {
         return false;
     }
     // Adopting this Wait decision settles `actor` at a newer revision and wakes any peer
-    // watching `actor` via `on_peer_settled`, regardless of whether an op emits a peer event
-    // (e.g. `asset.save` / `asset.register`). Requiring non-empty `ops` prevents empty-op
-    // mutual `on_peer_settled` ping-pong.
-    if peer_watches_actor_settlement(
-        continuation,
-        &snapshot.work,
-        &snapshot.actor,
-        snapshot.participation_revision,
-    ) {
+    // watching `actor` via `on_peer_settled`, provided this decision performs at least one
+    // state-mutating or peer-visible operation (not pure read-only queries like tools.search,
+    // asset.list, work.outcomes, or experience.search).
+    if ops.iter().any(is_mutating_or_peer_visible_op)
+        && peer_watches_actor_settlement(
+            continuation,
+            &snapshot.work,
+            &snapshot.actor,
+            snapshot.participation_revision,
+        )
+    {
         return true;
     }
     ops.iter().any(|op| {
-        let Some((kind, target, pub_kind)) = op_event_for_peer(op, peer) else {
+        let Some((kind, target, pub_kind)) = op_event_for_peer(db, op, peer) else {
             return false;
         };
-        wait_matches_inbox_event(continuation, peer, kind, target, true)
+        wait_matches_inbox_event(continuation, peer, kind, &target, true)
             || pub_kind.is_some_and(|pk| wait_matches_publication(continuation, &snapshot.actor, pk))
     })
 }
@@ -200,6 +286,7 @@ fn wakes_peer(ops: &[Operation], snapshot: &Snapshot, peer: &str, continuation: 
 /// executing / same-turn woken waiting edition. A publication follows an issuer,
 /// whose next public notice need not come from that edition.
 pub(super) fn validate_with_ops(
+    db: &Connection,
     snapshot: &Snapshot,
     triggers: &[String],
     publications: &[PeerPublication],
@@ -227,6 +314,7 @@ pub(super) fn validate_with_ops(
                 return false;
             };
             p["reference"] == *basis
+                && p["execution"]["persona_control"]["state"] != "paused"
                 && (p["continuation"]["kind"] == "ready"
                     || p["resume_requested"] == true
                     || (p["continuation"]["kind"] == "wait"
@@ -235,9 +323,9 @@ pub(super) fn validate_with_ops(
                             &snapshot.work,
                             peer,
                             &p["continuation"],
-                        ) || wakes_peer(ops, snapshot, peer, &p["continuation"]))))
+                        ) || wakes_peer(db, ops, snapshot, peer, &p["continuation"]))))
         }) {
-            return Err(failure("Use the exact participation reference of an accepted peer who is ready, has resume_requested=true, or is waiting with active execution in this activity or an operation in this decision that actually matches that peer's wait filters (on_events / on_peer_publication / on_peer_settled). An unresumed stopped peer, or a waiting peer whose wait filter will not wake on your operations, has not undertaken another decision."));
+            return Err(failure("Use the exact participation reference of a non-paused accepted peer who is ready, has resume_requested=true, or is waiting with active execution in this activity or a state-mutating/peer-visible operation in this decision that actually matches that peer's wait filters (on_events / on_peer_publication / on_peer_settled). An unresumed stopped or paused peer, or a waiting peer whose wait filter will not wake on your operations, has not undertaken another decision."));
         }
     }
     for publication in publications {
@@ -402,8 +490,10 @@ pub(super) fn publication_peer_stopped_ref(
         let Some(head) = store::head(db, "participation", &peer_id)? else {
             continue;
         };
-        let stopped = (head.body["continuation"]["kind"] == "stop"
-            && head.body["pending_resume"].is_null())
+        let peer_paused = store::stopped(db, &part.work, peer)?.is_some();
+        let stopped = peer_paused
+            || (head.body["continuation"]["kind"] == "stop"
+                && head.body["pending_resume"].is_null())
             || !head.body["departure"].is_null()
             || head.body["declined"] == true
             || !head.body["closed_by_activity"].is_null();
@@ -417,7 +507,9 @@ pub(super) fn publication_peer_stopped_ref(
             .and_then(|p| p["reference"].as_str())
             .and_then(|r| r.rsplit_once('@'))
             .and_then(|(_, rev)| rev.parse::<i64>().ok());
-        let newer = if let Some(basis) = basis_rev {
+        let newer = if peer_paused {
+            true
+        } else if let Some(basis) = basis_rev {
             head.reference.revision > basis
         } else if let Some(w_rowid) = wait_rowid {
             let peer_rowid: Option<i64> = db
@@ -492,6 +584,11 @@ pub(super) fn changes(db: &Connection, part: &Participation) -> Result<Vec<Value
                 ));
             }
             rows.push(json!({"peer":peer,"after":trigger,"choice_edition":format!("participation:{}@{revision}",basis.reference.id),"choice":b["continuation"]["kind"]}));
+        } else if store::stopped(db, &part.work, peer)?.is_some() {
+            let head_ref = store::head(db, "participation", &basis.reference.id)?
+                .map(|r| r.reference.handle())
+                .unwrap_or_else(|| trigger.clone());
+            rows.push(json!({"peer":peer,"after":trigger,"choice_edition":head_ref,"choice":"paused"}));
         }
     }
     Ok(rows)

@@ -285,6 +285,25 @@ pub struct PersonaFlowSummary {
     pub recv_by_peer: BTreeMap<String, u32>,
 }
 
+/// Directional inter-persona aggregate edge (`from -> to`) synthesized in O(N) during `publish()`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PairFlowEdge {
+    pub from: String,
+    pub to: String,
+    pub total: u32,
+    pub messages: u32,
+    pub handoffs: u32,
+    pub deliveries: u32,
+    pub reviews: u32,
+    pub agreements: u32,
+    pub problem_count: u32,
+    pub latest_relay_id: Option<u64>,
+    pub latest_created: i64,
+    pub latest_kind: Option<FlowRelayKind>,
+    pub latest_headline: Option<String>,
+    pub file_count: u32,
+}
+
 /// Immutable snapshot of the inter-persona & command execution flow ledger.
 ///
 /// `relays` is ordered chronologically (oldest to newest, with live `outbox` commands
@@ -298,6 +317,7 @@ pub struct FlowLedger {
     pub has_older: bool,
     pub relays: Arc<Vec<FlowRelay>>,
     pub by_persona: BTreeMap<String, PersonaFlowSummary>,
+    pub pair_edges: BTreeMap<(String, String), PairFlowEdge>,
     pub relay_indices_by_persona: BTreeMap<String, Vec<usize>>,
     pub relay_indices_by_work: BTreeMap<String, Vec<usize>>,
     pub hottest_handoff: Option<HottestHandoff>,
@@ -312,6 +332,17 @@ pub struct FlowLedger {
 impl FlowLedger {
     pub fn persona(&self, id: &str) -> Option<&PersonaFlowSummary> {
         self.by_persona.get(id)
+    }
+
+    /// O(log E) lookup of directional flow aggregates between personas `a` and `b`:
+    /// returns `(outbound a -> b, inbound b -> a)`.
+    pub fn pair_summary(&self, a: &str, b: &str) -> (Option<&PairFlowEdge>, Option<&PairFlowEdge>) {
+        if self.pair_edges.is_empty() || a == b {
+            return (None, None);
+        }
+        let ab = self.pair_edges.get(&(a.to_owned(), b.to_owned()));
+        let ba = self.pair_edges.get(&(b.to_owned(), a.to_owned()));
+        (ab, ba)
     }
 
     pub fn relay_by_id(&self, id: u64) -> Option<&FlowRelay> {

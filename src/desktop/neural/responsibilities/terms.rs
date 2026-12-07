@@ -474,7 +474,7 @@ pub(super) fn show(
             );
             match &p.result {
                 None => {
-                    ui.spinner();
+                    design::inline_calm_spinner(ui, 14.0_f32, palette.accent);
                 }
                 Some(Err(error)) => {
                     ui.colored_label(ui.visuals().error_fg_color, error);

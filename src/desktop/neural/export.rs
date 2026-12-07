@@ -163,9 +163,7 @@ impl Dialog {
     }
 
     fn new(serial: u64, contents: Contents, name: String) -> Self {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_default();
+        let home = ai_personas::platform::home_dir().unwrap_or_default();
         let downloads = home.join("Downloads");
         Self {
             serial,
@@ -721,7 +719,7 @@ impl App {
                                         egui::Button::new("Choosing…")
                                             .wrap_mode(egui::TextWrapMode::Extend),
                                     );
-                                    ui.add(egui::Spinner::new().size(13.0_f32));
+                                    design::inline_calm_spinner(ui, 13.0_f32, p.accent);
                                 } else if ui
                                     .add(
                                         egui::Button::new("Browse…")
@@ -804,7 +802,7 @@ impl App {
                 if dialog.busy {
                     ui.add_space(8.0_f32);
                     ui.horizontal(|ui| {
-                        ui.add(egui::Spinner::new().size(14.0_f32));
+                        design::inline_calm_spinner(ui, 14.0_f32, p.accent);
                         ui.label(RichText::new("Saving…").color(p.muted));
                     });
                 }

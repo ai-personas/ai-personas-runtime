@@ -553,72 +553,41 @@ fn format_modeled_affect_summary(state: &Value) -> Value {
 }
 
 fn build_continuation_pull(state: &Value) -> Value {
-    const FORWARD_DRIVE_AXES: [&str; 4] = [
-        "exploration",
-        "persistence",
-        "initiative",
-        "challenge",
-    ];
-    const VALUE_AXES: [&str; 5] = [
-        "exploration",
-        "persistence",
-        "initiative",
-        "challenge",
-        "verification",
-    ];
     let Some(inclinations) = state.get("inclinations").and_then(Value::as_object) else {
         return Value::Null;
     };
     let mut values = serde_json::Map::new();
-    let mut active: Vec<(f64, &str)> = Vec::new();
-    let mut restrained: Vec<(f64, &str)> = Vec::new();
-    let mut exploration: Option<f64> = None;
-    let mut persistence: Option<f64> = None;
-    let mut initiative: Option<f64> = None;
-    for axis in VALUE_AXES {
-        if let Some(raw) = inclinations
-            .get(axis)
-            .and_then(Value::as_f64)
-            .filter(|v| v.is_finite())
-        {
-            let v = round3(raw);
-            values.insert(axis.into(), json!(v));
-            match axis {
-                "exploration" => exploration = Some(v),
-                "persistence" => persistence = Some(v),
-                "initiative" => initiative = Some(v),
-                _ => {}
-            }
-            if FORWARD_DRIVE_AXES.contains(&axis) {
-                if v >= 0.35 {
-                    active.push((v, axis));
-                } else if v <= -0.20 {
-                    restrained.push((v, axis));
-                }
-            }
+    let mut positive: Vec<(f64, &str)> = Vec::new();
+    let mut negative: Vec<(f64, &str)> = Vec::new();
+    for (axis, raw_val) in inclinations {
+        let Some(raw) = raw_val.as_f64().filter(|v| v.is_finite()) else {
+            continue;
+        };
+        let v = round3(raw);
+        values.insert(axis.clone(), json!(v));
+        if v >= 0.35 {
+            positive.push((v, axis.as_str()));
+        } else if v <= -0.35 {
+            negative.push((v, axis.as_str()));
         }
     }
     if values.is_empty() {
         return Value::Null;
     }
-    active.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-    restrained.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)));
-    let active_forward_drives: Vec<String> = active
+    positive.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    negative.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    let strongest_positive: Vec<String> = positive
         .into_iter()
         .map(|(v, axis)| format!("{axis} {}", fmt_signed2(v)))
         .collect();
-    let restrained_forward_drives: Vec<String> = restrained
+    let strongest_negative: Vec<String> = negative
         .into_iter()
         .map(|(v, axis)| format!("{axis} {}", fmt_signed2(v)))
         .collect();
-    let exploratory_drive_active = exploration.is_some_and(|e| e >= 0.45)
-        && (persistence.is_some_and(|p| p >= 0.45)
-            || initiative.is_some_and(|i| i >= 0.45));
     json!({
         "values": Value::Object(values),
-        "active_forward_drives": active_forward_drives,
-        "restrained_forward_drives": restrained_forward_drives,
-        "exploratory_drive_active": exploratory_drive_active,
+        "strongest_positive": strongest_positive,
+        "strongest_negative": strongest_negative,
     })
 }
 

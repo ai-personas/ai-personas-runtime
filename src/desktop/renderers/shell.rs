@@ -8,20 +8,64 @@
 //! quick-peek, File History) can embed `ViewerShell` directly.
 
 use super::{
-    FileProbe, FormatPresentation, MetadataChip, ProbeConfidence, RenderInput, RenderOutcome,
-    RenderProfile, RendererRegistry, ShellAction, ViewCapabilities, ViewCommand,
+    plugins, FileProbe, FormatPresentation, MetadataChip, ProbeConfidence, RenderInput,
+    RenderOutcome, RenderProfile, RendererOffer, RendererRegistry, ShellAction, ViewCapabilities,
+    ViewCommand,
 };
-use crate::desktop::theme;
+use crate::desktop::{design, theme};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc,
+};
+use std::time::{Duration, Instant};
 
 const COPIED_FEEDBACK_SECS: f64 = 1.8;
 const FOOTER_RESERVE_PX: f32 = 0.0;
 const MAX_VISIBLE_SWITCHER_PILLS: usize = 3;
+const NARROW_SWITCHER_THRESHOLD_PX: f32 = 420.0;
 const FIND_OVERLAY_W: f32 = 290.0;
 const FIND_OVERLAY_H: f32 = 32.0;
 const INFO_PILL_H: f32 = 22.0;
+
+/// Shared 4-zone canvas HUD safe-zone contract published by `ViewerShell` while
+/// rendering its active view body so canvas-first viewers never collide with the
+/// floating top-right Find overlay or the bottom-right File Info micro-pill.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HudSafeZones {
+    /// Vertical top-right inset reserved for ViewerShell's floating Find overlay (0 when closed).
+    pub top_right_inset: f32,
+    /// Horizontal width reserved at bottom-right for ViewerShell's floating Info micro-pill.
+    pub bottom_right_width: f32,
+    /// Vertical height reserved at bottom-right for ViewerShell's floating Info micro-pill.
+    pub bottom_right_height: f32,
+}
+
+const HUD_SAFE_ZONES_KEY: &str = "personas-viewer-shell-hud-safe-zones";
+
+pub fn hud_safe_zones(ctx: &egui::Context) -> HudSafeZones {
+    ctx.data(|d| d.get_temp::<HudSafeZones>(egui::Id::new(HUD_SAFE_ZONES_KEY)))
+        .unwrap_or_default()
+}
+
+fn set_hud_safe_zones(ctx: &egui::Context, zones: HudSafeZones) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(HUD_SAFE_ZONES_KEY), zones));
+}
+
+struct PendingRenderJob {
+    label: String,
+    target_id: String,
+    offers: Vec<RendererOffer>,
+    rx: mpsc::Receiver<Result<RenderOutcome, String>>,
+    cancel: Arc<AtomicBool>,
+    started_at: Instant,
+}
+
+impl Drop for PendingRenderJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProvenanceBadge {
@@ -80,6 +124,7 @@ pub struct ViewerShell {
     pub provenance: Option<ProvenanceBadge>,
     id_salt: egui::Id,
     defer_renderer_switch: bool,
+    pending_render: Option<PendingRenderJob>,
 }
 
 impl Default for ViewerShell {
@@ -111,6 +156,7 @@ impl ViewerShell {
             provenance: None,
             id_salt: egui::Id::new("viewer-shell"),
             defer_renderer_switch: false,
+            pending_render: None,
         }
     }
 
@@ -133,6 +179,7 @@ impl ViewerShell {
     }
 
     pub fn clear(&mut self) {
+        self.cancel_pending_render();
         self.input = None;
         self.outcome = None;
         self.error = None;
@@ -147,11 +194,105 @@ impl ViewerShell {
         self.provenance = None;
     }
 
+    fn cancel_pending_render(&mut self) {
+        if let Some(job) = self.pending_render.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn spawn_async_render(
+        &mut self,
+        input: RenderInput,
+        target_id: String,
+        target_label: String,
+        offers: Vec<RendererOffer>,
+        profile: RenderProfile,
+    ) {
+        self.cancel_pending_render();
+        let registry = Arc::clone(&self.registry);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let preferred = target_id.clone();
+        let (tx, rx) = mpsc::channel();
+
+        let _ = std::thread::Builder::new()
+            .name("viewer-plugin-worker".into())
+            .spawn(move || {
+                let result = plugins::with_active_cancel(worker_cancel, || {
+                    registry.render_with_fallback(&input, Some(&preferred), profile)
+                });
+                let _ = tx.send(result);
+            });
+
+        self.pending_render = Some(PendingRenderJob {
+            label: target_label,
+            target_id,
+            offers,
+            rx,
+            cancel,
+            started_at: Instant::now(),
+        });
+    }
+
+    fn render_sync_non_external(
+        &self,
+        input: &RenderInput,
+        preferred_id: Option<&str>,
+        offers: &[RendererOffer],
+        profile: RenderProfile,
+    ) -> Result<RenderOutcome, String> {
+        let mut order: Vec<usize> = Vec::with_capacity(offers.len());
+        if let Some(pref) = preferred_id {
+            if let Some(idx) = offers.iter().position(|o| o.id == pref) {
+                order.push(idx);
+            }
+        }
+        for idx in 0..offers.len() {
+            if !order.contains(&idx) {
+                order.push(idx);
+            }
+        }
+        let mut errors: Vec<String> = Vec::new();
+        for idx in order {
+            let id = offers[idx].id.as_str();
+            if self.registry.is_external_renderer(id) {
+                continue;
+            }
+            match self.registry.render_by_id(id, input) {
+                Ok(mut view) => {
+                    view.set_hosted_chrome(profile.hosted_chrome());
+                    let fallback_note = if errors.is_empty() {
+                        None
+                    } else {
+                        Some(errors.join(" · "))
+                    };
+                    return Ok(RenderOutcome {
+                        active_id: offers[idx].id.clone(),
+                        view,
+                        offers: offers.to_vec(),
+                        fallback_note,
+                    });
+                }
+                Err(err) => {
+                    errors.push(format!("{}: {err}", offers[idx].label));
+                }
+            }
+        }
+        Err(if errors.is_empty() {
+            format!("No built-in renderer matches `{}`.", input.probe.format_id)
+        } else {
+            errors.join(" · ")
+        })
+    }
+
     pub fn is_open(&self) -> bool {
         self.input.is_some()
     }
 
     pub fn active_renderer_id(&self) -> Option<&str> {
+        if let Some(job) = self.pending_render.as_ref() {
+            return Some(job.target_id.as_str());
+        }
         self.outcome.as_ref().map(|o| o.active_id.as_str())
     }
 
@@ -164,12 +305,15 @@ impl ViewerShell {
     }
 
     /// Open a new `RenderInput` and cache it so switching renderers is instantaneous.
+    /// External subprocess plugins run asynchronously on a background worker thread
+    /// and never block the UI thread.
     pub fn open_input(
         &mut self,
         input: RenderInput,
         preferred_id: Option<&str>,
         profile: RenderProfile,
     ) {
+        self.cancel_pending_render();
         self.profile = profile;
         self.find_open = false;
         self.find_query.clear();
@@ -179,15 +323,47 @@ impl ViewerShell {
         self.show_diagnostics = false;
         self.copied_until = None;
 
-        match self
-            .registry
-            .render_with_fallback(&input, preferred_id, profile)
-        {
+        let offers = self.registry.match_all(&input.probe, profile);
+        let chosen = preferred_id
+            .and_then(|pref| offers.iter().find(|o| o.id == pref))
+            .or_else(|| offers.first())
+            .cloned();
+
+        if let Some(first) = chosen {
+            if self.registry.is_external_renderer(&first.id) {
+                self.outcome = None;
+                self.error = None;
+                let worker_input = input.clone();
+                self.input = Some(input);
+                self.spawn_async_render(worker_input, first.id, first.label, offers, profile);
+                return;
+            }
+        }
+
+        match self.render_sync_non_external(&input, preferred_id, &offers, profile) {
             Ok(outcome) => {
                 self.outcome = Some(outcome);
                 self.error = None;
             }
             Err(err) => {
+                if let Some(ext_offer) = offers
+                    .iter()
+                    .find(|o| self.registry.is_external_renderer(&o.id))
+                    .cloned()
+                {
+                    self.outcome = None;
+                    self.error = None;
+                    let worker_input = input.clone();
+                    self.input = Some(input);
+                    self.spawn_async_render(
+                        worker_input,
+                        ext_offer.id,
+                        ext_offer.label,
+                        offers,
+                        profile,
+                    );
+                    return;
+                }
                 self.outcome = None;
                 self.error = Some(err);
             }
@@ -203,6 +379,7 @@ impl ViewerShell {
         rendered: Result<RenderOutcome, String>,
         profile: RenderProfile,
     ) {
+        self.cancel_pending_render();
         self.profile = profile;
         self.find_open = false;
         self.find_query.clear();
@@ -230,6 +407,7 @@ impl ViewerShell {
     pub fn take_prepared(
         &mut self,
     ) -> Option<(RenderInput, RenderOutcome, Option<ProvenanceBadge>)> {
+        self.cancel_pending_render();
         if self.input.is_none() || self.outcome.is_none() {
             return None;
         }
@@ -253,12 +431,26 @@ impl ViewerShell {
     }
 
     /// Switch the active renderer using the cached `RenderInput`.
+    /// External subprocess plugins run asynchronously on a background worker thread
+    /// with cancel support and never freeze the UI thread.
     pub fn switch_renderer(&mut self, id: &str, profile: RenderProfile) {
+        self.cancel_pending_render();
         self.profile = profile;
-        let Some(input) = self.input.as_ref() else {
+        let Some(input) = self.input.clone() else {
             return;
         };
-        match self.registry.render_with_fallback(input, Some(id), profile) {
+        let offers = self.registry.match_all(&input.probe, profile);
+        if self.registry.is_external_renderer(id) {
+            let label = offers
+                .iter()
+                .find(|o| o.id == id)
+                .map(|o| o.label.clone())
+                .unwrap_or_else(|| id.to_owned());
+            self.error = None;
+            self.spawn_async_render(input, id.to_owned(), label, offers, profile);
+            return;
+        }
+        match self.render_sync_non_external(&input, Some(id), &offers, profile) {
             Ok(outcome) => {
                 self.outcome = Some(outcome);
                 self.error = None;
@@ -278,6 +470,32 @@ impl ViewerShell {
         let p = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
         let mut actions: Vec<ShellAction> = Vec::new();
+
+        // Poll any in-flight async plugin render job without blocking the UI thread.
+        let poll_res = self.pending_render.as_ref().map(|job| job.rx.try_recv());
+        if let Some(res) = poll_res {
+            match res {
+                Ok(Ok(outcome)) => {
+                    self.pending_render = None;
+                    self.outcome = Some(outcome);
+                    self.error = None;
+                    self.wrap_enabled = false;
+                    self.pending_find_sync = self.find_open && !self.find_query.is_empty();
+                }
+                Ok(Err(err)) => {
+                    self.pending_render = None;
+                    self.error = Some(err);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.pending_render = None;
+                    self.error = Some("Background renderer worker exited unexpectedly.".into());
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ui.ctx()
+                        .request_repaint_after(design::calm_animation_interval(60));
+                }
+            }
+        }
 
         let Some(input_ref) = self.input.as_ref() else {
             egui::Frame::new()
@@ -369,20 +587,29 @@ impl ViewerShell {
                 .request_repaint_after(Duration::from_millis(250));
         }
 
-        let offers_snapshot: Vec<(String, String, String)> = self
-            .outcome
-            .as_ref()
-            .map(|o| {
-                o.offers
-                    .iter()
-                    .map(|offer| (offer.id.clone(), offer.label.clone(), offer.description.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let offers_snapshot: Vec<(String, String, String)> = if let Some(job) =
+            self.pending_render.as_ref()
+        {
+            job.offers
+                .iter()
+                .map(|offer| (offer.id.clone(), offer.label.clone(), offer.description.clone()))
+                .collect()
+        } else {
+            self.outcome
+                .as_ref()
+                .map(|o| {
+                    o.offers
+                        .iter()
+                        .map(|offer| (offer.id.clone(), offer.label.clone(), offer.description.clone()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
         let active_id = self
-            .outcome
+            .pending_render
             .as_ref()
-            .map(|o| o.active_id.clone())
+            .map(|j| j.target_id.clone())
+            .or_else(|| self.outcome.as_ref().map(|o| o.active_id.clone()))
             .unwrap_or_default();
         let fallback_note = self
             .outcome
@@ -405,6 +632,8 @@ impl ViewerShell {
         let diag_popup_id = self.id_salt.with("diag-popover");
         let overflow_popup_id = self.id_salt.with("view-overflow-popover");
 
+        let header_avail_w = ui.available_width();
+        let narrow_switcher = header_avail_w < NARROW_SWITCHER_THRESHOLD_PX;
         let header_resp = egui::Frame::new()
             .fill(p.header)
             .inner_margin(Margin::symmetric(8, 3))
@@ -423,8 +652,8 @@ impl ViewerShell {
                             ui.spacing_mut().item_spacing.x = 5.0_f32;
                             format_pill(ui, &p, presentation);
 
-                            // Clickable archive breadcrumbs (if any)
-                            if !self.breadcrumbs.is_empty() {
+                            // Clickable archive breadcrumbs (if any; hide on narrow panes so filename retains >= 120px)
+                            if !self.breadcrumbs.is_empty() && !narrow_switcher {
                                 let last_is_filename = self
                                     .breadcrumbs
                                     .last()
@@ -461,7 +690,7 @@ impl ViewerShell {
                                 }
                             }
 
-                            // Truncating filename (hover shows full path)
+                            // Truncating filename (hover shows full path; keeps >= 120px on narrow panes)
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(&display_name)
@@ -478,9 +707,11 @@ impl ViewerShell {
                             // Added right-to-left inside Sides right closure -> visual left-to-right:
                             // [Pill 1] [Pill 2] [Pill 3] [▾] | [!] [🔍 Find] [Wrap] [Fit] [Copy]
 
+                            let show_zoom_btn = caps.zoomable && !narrow_switcher;
+                            let show_wrap_btn = caps.wrappable && !narrow_switcher;
                             let has_right_actions = caps.copyable
-                                || caps.zoomable
-                                || caps.wrappable
+                                || show_zoom_btn
+                                || show_wrap_btn
                                 || caps.searchable
                                 || fallback_note.is_some();
 
@@ -522,7 +753,7 @@ impl ViewerShell {
                                 }
                             }
 
-                            if caps.zoomable {
+                            if show_zoom_btn {
                                 let fill = p.panel;
                                 let ink = p.ink_on(p.text, fill);
                                 if ui
@@ -545,7 +776,7 @@ impl ViewerShell {
                                 }
                             }
 
-                            if caps.wrappable {
+                            if show_wrap_btn {
                                 let fill = if self.wrap_enabled {
                                     p.accent
                                         .gamma_multiply(if dark { 0.22_f32 } else { 0.16_f32 })
@@ -583,7 +814,8 @@ impl ViewerShell {
                             }
 
                             if caps.searchable {
-                                if find_header_button(ui, &p, dark, self.find_open) {
+                                if find_header_button(ui, &p, dark, self.find_open, narrow_switcher)
+                                {
                                     toggled_find = true;
                                 }
                             }
@@ -662,7 +894,10 @@ impl ViewerShell {
                                 self.show_diagnostics = false;
                             }
 
-                            // Multi-view switcher pills (capped at 3 visible pills + compact ▾ overflow menu)
+                            // Multi-view switcher pills:
+                            // - Narrow panes (< 420px): collapse into a single sleek `View: <active> ▾` pill
+                            //   so the filename always retains >= 120px.
+                            // - Standard panes: up to 3 visible pills + compact ▾ overflow menu.
                             if !offers_snapshot.is_empty() {
                                 if has_right_actions {
                                     let (sep_r, _) = ui.allocate_exact_size(
@@ -678,59 +913,39 @@ impl ViewerShell {
                                     );
                                 }
 
-                                let visible_len =
-                                    offers_snapshot.len().min(MAX_VISIBLE_SWITCHER_PILLS);
-                                let visible_offers = &offers_snapshot[..visible_len];
-                                let overflow_offers = &offers_snapshot[visible_len..];
-
-                                if !overflow_offers.is_empty() {
-                                    let active_in_overflow =
-                                        overflow_offers.iter().find(|(id, _, _)| id == &active_id);
-                                    let is_overflow_active = active_in_overflow.is_some();
-                                    let btn_label = match active_in_overflow {
-                                        Some((_, lbl, _)) => format!("{lbl} ▾"),
-                                        None => format!("+{} ▾", overflow_offers.len()),
-                                    };
-                                    let fill = if is_overflow_active {
-                                        p.accent.gamma_multiply(if dark {
-                                            0.22_f32
-                                        } else {
-                                            0.16_f32
-                                        })
+                                if narrow_switcher {
+                                    let active_label = offers_snapshot
+                                        .iter()
+                                        .find(|(id, _, _)| id == &active_id)
+                                        .map(|(_, lbl, _)| lbl.as_str())
+                                        .unwrap_or_else(|| offers_snapshot[0].1.as_str());
+                                    let btn_label = format!("View: {active_label} ▾");
+                                    let fill = p.accent.gamma_multiply(if dark {
+                                        0.20_f32
                                     } else {
-                                        p.panel
-                                    };
-                                    let ink = if is_overflow_active {
-                                        p.ink_on(p.accent, fill)
-                                    } else {
-                                        p.ink_on(p.muted, fill)
-                                    };
-                                    let stroke = if is_overflow_active {
-                                        Stroke::new(0.95_f32, p.accent.gamma_multiply(0.55))
-                                    } else {
-                                        Stroke::new(0.85_f32, p.border)
-                                    };
-                                    let text = if is_overflow_active {
-                                        RichText::new(btn_label)
-                                            .size(11.5_f32)
-                                            .strong()
-                                            .color(ink)
-                                    } else {
-                                        RichText::new(btn_label).size(11.5_f32).color(ink)
-                                    };
-                                    let overflow_btn = ui
+                                        0.14_f32
+                                    });
+                                    let ink = p.ink_on(p.accent, fill);
+                                    let stroke =
+                                        Stroke::new(0.95_f32, p.accent.gamma_multiply(0.50));
+                                    let compact_btn = ui
                                         .add(
-                                            egui::Button::new(text)
-                                                .small()
-                                                .fill(fill)
-                                                .stroke(stroke)
-                                                .corner_radius(CornerRadius::same(5))
-                                                .min_size(egui::vec2(0.0_f32, 22.0_f32))
-                                                .wrap_mode(egui::TextWrapMode::Extend),
+                                            egui::Button::new(
+                                                RichText::new(btn_label)
+                                                    .size(11.5_f32)
+                                                    .strong()
+                                                    .color(ink),
+                                            )
+                                            .small()
+                                            .fill(fill)
+                                            .stroke(stroke)
+                                            .corner_radius(CornerRadius::same(5))
+                                            .min_size(egui::vec2(0.0_f32, 22.0_f32))
+                                            .wrap_mode(egui::TextWrapMode::Extend),
                                         )
                                         .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text("More views");
-                                    egui::Popup::from_toggle_button_response(&overflow_btn)
+                                        .on_hover_text("Switch active file view");
+                                    egui::Popup::from_toggle_button_response(&compact_btn)
                                         .id(overflow_popup_id)
                                         .gap(4.0_f32)
                                         .close_behavior(
@@ -740,7 +955,7 @@ impl ViewerShell {
                                         .show(|ui| {
                                             ui.spacing_mut().item_spacing.y = 2.0_f32;
                                             for (offer_id, offer_label, offer_desc) in
-                                                overflow_offers
+                                                &offers_snapshot
                                             {
                                                 let selected = offer_id == &active_id;
                                                 let row_label = if selected {
@@ -766,8 +981,9 @@ impl ViewerShell {
                                                             24.0_f32,
                                                         )),
                                                 );
-                                                let resp = resp
-                                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                                let resp = resp.on_hover_cursor(
+                                                    egui::CursorIcon::PointingHand,
+                                                );
                                                 let resp = if offer_desc.is_empty() {
                                                     resp
                                                 } else {
@@ -780,59 +996,220 @@ impl ViewerShell {
                                                     ui.close();
                                                 }
                                             }
+                                            if caps.wrappable || caps.zoomable {
+                                                ui.separator();
+                                                if caps.wrappable {
+                                                    let lbl = if self.wrap_enabled {
+                                                        "✓  Soft line wrap"
+                                                    } else {
+                                                        "    Soft line wrap"
+                                                    };
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                RichText::new(lbl)
+                                                                    .size(12.0_f32)
+                                                                    .color(p.text),
+                                                            )
+                                                            .frame(false)
+                                                            .min_size(egui::vec2(
+                                                                ui.available_width(),
+                                                                24.0_f32,
+                                                            )),
+                                                        )
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        toggled_wrap = true;
+                                                        ui.close();
+                                                    }
+                                                }
+                                                if caps.zoomable {
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                RichText::new("    Fit to canvas")
+                                                                    .size(12.0_f32)
+                                                                    .color(p.text),
+                                                            )
+                                                            .frame(false)
+                                                            .min_size(egui::vec2(
+                                                                ui.available_width(),
+                                                                24.0_f32,
+                                                            )),
+                                                        )
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        clicked_reset_zoom = true;
+                                                        ui.close();
+                                                    }
+                                                }
+                                            }
                                         });
-                                }
+                                } else {
+                                    let visible_len =
+                                        offers_snapshot.len().min(MAX_VISIBLE_SWITCHER_PILLS);
+                                    let visible_offers = &offers_snapshot[..visible_len];
+                                    let overflow_offers = &offers_snapshot[visible_len..];
 
-                                // Visible pills rendered in reverse order so visual left-to-right matches priority.
-                                for (offer_id, offer_label, offer_desc) in
-                                    visible_offers.iter().rev()
-                                {
-                                    let selected = offer_id == &active_id;
-                                    let fill = if selected {
-                                        p.accent.gamma_multiply(if dark {
-                                            0.22_f32
+                                    if !overflow_offers.is_empty() {
+                                        let active_in_overflow = overflow_offers
+                                            .iter()
+                                            .find(|(id, _, _)| id == &active_id);
+                                        let is_overflow_active = active_in_overflow.is_some();
+                                        let btn_label = match active_in_overflow {
+                                            Some((_, lbl, _)) => format!("{lbl} ▾"),
+                                            None => format!("+{} ▾", overflow_offers.len()),
+                                        };
+                                        let fill = if is_overflow_active {
+                                            p.accent.gamma_multiply(if dark {
+                                                0.22_f32
+                                            } else {
+                                                0.16_f32
+                                            })
                                         } else {
-                                            0.16_f32
-                                        })
-                                    } else {
-                                        p.panel
-                                    };
-                                    let ink = if selected {
-                                        p.ink_on(p.accent, fill)
-                                    } else {
-                                        p.ink_on(p.muted, fill)
-                                    };
-                                    let stroke = if selected {
-                                        Stroke::new(0.95_f32, p.accent.gamma_multiply(0.55))
-                                    } else {
-                                        Stroke::new(0.85_f32, p.border)
-                                    };
-                                    let text = if selected {
-                                        RichText::new(offer_label)
-                                            .size(11.5_f32)
-                                            .strong()
-                                            .color(ink)
-                                    } else {
-                                        RichText::new(offer_label).size(11.5_f32).color(ink)
-                                    };
-                                    let resp = ui
-                                        .add(
-                                            egui::Button::new(text)
-                                                .small()
-                                                .fill(fill)
-                                                .stroke(stroke)
-                                                .corner_radius(CornerRadius::same(5))
-                                                .min_size(egui::vec2(0.0_f32, 22.0_f32))
-                                                .wrap_mode(egui::TextWrapMode::Extend),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                    let resp = if offer_desc.is_empty() {
-                                        resp
-                                    } else {
-                                        resp.on_hover_text(offer_desc)
-                                    };
-                                    if resp.clicked() && !selected {
-                                        switch_to = Some(offer_id.clone());
+                                            p.panel
+                                        };
+                                        let ink = if is_overflow_active {
+                                            p.ink_on(p.accent, fill)
+                                        } else {
+                                            p.ink_on(p.muted, fill)
+                                        };
+                                        let stroke = if is_overflow_active {
+                                            Stroke::new(0.95_f32, p.accent.gamma_multiply(0.55))
+                                        } else {
+                                            Stroke::new(0.85_f32, p.border)
+                                        };
+                                        let text = if is_overflow_active {
+                                            RichText::new(btn_label)
+                                                .size(11.5_f32)
+                                                .strong()
+                                                .color(ink)
+                                        } else {
+                                            RichText::new(btn_label).size(11.5_f32).color(ink)
+                                        };
+                                        let overflow_btn = ui
+                                            .add(
+                                                egui::Button::new(text)
+                                                    .small()
+                                                    .fill(fill)
+                                                    .stroke(stroke)
+                                                    .corner_radius(CornerRadius::same(5))
+                                                    .min_size(egui::vec2(0.0_f32, 22.0_f32))
+                                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text("More views");
+                                        egui::Popup::from_toggle_button_response(&overflow_btn)
+                                            .id(overflow_popup_id)
+                                            .gap(4.0_f32)
+                                            .close_behavior(
+                                                egui::PopupCloseBehavior::CloseOnClickOutside,
+                                            )
+                                            .width(200.0_f32)
+                                            .show(|ui| {
+                                                ui.spacing_mut().item_spacing.y = 2.0_f32;
+                                                for (offer_id, offer_label, offer_desc) in
+                                                    overflow_offers
+                                                {
+                                                    let selected = offer_id == &active_id;
+                                                    let row_label = if selected {
+                                                        format!("✓  {offer_label}")
+                                                    } else {
+                                                        format!("    {offer_label}")
+                                                    };
+                                                    let rich = if selected {
+                                                        RichText::new(row_label)
+                                                            .size(12.0_f32)
+                                                            .strong()
+                                                            .color(p.ink(p.accent))
+                                                    } else {
+                                                        RichText::new(row_label)
+                                                            .size(12.0_f32)
+                                                            .color(p.text)
+                                                    };
+                                                    let resp = ui.add(
+                                                        egui::Button::new(rich)
+                                                            .frame(false)
+                                                            .min_size(egui::vec2(
+                                                                ui.available_width(),
+                                                                24.0_f32,
+                                                            )),
+                                                    );
+                                                    let resp = resp.on_hover_cursor(
+                                                        egui::CursorIcon::PointingHand,
+                                                    );
+                                                    let resp = if offer_desc.is_empty() {
+                                                        resp
+                                                    } else {
+                                                        resp.on_hover_text(offer_desc)
+                                                    };
+                                                    if resp.clicked() {
+                                                        if !selected {
+                                                            switch_to = Some(offer_id.clone());
+                                                        }
+                                                        ui.close();
+                                                    }
+                                                }
+                                            });
+                                    }
+
+                                    // Visible pills rendered in reverse order so visual left-to-right matches priority.
+                                    for (offer_id, offer_label, offer_desc) in
+                                        visible_offers.iter().rev()
+                                    {
+                                        let selected = offer_id == &active_id;
+                                        let fill = if selected {
+                                            p.accent.gamma_multiply(if dark {
+                                                0.22_f32
+                                            } else {
+                                                0.16_f32
+                                            })
+                                        } else {
+                                            p.panel
+                                        };
+                                        let ink = if selected {
+                                            p.ink_on(p.accent, fill)
+                                        } else {
+                                            p.ink_on(p.muted, fill)
+                                        };
+                                        let stroke = if selected {
+                                            Stroke::new(0.95_f32, p.accent.gamma_multiply(0.55))
+                                        } else {
+                                            Stroke::new(0.85_f32, p.border)
+                                        };
+                                        let text = if selected {
+                                            RichText::new(offer_label)
+                                                .size(11.5_f32)
+                                                .strong()
+                                                .color(ink)
+                                        } else {
+                                            RichText::new(offer_label).size(11.5_f32).color(ink)
+                                        };
+                                        let resp = ui
+                                            .add(
+                                                egui::Button::new(text)
+                                                    .small()
+                                                    .fill(fill)
+                                                    .stroke(stroke)
+                                                    .corner_radius(CornerRadius::same(5))
+                                                    .min_size(egui::vec2(0.0_f32, 22.0_f32))
+                                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        let resp = if offer_desc.is_empty() {
+                                            resp
+                                        } else {
+                                            resp.on_hover_text(offer_desc)
+                                        };
+                                        if resp.clicked() && !selected {
+                                            switch_to = Some(offer_id.clone());
+                                        }
                                     }
                                 }
                             }
@@ -917,23 +1294,140 @@ impl ViewerShell {
             _ => 320.0_f32,
         };
 
+        // Pre-compute bottom-right Info micro-pill & top-right Find overlay safe zones
+        // BEFORE rendering the view body so canvas-first viewers never collide with them.
+        let body_w = ui.available_width();
+        let pill_summary = format!("{} · {}", format_byte_size(probe_size), probe_encoding);
+        let has_prov = self.provenance.is_some();
+        let left_dot_w = if has_prov { 9.0_f32 } else { 0.0_f32 };
+        let measured_summary_w = egui::WidgetText::from(
+            RichText::new(&pill_summary).monospace().size(10.5_f32),
+        )
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::FontSelection::Default,
+        )
+        .size()
+        .x;
+        let ideal_pill_w = (9.0_f32 + left_dot_w + measured_summary_w + 22.5_f32).ceil();
+        let pre_pill_w = ideal_pill_w.min((body_w - 20.0_f32).max(60.0_f32));
+        let pre_find_open = self.find_open
+            && caps.searchable
+            && body_w >= 140.0_f32
+            && body_height >= 44.0_f32;
+        let pre_info_open = body_w >= 90.0_f32
+            && body_height >= 36.0_f32
+            && (!self.find_open || body_height >= 84.0_f32);
+        set_hud_safe_zones(
+            ui.ctx(),
+            HudSafeZones {
+                top_right_inset: if pre_find_open {
+                    FIND_OVERLAY_H + 14.0_f32
+                } else {
+                    0.0_f32
+                },
+                bottom_right_width: if pre_info_open {
+                    pre_pill_w + 10.0_f32
+                } else {
+                    0.0_f32
+                },
+                bottom_right_height: if pre_info_open {
+                    INFO_PILL_H + 10.0_f32
+                } else {
+                    0.0_f32
+                },
+            },
+        );
+
         let mut view_actions: Vec<ShellAction> = Vec::new();
         let mut view_chips: Vec<MetadataChip> = Vec::new();
+        let mut cancelled_pending = false;
         let body_salt = self.id_salt.with(
-            self.outcome
+            self.pending_render
                 .as_ref()
-                .map(|o| o.active_id.as_str())
+                .map(|j| j.target_id.as_str())
+                .or_else(|| self.outcome.as_ref().map(|o| o.active_id.as_str()))
                 .unwrap_or("none"),
         );
 
         let body_resp = ui.allocate_ui_with_layout(
-            egui::vec2(ui.available_width(), body_height),
+            egui::vec2(body_w, body_height),
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
                 ui.spacing_mut().item_spacing = saved_spacing;
                 ui.set_min_size(egui::vec2(ui.available_width(), body_height));
                 ui.set_max_height(body_height);
-                if let Some(outcome) = self.outcome.as_mut() {
+                if let Some(job) = self.pending_render.as_ref() {
+                    let elapsed_s = job.started_at.elapsed().as_secs();
+                    let status_line = if elapsed_s > 0 {
+                        format!("Running {}… ({elapsed_s}s)", job.label)
+                    } else {
+                        format!("Running {}…", job.label)
+                    };
+                    egui::Frame::new()
+                        .fill(p.panel)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(16))
+                        .show(ui, |ui| {
+                            ui.set_min_size(ui.available_size());
+                            let status_w = egui::WidgetText::from(
+                                RichText::new(&status_line).size(theme::BODY_TEXT - 1.0_f32),
+                            )
+                            .into_galley(
+                                ui,
+                                Some(egui::TextWrapMode::Extend),
+                                f32::INFINITY,
+                                egui::FontSelection::Default,
+                            )
+                            .size()
+                            .x;
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(((body_height - 108.0_f32) * 0.42_f32).max(16.0_f32));
+                                ui.horizontal(|ui| {
+                                    let row_w = (16.0_f32 + 8.0_f32 + status_w)
+                                        .min(ui.available_width());
+                                    let pad =
+                                        ((ui.available_width() - row_w) * 0.5_f32).max(0.0_f32);
+                                    ui.add_space(pad);
+                                    design::inline_calm_spinner(ui, 16.0_f32, p.accent);
+                                    ui.add_space(6.0_f32);
+                                    ui.label(
+                                        RichText::new(status_line)
+                                            .size(theme::BODY_TEXT - 1.0_f32)
+                                            .color(p.text),
+                                    );
+                                });
+                                ui.add_space(6.0_f32);
+                                ui.label(
+                                    RichText::new(
+                                        "Executing sandboxed external renderer in background",
+                                    )
+                                    .size(theme::SMALL_TEXT - 1.0_f32)
+                                    .color(p.muted),
+                                );
+                                ui.add_space(10.0_f32);
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Cancel")
+                                                .size(12.0_f32)
+                                                .color(p.ink_on(p.text, p.header)),
+                                        )
+                                        .fill(p.header)
+                                        .stroke(Stroke::new(0.9_f32, p.border))
+                                        .corner_radius(CornerRadius::same(6)),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    cancelled_pending = true;
+                                }
+                            });
+                        });
+                } else if let Some(outcome) = self.outcome.as_mut() {
                     ui.push_id(body_salt, |ui| {
                         outcome.view.ui(ui, &mut view_actions);
                     });
@@ -957,6 +1451,26 @@ impl ViewerShell {
                 }
             },
         );
+        // Reset HUD safe zones immediately after body render so sibling surfaces are unaffected.
+        set_hud_safe_zones(ui.ctx(), HudSafeZones::default());
+
+        if cancelled_pending {
+            self.cancel_pending_render();
+            if self.outcome.is_none() {
+                if let Some(input) = self.input.clone() {
+                    let offers = self.registry.match_all(&input.probe, self.profile);
+                    match self.render_sync_non_external(&input, None, &offers, self.profile) {
+                        Ok(outcome) => {
+                            self.outcome = Some(outcome);
+                            self.error = None;
+                        }
+                        Err(_) => {
+                            self.error = Some("External renderer cancelled.".into());
+                        }
+                    }
+                }
+            }
+        }
         let body_rect = body_resp.response.rect;
         ui.spacing_mut().item_spacing = saved_spacing;
 
@@ -1182,22 +1696,7 @@ impl ViewerShell {
         if show_info_pill {
             let info_popup_id = self.id_salt.with("file-info-popover");
             let popup_open = egui::Popup::is_id_open(ui.ctx(), info_popup_id);
-            let pill_summary = format!("{} · {}", format_byte_size(probe_size), probe_encoding);
-            let has_prov = self.provenance.is_some();
             let prov_verified = self.provenance.as_ref().is_some_and(|pr| pr.verified);
-            let left_dot_w = if has_prov { 9.0_f32 } else { 0.0_f32 };
-            let measured_summary_w = egui::WidgetText::from(
-                RichText::new(&pill_summary).monospace().size(10.5_f32),
-            )
-            .into_galley(
-                ui,
-                Some(egui::TextWrapMode::Extend),
-                f32::INFINITY,
-                egui::FontSelection::Default,
-            )
-            .size()
-            .x;
-            let ideal_pill_w = (9.0_f32 + left_dot_w + measured_summary_w + 22.5_f32).ceil();
             let pill_w = ideal_pill_w.min((body_rect.width() - 20.0_f32).max(60.0_f32));
             let pill_rect = egui::Rect::from_min_size(
                 egui::pos2(
@@ -1512,7 +2011,13 @@ impl ViewerShell {
     }
 }
 
-fn find_header_button(ui: &mut egui::Ui, p: &theme::Palette, dark: bool, active: bool) -> bool {
+fn find_header_button(
+    ui: &mut egui::Ui,
+    p: &theme::Palette,
+    dark: bool,
+    active: bool,
+    compact_icon_only: bool,
+) -> bool {
     let fill = if active {
         p.accent.gamma_multiply(if dark { 0.22_f32 } else { 0.16_f32 })
     } else {
@@ -1528,14 +2033,22 @@ fn find_header_button(ui: &mut egui::Ui, p: &theme::Palette, dark: bool, active:
     } else {
         Stroke::new(0.85_f32, p.border)
     };
-    let galley = egui::WidgetText::from(RichText::new("Find").size(11.5_f32).color(ink))
-        .into_galley(
-            ui,
-            Some(egui::TextWrapMode::Extend),
-            f32::INFINITY,
-            egui::FontSelection::Default,
-        );
-    let width = (22.0_f32 + galley.size().x + 6.0_f32).ceil();
+    let galley = if compact_icon_only {
+        None
+    } else {
+        Some(
+            egui::WidgetText::from(RichText::new("Find").size(11.5_f32).color(ink)).into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::FontSelection::Default,
+            ),
+        )
+    };
+    let width = match &galley {
+        Some(g) => (22.0_f32 + g.size().x + 6.0_f32).ceil(),
+        None => 24.0_f32,
+    };
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 22.0_f32), egui::Sense::click());
     resp.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Button, true, active, "Find in file")
@@ -1558,19 +2071,26 @@ fn find_header_button(ui: &mut egui::Ui, p: &theme::Palette, dark: bool, active:
         final_stroke,
         egui::StrokeKind::Inside,
     );
+    let icon_cx = if galley.is_some() {
+        rect.left() + 11.0_f32
+    } else {
+        rect.center().x
+    };
     let icon_rect = egui::Rect::from_center_size(
-        egui::pos2(rect.left() + 11.0_f32, rect.center().y),
+        egui::pos2(icon_cx, rect.center().y),
         egui::vec2(11.0_f32, 11.0_f32),
     );
     theme::paint_icon(painter, icon_rect, theme::Icon::Search, ink);
-    painter.galley(
-        egui::pos2(
-            rect.left() + 20.0_f32,
-            rect.center().y - galley.size().y * 0.5_f32,
-        ),
-        galley,
-        ink,
-    );
+    if let Some(galley) = galley {
+        painter.galley(
+            egui::pos2(
+                rect.left() + 20.0_f32,
+                rect.center().y - galley.size().y * 0.5_f32,
+            ),
+            galley,
+            ink,
+        );
+    }
     let tip = if cfg!(target_os = "macos") {
         "Find in file (⌘F)"
     } else {

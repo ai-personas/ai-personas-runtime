@@ -1,11 +1,22 @@
 use super::{failure, relative, workspace, Invocation, Outcome, Result, STANDARD};
 use base64::Engine as _;
 use serde_json::{json, Value};
-use wasmi::{ExternType, Linker, Store};
+use wasmi::{ExternType, Linker, ResourceLimiter, Store, StoreLimits, StoreLimitsBuilder};
 use wasmi_wasi::{
     wasi_common::pipe::{ReadPipe, WritePipe},
-    Dir, WasiCtxBuilder,
+    Dir, WasiCtx, WasiCtxBuilder,
 };
+
+const WASI_FUEL_BUDGET: u64 = 2_000_000_000;
+const WASI_MAX_MEMORY_BYTES: usize = 256 * 1024 * 1024;
+const WASI_MAX_TABLE_ELEMENTS: usize = 100_000;
+const WASI_MAX_INSTANCES: usize = 16;
+const WASI_MAX_MEMORIES: usize = 4;
+
+struct WasiStoreState {
+    wasi: WasiCtx,
+    limits: StoreLimits,
+}
 
 pub(super) fn validate(bytes: &[u8]) -> Result<Value> {
     let (_, module) = crate::computation::compile(bytes).map_err(failure)?;
@@ -63,9 +74,23 @@ pub fn worker() -> Result<()> {
             Dir::open_ambient_dir(dir.path(), wasmi_wasi::ambient_authority())?,
             ".",
         )?;
-    let mut store = Store::new(&engine, ctx.build());
+    let limits = StoreLimitsBuilder::new()
+        .memory_size(WASI_MAX_MEMORY_BYTES)
+        .table_elements(WASI_MAX_TABLE_ELEMENTS)
+        .instances(WASI_MAX_INSTANCES)
+        .memories(WASI_MAX_MEMORIES)
+        .build();
+    let mut store = Store::new(
+        &engine,
+        WasiStoreState {
+            wasi: ctx.build(),
+            limits,
+        },
+    );
+    store.limiter(|state| &mut state.limits as &mut dyn ResourceLimiter);
+    store.set_fuel(WASI_FUEL_BUDGET)?;
     let mut linker = Linker::new(&engine);
-    wasmi_wasi::add_to_linker(&mut linker, |ctx| ctx)?;
+    wasmi_wasi::add_to_linker(&mut linker, |state: &mut WasiStoreState| &mut state.wasi)?;
     let result = linker
         .instantiate_and_start(&mut store, &module)
         .and_then(|instance| {

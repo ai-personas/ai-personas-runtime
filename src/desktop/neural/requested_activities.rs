@@ -237,7 +237,11 @@ impl Window {
                     .show(ui, |ui| {
                         let Some(result) = &self.report else {
                             ui.horizontal(|ui| {
-                                ui.spinner();
+                                design::inline_calm_spinner(
+                                    ui,
+                                    14.0_f32,
+                                    theme::palette(ui).accent,
+                                );
                                 ui.weak("Loading requested activities…");
                             });
                             return;

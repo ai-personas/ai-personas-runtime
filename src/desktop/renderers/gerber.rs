@@ -9,8 +9,8 @@ use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 
 use eframe::egui::{
-    self, Color32, CornerRadius, CursorIcon, FontId, Margin, Pos2, Rect, RichText, Sense, Shape,
-    Stroke, StrokeKind, TextureId, Ui, Vec2,
+    self, Align, Color32, CornerRadius, CursorIcon, FontId, Margin, Pos2, Rect, RichText, Sense,
+    Shape, Stroke, StrokeKind, TextureId, Ui, UiBuilder, Vec2,
 };
 
 use super::kicad::geom::{triangulate_polygon, BBox};
@@ -19,6 +19,7 @@ use super::{
     RendererDescriptor, RendererGroup, RendererRegistry, ShellAction, ViewCapabilities,
     ViewCommand,
 };
+use crate::desktop::theme;
 
 const MAX_GERBER_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_PRIMITIVES: usize = 50_000;
@@ -28,31 +29,116 @@ const MAX_REGION_VERTS: usize = 4_096;
 const MIN_ZOOM: f32 = 0.15;
 const MAX_ZOOM: f32 = 64.0;
 const FIT_PAD_PX: f64 = 28.0;
-const HEADER_HEIGHT: f32 = 28.0;
 const HUD_INSET: f32 = 10.0;
 
-// Dark PCB substrate and chrome tokens
-const PCB_SUBSTRATE: Color32 = Color32::from_rgb(0x0D, 0x15, 0x12);
-const DRILL_CORE: Color32 = Color32::from_rgb(0x07, 0x0C, 0x0A);
-const HEADER_BG: Color32 = Color32::from_rgb(0x12, 0x1D, 0x19);
-const HEADER_BORDER: Color32 = Color32::from_rgb(0x23, 0x36, 0x2E);
-const HEADER_TEXT: Color32 = Color32::from_rgb(0xE6, 0xE8, 0xE2);
-const HEADER_MUTED: Color32 = Color32::from_rgb(0x9A, 0xAC, 0xA3);
-const GRID_MINOR: Color32 = Color32::from_rgba_premultiplied(9, 12, 11, 18);
-const GRID_MAJOR: Color32 = Color32::from_rgba_premultiplied(18, 25, 21, 36);
-const BOUNDS_GUIDE: Color32 = Color32::from_rgba_premultiplied(27, 27, 26, 30);
-
-// Role-aware PCB layer colors
+// Role-aware PCB badge fallback tokens (used for metadata chips)
 const COLOR_TOP_COPPER: Color32 = Color32::from_rgb(0xC8, 0x75, 0x33);
 const COLOR_BOT_COPPER: Color32 = Color32::from_rgb(0x3B, 0x82, 0xC4);
 const COLOR_INNER_COPPER: Color32 = Color32::from_rgb(0xD4, 0xA3, 0x4A);
-const COLOR_MASK_FILL: Color32 = Color32::from_rgba_premultiplied(26, 106, 70, 195);
 const COLOR_MASK_BADGE: Color32 = Color32::from_rgb(0x22, 0x8B, 0x5B);
 const COLOR_SILK: Color32 = Color32::from_rgb(0xE8, 0xE6, 0xDF);
 const COLOR_PASTE: Color32 = Color32::from_rgb(0xB8, 0xC0, 0xC8);
 const COLOR_EDGE: Color32 = Color32::from_rgb(0xE6, 0xA8, 0x35);
 const COLOR_DRILL_PTH: Color32 = Color32::from_rgb(0xD9, 0x53, 0x4F);
 const COLOR_DRILL_NPTH: Color32 = Color32::from_rgb(0xE8, 0x9B, 0x3C);
+
+/// Theme-native Gerber/Excellon palette calibrated for both Graphite Dark
+/// (matte boardroom slate + luminous copper) and Paper Light (warm drafting
+/// vellum + crisp etched copper/ink, WCAG AA contrast).
+#[derive(Clone, Copy)]
+struct GerberTheme {
+    dark: bool,
+    substrate: Color32,
+    drill_core: Color32,
+    grid_minor: Color32,
+    grid_major: Color32,
+    bounds_guide: Color32,
+    hud_bg: Color32,
+    hud_border: Color32,
+    hud_text: Color32,
+    hud_muted: Color32,
+    hud_accent: Color32,
+    hud_active_bg: Color32,
+    hud_hover_bg: Color32,
+    scale_fill_a: Color32,
+    scale_fill_b: Color32,
+}
+
+impl GerberTheme {
+    fn from_palette(p: theme::Palette) -> Self {
+        if p.dark {
+            Self {
+                dark: true,
+                substrate: Color32::from_rgb(20, 22, 26),
+                drill_core: Color32::from_rgb(12, 14, 17),
+                grid_minor: Color32::from_rgba_unmultiplied(154, 162, 172, 18),
+                grid_major: Color32::from_rgba_unmultiplied(182, 190, 202, 38),
+                bounds_guide: Color32::from_rgba_unmultiplied(212, 216, 222, 58),
+                hud_bg: Color32::from_rgba_unmultiplied(22, 24, 28, 220),
+                hud_border: Color32::from_rgba_unmultiplied(92, 96, 106, 180),
+                hud_text: Color32::from_rgb(238, 236, 230),
+                hud_muted: Color32::from_rgb(172, 174, 180),
+                hud_accent: p.accent,
+                hud_active_bg: Color32::from_rgba_unmultiplied(244, 174, 139, 36),
+                hud_hover_bg: Color32::from_rgba_unmultiplied(255, 252, 246, 24),
+                scale_fill_a: p.accent,
+                scale_fill_b: Color32::from_rgb(56, 60, 68),
+            }
+        } else {
+            Self {
+                dark: false,
+                substrate: Color32::from_rgb(246, 243, 236),
+                drill_core: Color32::from_rgb(232, 228, 218),
+                grid_minor: Color32::from_rgba_unmultiplied(108, 104, 96, 28),
+                grid_major: Color32::from_rgba_unmultiplied(88, 84, 76, 56),
+                bounds_guide: Color32::from_rgba_unmultiplied(74, 70, 62, 96),
+                hud_bg: Color32::from_rgba_unmultiplied(250, 248, 242, 236),
+                hud_border: Color32::from_rgba_unmultiplied(166, 162, 152, 195),
+                hud_text: Color32::from_rgb(34, 35, 32),
+                hud_muted: Color32::from_rgb(92, 93, 86),
+                hud_accent: p.accent,
+                hud_active_bg: Color32::from_rgba_unmultiplied(144, 63, 41, 28),
+                hud_hover_bg: Color32::from_rgba_unmultiplied(34, 32, 28, 18),
+                scale_fill_a: p.accent,
+                scale_fill_b: Color32::from_rgb(212, 207, 196),
+            }
+        }
+    }
+
+    fn layer_color(self, role: LayerRole) -> Color32 {
+        if self.dark {
+            match role {
+                LayerRole::TopCopper | LayerRole::GenericGerber => {
+                    Color32::from_rgb(218, 128, 62)
+                }
+                LayerRole::BottomCopper => Color32::from_rgb(82, 156, 224),
+                LayerRole::InnerCopper => Color32::from_rgb(226, 178, 86),
+                LayerRole::TopMask | LayerRole::BottomMask => {
+                    Color32::from_rgba_unmultiplied(46, 164, 114, 200)
+                }
+                LayerRole::TopSilk | LayerRole::BottomSilk => Color32::from_rgb(236, 234, 226),
+                LayerRole::TopPaste | LayerRole::BottomPaste => Color32::from_rgb(184, 194, 204),
+                LayerRole::EdgeOutline => Color32::from_rgb(238, 178, 68),
+                LayerRole::DrillPth => Color32::from_rgb(232, 98, 94),
+                LayerRole::DrillNpth => Color32::from_rgb(238, 162, 74),
+            }
+        } else {
+            match role {
+                LayerRole::TopCopper | LayerRole::GenericGerber => Color32::from_rgb(168, 78, 26),
+                LayerRole::BottomCopper => Color32::from_rgb(32, 96, 168),
+                LayerRole::InnerCopper => Color32::from_rgb(152, 104, 18),
+                LayerRole::TopMask | LayerRole::BottomMask => {
+                    Color32::from_rgba_unmultiplied(24, 118, 78, 195)
+                }
+                LayerRole::TopSilk | LayerRole::BottomSilk => Color32::from_rgb(36, 38, 35),
+                LayerRole::TopPaste | LayerRole::BottomPaste => Color32::from_rgb(86, 94, 102),
+                LayerRole::EdgeOutline => Color32::from_rgb(164, 96, 14),
+                LayerRole::DrillPth => Color32::from_rgb(176, 46, 44),
+                LayerRole::DrillNpth => Color32::from_rgb(168, 92, 18),
+            }
+        }
+    }
+}
 
 /// Built-in visual renderer for RS-274X Gerber artwork and Excellon CNC drill files.
 pub struct GerberCanvasRenderer {
@@ -217,24 +303,17 @@ impl LayerRole {
         }
     }
 
-    fn paint_color(self) -> Color32 {
+    fn badge_color(self) -> Color32 {
         match self {
             Self::TopCopper | Self::GenericGerber => COLOR_TOP_COPPER,
             Self::BottomCopper => COLOR_BOT_COPPER,
             Self::InnerCopper => COLOR_INNER_COPPER,
-            Self::TopMask | Self::BottomMask => COLOR_MASK_FILL,
+            Self::TopMask | Self::BottomMask => COLOR_MASK_BADGE,
             Self::TopSilk | Self::BottomSilk => COLOR_SILK,
             Self::TopPaste | Self::BottomPaste => COLOR_PASTE,
             Self::EdgeOutline => COLOR_EDGE,
             Self::DrillPth => COLOR_DRILL_PTH,
             Self::DrillNpth => COLOR_DRILL_NPTH,
-        }
-    }
-
-    fn badge_color(self) -> Color32 {
-        match self {
-            Self::TopMask | Self::BottomMask => COLOR_MASK_BADGE,
-            other => other.paint_color(),
         }
     }
 }
@@ -2050,7 +2129,10 @@ struct GerberCanvasView {
     zoom: f32,
     pan: Vec2,
     show_grid: bool,
+    invert_polarity: bool,
     cursor_world: Option<[f64; 2]>,
+    prev_hud_rect: Option<Rect>,
+    prev_scale_rect: Option<Rect>,
 }
 
 impl GerberCanvasView {
@@ -2061,7 +2143,10 @@ impl GerberCanvasView {
             zoom: 1.0,
             pan: Vec2::ZERO,
             show_grid: true,
+            invert_polarity: false,
             cursor_world: None,
+            prev_hud_rect: None,
+            prev_scale_rect: None,
         }
     }
 
@@ -2115,177 +2200,18 @@ impl GerberCanvasView {
         }
     }
 
-    fn render_header_strip(&mut self, ui: &mut Ui) {
-        let role_color = self.doc.role.badge_color();
-        let show_grid = self.show_grid;
-        let zoom_pct = (self.zoom * 100.0_f32).round() as i32;
-        let mut want_reset = false;
-        let mut toggle_grid = false;
-
-        let frame_resp = egui::Frame::new()
-            .fill(HEADER_BG)
-            .inner_margin(Margin::symmetric(10, 2))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().interact_size.y = 22.0_f32;
-                ui.spacing_mut().button_padding = Vec2::new(6.0_f32, 1.0_f32);
-                egui::Sides::new()
-                    .shrink_left()
-                    .spacing(8.0_f32)
-                    .height(HEADER_HEIGHT - 4.0_f32)
-                    .show(
-                        ui,
-                        |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0_f32;
-                            // Swatch dot (painted vector circle)
-                            let (dot_rect, _) =
-                                ui.allocate_exact_size(Vec2::new(8.0_f32, 8.0_f32), Sense::hover());
-                            ui.painter()
-                                .circle_filled(dot_rect.center(), 4.0_f32, role_color);
-
-                            ui.label(
-                                RichText::new(self.doc.role.label())
-                                    .size(11.5_f32)
-                                    .strong()
-                                    .color(role_color),
-                            );
-
-                            sep_dot(ui);
-                            ui.label(
-                                RichText::new(self.doc.units.short_label())
-                                    .monospace()
-                                    .size(11.0_f32)
-                                    .color(HEADER_TEXT),
-                            );
-
-                            if self.doc.bounds.valid {
-                                sep_dot(ui);
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{:.1} \u{00D7} {:.1} mm",
-                                        self.doc.bounds.width(),
-                                        self.doc.bounds.height()
-                                    ))
-                                    .monospace()
-                                    .size(11.0_f32)
-                                    .color(HEADER_TEXT),
-                                );
-                            }
-
-                            sep_dot(ui);
-                            let tool_text = match self.doc.kind {
-                                CamKind::Gerber => plural_count(
-                                    self.doc.aperture_or_tool_count,
-                                    "aperture",
-                                    "apertures",
-                                ),
-                                CamKind::Excellon => {
-                                    plural_count(self.doc.aperture_or_tool_count, "tool", "tools")
-                                }
-                            };
-                            ui.label(
-                                RichText::new(tool_text)
-                                    .monospace()
-                                    .size(10.8_f32)
-                                    .color(HEADER_MUTED),
-                            );
-
-                            sep_dot(ui);
-                            let counts_text = match self.doc.kind {
-                                CamKind::Gerber => {
-                                    let mut s = format!(
-                                        "{} \u{00B7} {}",
-                                        plural_count(self.doc.draw_count, "draw", "draws"),
-                                        plural_count(self.doc.flash_count, "flash", "flashes"),
-                                    );
-                                    if self.doc.region_count > 0 {
-                                        s.push_str(" \u{00B7} ");
-                                        s.push_str(&plural_count(
-                                            self.doc.region_count,
-                                            "region",
-                                            "regions",
-                                        ));
-                                    }
-                                    s
-                                }
-                                CamKind::Excellon => {
-                                    let mut s = plural_count(self.doc.hit_count, "hit", "hits");
-                                    if self.doc.slot_count > 0 {
-                                        s.push_str(" \u{00B7} ");
-                                        s.push_str(&plural_count(
-                                            self.doc.slot_count,
-                                            "slot",
-                                            "slots",
-                                        ));
-                                    }
-                                    s
-                                }
-                            };
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(counts_text)
-                                        .monospace()
-                                        .size(10.8_f32)
-                                        .color(HEADER_MUTED),
-                                )
-                                .truncate(),
-                            );
-
-                            if self.doc.capped {
-                                sep_dot(ui);
-                                ui.label(
-                                    RichText::new("Capped")
-                                        .size(10.5_f32)
-                                        .strong()
-                                        .color(COLOR_EDGE),
-                                );
-                            }
-                        },
-                        |ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0_f32;
-                            let fit_resp = header_btn(ui, "Fit", false)
-                                .on_hover_text("Reset zoom and center layer (double-click or 0)");
-                            if fit_resp.clicked() {
-                                want_reset = true;
-                            }
-                            let grid_resp = header_btn(ui, "Grid", show_grid)
-                                .on_hover_text("Toggle metric grid (G)");
-                            if grid_resp.clicked() {
-                                toggle_grid = true;
-                            }
-                            ui.label(
-                                RichText::new(format!("{zoom_pct}%"))
-                                    .monospace()
-                                    .size(10.5_f32)
-                                    .color(HEADER_MUTED),
-                            );
-                        },
-                    );
-            })
-            .response;
-
-        if want_reset {
-            self.reset_view();
-        }
-        if toggle_grid {
-            self.show_grid = !self.show_grid;
-        }
-
-        let hr = frame_resp.rect;
-        ui.painter().line_segment(
-            [
-                Pos2::new(hr.left(), hr.bottom() - 0.5_f32),
-                Pos2::new(hr.right(), hr.bottom() - 0.5_f32),
-            ],
-            Stroke::new(1.0_f32, HEADER_BORDER),
-        );
-    }
-
-    fn paint_canvas(&self, painter: &egui::Painter, rect: Rect, xf: &CamViewport) {
-        painter.rect_filled(rect, CornerRadius::ZERO, PCB_SUBSTRATE);
+    fn paint_canvas(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        xf: &CamViewport,
+        gt: GerberTheme,
+        br_reserve: f32,
+    ) -> Option<Rect> {
+        painter.rect_filled(rect, CornerRadius::ZERO, gt.substrate);
 
         if self.show_grid {
-            paint_metric_grid(painter, rect, xf);
+            paint_metric_grid(painter, rect, xf, gt);
         }
 
         let has_geom = !self.doc.gerber_prims.is_empty()
@@ -2296,46 +2222,68 @@ impl GerberCanvasView {
             let msg = painter.layout_no_wrap(
                 "No geometry primitives in layer".to_owned(),
                 FontId::proportional(13.0_f32),
-                HEADER_MUTED,
+                gt.hud_muted,
             );
             let pos = Pos2::new(
                 rect.center().x - msg.size().x * 0.5,
                 rect.center().y - msg.size().y * 0.5,
             );
-            painter.galley(pos, msg, HEADER_MUTED);
-            return;
+            painter.galley(pos, msg, gt.hud_muted);
+            return None;
         }
 
-        if self.doc.bounds.valid && self.doc.role != LayerRole::EdgeOutline {
+        let fg = gt.layer_color(self.doc.role);
+        let (dark_col, clear_col) = if self.invert_polarity {
+            (gt.substrate, fg)
+        } else {
+            (fg, gt.substrate)
+        };
+
+        if self.doc.bounds.valid {
             let sr = xf.rect_to_screen(self.doc.bounds);
-            if sr.width() >= 4.0 && sr.height() >= 4.0 {
+            if self.invert_polarity && self.doc.kind == CamKind::Gerber {
+                // Negative polarity plane: flood board envelope with layer ink so Dark
+                // primitives render as crisp clearances.
+                let plane_rect = sr.expand(4.0_f32).intersect(rect);
+                if plane_rect.width() > 0.0 && plane_rect.height() > 0.0 {
+                    painter.rect_filled(plane_rect, CornerRadius::ZERO, fg);
+                }
+            }
+            if self.doc.role != LayerRole::EdgeOutline && sr.width() >= 4.0 && sr.height() >= 4.0 {
                 painter.rect_stroke(
                     sr,
                     CornerRadius::ZERO,
-                    Stroke::new(0.8_f32, BOUNDS_GUIDE),
+                    Stroke::new(0.8_f32, gt.bounds_guide),
                     StrokeKind::Outside,
                 );
             }
         }
 
-        let fg = self.doc.role.paint_color();
         match self.doc.kind {
             CamKind::Gerber => {
                 for prim in &self.doc.gerber_prims {
-                    paint_gerber_prim(painter, xf, prim, fg);
+                    paint_gerber_prim(painter, xf, prim, dark_col, clear_col);
                 }
             }
             CamKind::Excellon => {
+                let drill_ring = if self.invert_polarity {
+                    gt.hud_text
+                } else {
+                    fg
+                };
                 for slot in &self.doc.drill_slots {
-                    paint_drill_slot(painter, xf, slot, fg);
+                    paint_drill_slot(painter, xf, slot, drill_ring);
                 }
                 for hit in &self.doc.drill_hits {
-                    paint_drill_hit(painter, xf, hit, fg);
+                    paint_drill_hit(painter, xf, hit, drill_ring, gt.drill_core);
                 }
             }
         }
 
-        paint_scale_and_cursor_hud(painter, rect, xf, self.cursor_world);
+        // Top-left crisp floating layer role micro-badge (canvas-first; replaces the legacy top bar).
+        paint_layer_badge_hud(painter, rect, &self.doc, fg, gt);
+
+        paint_scale_and_cursor_hud(painter, rect, xf, self.cursor_world, gt, br_reserve)
     }
 }
 
@@ -2415,11 +2363,10 @@ impl RenderedView for GerberCanvasView {
     }
 
     fn ui(&mut self, ui: &mut Ui, _actions: &mut Vec<ShellAction>) {
-        let saved_spacing = ui.spacing().item_spacing;
-        ui.spacing_mut().item_spacing.y = 0.0_f32;
-        self.render_header_strip(ui);
-        ui.spacing_mut().item_spacing = saved_spacing;
+        let p = theme::palette(ui);
+        let gt = GerberTheme::from_palette(p);
 
+        // Full-bleed edge-to-edge canvas (0px top bar chrome).
         let avail = ui.available_rect_before_wrap();
         let canvas_rect = Rect::from_min_size(
             avail.min,
@@ -2431,8 +2378,9 @@ impl RenderedView for GerberCanvasView {
             self.pan = Vec2::ZERO;
         }
 
-        if !ui.ctx().wants_keyboard_input() && !egui::Popup::is_any_open(ui.ctx()) {
-            let (zoom_in, zoom_out, fit_key, grid_key) = ui.input_mut(|i| {
+        let popup_open = egui::Popup::is_any_open(ui.ctx());
+        if !ui.ctx().wants_keyboard_input() && !popup_open {
+            let (zoom_in, zoom_out, fit_key, grid_key, pol_key) = ui.input_mut(|i| {
                 let zoom_in = i.consume_key(egui::Modifiers::NONE, egui::Key::Plus)
                     || i.consume_key(egui::Modifiers::SHIFT, egui::Key::Plus)
                     || i.consume_key(egui::Modifiers::NONE, egui::Key::Equals)
@@ -2441,7 +2389,8 @@ impl RenderedView for GerberCanvasView {
                     || i.consume_key(egui::Modifiers::SHIFT, egui::Key::Minus);
                 let fit_key = i.consume_key(egui::Modifiers::NONE, egui::Key::Num0);
                 let grid_key = i.consume_key(egui::Modifiers::NONE, egui::Key::G);
-                (zoom_in, zoom_out, fit_key, grid_key)
+                let pol_key = i.consume_key(egui::Modifiers::NONE, egui::Key::P);
+                (zoom_in, zoom_out, fit_key, grid_key, pol_key)
             });
             if fit_key {
                 self.reset_view();
@@ -2453,19 +2402,32 @@ impl RenderedView for GerberCanvasView {
             if grid_key {
                 self.show_grid = !self.show_grid;
             }
+            if pol_key {
+                self.invert_polarity = !self.invert_polarity;
+            }
         }
 
         let mut response = ui.allocate_rect(canvas_rect, Sense::click_and_drag());
+        let (pointer_pos, press_origin) =
+            ui.input(|i| (i.pointer.hover_pos(), i.pointer.press_origin()));
+        let interact_pos = response.interact_pointer_pos();
+        let in_hud = |pos: Pos2| {
+            self.prev_hud_rect.is_some_and(|r| r.contains(pos))
+                || self.prev_scale_rect.is_some_and(|r| r.contains(pos))
+        };
+        let pointer_over_hud = popup_open || pointer_pos.is_some_and(in_hud);
+        let press_in_hud =
+            popup_open || press_origin.is_some_and(in_hud) || interact_pos.is_some_and(in_hud);
 
-        if response.dragged() {
+        if response.dragged() && !press_in_hud {
             self.fit_mode = false;
             self.pan += ui.input(|i| i.pointer.delta());
             response = response.on_hover_cursor(CursorIcon::Grabbing);
-        } else if response.hovered() {
+        } else if response.hovered() && !pointer_over_hud {
             response = response.on_hover_cursor(CursorIcon::Grab);
         }
 
-        if response.hovered() {
+        if response.hovered() && !pointer_over_hud {
             let (zoom_delta, scroll_y) =
                 ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta.y));
             let factor = if (zoom_delta - 1.0_f32).abs() > 1e-4_f32 {
@@ -2488,7 +2450,7 @@ impl RenderedView for GerberCanvasView {
             }
         }
 
-        if response.double_clicked() {
+        if response.double_clicked() && !press_in_hud && !pointer_over_hud {
             self.reset_view();
         }
 
@@ -2516,10 +2478,200 @@ impl RenderedView for GerberCanvasView {
             }
         }
 
-        self.cursor_world = response.hover_pos().map(|hp| xf.to_world(hp));
+        self.cursor_world = if pointer_over_hud {
+            None
+        } else {
+            response.hover_pos().map(|hp| xf.to_world(hp))
+        };
 
+        let safe = super::shell::hud_safe_zones(ui.ctx());
+        let br_reserve = if safe.bottom_right_width > 0.0_f32 {
+            safe.bottom_right_width + 8.0_f32
+        } else {
+            0.0_f32
+        };
         let painter = ui.painter_at(canvas_rect);
-        self.paint_canvas(&painter, canvas_rect, &xf);
+        let scale_rect = self.paint_canvas(&painter, canvas_rect, &xf, gt, br_reserve);
+        self.prev_scale_rect = scale_rect;
+
+        // Unified floating bottom-center glass HUD pill:
+        // `[−] 100% [+] [Fit] | [Grid] [Polarity]` matching kicad/canvas.rs & visual.rs
+        if canvas_rect.width() >= 180.0_f32 && canvas_rect.height() >= 68.0_f32 {
+            let dock_h = 26.0_f32;
+            let left_floor = scale_rect
+                .map(|r| r.right() + 8.0_f32)
+                .unwrap_or(canvas_rect.left() + HUD_INSET);
+            let bottom_row_right = canvas_rect.right() - HUD_INSET - br_reserve;
+            let full_right = canvas_rect.right() - HUD_INSET;
+            let prev_w = self.prev_hud_rect.map(|r| r.width());
+            let max_avail_w = (full_right - canvas_rect.left() - HUD_INSET).max(120.0_f32);
+            let dock_w = prev_w.unwrap_or(238.0_f32).min(max_avail_w);
+            let ideal_left = canvas_rect.center().x - dock_w * 0.5_f32;
+            // If scale bar + dock + bottom-right pill all fit on one line, place on bottom row;
+            // otherwise float cleanly onto row 2 clear of both the scale bar and bottom-right pill.
+            let fits_same_row = left_floor + dock_w <= bottom_row_right + 1.0_f32;
+            let (dock_left, dock_bottom, dock_max_right) = if fits_same_row {
+                let right_limit = bottom_row_right.max(canvas_rect.left() + HUD_INSET + 80.0_f32);
+                let l = ideal_left
+                    .max(left_floor)
+                    .min((right_limit - dock_w).max(canvas_rect.left() + HUD_INSET));
+                (l, canvas_rect.bottom() - HUD_INSET, right_limit.max(l + 80.0_f32))
+            } else {
+                let l = ideal_left.clamp(
+                    canvas_rect.left() + HUD_INSET,
+                    (full_right - dock_w).max(canvas_rect.left() + HUD_INSET),
+                );
+                let above_scale = scale_rect
+                    .map(|r| r.top() - 6.0_f32)
+                    .unwrap_or(canvas_rect.bottom() - HUD_INSET);
+                let above_info = if safe.bottom_right_height > 0.0_f32 {
+                    canvas_rect.bottom() - HUD_INSET - safe.bottom_right_height - 6.0_f32
+                } else {
+                    canvas_rect.bottom() - HUD_INSET
+                };
+                let lifted = above_scale
+                    .min(above_info)
+                    .max(canvas_rect.top() + HUD_INSET + dock_h);
+                (l, lifted, full_right.max(l + 80.0_f32))
+            };
+            let dock_max = Rect::from_min_max(
+                Pos2::new(dock_left, dock_bottom - dock_h),
+                Pos2::new(dock_max_right, dock_bottom),
+            );
+
+            let zoom_pct = (self.zoom * 100.0_f32).round().max(1.0_f32) as u32;
+            let is_fit = self.fit_mode && self.pan.length_sq() < 4.0_f32;
+            let mut hud_changed = false;
+
+            let hud_resp = ui.scope_builder(
+                UiBuilder::new()
+                    .id_salt("gerber-canvas-hud")
+                    .max_rect(dock_max)
+                    .layout(egui::Layout::left_to_right(Align::Center)),
+                |ui| {
+                    ui.set_clip_rect(canvas_rect.intersect(ui.clip_rect()));
+                    {
+                        let w = &mut ui.visuals_mut().widgets;
+                        w.hovered.weak_bg_fill = gt.hud_hover_bg;
+                        w.hovered.bg_fill = gt.hud_hover_bg;
+                        w.hovered.bg_stroke = Stroke::NONE;
+                        w.active.weak_bg_fill = gt.hud_active_bg;
+                        w.active.bg_fill = gt.hud_active_bg;
+                        w.active.bg_stroke = Stroke::NONE;
+                    }
+                    egui::Frame::new()
+                        .fill(gt.hud_bg)
+                        .stroke(Stroke::new(0.95_f32, gt.hud_border))
+                        .corner_radius(CornerRadius::same(13))
+                        .inner_margin(Margin::symmetric(8, 2))
+                        .show(ui, |ui| {
+                            ui.set_height(22.0_f32);
+                            ui.spacing_mut().item_spacing = Vec2::new(2.0_f32, 0.0_f32);
+                            ui.spacing_mut().button_padding = Vec2::new(5.0_f32, 1.0_f32);
+                            ui.spacing_mut().interact_size = Vec2::new(18.0_f32, 20.0_f32);
+
+                            if gerber_hud_btn(ui, "−", gt.hud_text, false, gt.hud_active_bg, true)
+                                .on_hover_text("Zoom out (-)")
+                                .clicked()
+                            {
+                                self.step_zoom(1.0_f32 / 1.25_f32);
+                                hud_changed = true;
+                            }
+                            let zoom_lbl = format!("{zoom_pct}%");
+                            if gerber_hud_btn(
+                                ui,
+                                &zoom_lbl,
+                                if is_fit { gt.hud_muted } else { gt.hud_text },
+                                false,
+                                gt.hud_active_bg,
+                                true,
+                            )
+                            .on_hover_text("Click to fit layer to canvas (0)")
+                            .clicked()
+                            {
+                                self.reset_view();
+                                hud_changed = true;
+                            }
+                            if gerber_hud_btn(ui, "+", gt.hud_text, false, gt.hud_active_bg, true)
+                                .on_hover_text("Zoom in (+)")
+                                .clicked()
+                            {
+                                self.step_zoom(1.25_f32);
+                                hud_changed = true;
+                            }
+                            if gerber_hud_btn(
+                                ui,
+                                "Fit",
+                                if is_fit { gt.hud_accent } else { gt.hud_text },
+                                is_fit,
+                                gt.hud_active_bg,
+                                false,
+                            )
+                            .on_hover_text("Reset zoom and center layer (double-click or 0)")
+                            .clicked()
+                            {
+                                self.reset_view();
+                                hud_changed = true;
+                            }
+
+                            gerber_hud_sep(ui, gt.hud_border);
+
+                            if gerber_hud_btn(
+                                ui,
+                                "Grid",
+                                if self.show_grid {
+                                    gt.hud_accent
+                                } else {
+                                    gt.hud_muted
+                                },
+                                self.show_grid,
+                                gt.hud_active_bg,
+                                false,
+                            )
+                            .on_hover_text("Toggle metric reference grid (G)")
+                            .clicked()
+                            {
+                                self.show_grid = !self.show_grid;
+                                hud_changed = true;
+                            }
+                            let pol_label = if self.invert_polarity {
+                                "Polarity −"
+                            } else {
+                                "Polarity"
+                            };
+                            if gerber_hud_btn(
+                                ui,
+                                pol_label,
+                                if self.invert_polarity {
+                                    gt.hud_accent
+                                } else {
+                                    gt.hud_muted
+                                },
+                                self.invert_polarity,
+                                gt.hud_active_bg,
+                                false,
+                            )
+                            .on_hover_text("Invert Gerber polarity (positive / negative plane) (P)")
+                            .clicked()
+                            {
+                                self.invert_polarity = !self.invert_polarity;
+                                hud_changed = true;
+                            }
+                        })
+                        .response
+                        .rect
+                },
+            );
+
+            let actual_rect = hud_resp.inner;
+            let width_shifted = prev_w.is_none_or(|w| (w - actual_rect.width()).abs() > 0.5_f32);
+            self.prev_hud_rect = Some(actual_rect);
+            if hud_changed || width_shifted {
+                ui.ctx().request_repaint();
+            }
+        } else {
+            self.prev_hud_rect = None;
+        }
     }
 }
 
@@ -2527,7 +2679,13 @@ impl RenderedView for GerberCanvasView {
 // Vector Painting Helpers
 // ============================================================================
 
-fn paint_gerber_prim(painter: &egui::Painter, xf: &CamViewport, prim: &GerberPrim, fg: Color32) {
+fn paint_gerber_prim(
+    painter: &egui::Painter,
+    xf: &CamViewport,
+    prim: &GerberPrim,
+    dark_col: Color32,
+    clear_col: Color32,
+) {
     match prim {
         GerberPrim::Stroke {
             pts,
@@ -2540,8 +2698,8 @@ fn paint_gerber_prim(painter: &egui::Painter, xf: &CamViewport, prim: &GerberPri
                 return;
             }
             let color = match polarity {
-                Polarity::Dark => fg,
-                Polarity::Clear => PCB_SUBSTRATE,
+                Polarity::Dark => dark_col,
+                Polarity::Clear => clear_col,
             };
             let w_px = xf.len_px(*width).max(1.15_f32);
             if pts.len() == 1 {
@@ -2584,8 +2742,8 @@ fn paint_gerber_prim(painter: &egui::Painter, xf: &CamViewport, prim: &GerberPri
                 return;
             }
             let color = match polarity {
-                Polarity::Dark => fg,
-                Polarity::Clear => PCB_SUBSTRATE,
+                Polarity::Dark => dark_col,
+                Polarity::Clear => clear_col,
             };
             let c = xf.to_screen(*pos);
             let hole = match *aperture {
@@ -2646,7 +2804,7 @@ fn paint_gerber_prim(painter: &egui::Painter, xf: &CamViewport, prim: &GerberPri
             if hole > 0.0 && *polarity == Polarity::Dark {
                 let hr_px = xf.len_px(hole) * 0.5;
                 if hr_px >= 0.75_f32 {
-                    painter.circle_filled(c, hr_px, PCB_SUBSTRATE);
+                    painter.circle_filled(c, hr_px, clear_col);
                 }
             }
         }
@@ -2660,8 +2818,8 @@ fn paint_gerber_prim(painter: &egui::Painter, xf: &CamViewport, prim: &GerberPri
                 return;
             }
             let color = match polarity {
-                Polarity::Dark => fg,
-                Polarity::Clear => PCB_SUBSTRATE,
+                Polarity::Dark => dark_col,
+                Polarity::Clear => clear_col,
             };
             if !tris.is_empty() {
                 paint_triangulated_region(painter, xf, verts, tris, color);
@@ -2756,7 +2914,13 @@ fn paint_triangulated_region(
     }
 }
 
-fn paint_drill_hit(painter: &egui::Painter, xf: &CamViewport, hit: &DrillHit, ring_col: Color32) {
+fn paint_drill_hit(
+    painter: &egui::Painter,
+    xf: &CamViewport,
+    hit: &DrillHit,
+    ring_col: Color32,
+    drill_core: Color32,
+) {
     let r_mm = hit.diameter * 0.5;
     let bb = BBox {
         min: [hit.pos[0] - r_mm, hit.pos[1] - r_mm],
@@ -2772,7 +2936,7 @@ fn paint_drill_hit(painter: &egui::Painter, xf: &CamViewport, hit: &DrillHit, ri
     let ring_w = (r_px * 0.24_f32).clamp(1.4_f32, 3.0_f32);
     let inner_tint = Color32::from_rgba_unmultiplied(ring_col.r(), ring_col.g(), ring_col.b(), 44);
 
-    painter.circle_filled(c, r_px, DRILL_CORE);
+    painter.circle_filled(c, r_px, drill_core);
     painter.circle_filled(c, r_px, inner_tint);
     painter.circle_stroke(c, r_px, Stroke::new(ring_w, ring_col));
 
@@ -2820,7 +2984,7 @@ fn paint_drill_slot(
     }
 }
 
-fn paint_metric_grid(painter: &egui::Painter, rect: Rect, xf: &CamViewport) {
+fn paint_metric_grid(painter: &egui::Painter, rect: Rect, xf: &CamViewport, gt: GerberTheme) {
     const STEPS: [f64; 11] = [0.1, 0.25, 0.5, 1.0, 2.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0];
     let step = STEPS
         .iter()
@@ -2844,7 +3008,11 @@ fn paint_metric_grid(painter: &egui::Painter, rect: Rect, xf: &CamViewport) {
     for ix in x0..=x1 {
         let wx = (ix as f64) * step;
         let sx = xf.to_screen([wx, 0.0]).x;
-        let col = if ix % 5 == 0 { GRID_MAJOR } else { GRID_MINOR };
+        let col = if ix % 5 == 0 {
+            gt.grid_major
+        } else {
+            gt.grid_minor
+        };
         painter.line_segment(
             [Pos2::new(sx, rect.top()), Pos2::new(sx, rect.bottom())],
             Stroke::new(0.7_f32, col),
@@ -2853,7 +3021,11 @@ fn paint_metric_grid(painter: &egui::Painter, rect: Rect, xf: &CamViewport) {
     for iy in y0..=y1 {
         let wy = (iy as f64) * step;
         let sy = xf.to_screen([0.0, wy]).y;
-        let col = if iy % 5 == 0 { GRID_MAJOR } else { GRID_MINOR };
+        let col = if iy % 5 == 0 {
+            gt.grid_major
+        } else {
+            gt.grid_minor
+        };
         painter.line_segment(
             [Pos2::new(rect.left(), sy), Pos2::new(rect.right(), sy)],
             Stroke::new(0.7_f32, col),
@@ -2861,24 +3033,71 @@ fn paint_metric_grid(painter: &egui::Painter, rect: Rect, xf: &CamViewport) {
     }
 }
 
+fn paint_layer_badge_hud(
+    painter: &egui::Painter,
+    rect: Rect,
+    doc: &CamDoc,
+    swatch_col: Color32,
+    gt: GerberTheme,
+) {
+    if rect.width() < 160.0_f32 || rect.height() < 72.0_f32 {
+        return;
+    }
+    let mut text = doc.role.label().to_owned();
+    if doc.bounds.valid && rect.width() >= 280.0_f32 {
+        text.push_str(&format!(
+            " · {:.1}×{:.1} mm",
+            doc.bounds.width(),
+            doc.bounds.height()
+        ));
+    }
+    if doc.capped {
+        text.push_str(" · Capped");
+    }
+    let galley = painter.layout_no_wrap(text, FontId::monospace(10.5_f32), gt.hud_text);
+    let pad_x = 9.0_f32;
+    let pad_y = 4.0_f32;
+    let dot_space = 13.0_f32;
+    let max_w = (rect.width() - HUD_INSET * 2.0_f32).max(60.0_f32);
+    let pill_w = (pad_x * 2.0_f32 + dot_space + galley.size().x).min(max_w);
+    let pill_h = (galley.size().y + pad_y * 2.0_f32).max(22.0_f32);
+    let pill_rect = Rect::from_min_size(
+        Pos2::new(rect.left() + HUD_INSET, rect.top() + HUD_INSET),
+        Vec2::new(pill_w, pill_h),
+    );
+    painter.rect(
+        pill_rect,
+        CornerRadius::same(11),
+        gt.hud_bg,
+        Stroke::new(0.85_f32, gt.hud_border),
+        StrokeKind::Inside,
+    );
+    let dot_c = Pos2::new(pill_rect.left() + pad_x + 3.5_f32, pill_rect.center().y);
+    painter.circle_filled(dot_c, 3.8_f32, swatch_col.to_opaque());
+    let text_pos = Pos2::new(
+        pill_rect.left() + pad_x + dot_space,
+        pill_rect.center().y - galley.size().y * 0.5_f32,
+    );
+    painter.galley(text_pos, galley, gt.hud_text);
+}
+
 fn paint_scale_and_cursor_hud(
     painter: &egui::Painter,
     rect: Rect,
     xf: &CamViewport,
     cursor_world: Option<[f64; 2]>,
-) {
-    let Some((step_mm, bar_px)) = nice_scale_bar_mm(xf.scale) else {
-        return;
-    };
-    let hud_bg = Color32::from_rgba_unmultiplied(15, 24, 20, 224);
+    gt: GerberTheme,
+    br_reserve: f32,
+) -> Option<Rect> {
+    let (step_mm, bar_px) = nice_scale_bar_mm(xf.scale)?;
     let label = format_scale_mm(step_mm);
-    let zero_g = painter.layout_no_wrap("0".to_owned(), FontId::monospace(9.5_f32), HEADER_MUTED);
-    let lbl_g = painter.layout_no_wrap(label, FontId::monospace(10.0_f32), HEADER_TEXT);
+    let zero_g = painter.layout_no_wrap("0".to_owned(), FontId::monospace(9.5_f32), gt.hud_muted);
+    let lbl_g = painter.layout_no_wrap(label, FontId::monospace(10.0_f32), gt.hud_text);
     let coord_g = cursor_world.map(|cw| {
         painter.layout_no_wrap(
             format!("X {:.2}  Y {:.2} mm", cw[0], cw[1]),
             FontId::monospace(9.8_f32),
-            HEADER_MUTED,
+            gt.hud_muted,
         )
     });
 
@@ -2886,13 +3105,14 @@ fn paint_scale_and_cursor_hud(
     let pad_y = 4.5_f32;
     let bar_section_w = bar_px.max(zero_g.size().x + lbl_g.size().x + 12.0_f32);
     let coord_w = coord_g.as_ref().map(|g| g.size().x + 12.0_f32).unwrap_or(0.0);
-    let show_coord =
-        bar_section_w + coord_w + pad_x * 2.0 + HUD_INSET * 2.0 < rect.width() * 0.68;
+    let avail_bottom_w = (rect.width() - HUD_INSET * 2.0 - br_reserve - 6.0_f32).max(0.0_f32);
+    let show_coord = bar_section_w + coord_w + pad_x * 2.0 < avail_bottom_w
+        && bar_section_w + coord_w + pad_x * 2.0 + HUD_INSET * 2.0 < rect.width() * 0.44;
     let box_w = bar_section_w + (if show_coord { coord_w } else { 0.0 }) + pad_x * 2.0;
     let box_h = lbl_g.size().y + 10.5_f32 + pad_y * 2.0;
 
-    if box_w + HUD_INSET * 2.0 >= rect.width() || box_h + HUD_INSET * 2.0 >= rect.height() {
-        return;
+    if box_w > avail_bottom_w || box_h + HUD_INSET * 2.0 >= rect.height() {
+        return None;
     }
 
     let sb_rect = Rect::from_min_size(
@@ -2901,9 +3121,9 @@ fn paint_scale_and_cursor_hud(
     );
     painter.rect(
         sb_rect,
-        CornerRadius::same(5),
-        hud_bg,
-        Stroke::new(0.85_f32, HEADER_BORDER),
+        CornerRadius::same(7),
+        gt.hud_bg,
+        Stroke::new(0.85_f32, gt.hud_border),
         StrokeKind::Inside,
     );
 
@@ -2911,11 +3131,11 @@ fn paint_scale_and_cursor_hud(
     let x1 = x0 + bar_px;
     let xm = (x0 + x1) * 0.5;
     let ly = sb_rect.top() + pad_y;
-    painter.galley(Pos2::new(x0, ly), zero_g, HEADER_MUTED);
+    painter.galley(Pos2::new(x0, ly), zero_g, gt.hud_muted);
     painter.galley(
         Pos2::new((x1 - lbl_g.size().x).max(x0 + 12.0_f32), ly),
         lbl_g,
-        HEADER_TEXT,
+        gt.hud_text,
     );
 
     let bt = sb_rect.bottom() - pad_y - 4.5_f32;
@@ -2923,24 +3143,24 @@ fn paint_scale_and_cursor_hud(
     painter.rect_filled(
         Rect::from_min_max(Pos2::new(x0, bt), Pos2::new(xm, bb)),
         CornerRadius::ZERO,
-        Color32::from_rgb(132, 198, 172),
+        gt.scale_fill_a,
     );
     painter.rect_filled(
         Rect::from_min_max(Pos2::new(xm, bt), Pos2::new(x1, bb)),
         CornerRadius::ZERO,
-        Color32::from_rgb(48, 74, 64),
+        gt.scale_fill_b,
     );
     painter.rect_stroke(
         Rect::from_min_max(Pos2::new(x0, bt), Pos2::new(x1, bb)),
         CornerRadius::ZERO,
-        Stroke::new(0.8_f32, HEADER_TEXT),
+        Stroke::new(0.8_f32, gt.hud_text),
         StrokeKind::Outside,
     );
-    let tick = Stroke::new(1.0_f32, HEADER_TEXT);
+    let tick = Stroke::new(1.0_f32, gt.hud_text);
     painter.line_segment([Pos2::new(x0, bt - 2.5), Pos2::new(x0, bb + 1.5)], tick);
     painter.line_segment(
         [Pos2::new(xm, bt - 1.5), Pos2::new(xm, bb + 0.5)],
-        Stroke::new(0.85_f32, HEADER_MUTED),
+        Stroke::new(0.85_f32, gt.hud_muted),
     );
     painter.line_segment([Pos2::new(x1, bt - 2.5), Pos2::new(x1, bb + 1.5)], tick);
 
@@ -2948,9 +3168,10 @@ fn paint_scale_and_cursor_hud(
         if let Some(cg) = coord_g {
             let cx = x0 + bar_section_w + 10.0_f32;
             let cy = sb_rect.center().y - cg.size().y * 0.5;
-            painter.galley(Pos2::new(cx, cy), cg, HEADER_MUTED);
+            painter.galley(Pos2::new(cx, cy), cg, gt.hud_muted);
         }
     }
+    Some(sb_rect)
 }
 
 fn nice_scale_bar_mm(px_per_mm: f64) -> Option<(f64, f32)> {
@@ -2987,33 +3208,44 @@ fn format_scale_mm(mm: f64) -> String {
     }
 }
 
-fn sep_dot(ui: &mut Ui) {
-    ui.label(
-        RichText::new("\u{00B7}")
-            .size(11.0_f32)
-            .color(Color32::from_rgba_unmultiplied(154, 172, 163, 140)),
-    );
-}
-
-fn header_btn(ui: &mut Ui, label: &str, active: bool) -> egui::Response {
-    let fill = if active {
-        Color32::from_rgba_unmultiplied(132, 198, 172, 34)
-    } else {
-        Color32::from_rgb(0x18, 0x26, 0x20)
-    };
-    let text_col = if active {
-        Color32::from_rgb(0x88, 0xD4, 0xB6)
-    } else {
-        HEADER_TEXT
-    };
+fn gerber_hud_btn(
+    ui: &mut Ui,
+    label: &str,
+    color: Color32,
+    active: bool,
+    active_bg: Color32,
+    mono: bool,
+) -> egui::Response {
+    let mut rt = RichText::new(label).size(11.0_f32).color(color);
+    if mono {
+        rt = rt.monospace();
+    }
     ui.add(
-        egui::Button::new(RichText::new(label).size(10.5_f32).color(text_col))
-            .fill(fill)
-            .stroke(Stroke::new(0.8_f32, HEADER_BORDER))
-            .corner_radius(CornerRadius::same(4))
-            .min_size(Vec2::new(0.0_f32, 19.0_f32)),
+        egui::Button::new(rt)
+            .fill(if active {
+                active_bg
+            } else {
+                Color32::TRANSPARENT
+            })
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(6))
+            .min_size(Vec2::new(18.0_f32, 20.0_f32)),
     )
     .on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn gerber_hud_sep(ui: &mut Ui, border: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(5.0_f32, 16.0_f32), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let x = rect.center().x;
+        ui.painter().line_segment(
+            [
+                Pos2::new(x, rect.top() + 2.5_f32),
+                Pos2::new(x, rect.bottom() - 2.5_f32),
+            ],
+            Stroke::new(1.0_f32, border.gamma_multiply(0.75_f32)),
+        );
+    }
 }
 
 fn plural_count(n: usize, singular: &str, plural: &str) -> String {

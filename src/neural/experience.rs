@@ -304,6 +304,13 @@ pub(super) fn check_reply(
     Ok(())
 }
 
+fn event_sequence(id: &str) -> Result<i64> {
+    id.strip_prefix("event-")
+        .ok_or_else(|| failure(format!("Expected event experience id, got {id:?}")))?
+        .parse::<i64>()
+        .map_err(|_| failure(format!("Invalid event sequence in experience id {id:?}")))
+}
+
 /// Link addressed replies, exact delivery reviews and published feedback on
 /// an authored or delivered asset. A general later message has no such link.
 pub(super) fn responses_to_call(
@@ -336,7 +343,7 @@ pub(super) fn responses_to_call(
             let experience = format!("experience:{}@1", e.id);
             if let Ok((source, action)) = super::human_requests::report_source(db, actor, work, &experience, &body) {
                 if source == call {
-                    replies.push(json!({"experience":experience,"sequence":e.id[6..].parse::<i64>()?,"author":e.actor,"kind":e.kind,
+                    replies.push(json!({"experience":experience,"sequence":event_sequence(&e.id)?,"author":e.actor,"kind":e.kind,
                         "relation":"outside_report","target":action["publication"],"request":action["request"],"response_base":action["response_base"],"reported_request":action["reported_request"],"operator_action":action["operator_action"]}));
                 }
             }
@@ -345,8 +352,9 @@ pub(super) fn responses_to_call(
         let package = if e.kind=="user_message" && e.invocation.is_none() {
             body["delivery"].as_str().map(|r| super::delivery_feedback::issued(db,r)).transpose()?
         } else { None };
+        let seq = event_sequence(&e.id)?;
         let (relation, target) = if let Some(issue)=package.filter(|d| d.invocation == call) {
-            issue.check_message(&body,work,actor,e.id.trim_start_matches("event-").parse()?)?;
+            issue.check_message(&body,work,actor,seq)?;
             ("delivery_feedback",&body["delivery"])
         } else if e.kind == "user_acceptance" {
             ("delivery_review", &body["decision"]["delivery"])
@@ -355,7 +363,7 @@ pub(super) fn responses_to_call(
         } else {
             ("direct_reply", &body["reply_to"])
         };
-        replies.push(json!({"experience":e.metadata()["reference"],"sequence":e.id.trim_start_matches("event-").parse::<i64>()?,"author":e.actor,"kind":e.kind,
+        replies.push(json!({"experience":e.metadata()["reference"],"sequence":seq,"author":e.actor,"kind":e.kind,
             "relation":relation,"target":target}));
     }
     // Unlike a reply, the checker can also be the issuer exercising their own edition.
@@ -368,7 +376,7 @@ pub(super) fn responses_to_call(
         let body: Value = store::object(db, &event.digest)?;
         let Ok(linked) = receiving::link(db, &event, &body) else { continue };
         if linked.call == call {
-            replies.push(json!({"experience":event.metadata()["reference"],"sequence":event.id[6..].parse::<i64>()?,
+            replies.push(json!({"experience":event.metadata()["reference"],"sequence":event_sequence(&event.id)?,
                 "author":event.actor,"kind":"delivery_check","relation":"receiving_check","target":linked.edition,
                 "checking_work":body["checking_work"],"receipt":body["receipt"]}));
         }
@@ -387,7 +395,7 @@ pub(super) fn responses_to_call(
         let e = row?;
         if let Ok(Some(link)) = finding_on_issue(db, actor, &e) {
             if link.edition.issue.invocation == call {
-                replies.push(json!({"experience":e.metadata()["reference"],"sequence":e.id[6..].parse::<i64>()?,
+                replies.push(json!({"experience":e.metadata()["reference"],"sequence":event_sequence(&e.id)?,
                     "author":e.actor,"kind":e.kind,"relation":link.relation,"target":link.edition.issue.record.reference.handle(),"review":link.review}));
             }
         }

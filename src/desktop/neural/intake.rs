@@ -11,6 +11,73 @@ pub(super) struct Window {
     report: Option<Report>,
 }
 
+fn format_utc_stamp(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(ts) = trimmed.parse::<i64>() {
+        if ts > 0 {
+            return time_label(ts);
+        }
+    }
+    if let Some((date, rest)) = trimmed.split_once('T') {
+        let time = rest
+            .trim_end_matches('Z')
+            .split('.')
+            .next()
+            .unwrap_or(rest);
+        let hm = if time.len() >= 5 && time.is_char_boundary(5) {
+            &time[..5]
+        } else {
+            time
+        };
+        if date.len() == 10 && !hm.is_empty() {
+            return format!("{date} {hm} UTC");
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn actor_display_label<'a>(app: &'a App, id: &'a str) -> &'a str {
+    if app.home_index.persona_labels.contains_key(id) {
+        app.label(id)
+    } else if id == "user" {
+        "Operator"
+    } else if id.is_empty() {
+        "Workspace"
+    } else {
+        app.label(id)
+    }
+}
+
+fn paint_actor_micro(ui: &mut Ui, app: &App, id: &str, work: &str) {
+    let p = theme::palette(ui);
+    let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(18.0_f32), egui::Sense::hover());
+    if !id.is_empty() && app.home_index.persona_labels.contains_key(id) {
+        app.paint_persona_sigil(ui, rect, id, (!work.is_empty()).then_some(work));
+    } else {
+        let icon = if id == "user" || id == "operator" {
+            Icon::People
+        } else {
+            Icon::Activity
+        };
+        let tone = if id == "user" || id == "operator" {
+            p.ink(theme::ACCENT)
+        } else {
+            p.muted
+        };
+        ui.painter().rect(
+            rect,
+            4.5_f32,
+            p.header,
+            Stroke::new(0.85_f32, p.border),
+            egui::StrokeKind::Inside,
+        );
+        theme::paint_icon(ui.painter(), rect.shrink(4.0_f32), icon, tone);
+    }
+}
+
 fn panel_card(ui: &mut Ui, accent: Option<Color32>, body: impl FnOnce(&mut Ui)) {
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
@@ -55,18 +122,15 @@ impl Window {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        let p = theme::palette(ui);
         let Some(report) = &self.report else {
             ui.add_space(6.0_f32);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0_f32;
-                ui.spinner();
-                ui.label(
-                    RichText::new("Loading intake record…")
-                        .size(theme::SMALL_TEXT)
-                        .color(p.muted),
-                );
-            });
+            design::state_card(
+                ui,
+                design::StateKind::Loading,
+                "Loading intake record…",
+                "Reading the opening brief and local activity journal.",
+                |_| {},
+            );
             return false;
         };
         let r = match report {
@@ -118,21 +182,26 @@ impl Window {
                     );
                     ui.add_space(4.0_f32);
                     ui.horizontal_wrapped(|ui| {
+                        let req_id = s(opening, "requester");
+                        paint_actor_micro(ui, app, req_id, &self.work);
+                        let req_lbl = actor_display_label(app, req_id);
                         ui.label(
-                            RichText::new(format!(
-                                "{} · {}",
-                                s(opening, "requester"),
-                                s(opening, "source")
-                            ))
-                            .size(theme::SMALL_TEXT)
-                            .color(p.text),
-                        );
-                        ui.label(
-                            RichText::new(s(opening, "created"))
-                                .monospace()
-                                .size(11.5_f32)
-                                .color(p.muted),
-                        );
+                            RichText::new(format!("{req_lbl} · {}", s(opening, "source")))
+                                .size(theme::SMALL_TEXT)
+                                .color(p.text),
+                        )
+                        .on_hover_text(req_id);
+                        let created_raw = s(opening, "created");
+                        let created_fmt = format_utc_stamp(created_raw);
+                        if !created_fmt.is_empty() {
+                            ui.label(
+                                RichText::new(created_fmt)
+                                    .monospace()
+                                    .size(11.5_f32)
+                                    .color(p.muted),
+                            )
+                            .on_hover_text(created_raw);
+                        }
                     });
                     ui.add_space(4.0_f32);
                     ui.horizontal_wrapped(|ui| {
@@ -238,6 +307,16 @@ impl Window {
                                 ui.add_space(2.0_f32);
                             }
                             let seq = event["event"].as_i64().unwrap_or_default();
+                            let actor_id = s(event, "actor");
+                            let target_id = s(event, "target");
+                            let actor_lbl = actor_display_label(app, actor_id);
+                            let target_lbl = actor_display_label(app, target_id);
+                            let actor_is_persona =
+                                app.home_index.persona_labels.contains_key(actor_id);
+                            let target_is_persona =
+                                app.home_index.persona_labels.contains_key(target_id);
+                            let at_raw = s(event, "at");
+                            let at_fmt = format_utc_stamp(at_raw);
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0_f32;
                                 if ui
@@ -247,14 +326,35 @@ impl Window {
                                 {
                                     selected = Some(seq);
                                 }
-                                ui.strong(s(event, "kind").replace('_', " "));
-                                ui.label(format!("{} → {}", s(event, "actor"), s(event, "target")));
-                                ui.label(
-                                    RichText::new(s(event, "at"))
-                                        .monospace()
-                                        .size(11.5_f32)
-                                        .color(p.muted),
-                                );
+                                ui.strong(title(&s(event, "kind").replace('_', " ")));
+                                paint_actor_micro(ui, app, actor_id, &self.work);
+                                let actor_col = if actor_is_persona {
+                                    p.ink(persona_color(actor_id))
+                                } else {
+                                    p.text
+                                };
+                                ui.label(RichText::new(actor_lbl).color(actor_col))
+                                    .on_hover_text(actor_id);
+                                if !target_id.is_empty() {
+                                    ui.label(RichText::new("→").color(p.muted));
+                                    paint_actor_micro(ui, app, target_id, &self.work);
+                                    let target_col = if target_is_persona {
+                                        p.ink(persona_color(target_id))
+                                    } else {
+                                        p.text
+                                    };
+                                    ui.label(RichText::new(target_lbl).color(target_col))
+                                        .on_hover_text(target_id);
+                                }
+                                if !at_fmt.is_empty() {
+                                    ui.label(
+                                        RichText::new(at_fmt)
+                                            .monospace()
+                                            .size(11.5_f32)
+                                            .color(p.muted),
+                                    )
+                                    .on_hover_text(at_raw);
+                                }
                             });
                         }
                     }
@@ -314,7 +414,8 @@ impl App {
             egui::LayerId::new(egui::Order::Foreground, win_id),
         );
 
-        let p = theme::Palette::new(ctx.style().visuals.dark_mode);
+        let dark = ctx.style().visuals.dark_mode;
+        let p = theme::Palette::new(dark);
         let viewport = ctx.content_rect().shrink(14.0_f32);
         let bounds = viewport.size().max(egui::vec2(1.0_f32, 1.0_f32));
         let default_size = egui::vec2(620.0_f32, 540.0_f32).min(bounds);
@@ -326,7 +427,7 @@ impl App {
             .inner_margin(egui::Margin::symmetric(16, 14))
             .shadow(p.elevated_shadow());
 
-        egui::Window::new("Intake record")
+        let win = egui::Window::new("Intake record")
             .id(win_id)
             .order(egui::Order::Foreground)
             .title_bar(false)
@@ -349,6 +450,17 @@ impl App {
                 }
                 jumped = window.draw(ui, self);
             });
+        if let Some(resp) = win {
+            let layer_painter = ctx.layer_painter(resp.response.layer_id);
+            design::specimen_card_chrome(
+                &layer_painter,
+                resp.response.rect,
+                10.0_f32,
+                Some(theme::ACCENT),
+                p,
+                dark,
+            );
+        }
 
         if !self.workspace_find.open
             && !popup_open_before

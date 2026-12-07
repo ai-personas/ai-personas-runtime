@@ -115,6 +115,15 @@ impl MemberText {
             return Err(failure("Choose a regular file in the ZIP directory"));
         }
         let size = file.size();
+        let compressed_size = file.compressed_size();
+        if size > super::MAX_INSPECT_MEMBER_BYTES {
+            return Err(failure(format!(
+                "ZIP member {} exceeds the {} MiB inspection decompressed limit",
+                self.member,
+                super::MAX_INSPECT_MEMBER_BYTES / (1024 * 1024)
+            )));
+        }
+        super::check_compression_ratio(&self.member, compressed_size, size)?;
         let end = self.end.unwrap_or(size);
         if self.start > end || end > size {
             return Err(failure(
@@ -138,8 +147,9 @@ impl MemberText {
             }
             let next = at
                 .checked_add(n as u64)
-                .filter(|&v| v <= size)
-                .ok_or_else(|| failure("ZIP member exceeds its stated length"))?;
+                .filter(|&v| v <= size && v <= super::MAX_INSPECT_MEMBER_BYTES)
+                .ok_or_else(|| failure("ZIP member exceeds its stated length or inspection limit"))?;
+            super::check_compression_ratio(&self.member, compressed_size, next)?;
             let (lo, hi) = (at.max(self.start), next.min(end));
             if lo < hi {
                 section.extend_from_slice(&buf[(lo - at) as usize..(hi - at) as usize]);

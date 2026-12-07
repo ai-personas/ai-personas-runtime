@@ -14,16 +14,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::Stdio,
+    time::Duration,
 };
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const NGSPICE_URL: &str = "https://cdn.jsdelivr.net/npm/@o.z/ngspice-wasm@0.0.0/ngspice.js";
 const NGSPICE_SHA: &str = "b285fc2d5b19135ed9b775ab41a6ceeb9bb75482bc6b3a44956cc6c959406b93";
 const NGSPICE_WORKER: &str = include_str!("ngspice.mjs");
 const PYTHON_URL: &str = "https://github.com/vmware-labs/webassembly-language-runtimes/releases/download/python%2F3.12.0%2B20231211-040d5a6/python-3.12.0.wasm";
 const PYTHON_SHA: &str = "e5dc5a398b07b54ea8fdb503bf68fb583d533f10ec3f930963e02b9505f7a763";
+const WORKER_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_WORKER_STREAM_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, clap::ValueEnum, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -73,7 +76,24 @@ pub struct Run {
 }
 
 fn relative(path: &str) -> Result<()> {
-    if path.contains(['\0', '\\']) || path.split('/').any(|c| matches!(c, "" | "." | "..")) {
+    if path.is_empty()
+        || path.contains(['\0', '\\', ':'])
+        || path.split('/').any(|c| matches!(c, "" | "." | ".."))
+    {
+        return Err(failure(format!(
+            "Choose a relative project file path: {path:?}"
+        )));
+    }
+    let mut count = 0usize;
+    for component in Path::new(path).components() {
+        if !matches!(component, Component::Normal(_)) {
+            return Err(failure(format!(
+                "Choose a relative project file path: {path:?}"
+            )));
+        }
+        count += 1;
+    }
+    if count == 0 {
         return Err(failure(format!(
             "Choose a relative project file path: {path:?}"
         )));
@@ -182,10 +202,10 @@ async fn execute(
         #[cfg(not(target_os = "linux"))]
         Engine::Python | Engine::Wasi => std::env::current_exe()?,
     };
-    let host_path = executable
-        .canonicalize()
+    let host_path = crate::platform::canonicalize(&executable)
         .unwrap_or_else(|_| executable.clone());
     let mut command = tokio::process::Command::new(&executable);
+    crate::platform::configure_tokio_no_window(&mut command);
     match engine {
         Engine::Ngspice => {
             command.args([
@@ -201,33 +221,88 @@ async fn execute(
             command.arg("wasi-worker");
         }
     }
+    command.env_clear();
+    #[cfg(windows)]
+    for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+        if let Some(val) = std::env::var_os(key) {
+            command.env(key, val);
+        }
+    }
     let input = serde_json::to_vec(payload)?;
+    let run_worker = async {
+        let mut child = command
+            .current_dir(scratch.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| failure("Missing command worker input"))?;
+        let stdout_pipe = child
+            .stdout
+            .take()
+            .ok_or_else(|| failure("Missing command worker stdout"))?;
+        let stderr_pipe = child
+            .stderr
+            .take()
+            .ok_or_else(|| failure("Missing command worker stderr"))?;
+        let writer = async move {
+            let res = stdin.write_all(&input).await;
+            drop(stdin);
+            res
+        };
+        let read_stdout = async move {
+            let mut buf = Vec::new();
+            let mut limited = stdout_pipe.take(MAX_WORKER_STREAM_BYTES + 1);
+            limited.read_to_end(&mut buf).await?;
+            Ok::<_, std::io::Error>(buf)
+        };
+        let read_stderr = async move {
+            let mut buf = Vec::new();
+            let mut limited = stderr_pipe.take(MAX_WORKER_STREAM_BYTES + 1);
+            limited.read_to_end(&mut buf).await?;
+            Ok::<_, std::io::Error>(buf)
+        };
+        let (sent, stdout_res, stderr_res, status_res) =
+            tokio::join!(writer, read_stdout, read_stderr, child.wait());
+        let status = status_res?;
+        let stdout = stdout_res?;
+        let stderr = stderr_res?;
+        if (stdout.len() as u64) > MAX_WORKER_STREAM_BYTES {
+            return Err(failure(format!(
+                "Command worker stdout exceeded {} MiB cap",
+                MAX_WORKER_STREAM_BYTES / (1024 * 1024)
+            )));
+        }
+        if (stderr.len() as u64) > MAX_WORKER_STREAM_BYTES {
+            return Err(failure(format!(
+                "Command worker stderr exceeded {} MiB cap",
+                MAX_WORKER_STREAM_BYTES / (1024 * 1024)
+            )));
+        }
+        if !status.success() {
+            return Err(failure(format!(
+                "Command worker exited with {}: {}",
+                status,
+                String::from_utf8_lossy(&stderr)
+            )));
+        }
+        sent?;
+        Ok(serde_json::from_slice(&stdout)?)
+    };
     let mut result: Outcome = workspace::controlled(
         async {
-            let mut child = command
-                .env_clear()
-                .current_dir(scratch.path())
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()?;
-            let mut stdin = child
-                .stdin
-                .take()
-                .ok_or_else(|| failure("Missing command worker input"))?;
-            let writer = async move { stdin.write_all(&input).await };
-            let (sent, output) = tokio::join!(writer, child.wait_with_output());
-            let output = output?;
-            if !output.status.success() {
-                return Err(failure(format!(
-                    "Command worker exited with {}: {}",
-                    output.status,
-                    String::from_utf8_lossy(&output.stderr)
-                )));
-            }
-            sent?;
-            Ok(serde_json::from_slice(&output.stdout)?)
+            tokio::time::timeout(WORKER_TIMEOUT, run_worker)
+                .await
+                .map_err(|_| {
+                    failure(format!(
+                        "Command worker timed out after {}s",
+                        WORKER_TIMEOUT.as_secs()
+                    ))
+                })?
         },
         stopped,
     )

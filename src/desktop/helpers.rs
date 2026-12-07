@@ -106,7 +106,7 @@ impl Helpers {
         let mut mapping = BTreeMap::new();
         for name in HELPERS {
             let filename = ai_personas::platform::helper_filename(name);
-            let path = fs::canonicalize(folder.join(&filename))
+            let path = ai_personas::platform::canonicalize(&folder.join(&filename))
                 .map_err(|_| format!("The selected installation is missing {filename}."))?;
             mapping.insert(
                 name.into(),
@@ -127,7 +127,8 @@ impl Helpers {
             let binary = mapping
                 .get_mut(name)
                 .ok_or("The saved helper installation is incomplete.")?;
-            let path = fs::canonicalize(&binary.path).map_err(journal::io)?;
+            let path =
+                ai_personas::platform::canonicalize(Path::new(&binary.path)).map_err(journal::io)?;
             let mut in_opts = OpenOptions::new();
             in_opts.read(true);
             #[cfg(unix)]
@@ -302,7 +303,9 @@ impl Helpers {
                         };
                         // SAFETY: try_wait established the owned child is live. The
                         // signal requests graceful recording; it is never a timeout.
-                        unsafe { libc::kill(child.id() as i32, sig) };
+                        if let Some(pid) = i32::try_from(child.id()).ok().filter(|&p| p > 1) {
+                            unsafe { libc::kill(pid, sig) };
+                        }
                     }
                     #[cfg(not(unix))]
                     {
@@ -371,31 +374,48 @@ pub fn codex(saved: Option<&CodexPaths>) -> Option<CodexPaths> {
     if let Some(p) = find_executable("codex") {
         paths.push(p)
     }
-    for relative in [
-        ".local/bin/codex",
-        ".npm-global/bin/codex",
-        ".cargo/bin/codex",
-        ".codex/packages/standalone/current/bin/codex",
-    ] {
-        paths.push(home.join(relative))
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+        let npm_dir = PathBuf::from(appdata).join("npm");
+        paths.push(npm_dir.join("codex.cmd"));
+        paths.extend(ai_personas::platform::executable_candidates(
+            &npm_dir, "codex",
+        ));
     }
-    for path in ["/opt/homebrew/bin/codex", "/usr/local/bin/codex"] {
-        paths.push(path.into())
+    for relative in [
+        ".local/bin",
+        ".npm-global/bin",
+        ".cargo/bin",
+        ".codex/packages/standalone/current/bin",
+    ] {
+        paths.extend(ai_personas::platform::executable_candidates(
+            &home.join(relative),
+            "codex",
+        ));
+    }
+    #[cfg(not(windows))]
+    for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        paths.extend(ai_personas::platform::executable_candidates(
+            Path::new(dir),
+            "codex",
+        ));
     }
     // Node version managers may not be initialized by a desktop login shell.
     if let Ok(versions) = fs::read_dir(home.join(".nvm/versions/node")) {
         let mut versions: Vec<_> = versions
             .flatten()
-            .map(|v| v.path().join("bin/codex"))
+            .map(|v| v.path().join("bin"))
             .collect();
         versions.sort();
         versions.reverse();
-        paths.extend(versions);
+        for dir in versions {
+            paths.extend(ai_personas::platform::executable_candidates(&dir, "codex"));
+        }
     }
     let executable = paths
         .into_iter()
         .find(|p| executable(p))
-        .and_then(|p| fs::canonicalize(p).ok())?;
+        .and_then(|p| ai_personas::platform::canonicalize(&p).ok())?;
     let state = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".codex"));

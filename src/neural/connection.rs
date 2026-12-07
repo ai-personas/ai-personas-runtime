@@ -94,7 +94,14 @@ fn resolve_target_model<'a>(
     trimmed
 }
 
-fn resolve_target_effort<'a>(target_mode: AccessMode, current_effort: &'a str) -> &'a str {
+fn resolve_target_effort<'a>(
+    target_mode: AccessMode,
+    current_effort: &'a str,
+    override_effort: Option<&'a str>,
+) -> &'a str {
+    if let Some(explicit) = override_effort {
+        return explicit;
+    }
     match target_mode {
         AccessMode::LocalLlm => "default",
         AccessMode::ChatgptOAuth => {
@@ -105,8 +112,34 @@ fn resolve_target_effort<'a>(target_mode: AccessMode, current_effort: &'a str) -
                 trimmed
             }
         }
-        _ => current_effort.trim(),
+        AccessMode::OpenRouterApiKey => {
+            let trimmed = current_effort.trim();
+            if matches!(trimmed, "default" | "low" | "medium" | "high") {
+                trimmed
+            } else {
+                "default"
+            }
+        }
+        _ => {
+            let trimmed = current_effort.trim();
+            if trimmed.is_empty() {
+                "default"
+            } else {
+                trimmed
+            }
+        }
     }
+}
+
+fn trimmed_nonempty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn override_applies(
+    overrides: &super::cli::ConnectionModelOverride,
+    persona_id: &str,
+) -> bool {
+    overrides.personas.is_empty() || overrides.personas.iter().any(|id| id == persona_id)
 }
 
 fn settled(db: &Connection) -> Result<()> {
@@ -123,13 +156,43 @@ fn settled(db: &Connection) -> Result<()> {
 }
 
 pub(super) async fn change(root: &Path, operator: &str, route: Route) -> Result<Value> {
-    let (root, operator) = (root.to_owned(), operator.to_owned());
-    tokio::task::spawn_blocking(move || bind(&root, &operator, route)).await?
+    change_with_overrides(root, operator, route, None).await
 }
 
-fn bind(root: &Path, operator: &str, route: Route) -> Result<Value> {
-    let mut store = Store::open(root)?;
-    let _owner = RunnerLock::acquire(&store.root)?;
+pub(super) async fn change_with_overrides(
+    root: &Path,
+    operator: &str,
+    route: Route,
+    overrides: Option<&super::cli::ConnectionModelOverride>,
+) -> Result<Value> {
+    let (root, operator) = (root.to_owned(), operator.to_owned());
+    let overrides = overrides.cloned();
+    tokio::task::spawn_blocking(move || {
+        let mut store = Store::open(&root)?;
+        let lock = RunnerLock::acquire(&store.root)?;
+        bind_locked(&mut store, &lock, &operator, route, overrides.as_ref())
+    })
+    .await?
+}
+
+pub(super) async fn change_with_lock(
+    _root: &Path,
+    store: &mut Store,
+    lock: &RunnerLock,
+    operator: &str,
+    route: Route,
+    overrides: Option<&super::cli::ConnectionModelOverride>,
+) -> Result<Value> {
+    bind_locked(store, lock, operator, route, overrides)
+}
+
+fn bind_locked(
+    store: &mut Store,
+    _lock: &RunnerLock,
+    operator: &str,
+    route: Route,
+    overrides: Option<&super::cli::ConnectionModelOverride>,
+) -> Result<Value> {
     settled(&store.db)?;
     let prior = store::required(&store.db, "config", "runtime")?;
     let mut cfg: Config = serde_json::from_value(prior.body)?;
@@ -141,9 +204,18 @@ fn bind(root: &Path, operator: &str, route: Route) -> Result<Value> {
         &first.provider.model,
         &first.provider.effort,
     );
+    let (first_ov_model, first_ov_effort) = overrides
+        .filter(|ov| override_applies(ov, &first.id))
+        .map(|ov| {
+            (
+                trimmed_nonempty(ov.model.as_deref()),
+                trimmed_nonempty(ov.effort.as_deref()),
+            )
+        })
+        .unwrap_or((None, None));
     // Resolve and bind the chosen credential once. The database only receives
     // its route and account-bound settings, never key bytes or an OAuth bearer.
-    let mut override_model: Option<String> = None;
+    let mut route_override_model: Option<String> = None;
     let mut live_local_model: Option<String> = None;
     let (name, auth_route, key_file, openrouter_file, local_llm, bound) = match route {
         Route::Codex(route) => {
@@ -152,10 +224,11 @@ fn bind(root: &Path, operator: &str, route: Route) -> Result<Value> {
                 AccessMode::ChatgptOAuth,
                 first_mode,
                 model,
-                None,
+                first_ov_model,
                 None,
             );
-            let selected_effort = resolve_target_effort(AccessMode::ChatgptOAuth, effort);
+            let selected_effort =
+                resolve_target_effort(AccessMode::ChatgptOAuth, effort, first_ov_effort);
             let bound = route.settings(selected_model, selected_effort)?;
             ("codex_oauth", Some(route), None, None, None, bound)
         }
@@ -165,10 +238,11 @@ fn bind(root: &Path, operator: &str, route: Route) -> Result<Value> {
                 AccessMode::PlatformApiKey,
                 first_mode,
                 model,
-                None,
+                first_ov_model,
                 None,
             );
-            let selected_effort = resolve_target_effort(AccessMode::PlatformApiKey, effort);
+            let selected_effort =
+                resolve_target_effort(AccessMode::PlatformApiKey, effort, first_ov_effort);
             let bound = platform_key::settings(&path, selected_model, selected_effort)?;
             ("platform_key_file", None, Some(path), None, None, bound)
         }
@@ -178,10 +252,11 @@ fn bind(root: &Path, operator: &str, route: Route) -> Result<Value> {
                 AccessMode::OpenRouterApiKey,
                 first_mode,
                 model,
-                None,
+                first_ov_model,
                 None,
             );
-            let selected_effort = resolve_target_effort(AccessMode::OpenRouterApiKey, effort);
+            let selected_effort =
+                resolve_target_effort(AccessMode::OpenRouterApiKey, effort, first_ov_effort);
             let bound = platform_key::settings_for_mode(
                 AccessMode::OpenRouterApiKey,
                 &path,
@@ -195,10 +270,10 @@ fn bind(root: &Path, operator: &str, route: Route) -> Result<Value> {
             config.endpoint_base =
                 crate::local_llm::normalize_loopback_endpoint_base(&config.endpoint_base)
                     .map_err(failure)?;
-            override_model = chosen_model
+            route_override_model = chosen_model
                 .map(|m| m.trim().to_owned())
                 .filter(|s| !s.is_empty());
-            if override_model.is_none() {
+            if route_override_model.is_none() {
                 live_local_model = crate::local_llm::load_live_server_state()
                     .filter(|s| {
                         crate::local_llm::endpoint_matches_managed(s, &config.endpoint_base)
@@ -211,13 +286,15 @@ fn bind(root: &Path, operator: &str, route: Route) -> Result<Value> {
                 AccessMode::LocalLlm,
                 first_mode,
                 model,
-                override_model.as_deref(),
+                first_ov_model.or(route_override_model.as_deref()),
                 live_local_model.as_deref(),
             );
+            let selected_effort =
+                resolve_target_effort(AccessMode::LocalLlm, effort, first_ov_effort);
             let bound = crate::provider::DirectSettings::local_llm(
                 &config.endpoint_base,
                 selected_model,
-                "default",
+                selected_effort,
             )?;
             ("local_llm", None, None, None, Some(config), bound)
         }
@@ -247,21 +324,41 @@ fn bind(root: &Path, operator: &str, route: Route) -> Result<Value> {
     cfg.local_llm = local_llm;
     store.transaction(|db| {
         settled(db)?;
+        let personas = store::list(db, "persona")?;
+        if let Some(ov) = overrides {
+            for target_id in &ov.personas {
+                if !personas.iter().any(|r| r.reference.id == *target_id) {
+                    return Err(failure(format!("missing persona:{target_id}")));
+                }
+            }
+        }
         let config = if same_config { prior.reference.clone() } else {
             store::write(db, "config", "runtime", prior.reference.revision, &cfg, None)?
         };
         let mut changes = Vec::new();
-        for record in store::list(db, "persona")? {
+        for record in personas {
             let mut p: Persona = serde_json::from_value(record.body)?;
             let previous_mode = p.provider.mode;
+            let previous_model = p.provider.model.clone();
+            let previous_effort = p.provider.effort.clone();
+            let (ov_model, ov_effort) = overrides
+                .filter(|ov| override_applies(ov, &p.id))
+                .map(|ov| {
+                    (
+                        trimmed_nonempty(ov.model.as_deref()),
+                        trimmed_nonempty(ov.effort.as_deref()),
+                    )
+                })
+                .unwrap_or((None, None));
             let target_model = resolve_target_model(
                 bound.mode,
                 previous_mode,
                 &p.provider.model,
-                override_model.as_deref(),
+                ov_model.or(route_override_model.as_deref()),
                 live_local_model.as_deref(),
             );
-            let target_effort = resolve_target_effort(bound.mode, &p.provider.effort);
+            let target_effort =
+                resolve_target_effort(bound.mode, &p.provider.effort, ov_effort);
             let next = bound.selection(target_model, target_effort)?;
             // An OAuth expiry refresh alone is not a new connection. A different
             // API key in the same file, however, has a different account binding.
@@ -284,13 +381,65 @@ fn bind(root: &Path, operator: &str, route: Route) -> Result<Value> {
             p.provider = next;
             let source = record.reference;
             let new = store::write(db, "persona", &source.id, source.revision, &p, None)?;
+            if let Some(ov) = overrides {
+                if override_applies(ov, &p.id)
+                    && (previous_model != p.provider.model || previous_effort != p.provider.effort)
+                {
+                    let reason = if ov.reason.trim().is_empty() {
+                        "Workspace connection override"
+                    } else {
+                        ov.reason.trim()
+                    };
+                    let config_record = json!({
+                        "operator": operator,
+                        "reason": reason,
+                        "previous": {"model": previous_model, "effort": previous_effort},
+                        "selected": {"model": p.provider.model, "effort": p.provider.effort},
+                        "prior_configuration": source.handle(),
+                        "configuration": new.handle(),
+                        "character_epoch": p.epoch,
+                        "character_package": p.model,
+                        "inference_started": false,
+                    });
+                    store::write(
+                        db,
+                        "configuration_change",
+                        &super::id("configuration")?,
+                        0,
+                        &config_record,
+                        None,
+                    )?;
+                    for part in store::list(db, "participation")?
+                        .into_iter()
+                        .filter(|part| part.body["persona"] == p.id)
+                    {
+                        store::event(
+                            db,
+                            part.body["work"]
+                                .as_str()
+                                .ok_or_else(|| failure("Missing activity"))?,
+                            operator,
+                            &p.id,
+                            "configuration_changed",
+                            &config_record,
+                            None,
+                        )?;
+                    }
+                }
+            }
             changes.push(json!({"persona":p.id,"from":source.handle(),"to":new.handle(),
                 "previous_mode":previous_mode,"model":p.provider.model,"effort":p.provider.effort}));
         }
-        let result = json!({"workspace_connection":name,"mode":bound.mode,
+        let mut result = json!({"workspace_connection":name,"mode":bound.mode,
             "transport_profile":bound.evidence.transport_profile,"prior_config":prior.reference.handle(),
             "config":config.handle(),"operator":operator,"personas_changed":changes,
             "changed":!same_config || !changes.is_empty(),"inference_started":false});
+        if let Some(ov) = overrides {
+            result["models_updated"] = json!({
+                "model": trimmed_nonempty(ov.model.as_deref()),
+                "effort": trimmed_nonempty(ov.effort.as_deref()),
+            });
+        }
         if result["changed"] == true {
             store::event(db, "", operator, operator, "workspace_connection_changed", &result, None)?;
         }

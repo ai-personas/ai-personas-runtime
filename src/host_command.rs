@@ -11,14 +11,41 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 pub const PROFILE: &str = "host.command.v1";
-/// Historical reservation estimate; capture is not limited by this value.
+/// Historical reservation estimate; capture is capped at MAX_CAPTURED_OUTPUT_BYTES.
 pub const OUTPUT_ESTIMATE_BYTES: usize = 16 * 1024;
+const MAX_CAPTURED_OUTPUT_BYTES: u64 = 32 * 1024 * 1024;
 #[cfg(unix)]
 pub const SHELL: &str = "/bin/bash";
 #[cfg(windows)]
 pub const SHELL: &str = "cmd.exe";
 #[cfg(not(any(unix, windows)))]
 pub const SHELL: &str = "/bin/sh";
+
+fn resolve_shell() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(comspec) = std::env::var_os("ComSpec").filter(|v| !v.is_empty()) {
+            let path = PathBuf::from(comspec);
+            if path.is_file() {
+                return path;
+            }
+        }
+        if let Some(sysroot) = std::env::var_os("SystemRoot")
+            .or_else(|| std::env::var_os("WINDIR"))
+            .filter(|v| !v.is_empty())
+        {
+            let candidate = PathBuf::from(sysroot).join("System32").join("cmd.exe");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        PathBuf::from(SHELL)
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(SHELL)
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -163,13 +190,15 @@ fn runner_artifact_hash() -> Option<String> {
     .clone()
 }
 
-fn captured(path: &Path) -> std::io::Result<OutputCapture> {
+fn captured(path: &Path, keep_log_path: bool) -> std::io::Result<OutputCapture> {
     let mut file = File::open(path)?;
     let length = file.metadata()?.len();
-    let ranges = if length == 0 {
+    let capture_len = length.min(MAX_CAPTURED_OUTPUT_BYTES);
+    let capture_complete = length <= MAX_CAPTURED_OUTPUT_BYTES;
+    let ranges = if capture_len == 0 {
         Vec::new()
     } else {
-        vec![(0, length)]
+        vec![(0, capture_len)]
     };
     let mut segments = Vec::with_capacity(ranges.len());
     for (start, end) in ranges {
@@ -179,9 +208,9 @@ fn captured(path: &Path) -> std::io::Result<OutputCapture> {
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(size).map_err(std::io::Error::other)?;
         bytes.resize(size, 0);
-        // Bound each read by the observed length even if a background writer
-        // appends more output. A shortened file fails capture instead of
-        // claiming that an unobserved range was read.
+        // Bound each read by the observed length (capped at MAX_CAPTURED_OUTPUT_BYTES)
+        // even if a background writer appends more output. A shortened file fails capture
+        // instead of claiming that an unobserved range was read.
         file.read_exact(&mut bytes)?;
         let text = String::from_utf8_lossy(&bytes);
         let lossy_utf8 = matches!(&text, std::borrow::Cow::Owned(_));
@@ -195,9 +224,9 @@ fn captured(path: &Path) -> std::io::Result<OutputCapture> {
     }
     Ok(OutputCapture {
         bytes_observed: Some(length),
-        capture_complete: true,
+        capture_complete,
         segments,
-        log_path: Some(path.to_string_lossy().into_owned()),
+        log_path: keep_log_path.then(|| path.to_string_lossy().into_owned()),
     })
 }
 
@@ -234,38 +263,55 @@ impl Drop for RunningCommand {
     }
 }
 
+fn is_stripped_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    if upper.starts_with("PERSONAS_SIWC_") {
+        return true;
+    }
+    if matches!(
+        upper.as_str(),
+        "PERSONAS_OPENAI_API_KEY"
+            | "PERSONAS_OPENAI_BINDING"
+            | "PERSONAS_OPENROUTER_API_KEY"
+            | "PERSONAS_OPENROUTER_BINDING"
+            | "PERSONAS_ANTHROPIC_API_KEY"
+            | "PERSONAS_ANTHROPIC_BINDING"
+            | "PERSONAS_OPENCODE_API_KEY"
+            | "PERSONAS_OPENCODE_BINDING"
+            | "PERSONAS_LOCAL_LLM_API_KEY"
+            | "PERSONAS_LOCAL_LLM_BINDING"
+            | "AI_PERSONAS_LOCAL_LLM_URL"
+            | "AI_PERSONAS_LOCAL_LLM_MODEL"
+            | "AI_PERSONAS_LOCAL_LLM_API_KEY"
+            | "OPENAI_API_KEY"
+            | "OPENAI_BASE_URL"
+            | "OPENROUTER_API_KEY"
+            | "ANTHROPIC_API_KEY"
+            | "OPENCODE_API_KEY"
+            | "GEMINI_API_KEY"
+            | "GOOGLE_API_KEY"
+            | "HF_TOKEN"
+            | "AWS_SECRET_ACCESS_KEY"
+            | "AWS_SESSION_TOKEN"
+            | "GITHUB_TOKEN"
+            | "GH_TOKEN"
+            | "SSH_AUTH_SOCK"
+            | "LLAMA_API_KEY"
+            | "LLAMA_ARG_API_KEY_FILE"
+    ) {
+        return true;
+    }
+    upper.ends_with("_API_KEY")
+        || upper.ends_with("_SECRET")
+        || upper.ends_with("_SECRET_KEY")
+        || upper.ends_with("_TOKEN")
+        || upper.ends_with("_PASSWORD")
+}
+
 /// Snapshot the environment once so the receipt describes the exact command input.
 pub(crate) fn command_environment() -> Vec<(OsString, OsString)> {
     let mut environment: Vec<_> = std::env::vars_os()
-        .filter(|(name, _)| {
-            let Some(key) = name.to_str() else {
-                return true;
-            };
-            if key.starts_with("PERSONAS_SIWC_") {
-                return false;
-            }
-            !matches!(
-                key,
-                "PERSONAS_OPENAI_API_KEY"
-                    | "PERSONAS_OPENAI_BINDING"
-                    | "PERSONAS_OPENROUTER_API_KEY"
-                    | "PERSONAS_OPENROUTER_BINDING"
-                    | "PERSONAS_ANTHROPIC_API_KEY"
-                    | "PERSONAS_ANTHROPIC_BINDING"
-                    | "PERSONAS_OPENCODE_API_KEY"
-                    | "PERSONAS_OPENCODE_BINDING"
-                    | "PERSONAS_LOCAL_LLM_API_KEY"
-                    | "PERSONAS_LOCAL_LLM_BINDING"
-                    | "AI_PERSONAS_LOCAL_LLM_URL"
-                    | "AI_PERSONAS_LOCAL_LLM_MODEL"
-                    | "AI_PERSONAS_LOCAL_LLM_API_KEY"
-                    | "OPENAI_API_KEY"
-                    | "OPENAI_BASE_URL"
-                    | "ANTHROPIC_API_KEY"
-                    | "LLAMA_API_KEY"
-                    | "LLAMA_ARG_API_KEY_FILE"
-            )
-        })
+        .filter(|(name, _)| !is_stripped_env_key(&name.to_string_lossy()))
         .collect();
     environment.sort();
     environment
@@ -305,6 +351,9 @@ pub fn execute_with_start(
 ) -> Outcome {
     let started = Instant::now();
     let environment = command_environment();
+    let shell_path = resolve_shell();
+    let keep_tmp = std::env::var_os("PERSONAS_KEEP_COMMAND_TMP")
+        .is_some_and(|value| value == "1");
     let mut outcome = Outcome {
         succeeded: false,
         process_started: false,
@@ -316,44 +365,52 @@ pub fn execute_with_start(
         stdout: OutputCapture::unavailable(),
         stderr: OutputCapture::unavailable(),
         working_directory: directory.to_string_lossy().into_owned(),
-        shell: SHELL.into(),
-        shell_sha256: file_hash(Path::new(SHELL)),
+        shell: shell_path.to_string_lossy().into_owned(),
+        shell_sha256: file_hash(&shell_path),
         runner_artifact_sha256: runner_artifact_hash(),
         effective_uid: crate::platform::effective_uid(),
         inherited_environment_sha256: environment_sha256(&environment),
         elapsed_milliseconds: 0,
     };
     let run = (|| -> std::io::Result<()> {
-        let logs = tempfile::Builder::new()
+        let launch_dir = crate::platform::canonicalize(directory)?;
+        let logs_dir = tempfile::Builder::new()
             .prefix("personas-host-command-")
-            .tempdir()?
-            .keep();
+            .tempdir()?;
+        let (logs, _temp_guard) = if keep_tmp {
+            (logs_dir.keep(), None)
+        } else {
+            (logs_dir.path().to_path_buf(), Some(logs_dir))
+        };
         let stdout_path = logs.join("stdout.log");
         let stderr_path = logs.join("stderr.log");
         let output = |path: &PathBuf| OpenOptions::new().write(true).create_new(true).open(path);
         let stdout = output(&stdout_path)?;
         let stderr = output(&stderr_path)?;
-        outcome.stdout.log_path = Some(stdout_path.to_string_lossy().into_owned());
-        outcome.stderr.log_path = Some(stderr_path.to_string_lossy().into_owned());
+        if keep_tmp {
+            outcome.stdout.log_path = Some(stdout_path.to_string_lossy().into_owned());
+            outcome.stderr.log_path = Some(stderr_path.to_string_lossy().into_owned());
+        }
         let mut stdin = tempfile::tempfile()?;
         stdin.write_all(input.stdin.as_ref().map(Stdin::as_bytes).unwrap_or(&[]))?;
         stdin.seek(SeekFrom::Start(0))?;
         outcome.runtime_control_observation = observe_stop();
         if outcome.runtime_control_observation.is_some() {
             outcome.failure = Some("runtime control stopped command before process launch".into());
-            outcome.stdout = captured(&stdout_path)?;
-            outcome.stderr = captured(&stderr_path)?;
+            outcome.stdout = captured(&stdout_path, keep_tmp)?;
+            outcome.stderr = captured(&stderr_path, keep_tmp)?;
             return Ok(());
         }
-        let mut cmd = Command::new(SHELL);
+        let mut cmd = Command::new(&shell_path);
         cmd.env_clear()
             .envs(environment.iter().cloned())
             .arg(if cfg!(windows) { "/C" } else { "-c" })
             .arg(&input.command)
-            .current_dir(directory)
+            .current_dir(&launch_dir)
             .stdin(Stdio::from(stdin))
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::from(stderr));
+        crate::platform::configure_no_window(&mut cmd);
         crate::platform::configure_process_group(&mut cmd);
         let child = cmd.spawn()?;
         let execution_started = Instant::now();
@@ -386,8 +443,8 @@ pub fn execute_with_start(
         outcome.signal = crate::platform::exit_signal(&status);
         outcome.succeeded = status.success() && !outcome.timed_out
             && outcome.runtime_control_observation.is_none();
-        outcome.stdout = captured(&stdout_path)?;
-        outcome.stderr = captured(&stderr_path)?;
+        outcome.stdout = captured(&stdout_path, keep_tmp)?;
+        outcome.stderr = captured(&stderr_path, keep_tmp)?;
         Ok(())
     })();
     if let Err(error) = run {

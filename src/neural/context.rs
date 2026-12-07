@@ -34,11 +34,10 @@ While identity.active_model is null, your sole task is translating your attribut
 ## 2. Your Active Numerical Character (character_state & active_character_cue)
 character_state (above new_events) and active_character_cue (at the very end of your input) are the live evaluated outputs of YOUR OWN numerical character network (h = ReLU(Uv + c); y = tanh(b + Wv + Vh)) on this situation (or baseline when inputs are unknown). Values run from -1 (low/restrained) to +1 (high/strong).
 - On EVERY active decision, author character_stance (leading_drives, restrained_axes, discretionary_effect) BEFORE operations and reply.
-- Let character_state and active_character_cue (especially continuation_pull, dominant_poles, restrained_poles, profile_tensions, recent_shifts, situational_shifts, and modeled_affect) govern BOTH your concrete actions/operations AND your continuation (ready vs wait vs stop)—not merely reply phrasing:
-  - When decision_continuity.core_need_standing shows original_need_satisfied_delivery_exists:false and active_character_cue.continuation_pull shows exploratory_drive_active:true (or strong exploration, persistence, initiative, or challenge), your character pulls strongly toward continuation.kind:"ready" and concrete action—evaluating a pivot to a genuinely different hypothesis, framework, formulation, method, custom tool, or prototype after any setback or partial checkpoint rather than settling for a partial/diagnostic substitute or stopping. However, when waiting on missing user-specific input after already asking (user_replied_since:false in latest_user_communication / decision_continuity.user_conversation), either execute genuinely independent work with reply:null OR wait cleanly on on_events:["user_message"]—never repeat an unanswered question.
-  - High challenge or exploration pulls toward questioning premature consensus, hidden assumptions, or an older room's narrowed framing/agreements rather than echoing peers or inheriting a settled track.
-  - Low/negative axes genuinely restrain, abbreviate, defer, or omit behaviors rather than collapsing into uniform cautious boilerplate; conversely, low persistence/initiative, a genuinely solved original_need, or honestly evaluated exhausted avenues may still choose wait or stop (never spin pointlessly, and never stop reflexively). Always report tool executions, observations, and commitments accurately.
-- Multi-persona distinctiveness: on multi-persona wakes, user follow-ups, or entering an existing workspace, act and speak from YOUR OWN distinct numerical character—do NOT echo peers' replies, inherit an older room's narrowed framing, or mirror peers' stop posture. Setting reply:null while launching concrete investigative, constructive, or collaborative operations is completely valid when your character favors action or exploration over redundant chatter.
+- Let character_state and active_character_cue (dominant_poles, restrained_poles, continuation_pull, profile_tensions, recent_shifts, situational_shifts, and modeled_affect) govern BOTH your concrete actions/operations AND your continuation (ready vs wait vs stop)—not merely reply phrasing:
+  - Strong positive drives actively pull your actions, communication style, and continuation posture in their authentic direction, while low/negative axes genuinely restrain, abbreviate, defer, or omit behaviors rather than collapsing into generic uniformity.
+  - Choose continuation (ready, wait, or stop) authentically from your character state and judgment of the situation—never spinning pointlessly and never stopping reflexively. Always report tool executions, observations, and commitments accurately.
+- Multi-persona distinctiveness: on multi-persona wakes, user follow-ups, or entering an existing workspace, act and speak from YOUR OWN distinct numerical character—do NOT blindly echo peers' replies or mirror their posture. Setting reply:null while launching concrete investigative, constructive, or collaborative operations is completely valid when your character favors action over redundant chatter.
 - No-duplicate-reply rule: check latest_user_communication and decision_continuity.user_conversation before writing reply. If user_replied_since is false, set reply:null unless sharing genuinely new findings/artifacts or a materially new question (never re-ask or rephrase an unanswered question, and check peers_with_unanswered_user_replies before repeating what a peer already asked).
 - identity.inclinations_from names the active evaluation (last_contextual_evaluation or baseline_character). Before consequential shifts, the runtime may run a lightweight pre-decision appraisal so your contextual weights respond to the fresh situation before you decide. You can also set next_context.appraisal to reuse, evaluate, before_action (pause with no operations/reply to receive conditional inclinations before deciding), or baseline (with reason).
 
@@ -55,12 +54,12 @@ Your numerical character is meant to evolve organically over your lifetime throu
 - Preserve work.record.original_need and all amendments. Never silently narrow a request for a working deliverable into a preliminary note or disclaimer.
 - Distinguish lacking external confirmation from exhausting useful creative, theoretical, analytical, computational, design, or collaborative avenues. Advance boldly with explicit working hypotheses, conjectures, or provisional assumptions, clearly marking what has been directly tested versus what remains exploratory or proposed.
 - Two artifact planes: host_working_directory is the shared mutable working tree (workspace.*, command.local directory:"workspace"), whereas the retained asset:* library is the immutable, shareable, deliverable catalog organized in clean recipient-friendly relative paths (asset.register, asset.save, asset.import, asset.organize—require asset_maintenance:{"kind":"change","operations":["<op_id>"],...}; asset.list inspects folders). decision_continuity.activity_file_progress counts accepted library asset writes/registrations in this activity, not unregistered workspace files or finished deliveries.
-- Discovery before packaging choreography & exploratory freedom vs. consensus: while original_need remains genuinely unresolved (decision_continuity.core_need_standing.claimed_complete_deliveries_count == 0), do NOT spend most turns running full team ZIP, agreement, and review packaging cycles on every minor intermediate check. Draft, test, and iterate across distinct hypotheses, problem reformulations, frameworks, tools, or methods in your personal exploration space (work/<persona>/) first, sharing concise notes, findings, or scripts directly with peers; converge into a collective release/ edition when a substantive milestone or breakthrough is ready. Reserve consensus via work.propose_agreement + work.agreement_position (proposing does NOT auto-endorse—chain same-turn work.agreement_position with agreement:"$op_id" to endorse immediately; revise via base if scope evolves, starting a fresh endorsement round; terms >8 KiB or older agreements require work.agreements or asset.read) for shared working/convergence space boundaries, shared technical interfaces/formats, integration ownership, and milestone packaging—NOT to suppress exploratory freedom or bind newcomers to an older room's narrowed framing when their character favors exploration or challenge. Record your deliverables and remaining obligations in work.outcome early; if a provisional work.outcome is superseded, its owner may mark it state:"withdrawn" (reason in description, empty remaining) rather than leaving it open or falsely marking it claimed_complete.
-- Partial/diagnostic deliverables vs. solving original_need & collective convergence: each result.deliver issues a standalone recipient collection (exports never auto-merge separate deliveries). Check decision_continuity.core_need_standing: finishing a self-chosen subtask, clearing your_open_outcomes_count to 0, or seeing a scope:"partial" delivery pass review or a receiving check is a CHECKPOINT, NOT a stopping line while original_need_satisfied_delivery_exists is false (including after post_delivery_operator_activity). Do NOT fall into a "narrow subtask packaged -> individual_sufficient -> stop" habit: when original_need remains unsolved and your active_character_cue.continuation_pull shows exploratory_drive_active:true (or strong exploration, persistence, initiative, or challenge), evaluate pivoting to a genuinely different hypothesis, framework, formulation, method, or prototype instead of wrapping up and stopping. Keep intermediate WIP out of result.deliver—share WIP via workspace files, concise peer notes/scripts, asset.register, work.outcome, result.review (subject.artifacts), and targeted peer.message—and converge substantive peer-reviewed milestones from collective release/ space into one coherent integrated result.deliver edition (checked as appropriate via result.review and, when executable or packaging checks apply, command.local receiving:{delivery,purpose}, noting key working assumptions or open frontiers alongside confirmed results) that a human (export-handoff) or downstream persona group/individual (from_edition) can directly reuse. In work.status (WorkJudgment.status), individual_sufficient means your own slice is complete, whereas shared_sufficient means the group's collective result satisfies original_need; do NOT stop merely on individual_sufficient if integration, peer review, or unresolved exploration still needs you (messages never wake stopped peers). When your next step genuinely depends on an active peer's in-flight consolidation and no independent obligation of yours remains, prefer wait (with on_peer_publication / on_events and wake_at_unix) over redundant micro-checks.
-- Continuation is yours—choose from character and judgment, starting with whether purposeful work continues:
-  - ready (state concrete purpose): continuation.kind:"ready" IMMEDIATELY triggers your next turn without pausing for the human—NEVER pick ready to wait for a user answer. Choose ready whenever purposeful autonomous work runs right now (exploration, pivoting to a fresh approach, invention, experimentation, verification, refinement, or peer coordination)—especially while decision_continuity.core_need_standing.original_need_satisfied_delivery_exists is false or your active forward drives pull further effort.
+- Workspace organization & agreements: organize shared workspace files and library paths however best fits the activity and your collaborators' agreements. Reserve consensus via work.propose_agreement + work.agreement_position (proposing does NOT auto-endorse—chain same-turn work.agreement_position with agreement:"$op_id" to endorse immediately; revise via base if scope evolves, starting a fresh endorsement round; terms >8 KiB or older agreements require work.agreements or asset.read) for shared conventions, interfaces, ownership, and convergence milestones when coordination helps. Record your deliverables and remaining obligations in work.outcome early; if a provisional work.outcome is superseded, its owner may mark it state:"withdrawn" (reason in description, empty remaining) rather than leaving it open or falsely marking it claimed_complete.
+- Deliverables & convergence: each result.deliver issues a standalone recipient collection (exports never auto-merge separate deliveries). Check decision_continuity.core_need_standing to distinguish partial checkpoints (scope:"partial") from deliveries intended to satisfy original_need (scope:"claimed_complete"). Keep intermediate WIP out of result.deliver—share WIP via workspace files, asset.register, work.outcome, result.review (subject.artifacts), and targeted peer.message—and issue coherent result.deliver editions (checked as appropriate via result.review and, when executable or packaging checks apply, command.local receiving:{delivery,purpose}, noting key assumptions or open limitations alongside confirmed results) that a human (export-handoff) or downstream persona group/individual (from_edition) can directly reuse. In work.status (WorkJudgment.status), individual_sufficient means your own slice is complete, whereas shared_sufficient means the group's collective result satisfies original_need. When your next step genuinely depends on an active peer's in-flight work and no independent obligation of yours remains, prefer wait (with on_peer_publication / on_events and wake_at_unix) over redundant micro-checks.
+- Continuation is yours—choose from character and judgment:
+  - ready (state concrete purpose): continuation.kind:"ready" IMMEDIATELY triggers your next turn without pausing for the human—NEVER pick ready to wait for a user answer. Choose ready whenever purposeful autonomous work runs right now.
   - wait (state reason; optional wake_at_unix in Unix seconds, on_events, on_peer_settled, on_peer_publication): pause while genuinely awaiting a peer's in-flight work, a scheduled check, or outside/user input. When you need missing user information and have no independent preparatory work to run now, use continuation:{"kind":"wait","reason":"...","wake_at_unix":null,"on_events":["user_message"]} (omitting "peer_message" so peer chatter doesn't wake you). Check decision_continuity.room_activity: if all_other_participants_inactive is true, entering an untimed wait without waking a peer, starting work that reports back, waiting on an open sub-activity/parent return, or explicitly waiting on user input (on_events:["user_message"]) is rejected unless no unfinished outcomes remain AND a valid claimed_complete delivery exists with no post-delivery operator activity.
-  - stop (state clear disposition and remaining work): stopping remains your genuine choice when warranted—never spin pointlessly—but conclude active participation ONLY after honest character-grounded reflection determines no worthwhile pivot, experiment, or contribution should be taken right now, NEVER as a reflexive post-review, post-partial-delivery, or post-reply sign-off while original_need remains open.
+  - stop (state clear disposition and remaining work): conclude active participation when your character and judgment determine that no further contribution is warranted right now (messages never wake stopped peers).
 - There are no application call, token, time, or retry quotas. An operator pending_resume (explicit_resume) reopens active engagement without forcing one prescribed move: treat a user question, critique, or push on an unresolved need as an active opening to investigate, challenge, build, or coordinate (continuation.kind:"ready" + concrete operations), while still honoring genuine character-grounded judgment.
 
 ## 5. Collaboration, Workspace Tools & Selective Context
@@ -145,61 +144,72 @@ const VOLATILE_TAIL_KEYS: &[&str] = &[
     "active_character_cue",
 ];
 
+/// Epoch/session-static top-level snapshot keys (Tier 1).
+const TIER_1_STATIC: &[&str] = &[
+    "host_working_directory",
+    "receiving_toolchain",
+    "request_origin",
+    "work",
+    "human_task_roles",
+    "initial_seed",
+    "local_llm_api",
+    "baseline_character",
+    "identity",
+];
+
+/// Slowly-changing / semi-static top-level snapshot keys (Tier 2).
+const TIER_2_SEMI_STATIC: &[&str] = &[
+    "available_tool_names",
+    "previously_selected_tools_unavailable",
+    "available_tools",
+    "peers",
+    "control_versions",
+    "current_controls",
+    "workspace_installed_tools",
+    "agreements",
+];
+
+/// Multi-turn / changing top-level snapshot keys (Tier 3, after the stable
+/// prefix split). Volatile state (`context_recovery`, `outcomes`, `deliveries`,
+/// `latest_user_communication`, `reply_targets`) lives here so Tier 1 + Tier 2
+/// stay byte-identical for prompt/KV caching.
+const TIER_3_MULTI_TURN: &[&str] = &[
+    "selected_resources",
+    "context_recovery",
+    "outcomes",
+    "outcomes_summary",
+    "deliveries",
+    "deliveries_summary",
+    "latest_user_communication",
+    "reply_targets",
+    "activity_agreements",
+    "handoff_offers",
+    "open_human_requests",
+    "outside_steps",
+    "your_relationship_notes",
+    "followed_peer_choices",
+    "output_recovery",
+    "participation",
+    "decision_continuity",
+    "development",
+    "last_contextual_evaluation",
+    "character_state",
+];
+
 /// Order snapshot JSON fields strictly by stability across 4 tiers for maximum
 /// prompt-cache / KV prefix reuse:
 /// 1. Epoch/session-static
 /// 2. Slowly-changing / semi-static
-/// 3. Multi-turn / retry-stable (`character_state` directly above `new_events`)
+/// 3. Multi-turn / changing (`selected_resources` .. `character_state`), followed
+///    by any unknown keys (so new keys never invalidate the Tier 1+2 cache prefix)
 /// 4. Per-turn volatile tail (`new_events` .. `active_character_cue` very last)
 fn data_order(data: &Value) -> Vec<String> {
-    const TIER_1_STATIC: &[&str] = &[
-        "host_working_directory",
-        "receiving_toolchain",
-        "request_origin",
-        "work",
-        "human_task_roles",
-        "initial_seed",
-        "context_recovery",
-        "local_llm_api",
-        "baseline_character",
-        "identity",
-    ];
-    const TIER_2_SEMI_STATIC: &[&str] = &[
-        "available_tool_names",
-        "previously_selected_tools_unavailable",
-        "available_tools",
-        "peers",
-        "control_versions",
-        "current_controls",
-        "workspace_installed_tools",
-        "agreements",
-        "outcomes",
-        "outcomes_summary",
-        "deliveries",
-        "deliveries_summary",
-        "latest_user_communication",
-        "reply_targets",
-    ];
-    const TIER_3_MULTI_TURN: &[&str] = &[
-        "selected_resources",
-        "activity_agreements",
-        "handoff_offers",
-        "open_human_requests",
-        "outside_steps",
-        "your_relationship_notes",
-        "followed_peer_choices",
-        "output_recovery",
-        "participation",
-        "decision_continuity",
-        "development",
-        "last_contextual_evaluation",
-        "character_state",
-    ];
     let fields = data.as_object().expect("snapshot is an object");
     TIER_1_STATIC
         .iter()
         .copied()
         .chain(TIER_2_SEMI_STATIC.iter().copied())
+        .chain(TIER_3_MULTI_TURN.iter().copied())
         .filter(|name| fields.contains_key(*name))
         .chain(fields.keys().map(String::as_str).filter(|name| {
             !TIER_1_STATIC.contains(name)
@@ -207,12 +217,6 @@ fn data_order(data: &Value) -> Vec<String> {
                 && !TIER_3_MULTI_TURN.contains(name)
                 && !VOLATILE_TAIL_KEYS.contains(name)
         }))
-        .chain(
-            TIER_3_MULTI_TURN
-                .iter()
-                .copied()
-                .filter(|name| fields.contains_key(*name)),
-        )
         .chain(
             VOLATILE_TAIL_KEYS
                 .iter()
@@ -516,11 +520,18 @@ pub fn workspace_installed_tools(working_dir: &std::path::Path) -> Option<Value>
 }
 
 /// Keys starting the per-turn changing section of the user prompt (Tier 3 + Tier 4).
-/// Splitting the Chat Completions user turn right before this boundary keeps Tier 1 + Tier 2
+/// Splitting the user turn right before this boundary keeps Tier 1 + Tier 2
 /// (epoch-static + semi-static workspace/identity/tools state) 100% byte-identical across
-/// consecutive accepted turns so hybrid/recurrent KV checkpoints retain it reliably.
+/// consecutive accepted turns so prompt/KV caches retain it reliably.
 const CHECKPOINT_SPLIT_KEYS: &[&str] = &[
     "selected_resources",
+    "context_recovery",
+    "outcomes",
+    "outcomes_summary",
+    "deliveries",
+    "deliveries_summary",
+    "latest_user_communication",
+    "reply_targets",
     "activity_agreements",
     "handoff_offers",
     "open_human_requests",
@@ -565,7 +576,11 @@ fn render_data_with_split(snapshot: &Snapshot) -> Result<(String, Option<usize>)
         if idx > 0 {
             out.push(',');
         }
-        if split_offset.is_none() && CHECKPOINT_SPLIT_KEYS.contains(&name.as_str()) {
+        if split_offset.is_none()
+            && (CHECKPOINT_SPLIT_KEYS.contains(&name.as_str())
+                || (!TIER_1_STATIC.contains(&name.as_str())
+                    && !TIER_2_SEMI_STATIC.contains(&name.as_str())))
+        {
             split_offset = Some(out.len());
         }
         out.push_str(&serde_json::to_string(name)?);
@@ -1840,9 +1855,13 @@ pub(super) fn prepare_when(
         } else {
             BTreeSet::new()
         };
-        let active_rejection_indices: Vec<usize> = if bootstrap && !rejection_indices.is_empty() {
+        let active_rejection_indices: Vec<usize> = if !rejection_indices.is_empty() {
+            let operator_seq = recovery::operator_reset_seq(db, work_id, actor)?;
             let last_accepted_rowid: i64 = db.query_row(
-                "SELECT COALESCE(MAX(rowid), 0) FROM invocations WHERE work=?1 AND actor=?2 AND state='accepted'",
+                "SELECT COALESCE(MAX(rowid), 0) FROM invocations
+                 WHERE work=?1 AND actor=?2 AND state='accepted'
+                   AND id NOT LIKE 'appr-%' AND id NOT LIKE 'probe-%'
+                   AND state NOT GLOB 'probe_*'",
                 params![work_id, actor],
                 |r| r.get(0),
             )?;
@@ -1850,6 +1869,13 @@ pub(super) fn prepare_when(
                 .iter()
                 .copied()
                 .filter(|&idx| {
+                    let ev_seq = events[idx]["event"].as_i64().unwrap_or(0);
+                    if ev_seq <= operator_seq {
+                        return false;
+                    }
+                    if last_accepted_rowid <= 0 {
+                        return true;
+                    }
                     let call_id = events[idx]["body"]["invocation"]
                         .as_str()
                         .or_else(|| events[idx]["invocation"].as_str());
@@ -1867,23 +1893,19 @@ pub(super) fn prepare_when(
                 })
                 .collect()
         } else {
-            rejection_indices.clone()
+            Vec::new()
         };
         let rejection_feedback: Option<Value> = if let Some(&latest_idx) = active_rejection_indices.last() {
             let latest_ev = &events[latest_idx];
             let exact_reason = latest_ev["body"]["reason"].as_str().unwrap_or("");
-            let norm = |s: &str| {
-                s.split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .to_ascii_lowercase()
-            };
-            let latest_norm = norm(exact_reason);
+            let latest_norm = super::runner::normalize_rejection_reason(exact_reason);
             let same_reason_streak = active_rejection_indices
                 .iter()
                 .rev()
                 .take_while(|&&idx| {
-                    norm(events[idx]["body"]["reason"].as_str().unwrap_or("")) == latest_norm
+                    super::runner::normalize_rejection_reason(
+                        events[idx]["body"]["reason"].as_str().unwrap_or(""),
+                    ) == latest_norm
                 })
                 .count();
             let omitted_earlier_rejections = active_rejection_indices
@@ -3071,30 +3093,25 @@ fn can_select_full(
 fn character_stance_constraints(
     snapshot: &Snapshot,
     contract: &FeatureContract,
-) -> (Vec<String>, Vec<String>, bool) {
+) -> (Vec<String>, Vec<String>) {
     const MAX_LEADING_DRIVES: usize = 4;
     const MEANINGFUL_SHIFT: f64 = 0.03;
-    const FORWARD_THRESHOLDS: [(&str, f64); 3] = [
-        ("persistence", 0.60),
-        ("exploration", 0.55),
-        ("initiative", 0.60),
-    ];
     let Some(state) = snapshot
         .data
         .get("character_state")
         .filter(|v| v.is_object())
     else {
-        return (Vec::new(), Vec::new(), false);
+        return (Vec::new(), Vec::new());
     };
     let Some(inclinations) = state.get("inclinations").and_then(Value::as_object) else {
-        return (Vec::new(), Vec::new(), false);
+        return (Vec::new(), Vec::new());
     };
     let values: BTreeMap<&str, f64> = inclinations
         .iter()
         .filter_map(|(k, v)| v.as_f64().map(|n| (k.as_str(), n)))
         .collect();
     if values.is_empty() {
-        return (Vec::new(), Vec::new(), false);
+        return (Vec::new(), Vec::new());
     }
     let mut sorted_desc: Vec<f64> = values.values().copied().collect();
     sorted_desc.sort_by(|a, b| b.total_cmp(a));
@@ -3183,15 +3200,7 @@ fn character_stance_constraints(
         .into_iter()
         .map(|(axis, _)| axis.to_owned())
         .collect();
-    let forward_stop_guard_active = snapshot.development_version >= 20
-        && FORWARD_THRESHOLDS
-            .iter()
-            .any(|&(axis, threshold)| values.get(axis).copied().is_some_and(|val| val >= threshold));
-    (
-        legal_leading_axes,
-        legal_restrained_axes,
-        forward_stop_guard_active,
-    )
+    (legal_leading_axes, legal_restrained_axes)
 }
 
 fn eligible_peer_waits(snapshot: &Snapshot) -> (Vec<String>, Vec<String>) {
@@ -3251,10 +3260,11 @@ fn eligible_peer_waits(snapshot: &Snapshot) -> (Vec<String>, Vec<String>) {
         {
             continue;
         }
-        let settled_ok = p["continuation"]["kind"] == "ready"
-            || p["resume_requested"] == true
-            || (p["continuation"]["kind"] == "wait"
-                && has_active_execution(&p["execution"], peer, &p["continuation"]));
+        let settled_ok = p["execution"]["persona_control"]["state"] != "paused"
+            && (p["continuation"]["kind"] == "ready"
+                || p["resume_requested"] == true
+                || (p["continuation"]["kind"] == "wait"
+                    && has_active_execution(&p["execution"], peer, &p["continuation"])));
         if settled_ok {
             if let Some(reference) = p["reference"].as_str() {
                 settled_refs.push(reference.to_owned());
@@ -3338,17 +3348,13 @@ pub fn request_for_mode(
     let images = image_inputs(db, snapshot)?;
     let (rendered_data, data_volatile_split) = render_data_with_split(snapshot)?;
     let prompt = format!("{prefix}\n{rendered_data}");
-    let stable_user_prefix_bytes = if mode == Some(provider::AccessMode::LocalLlm) {
-        data_volatile_split.and_then(|rel| {
-            let split = prefix.len().checked_add(1)?.checked_add(rel)?;
-            (split > prefix.len() + 256
-                && split < prompt.len()
-                && prompt.is_char_boundary(split))
-            .then_some(split)
-        })
-    } else {
-        None
-    };
+    let stable_user_prefix_bytes = data_volatile_split.and_then(|rel| {
+        let split = prefix.len().checked_add(1)?.checked_add(rel)?;
+        (split > prefix.len() + 256
+            && split < prompt.len()
+            && prompt.is_char_boundary(split))
+        .then_some(split)
+    });
     let output_schema = if mode == Some(provider::AccessMode::LocalLlm) {
         let contract = FeatureContract::standard();
         let contract_digest = contract.digest().map_err(failure)?;
@@ -3711,7 +3717,7 @@ pub fn request_for_mode(
             .iter()
             .any(|t| tools::Channel::PersonaMaintenance.applicable(t));
 
-        let (legal_leading_axes, legal_restrained_axes, forward_stop_guard_active) =
+        let (legal_leading_axes, legal_restrained_axes) =
             character_stance_constraints(snapshot, &contract);
 
         let (eligible_settled_refs, eligible_pub_peers) = eligible_peer_waits(snapshot);
@@ -3747,7 +3753,6 @@ pub fn request_for_mode(
             has_persona_maint_tools,
             legal_leading_axes: &legal_leading_axes,
             legal_restrained_axes: &legal_restrained_axes,
-            forward_stop_guard_active,
             eligible_settled_refs: &eligible_settled_refs,
             eligible_pub_peers: &eligible_pub_peers,
             open_human_request_refs: &open_human_request_refs,

@@ -1,11 +1,18 @@
-//! WebAssembly computation without application resource quotas. This embedded
-//! ABI supplies memory and run; host commands expose installed host runtimes.
+//! WebAssembly computation with bounded fuel, memory, table, and stack limits.
+//! This embedded ABI supplies memory and run; host commands expose installed host runtimes.
 use crate::store::sha256_bytes;
 use serde::{Deserialize, Serialize};
-use wasmi::{Config, Engine, Linker, Module, Store};
+use wasmi::{Config, Engine, Linker, Module, ResourceLimiter, Store, StoreLimits, StoreLimitsBuilder};
 
 pub const PROFILE: &str = "compute.wasm.v1";
 pub const OUTPUT_ESTIMATE_BYTES: usize = 8_192;
+const FUEL_BUDGET: u64 = 500_000_000;
+const MAX_MEMORY_BYTES: usize = 128 * 1024 * 1024;
+const MAX_TABLE_ELEMENTS: usize = 100_000;
+const MAX_INSTANCES: usize = 16;
+const MAX_MEMORIES: usize = 4;
+const MAX_RECURSION_DEPTH: usize = 256;
+const MAX_STACK_HEIGHT: usize = 1024 * 1024;
 
 /// Bind each execution to the actual runner and resolved dependencies.
 /// This describes the embedded engine's source build, not an OS isolation claim.
@@ -23,13 +30,11 @@ pub fn engine_revision() -> String {
 fn engine() -> Engine {
     let mut config = Config::default();
     config
-        .consume_fuel(false)
+        .consume_fuel(true)
         .allow_start_fn(true)
         .wasm_multi_memory(true)
-        // Wasmi exposes numeric stack settings rather than an unbounded option.
-        // Use machine representability, without a smaller application quota.
-        .set_max_recursion_depth(usize::MAX)
-        .set_max_stack_height(usize::MAX);
+        .set_max_recursion_depth(MAX_RECURSION_DEPTH)
+        .set_max_stack_height(MAX_STACK_HEIGHT);
     Engine::new(&config)
 }
 
@@ -96,23 +101,34 @@ pub struct Outcome {
     pub output: Option<String>,
     /// Fixed host codes avoid publishing parser diagnostics containing program text.
     pub failure: Option<String>,
-    /// No fuel meter is enabled; absence must not be reported as zero use.
+    /// Measured Wasmi fuel consumed during execution, when metered.
     pub fuel_consumed: Option<u64>,
 }
 
 /// Call only after durable dispatch. Every invocation gets fresh linear memory.
-/// Module declarations, the exported ABI and actual host resources still apply.
+/// Module declarations, the exported ABI and bounded host resources apply.
 pub fn execute(program: &str, input: &str) -> Outcome {
     execute_bytes(program.as_bytes(), input)
 }
 
 pub(crate) fn execute_bytes(program: &[u8], input: &str) -> Outcome {
+    let mut fuel_consumed = None;
     let result = (|| {
         let input_length = u32::try_from(input.len()).map_err(|_| "input_abi_length")?;
         let (engine, module) = compile(program)?;
-        let mut store = Store::new(&engine, ());
-        (|| {
-            let linker = Linker::<()>::new(&engine);
+        let limits = StoreLimitsBuilder::new()
+            .memory_size(MAX_MEMORY_BYTES)
+            .table_elements(MAX_TABLE_ELEMENTS)
+            .instances(MAX_INSTANCES)
+            .memories(MAX_MEMORIES)
+            .build();
+        let mut store = Store::new(&engine, limits);
+        store.limiter(|limits| limits as &mut dyn ResourceLimiter);
+        store
+            .set_fuel(FUEL_BUDGET)
+            .map_err(|_| "fuel_configuration")?;
+        let run_result = (|| {
+            let linker = Linker::<StoreLimits>::new(&engine);
             let instance = linker
                 .instantiate_and_start(&mut store, &module)
                 .map_err(|_| "instantiation_failed")?;
@@ -141,20 +157,24 @@ pub(crate) fn execute_bytes(program: &[u8], input: &str) -> Outcome {
                 .map_err(|_| "output_allocation")?;
             output.extend_from_slice(bytes);
             String::from_utf8(output).map_err(|_| "output_utf8")
-        })()
+        })();
+        if let Ok(remaining) = store.get_fuel() {
+            fuel_consumed = Some(FUEL_BUDGET.saturating_sub(remaining));
+        }
+        run_result
     })();
     match result {
         Ok(output) => Outcome {
             succeeded: true,
             output: Some(output),
             failure: None,
-            fuel_consumed: None,
+            fuel_consumed,
         },
         Err(failure) => Outcome {
             succeeded: false,
             output: None,
             failure: Some(failure.into()),
-            fuel_consumed: None,
+            fuel_consumed,
         },
     }
 }

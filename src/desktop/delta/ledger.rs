@@ -1,17 +1,22 @@
+use super::service::ByteLru;
 use super::{
     revision_id_for_asset, revision_id_for_workspace, ChangeKind, FileRevision, FileRevisionLedger,
     FileSnapshotRef, RevisionSource,
 };
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, Connection, InterruptHandle, OpenFlags, OptionalExtension};
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+const INVOCATION_META_CACHE_MAX: usize = 4_096;
+const BLOB_STAT_CACHE_MAX: usize = 4_096;
 
 const PHASE1_TARGET_REVISIONS: usize = 150;
 const PHASE1_ASSET_LIMIT: usize = 180;
@@ -74,6 +79,7 @@ fn open_readonly_db(root: &Path) -> Result<Connection, rusqlite::Error> {
     let _ = conn.busy_timeout(Duration::from_millis(2500));
     let _ = conn.execute_batch(
         "PRAGMA query_only = ON;\n\
+         PRAGMA trusted_schema = OFF;\n\
          PRAGMA temp_store = MEMORY;\n\
          PRAGMA cache_size = -16384;\n\
          PRAGMA mmap_size = 2147418112;",
@@ -91,17 +97,24 @@ struct CachedInvocation {
     op_tools: HashMap<String, String>,
 }
 
-/// Single-pass streaming cache for invocation metadata (`rationale` + `op_id -> tool`).
+/// Bounded LRU single-pass streaming cache for invocation metadata (`rationale` + `op_id -> tool`).
 /// Uses `serde::de::IgnoredAny` so huge `operations[*].input` file bodies are skipped
 /// directly over the raw SQLite BLOB slice without heap allocation.
-#[derive(Default)]
 struct InvocationMetaCache {
-    entries: HashMap<String, CachedInvocation>,
+    entries: ByteLru<String, CachedInvocation>,
+}
+
+impl Default for InvocationMetaCache {
+    fn default() -> Self {
+        Self {
+            entries: ByteLru::new(usize::MAX, INVOCATION_META_CACHE_MAX),
+        }
+    }
 }
 
 impl InvocationMetaCache {
     fn get(&self, invocation_id: &str) -> Option<&CachedInvocation> {
-        self.entries.get(invocation_id)
+        self.entries.peek(invocation_id)
     }
 
     fn ensure(
@@ -113,7 +126,7 @@ impl InvocationMetaCache {
         let Some(inv_id) = invocation_id else {
             return Ok(());
         };
-        if self.entries.contains_key(inv_id) {
+        if self.entries.get(inv_id).is_some() {
             return Ok(());
         }
         let mut entry = CachedInvocation::default();
@@ -132,7 +145,7 @@ impl InvocationMetaCache {
                 entry = meta;
             }
         }
-        self.entries.insert(inv_id.to_owned(), entry);
+        self.entries.insert(inv_id.to_owned(), entry, 1);
         Ok(())
     }
 }
@@ -515,10 +528,17 @@ impl<'de> DeserializeSeed<'de> for InvResponseSeed {
     }
 }
 
-/// Deduplicated cache for `(length(bytes), media)` keyed by object digest.
-#[derive(Default)]
+/// Bounded LRU deduplicated cache for `(length(bytes), media)` keyed by object digest.
 struct BlobStatCache {
-    entries: HashMap<String, (Option<u64>, String)>,
+    entries: ByteLru<String, (Option<u64>, String)>,
+}
+
+impl Default for BlobStatCache {
+    fn default() -> Self {
+        Self {
+            entries: ByteLru::new(usize::MAX, BLOB_STAT_CACHE_MAX),
+        }
+    }
 }
 
 impl BlobStatCache {
@@ -541,7 +561,7 @@ impl BlobStatCache {
             Some((len_i64, media)) => (non_negative_u64(len_i64), media),
             None => (None, String::new()),
         };
-        self.entries.insert(digest.to_owned(), stat.clone());
+        self.entries.insert(digest.to_owned(), stat.clone(), 1);
         Ok(stat)
     }
 }
@@ -2501,16 +2521,31 @@ pub struct LedgerWorker {
     latest: Option<Arc<FileRevisionLedger>>,
     last_error: Option<String>,
     handle: Option<JoinHandle<()>>,
+    shutdown_flag: Arc<AtomicBool>,
+    interrupt_slot: Arc<Mutex<Option<InterruptHandle>>>,
 }
 
 impl LedgerWorker {
     pub fn spawn(root: PathBuf, ctx: eframe::egui::Context) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
         let (out_tx, out_rx) = mpsc::channel::<Result<Arc<FileRevisionLedger>, String>>();
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let interrupt_slot: Arc<Mutex<Option<InterruptHandle>>> = Arc::new(Mutex::new(None));
 
+        let worker_shutdown = Arc::clone(&shutdown_flag);
+        let worker_interrupt = Arc::clone(&interrupt_slot);
         let spawned = thread::Builder::new()
             .name("delta-ledger".to_owned())
-            .spawn(move || ledger_worker_loop(root, ctx, cmd_rx, out_tx));
+            .spawn(move || {
+                ledger_worker_loop(
+                    root,
+                    ctx,
+                    cmd_rx,
+                    out_tx,
+                    worker_shutdown,
+                    worker_interrupt,
+                )
+            });
 
         let (cmd_tx, handle, last_error) = match spawned {
             Ok(handle) => {
@@ -2531,6 +2566,8 @@ impl LedgerWorker {
             latest: None,
             last_error,
             handle,
+            shutdown_flag,
+            interrupt_slot,
         }
     }
 
@@ -2575,11 +2612,25 @@ impl LedgerWorker {
     }
 
     pub fn shutdown(&mut self) {
+        self.shutdown_flag.store(true, Ordering::Release);
+        {
+            let guard = self
+                .interrupt_slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(ih) = guard.as_ref() {
+                ih.interrupt();
+            }
+        }
         if let Some(tx) = self.cmd_tx.take() {
             let _ = tx.send(WorkerCommand::Shutdown);
         }
         if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
+            // Otherwise drop cleanly so workspace switches / shutdown never freeze the UI thread;
+            // `shutdown_flag` + SQLite `InterruptHandle::interrupt()` abort the worker immediately.
         }
     }
 }
@@ -2590,19 +2641,44 @@ impl Drop for LedgerWorker {
     }
 }
 
+struct LedgerInterruptGuard {
+    slot: Arc<Mutex<Option<InterruptHandle>>>,
+}
+
+impl LedgerInterruptGuard {
+    fn set(&self, handle: Option<InterruptHandle>) {
+        let mut guard = self
+            .slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = handle;
+    }
+}
+
+impl Drop for LedgerInterruptGuard {
+    fn drop(&mut self) {
+        self.set(None);
+    }
+}
+
 fn ledger_worker_loop(
     root: PathBuf,
     ctx: eframe::egui::Context,
     cmd_rx: mpsc::Receiver<WorkerCommand>,
     out_tx: mpsc::Sender<Result<Arc<FileRevisionLedger>, String>>,
+    shutdown_flag: Arc<AtomicBool>,
+    interrupt_slot: Arc<Mutex<Option<InterruptHandle>>>,
 ) {
     let mut tracker = LedgerTracker::new();
     let mut conn: Option<Connection> = None;
     let mut last_data_version: Option<i64> = None;
+    let interrupt_guard = LedgerInterruptGuard {
+        slot: interrupt_slot,
+    };
 
-    loop {
+    while !shutdown_flag.load(Ordering::Acquire) {
         let mut should_check_live = false;
-        let mut shutdown = false;
+        let mut shutdown = shutdown_flag.load(Ordering::Acquire);
 
         if tracker.is_initialized() && !tracker.is_complete() {
             // Active Phase 2 backfill: drain any pending commands without blocking.
@@ -2643,17 +2719,25 @@ fn ledger_worker_loop(
             }
         }
 
-        if shutdown {
+        if shutdown || shutdown_flag.load(Ordering::Acquire) {
             break;
         }
 
         if conn.is_none() {
             match open_readonly_db(&root) {
                 Ok(opened) => {
+                    interrupt_guard.set(Some(opened.get_interrupt_handle()));
                     conn = Some(opened);
                     last_data_version = None;
+                    if shutdown_flag.load(Ordering::Acquire) {
+                        break;
+                    }
                 }
                 Err(err) => {
+                    interrupt_guard.set(None);
+                    if shutdown_flag.load(Ordering::Acquire) {
+                        break;
+                    }
                     if out_tx.send(Err(err.to_string())).is_err() {
                         break;
                     }
@@ -2672,12 +2756,21 @@ fn ledger_worker_loop(
         let mut phase1_just_published = false;
 
         if should_check_live || !tracker.is_initialized() {
-            let db = conn.as_ref().unwrap();
+            if shutdown_flag.load(Ordering::Acquire) {
+                break;
+            }
+            let Some(db) = conn.as_ref() else {
+                continue;
+            };
             let dv = match read_data_version(db) {
                 Ok(v) => v,
                 Err(err) => {
                     conn = None;
+                    interrupt_guard.set(None);
                     last_data_version = None;
+                    if shutdown_flag.load(Ordering::Acquire) {
+                        break;
+                    }
                     if out_tx
                         .send(Err(format!("failed reading PRAGMA data_version: {err}")))
                         .is_err()
@@ -2706,6 +2799,9 @@ fn ledger_worker_loop(
                 match outcome {
                     Ok(maybe_ledger) => {
                         last_data_version = Some(dv);
+                        if shutdown_flag.load(Ordering::Acquire) {
+                            break;
+                        }
                         if let Some(ledger) = maybe_ledger {
                             if out_tx.send(Ok(ledger)).is_err() {
                                 break;
@@ -2718,7 +2814,11 @@ fn ledger_worker_loop(
                     }
                     Err(err) => {
                         conn = None;
+                        interrupt_guard.set(None);
                         last_data_version = None;
+                        if shutdown_flag.load(Ordering::Acquire) {
+                            break;
+                        }
                         if out_tx.send(Err(err)).is_err() {
                             break;
                         }
@@ -2731,7 +2831,7 @@ fn ledger_worker_loop(
 
         // Loop back right after Phase 1 publish so any Shutdown/Nudge arriving during Phase 1
         // is processed before beginning Phase 2 backfill slices.
-        if phase1_just_published {
+        if phase1_just_published || shutdown_flag.load(Ordering::Acquire) {
             continue;
         }
 
@@ -2749,6 +2849,9 @@ fn ledger_worker_loop(
 
             match slice_outcome {
                 Ok(Some(final_ledger)) => {
+                    if shutdown_flag.load(Ordering::Acquire) {
+                        break;
+                    }
                     if out_tx.send(Ok(final_ledger)).is_err() {
                         break;
                     }
@@ -2757,7 +2860,11 @@ fn ledger_worker_loop(
                 Ok(None) => {}
                 Err(err) => {
                     conn = None;
+                    interrupt_guard.set(None);
                     last_data_version = None;
+                    if shutdown_flag.load(Ordering::Acquire) {
+                        break;
+                    }
                     if out_tx.send(Err(err)).is_err() {
                         break;
                     }

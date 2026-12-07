@@ -26,6 +26,9 @@ use eframe::egui::{
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const ROW_H_DIFF: f32 = 17.0_f32;
+const ROW_H_ARCHIVE: f32 = 22.0_f32;
+const IMAGE_MIN_ZOOM: f32 = 0.25_f32;
+const IMAGE_MAX_ZOOM: f32 = 12.0_f32;
 const UV_FULL: Rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
 
 // ---------------------------------------------------------------------------
@@ -34,18 +37,82 @@ const UV_FULL: Rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ImageDiffMode {
+    SideBySide,
     #[default]
     Wipe,
+    Onion,
     Heatmap,
-    SideBySide,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FilterCacheKind {
+    Kicad,
+    Metrics,
+    Code,
+    Document,
+    Archive,
+}
+
+#[derive(Clone, Copy)]
+enum ArchiveVirtualRow {
+    SectionHeader { group: u8, count: usize },
+    Entry { group: u8, idx: usize },
+    UnchangedFooter { count: usize },
 }
 
 #[derive(Default)]
+struct FilteredListCache {
+    key: Option<(u64, FilterCacheKind, usize, String)>,
+    indices: Vec<usize>,
+    archive_rows: Vec<ArchiveVirtualRow>,
+}
+
+impl FilteredListCache {
+    fn clear(&mut self) {
+        self.key = None;
+        self.indices.clear();
+        self.archive_rows.clear();
+    }
+
+    fn matches(&self, rev_id: u64, kind: FilterCacheKind, source_len: usize, query: &str) -> bool {
+        self.key.as_ref().is_some_and(|(r, k, len, q)| {
+            *r == rev_id && *k == kind && *len == source_len && q.as_str() == query
+        })
+    }
+}
+
 pub struct DeltaInspectorState {
     pub kicad: KicadDiffViewState,
     pub image_mode: ImageDiffMode,
     pub wipe_pos: f32,
     pub filter: String,
+    onion_alpha: f32,
+    image_zoom: f32,
+    image_pan: Vec2,
+    wipe_dragging: bool,
+    prev_image_hud_rect: Option<Rect>,
+    prev_image_hud_key: Option<(ImageDiffMode, bool)>,
+    last_rev_id: Option<u64>,
+    filter_cache: FilteredListCache,
+}
+
+impl Default for DeltaInspectorState {
+    fn default() -> Self {
+        Self {
+            kicad: KicadDiffViewState::default(),
+            image_mode: ImageDiffMode::default(),
+            wipe_pos: 0.5_f32,
+            filter: String::new(),
+            onion_alpha: 0.5_f32,
+            image_zoom: 1.0_f32,
+            image_pan: Vec2::ZERO,
+            wipe_dragging: false,
+            prev_image_hud_rect: None,
+            prev_image_hud_key: None,
+            last_rev_id: None,
+            filter_cache: FilteredListCache::default(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -151,18 +218,29 @@ fn paint_image_mini_thumb(
         return;
     }
 
-    let (target_img, cache_id) = if let Some(heat) = img.heatmap_rgba.as_ref() {
+    let heat_img = if dark {
+        img.heatmap_rgba.as_ref()
+    } else {
+        img.heatmap_light_rgba
+            .as_ref()
+            .or(img.heatmap_rgba.as_ref())
+    };
+    let (target_img, cache_id) = if let Some(heat) = heat_img {
         let prev_tag = rev
             .previous
             .as_ref()
             .map_or("none", |s| s.blob_digest.as_str());
+        let theme_tag = if dark { "heat-dark" } else { "heat-light" };
         (
-            heat.as_ref(),
-            format!("delta-img:{prev_tag}:{}:heat", rev.current.blob_digest),
+            heat,
+            format!(
+                "delta-img:{prev_tag}:{}:{theme_tag}",
+                rev.current.blob_digest
+            ),
         )
     } else {
         (
-            img.after_rgba.as_ref(),
+            &img.after_rgba,
             format!("delta-img:{}:after", rev.current.blob_digest),
         )
     };
@@ -186,10 +264,11 @@ fn paint_image_mini_thumb(
             let bx1 = fit.left() + fit.width() * x1.clamp(0.0_f32, 1.0_f32);
             let by1 = fit.top() + fit.height() * y1.clamp(0.0_f32, 1.0_f32);
             let br = Rect::from_min_max(pos2(bx0, by0), pos2(bx1, by1)).expand(1.0_f32);
+            let bbox_col = p.ink_on(p.amber, p.plinth);
             painter.rect_stroke(
                 br.intersect(fit),
                 CornerRadius::same(2),
-                Stroke::new(1.0_f32, p.amber.gamma_multiply(0.9_f32)),
+                Stroke::new(1.0_f32, bbox_col.gamma_multiply(0.92_f32)),
                 StrokeKind::Inside,
             );
         }
@@ -1048,8 +1127,26 @@ pub fn paint_delta_inspector(
     p: theme::Palette,
     dark: bool,
 ) {
+    // Scope filter & image viewport cleanly per revision so users can never be stranded on
+    // a stale filter from another file/revision.
+    if state.last_rev_id != Some(rev.id) {
+        state.last_rev_id = Some(rev.id);
+        state.filter.clear();
+        state.filter_cache.clear();
+        state.image_zoom = 1.0_f32;
+        state.image_pan = Vec2::ZERO;
+        state.wipe_dragging = false;
+        state.prev_image_hud_rect = None;
+        state.prev_image_hud_key = None;
+    }
     if !state.wipe_pos.is_finite() || state.wipe_pos <= 0.01_f32 {
         state.wipe_pos = 0.5_f32;
+    }
+    if !state.onion_alpha.is_finite() {
+        state.onion_alpha = 0.5_f32;
+    }
+    if !state.image_zoom.is_finite() || state.image_zoom < IMAGE_MIN_ZOOM {
+        state.image_zoom = 1.0_f32;
     }
 
     let total_h = avail_h.max(160.0_f32);
@@ -1156,6 +1253,7 @@ pub fn paint_delta_inspector(
                         kdiff,
                         &mut state.kicad,
                         &mut state.filter,
+                        &mut state.filter_cache,
                         body_h,
                         compact,
                         p,
@@ -1168,8 +1266,7 @@ pub fn paint_delta_inspector(
                         rev,
                         img,
                         service,
-                        &mut state.image_mode,
-                        &mut state.wipe_pos,
+                        state,
                         body_h,
                         compact,
                         p,
@@ -1182,6 +1279,7 @@ pub fn paint_delta_inspector(
                         rev,
                         m,
                         &mut state.filter,
+                        &mut state.filter_cache,
                         body_h,
                         compact,
                         p,
@@ -1194,6 +1292,7 @@ pub fn paint_delta_inspector(
                         rev,
                         c,
                         &mut state.filter,
+                        &mut state.filter_cache,
                         body_h,
                         compact,
                         p,
@@ -1206,6 +1305,7 @@ pub fn paint_delta_inspector(
                         rev,
                         d,
                         &mut state.filter,
+                        &mut state.filter_cache,
                         body_h,
                         compact,
                         p,
@@ -1218,6 +1318,7 @@ pub fn paint_delta_inspector(
                         rev,
                         a,
                         &mut state.filter,
+                        &mut state.filter_cache,
                         body_h,
                         compact,
                         p,
@@ -1245,6 +1346,7 @@ fn paint_kicad_inspector_body(
     kdiff: &KicadDiff,
     kicad_state: &mut KicadDiffViewState,
     filter: &mut String,
+    cache: &mut FilteredListCache,
     body_h: f32,
     compact: bool,
     p: theme::Palette,
@@ -1290,7 +1392,7 @@ fn paint_kicad_inspector_body(
             },
             |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0_f32;
-                if items.len() > 8 {
+                if items.len() > 8 || !filter.is_empty() {
                     paint_compact_filter_input(
                         ui,
                         filter,
@@ -1312,17 +1414,22 @@ fn paint_kicad_inspector_body(
 
     let scroll_h = (body_bottom - ui.cursor().min.y - 8.0_f32).max(40.0_f32);
     let query = filter.trim().to_ascii_lowercase();
-    let filtered: Vec<usize> = items
-        .iter()
-        .enumerate()
-        .filter(|(_, it)| {
-            query.is_empty()
-                || it.label.to_ascii_lowercase().contains(&query)
-                || it.category.to_ascii_lowercase().contains(&query)
-                || it.detail.to_ascii_lowercase().contains(&query)
-        })
-        .map(|(idx, _)| idx)
-        .collect();
+    if !cache.matches(rev.id, FilterCacheKind::Kicad, items.len(), &query) {
+        cache.indices.clear();
+        if query.is_empty() {
+            cache.indices.extend(0..items.len());
+        } else {
+            for (idx, it) in items.iter().enumerate() {
+                if contains_ascii_ci(&it.label, &query)
+                    || contains_ascii_ci(&it.category, &query)
+                    || contains_ascii_ci(&it.detail, &query)
+                {
+                    cache.indices.push(idx);
+                }
+            }
+        }
+        cache.key = Some((rev.id, FilterCacheKind::Kicad, items.len(), query));
+    }
 
     egui::Frame::new()
         .fill(p.field)
@@ -1331,10 +1438,15 @@ fn paint_kicad_inspector_body(
         .inner_margin(Margin::symmetric(6, 4))
         .show(ui, |ui| {
             ui.set_width((avail_w - 14.0_f32).max(120.0_f32));
-            if filtered.is_empty() {
+            if cache.indices.is_empty() {
                 ui.set_min_height(scroll_h);
                 ui.add_space(4.0_f32);
-                paint_calm_notice(ui, "No changed elements match the active filter.", p);
+                paint_calm_filter_notice(
+                    ui,
+                    "No changed elements match the active filter.",
+                    filter,
+                    p,
+                );
                 return;
             }
             ui.spacing_mut().item_spacing.y = row_gap;
@@ -1343,10 +1455,10 @@ fn paint_kicad_inspector_body(
                 .min_scrolled_height(scroll_h)
                 .max_height(scroll_h)
                 .auto_shrink([false, false])
-                .show_rows(ui, row_h, filtered.len(), |ui, range| {
+                .show_rows(ui, row_h, cache.indices.len(), |ui, range| {
                     let row_w = ui.available_width().max(120.0_f32);
                     for vis_idx in range {
-                        let orig_idx = filtered[vis_idx];
+                        let orig_idx = cache.indices[vis_idx];
                         let item = &items[orig_idx];
                         let selected = kicad_state.selected_item == Some(orig_idx);
                         let tone = item.status.color();
@@ -1431,8 +1543,70 @@ fn paint_kicad_inspector_body(
 }
 
 // ---------------------------------------------------------------------------
-// Inspector Body 2: Image Visual Diff (Wipe | Heatmap | Side-by-Side)
+// Inspector Body 2: Pro Image Visual Diff (Split · Wipe · Onion · Heat)
 // ---------------------------------------------------------------------------
+
+struct SharedImageFrame {
+    frame_rect: Rect,
+    before_rect: Rect,
+    after_rect: Rect,
+}
+
+fn compute_shared_image_frame(
+    stage: Rect,
+    before_dims: Option<Vec2>,
+    after_dims: Vec2,
+    zoom: f32,
+    pan: Vec2,
+) -> SharedImageFrame {
+    let aw = after_dims.x.max(1.0_f32);
+    let ah = after_dims.y.max(1.0_f32);
+    let (bw, bh) = before_dims.map_or((aw, ah), |d| (d.x.max(1.0_f32), d.y.max(1.0_f32)));
+    let fw = bw.max(aw);
+    let fh = bh.max(ah);
+    let base_scale = (stage.width() / fw).min(stage.height() / fh).max(0.01_f32);
+    let scale = base_scale * zoom.clamp(IMAGE_MIN_ZOOM, IMAGE_MAX_ZOOM);
+    let center = stage.center() + pan;
+    SharedImageFrame {
+        frame_rect: Rect::from_center_size(center, vec2(fw * scale, fh * scale)),
+        before_rect: Rect::from_center_size(center, vec2(bw * scale, bh * scale)),
+        after_rect: Rect::from_center_size(center, vec2(aw * scale, ah * scale)),
+    }
+}
+
+fn apply_image_scroll_zoom(
+    ui: &Ui,
+    hovered: bool,
+    pointer_over_hud: bool,
+    stage_center: egui::Pos2,
+    zoom: &mut f32,
+    pan: &mut Vec2,
+) {
+    if !hovered || pointer_over_hud {
+        return;
+    }
+    let (zoom_delta, scroll_y, pointer_pos) =
+        ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta.y, i.pointer.hover_pos()));
+    let factor = if (zoom_delta - 1.0_f32).abs() > 1e-4_f32 {
+        zoom_delta
+    } else if scroll_y.abs() > 0.01_f32 {
+        (scroll_y * 0.003_f32).exp()
+    } else {
+        1.0_f32
+    };
+    if (factor - 1.0_f32).abs() <= 1e-4_f32 {
+        return;
+    }
+    let old_zoom = zoom.clamp(IMAGE_MIN_ZOOM, IMAGE_MAX_ZOOM);
+    let new_zoom = (old_zoom * factor).clamp(IMAGE_MIN_ZOOM, IMAGE_MAX_ZOOM);
+    if (new_zoom - old_zoom).abs() <= 1e-5_f32 {
+        return;
+    }
+    let ratio = new_zoom / old_zoom;
+    let anchor = pointer_pos.map_or(Vec2::ZERO, |pos| pos - stage_center);
+    *pan = anchor - (anchor - *pan) * ratio;
+    *zoom = new_zoom;
+}
 
 #[allow(clippy::too_many_arguments)]
 fn paint_image_inspector_body(
@@ -1440,70 +1614,17 @@ fn paint_image_inspector_body(
     rev: &FileRevision,
     img: &ImageDeltaData,
     service: &mut DeltaService,
-    image_mode: &mut ImageDiffMode,
-    wipe_pos: &mut f32,
+    state: &mut DeltaInspectorState,
     body_h: f32,
     compact: bool,
     p: theme::Palette,
     dark: bool,
 ) {
-    let body_bottom = ui.cursor().min.y + body_h;
-    let toolbar_h = 24.0_f32;
-    let dims_str = match img.before_size {
-        Some(bs) if bs != img.after_size => {
-            format!(
-                "{}×{} → {}×{}",
-                bs[0], bs[1], img.after_size[0], img.after_size[1]
-            )
-        }
-        _ => format!("{}×{}", img.after_size[0], img.after_size[1]),
-    };
-
-    egui::Sides::new()
-        .height(toolbar_h)
-        .spacing(6.0_f32)
-        .shrink_left()
-        .show(
-            ui,
-            |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0_f32;
-                let modes = [
-                    (ImageDiffMode::Wipe, "Wipe"),
-                    (ImageDiffMode::Heatmap, "Heatmap"),
-                    (
-                        ImageDiffMode::SideBySide,
-                        if compact { "Split" } else { "Side-by-Side" },
-                    ),
-                ];
-                for (mode, label) in modes {
-                    let active = *image_mode == mode;
-                    if mode_pill_btn(ui, label, active, p.accent, p, dark).clicked() {
-                        *image_mode = mode;
-                    }
-                }
-            },
-            |ui| {
-                ui.spacing_mut().item_spacing.x = 5.0_f32;
-                if let Some(pct) = img.changed_pct {
-                    let tone = if pct > 0.05_f32 { p.amber } else { p.muted };
-                    paint_micro_inline_pill(ui, &format!("Δ {pct:.1}%"), tone, true, p);
-                }
-                if !compact {
-                    ui.label(
-                        RichText::new(&dims_str)
-                            .monospace()
-                            .size(10.0_f32)
-                            .color(p.muted),
-                    );
-                }
-            },
-        );
-
-    let canvas_h = (body_bottom - ui.cursor().min.y).max(96.0_f32);
+    let canvas_h = body_h.max(110.0_f32);
     let avail_w = ui.available_width().max(140.0_f32);
 
     let after_id = format!("delta-img:{}:after", rev.current.blob_digest);
-    let after_tex = service.get_or_upload_texture(ui.ctx(), &after_id, img.after_rgba.as_ref());
+    let after_tex = service.get_or_upload_texture(ui.ctx(), &after_id, &img.after_rgba);
 
     let before_tex = img.before_rgba.as_ref().and_then(|b_img| {
         let prev_tag = rev
@@ -1511,13 +1632,121 @@ fn paint_image_inspector_body(
             .as_ref()
             .map_or("prev", |s| s.blob_digest.as_str());
         let before_id = format!("delta-img:{prev_tag}:before");
-        service.get_or_upload_texture(ui.ctx(), &before_id, b_img.as_ref())
+        service.get_or_upload_texture(ui.ctx(), &before_id, b_img)
     });
 
-    match *image_mode {
+    let after_dims = vec2(img.after_size[0].max(1) as f32, img.after_size[1].max(1) as f32);
+    let before_dims = img
+        .before_size
+        .map(|bs| vec2(bs[0].max(1) as f32, bs[1].max(1) as f32))
+        .or_else(|| before_tex.as_ref().map(|t| t.size_vec2()));
+    let dims_changed = img.before_size.is_some_and(|bs| bs != img.after_size);
+    let dims_callout = img.before_size.filter(|&bs| bs != img.after_size).map(|bs| {
+        format!(
+            "{}×{} → {}×{}",
+            bs[0], bs[1], img.after_size[0], img.after_size[1]
+        )
+    });
+
+    let popup_open = egui::Popup::is_any_open(ui.ctx());
+    let (pointer_pos, press_origin, primary_down) = ui.input(|i| {
+        (
+            i.pointer.hover_pos(),
+            i.pointer.press_origin(),
+            i.pointer.primary_down(),
+        )
+    });
+    if !primary_down {
+        state.wipe_dragging = false;
+    }
+    let hud_contains = |pos: egui::Pos2| {
+        state
+            .prev_image_hud_rect
+            .is_some_and(|r| r.expand(3.0_f32).contains(pos))
+    };
+    let pointer_over_hud = popup_open || pointer_pos.is_some_and(hud_contains);
+    let press_in_hud = popup_open || press_origin.is_some_and(hud_contains);
+
+    let outer_well: Rect;
+
+    match state.image_mode {
+        ImageDiffMode::SideBySide => {
+            let gap = 6.0_f32;
+            let half_w = ((avail_w - gap) * 0.5_f32).max(68.0_f32);
+            let group_resp = ui.allocate_ui_with_layout(
+                vec2(avail_w, canvas_h),
+                egui::Layout::left_to_right(Align::Min),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    let left_resp = paint_sync_split_well(
+                        ui,
+                        vec2(half_w, canvas_h),
+                        before_tex.as_ref(),
+                        before_dims,
+                        after_dims,
+                        true,
+                        "BEFORE",
+                        theme::CORAL,
+                        "No prior revision",
+                        state.image_zoom,
+                        state.image_pan,
+                        p,
+                        dark,
+                    );
+                    let right_resp = paint_sync_split_well(
+                        ui,
+                        vec2(half_w, canvas_h),
+                        after_tex.as_ref(),
+                        before_dims,
+                        after_dims,
+                        false,
+                        "AFTER",
+                        theme::GREEN,
+                        "Preparing preview…",
+                        state.image_zoom,
+                        state.image_pan,
+                        p,
+                        dark,
+                    );
+                    (left_resp, right_resp)
+                },
+            );
+            outer_well = group_resp.response.rect;
+            let (left_resp, right_resp) = group_resp.inner;
+            let any_hovered = left_resp.hovered() || right_resp.hovered();
+            let any_dragged = (left_resp.dragged() || right_resp.dragged()) && !press_in_hud;
+            let any_dbl = (left_resp.double_clicked() || right_resp.double_clicked()) && !press_in_hud;
+
+            if any_dbl {
+                state.image_zoom = 1.0_f32;
+                state.image_pan = Vec2::ZERO;
+            }
+            if any_dragged {
+                state.image_pan += ui.input(|i| i.pointer.delta());
+            }
+            let active_stage_center = if left_resp.hovered() {
+                left_resp.rect.shrink(6.0_f32).center()
+            } else {
+                right_resp.rect.shrink(6.0_f32).center()
+            };
+            apply_image_scroll_zoom(
+                ui,
+                any_hovered,
+                pointer_over_hud,
+                active_stage_center,
+                &mut state.image_zoom,
+                &mut state.image_pan,
+            );
+            if any_dragged {
+                ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+            } else if any_hovered && !pointer_over_hud {
+                ui.ctx().set_cursor_icon(CursorIcon::Grab);
+            }
+        }
         ImageDiffMode::Wipe => {
             let (well, resp) =
                 ui.allocate_exact_size(vec2(avail_w, canvas_h), Sense::click_and_drag());
+            outer_well = well;
             let painter = ui.painter().with_clip_rect(well);
             painter.rect(
                 well,
@@ -1527,77 +1756,162 @@ fn paint_image_inspector_body(
                 StrokeKind::Inside,
             );
 
-            let stage = well.shrink(6.0_f32);
+            let stage = well.shrink2(vec2(6.0_f32, 6.0_f32));
             if let Some(ref a_tex) = after_tex {
-                let asz = a_tex.size_vec2();
-                let img_rect = aspect_fit_rect(stage, asz.x, asz.y);
-                paint_checkerboard(&painter, img_rect, dark, 8.0_f32);
+                let frame = compute_shared_image_frame(
+                    stage,
+                    before_dims,
+                    after_dims,
+                    state.image_zoom,
+                    state.image_pan,
+                );
+                let wipe_bounds = {
+                    let vis = frame.frame_rect.intersect(well.shrink(4.0_f32));
+                    if vis.width() >= 28.0_f32 {
+                        vis
+                    } else {
+                        well.shrink(8.0_f32)
+                    }
+                };
+                let split_x_pre = wipe_bounds.left()
+                    + wipe_bounds.width() * state.wipe_pos.clamp(0.03_f32, 0.97_f32);
 
                 if let Some(ref b_tex) = before_tex {
-                    if resp.double_clicked() {
-                        *wipe_pos = 0.5_f32;
+                    let near_rail = |pos: egui::Pos2| {
+                        (pos.x - split_x_pre).abs() <= 18.0_f32 && well.contains(pos)
+                    };
+                    if resp.double_clicked() && !press_in_hud {
+                        state.wipe_pos = 0.5_f32;
+                        state.image_zoom = 1.0_f32;
+                        state.image_pan = Vec2::ZERO;
+                        state.wipe_dragging = false;
                     }
-                    if resp.dragged() || resp.clicked() {
-                        if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
-                            let ratio =
-                                (pos.x - img_rect.left()) / img_rect.width().max(1.0_f32);
-                            *wipe_pos = ratio.clamp(0.04_f32, 0.96_f32);
+                    if resp.drag_started() && !press_in_hud {
+                        let start_pos = press_origin.or(pointer_pos);
+                        state.wipe_dragging = start_pos.is_some_and(near_rail);
+                    }
+                    if !press_in_hud {
+                        if state.wipe_dragging && resp.dragged() {
+                            if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                                let ratio = (pos.x - wipe_bounds.left())
+                                    / wipe_bounds.width().max(1.0_f32);
+                                state.wipe_pos = ratio.clamp(0.03_f32, 0.97_f32);
+                            }
+                        } else if resp.dragged() {
+                            state.image_pan += ui.input(|i| i.pointer.delta());
+                        } else if resp.clicked() {
+                            if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                                if !hud_contains(pos) {
+                                    let ratio = (pos.x - wipe_bounds.left())
+                                        / wipe_bounds.width().max(1.0_f32);
+                                    state.wipe_pos = ratio.clamp(0.03_f32, 0.97_f32);
+                                }
+                            }
                         }
                     }
-                    let _ = resp
-                        .on_hover_cursor(CursorIcon::ResizeHorizontal)
-                        .on_hover_text("Drag to wipe Before ↔ After · Double-click to center");
-
-                    let split_x =
-                        img_rect.left() + img_rect.width() * wipe_pos.clamp(0.04_f32, 0.96_f32);
-                    let left_clip =
-                        Rect::from_min_max(img_rect.min, pos2(split_x, img_rect.bottom()));
-                    let right_clip =
-                        Rect::from_min_max(pos2(split_x, img_rect.top()), img_rect.max);
-
-                    // Left side: BEFORE
-                    painter
-                        .with_clip_rect(left_clip)
-                        .image(b_tex.id(), img_rect, UV_FULL, Color32::WHITE);
-                    // Right side: AFTER
-                    painter
-                        .with_clip_rect(right_clip)
-                        .image(a_tex.id(), img_rect, UV_FULL, Color32::WHITE);
-
-                    // Subtle border around image
-                    painter.rect_stroke(
-                        img_rect,
-                        CornerRadius::ZERO,
-                        Stroke::new(0.75_f32, p.hairline),
-                        StrokeKind::Outside,
+                    apply_image_scroll_zoom(
+                        ui,
+                        resp.hovered(),
+                        pointer_over_hud,
+                        stage.center(),
+                        &mut state.image_zoom,
+                        &mut state.image_pan,
                     );
 
-                    // Curtain divider with shadow halo + `◀▶` handle
+                    let cursor = if state.wipe_dragging
+                        || (resp.hovered()
+                            && !pointer_over_hud
+                            && pointer_pos.is_some_and(near_rail))
+                    {
+                        Some(CursorIcon::ResizeHorizontal)
+                    } else if resp.dragged() && !press_in_hud {
+                        Some(CursorIcon::Grabbing)
+                    } else if resp.hovered() && !pointer_over_hud {
+                        Some(CursorIcon::Grab)
+                    } else {
+                        None
+                    };
+                    if let Some(c) = cursor {
+                        ui.ctx().set_cursor_icon(c);
+                    }
+
+                    // Recompute frame after zoom/pan/wipe updates for zero-lag painting.
+                    let frame = compute_shared_image_frame(
+                        stage,
+                        before_dims,
+                        after_dims,
+                        state.image_zoom,
+                        state.image_pan,
+                    );
+                    let wipe_bounds = {
+                        let vis = frame.frame_rect.intersect(well.shrink(4.0_f32));
+                        if vis.width() >= 28.0_f32 {
+                            vis
+                        } else {
+                            well.shrink(8.0_f32)
+                        }
+                    };
+                    let split_x = wipe_bounds.left()
+                        + wipe_bounds.width() * state.wipe_pos.clamp(0.03_f32, 0.97_f32);
+                    let left_clip = Rect::from_min_max(well.min, pos2(split_x, well.bottom()));
+                    let right_clip = Rect::from_min_max(pos2(split_x, well.top()), well.max);
+
+                    // Left side: BEFORE in its native aspect-preserving rect inside shared frame
+                    {
+                        let lp = painter.with_clip_rect(left_clip);
+                        paint_checkerboard(&lp, frame.before_rect, dark, 8.0_f32);
+                        lp.image(b_tex.id(), frame.before_rect, UV_FULL, Color32::WHITE);
+                        lp.rect_stroke(
+                            frame.before_rect,
+                            CornerRadius::ZERO,
+                            Stroke::new(0.75_f32, p.hairline),
+                            StrokeKind::Outside,
+                        );
+                    }
+                    // Right side: AFTER in its native aspect-preserving rect inside shared frame
+                    {
+                        let rp = painter.with_clip_rect(right_clip);
+                        paint_checkerboard(&rp, frame.after_rect, dark, 8.0_f32);
+                        rp.image(a_tex.id(), frame.after_rect, UV_FULL, Color32::WHITE);
+                        rp.rect_stroke(
+                            frame.after_rect,
+                            CornerRadius::ZERO,
+                            Stroke::new(0.75_f32, p.hairline),
+                            StrokeKind::Outside,
+                        );
+                    }
+
+                    // Crisp curtain divider rail with subtle shadow halo + tactile `◀▶` handle
                     let rail_top = pos2(split_x, well.top() + 3.0_f32);
                     let rail_bot = pos2(split_x, well.bottom() - 3.0_f32);
                     painter.line_segment(
                         [rail_top, rail_bot],
-                        Stroke::new(3.5_f32, Color32::from_rgba_unmultiplied(10, 12, 14, 145)),
+                        Stroke::new(3.5_f32, Color32::from_rgba_unmultiplied(10, 12, 14, 138)),
                     );
                     let rail_col = if dark {
                         Color32::from_rgb(245, 242, 234)
                     } else {
                         Color32::from_rgb(36, 35, 32)
                     };
-                    painter.line_segment([rail_top, rail_bot], Stroke::new(1.5_f32, rail_col));
+                    let handle_accent = if state.wipe_dragging {
+                        p.ink_on(p.accent, p.plinth)
+                    } else {
+                        rail_col
+                    };
+                    painter.line_segment([rail_top, rail_bot], Stroke::new(1.5_f32, handle_accent));
 
                     let handle_c = pos2(split_x, well.center().y);
-                    let handle_r = Rect::from_center_size(handle_c, vec2(26.0_f32, 20.0_f32));
+                    let handle_r = Rect::from_center_size(handle_c, vec2(28.0_f32, 20.0_f32));
                     let handle_fill = if dark {
-                        Color32::from_rgba_unmultiplied(24, 27, 31, 236)
+                        Color32::from_rgba_unmultiplied(22, 25, 29, 238)
                     } else {
-                        Color32::from_rgba_unmultiplied(253, 251, 246, 242)
+                        Color32::from_rgba_unmultiplied(253, 251, 246, 244)
                     };
                     painter.rect(
                         handle_r,
                         CornerRadius::same(10),
                         handle_fill,
-                        Stroke::new(1.1_f32, rail_col),
+                        Stroke::new(1.15_f32, handle_accent),
                         StrokeKind::Inside,
                     );
                     painter.text(
@@ -1605,17 +1919,40 @@ fn paint_image_inspector_body(
                         Align2::CENTER_CENTER,
                         "◀▶",
                         FontId::proportional(9.5_f32),
-                        rail_col,
+                        handle_accent,
                     );
 
-                    // Translucent BEFORE / AFTER corner chips
+                    // Top corner micro-tags (clear of bottom-center glass mode pill)
                     let chip_box = well.shrink(8.0_f32);
-                    paint_corner_pill_bl(&painter, chip_box, "BEFORE", theme::CORAL, p, dark);
-                    paint_corner_pill_br(&painter, chip_box, "AFTER", theme::GREEN, p, dark);
+                    paint_corner_pill_tl(&painter, chip_box, "BEFORE", theme::CORAL, p, dark);
+                    paint_corner_pill_tr(&painter, chip_box, "AFTER", theme::GREEN, p, dark);
                 } else {
-                    painter.image(a_tex.id(), img_rect, UV_FULL, Color32::WHITE);
+                    if resp.double_clicked() && !press_in_hud {
+                        state.image_zoom = 1.0_f32;
+                        state.image_pan = Vec2::ZERO;
+                    }
+                    if resp.dragged() && !press_in_hud {
+                        state.image_pan += ui.input(|i| i.pointer.delta());
+                    }
+                    apply_image_scroll_zoom(
+                        ui,
+                        resp.hovered(),
+                        pointer_over_hud,
+                        stage.center(),
+                        &mut state.image_zoom,
+                        &mut state.image_pan,
+                    );
+                    let frame = compute_shared_image_frame(
+                        stage,
+                        None,
+                        after_dims,
+                        state.image_zoom,
+                        state.image_pan,
+                    );
+                    paint_checkerboard(&painter, frame.after_rect, dark, 8.0_f32);
+                    painter.image(a_tex.id(), frame.after_rect, UV_FULL, Color32::WHITE);
                     let chip_box = well.shrink(8.0_f32);
-                    paint_corner_pill_bl(
+                    paint_corner_pill_tl(
                         &painter,
                         chip_box,
                         "No prior revision",
@@ -1623,7 +1960,7 @@ fn paint_image_inspector_body(
                         p,
                         dark,
                     );
-                    paint_corner_pill_br(&painter, chip_box, "NEW", theme::GREEN, p, dark);
+                    paint_corner_pill_tr(&painter, chip_box, "NEW", theme::GREEN, p, dark);
                 }
             } else {
                 painter.text(
@@ -1635,8 +1972,10 @@ fn paint_image_inspector_body(
                 );
             }
         }
-        ImageDiffMode::Heatmap => {
-            let (well, _) = ui.allocate_exact_size(vec2(avail_w, canvas_h), Sense::hover());
+        ImageDiffMode::Onion => {
+            let (well, resp) =
+                ui.allocate_exact_size(vec2(avail_w, canvas_h), Sense::click_and_drag());
+            outer_well = well;
             let painter = ui.painter().with_clip_rect(well);
             painter.rect(
                 well,
@@ -1646,24 +1985,166 @@ fn paint_image_inspector_body(
                 StrokeKind::Inside,
             );
 
-            let heat_tex = img.heatmap_rgba.as_ref().and_then(|h_img| {
+            let stage = well.shrink(6.0_f32);
+            if resp.double_clicked() && !press_in_hud {
+                state.image_zoom = 1.0_f32;
+                state.image_pan = Vec2::ZERO;
+            }
+            if resp.dragged() && !press_in_hud {
+                state.image_pan += ui.input(|i| i.pointer.delta());
+                ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+            } else if resp.hovered() && !pointer_over_hud {
+                ui.ctx().set_cursor_icon(CursorIcon::Grab);
+            }
+            apply_image_scroll_zoom(
+                ui,
+                resp.hovered(),
+                pointer_over_hud,
+                stage.center(),
+                &mut state.image_zoom,
+                &mut state.image_pan,
+            );
+
+            if let Some(ref a_tex) = after_tex {
+                let frame = compute_shared_image_frame(
+                    stage,
+                    before_dims,
+                    after_dims,
+                    state.image_zoom,
+                    state.image_pan,
+                );
+                let union_rect = if before_tex.is_some() {
+                    frame.before_rect.union(frame.after_rect)
+                } else {
+                    frame.after_rect
+                };
+                paint_checkerboard(&painter, union_rect, dark, 8.0_f32);
+
+                if let Some(ref b_tex) = before_tex {
+                    painter.image(b_tex.id(), frame.before_rect, UV_FULL, Color32::WHITE);
+                    let alpha_u8 = (state.onion_alpha.clamp(0.0_f32, 1.0_f32) * 255.0_f32)
+                        .round() as u8;
+                    if alpha_u8 > 0 {
+                        painter.image(
+                            a_tex.id(),
+                            frame.after_rect,
+                            UV_FULL,
+                            Color32::from_white_alpha(alpha_u8),
+                        );
+                    }
+                    painter.rect_stroke(
+                        union_rect,
+                        CornerRadius::ZERO,
+                        Stroke::new(0.75_f32, p.hairline),
+                        StrokeKind::Outside,
+                    );
+                    let chip_box = well.shrink(8.0_f32);
+                    let pct = (state.onion_alpha.clamp(0.0_f32, 1.0_f32) * 100.0_f32).round() as u8;
+                    paint_corner_pill_tl(&painter, chip_box, "BEFORE", theme::CORAL, p, dark);
+                    paint_corner_pill_tr(
+                        &painter,
+                        chip_box,
+                        &format!("AFTER {pct}%"),
+                        theme::GREEN,
+                        p,
+                        dark,
+                    );
+                } else {
+                    painter.image(a_tex.id(), frame.after_rect, UV_FULL, Color32::WHITE);
+                    let chip_box = well.shrink(8.0_f32);
+                    paint_corner_pill_tl(
+                        &painter,
+                        chip_box,
+                        "No prior revision",
+                        p.muted,
+                        p,
+                        dark,
+                    );
+                    paint_corner_pill_tr(&painter, chip_box, "NEW", theme::GREEN, p, dark);
+                }
+            } else {
+                painter.text(
+                    well.center(),
+                    Align2::CENTER_CENTER,
+                    "Preparing onion-skin preview…",
+                    FontId::proportional(11.5_f32),
+                    p.muted,
+                );
+            }
+        }
+        ImageDiffMode::Heatmap => {
+            let (well, resp) =
+                ui.allocate_exact_size(vec2(avail_w, canvas_h), Sense::click_and_drag());
+            outer_well = well;
+            let painter = ui.painter().with_clip_rect(well);
+            painter.rect(
+                well,
+                CornerRadius::same(6),
+                p.plinth,
+                Stroke::new(0.9_f32, p.border),
+                StrokeKind::Inside,
+            );
+
+            let stage = well.shrink(6.0_f32);
+            if resp.double_clicked() && !press_in_hud {
+                state.image_zoom = 1.0_f32;
+                state.image_pan = Vec2::ZERO;
+            }
+            if resp.dragged() && !press_in_hud {
+                state.image_pan += ui.input(|i| i.pointer.delta());
+                ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+            } else if resp.hovered() && !pointer_over_hud {
+                ui.ctx().set_cursor_icon(CursorIcon::Grab);
+            }
+            apply_image_scroll_zoom(
+                ui,
+                resp.hovered(),
+                pointer_over_hud,
+                stage.center(),
+                &mut state.image_zoom,
+                &mut state.image_pan,
+            );
+
+            let heat_img = if dark {
+                img.heatmap_rgba.as_ref()
+            } else {
+                img.heatmap_light_rgba
+                    .as_ref()
+                    .or(img.heatmap_rgba.as_ref())
+            };
+            let heat_tex = heat_img.and_then(|h_img| {
                 let prev_tag = rev
                     .previous
                     .as_ref()
                     .map_or("none", |s| s.blob_digest.as_str());
-                let heat_id = format!("delta-img:{prev_tag}:{}:heat", rev.current.blob_digest);
-                service.get_or_upload_texture(ui.ctx(), &heat_id, h_img.as_ref())
+                let theme_tag = if dark { "heat-dark" } else { "heat-light" };
+                let heat_id = format!(
+                    "delta-img:{prev_tag}:{}:{theme_tag}",
+                    rev.current.blob_digest
+                );
+                service.get_or_upload_texture(ui.ctx(), &heat_id, h_img)
             });
             let display_tex = heat_tex.as_ref().or(after_tex.as_ref());
 
             if let Some(tex) = display_tex {
-                let stage = well.shrink(6.0_f32);
-                let sz = tex.size_vec2();
-                let img_rect = aspect_fit_rect(stage, sz.x, sz.y);
+                let frame = compute_shared_image_frame(
+                    stage,
+                    None,
+                    after_dims,
+                    state.image_zoom,
+                    state.image_pan,
+                );
+                let img_rect = frame.after_rect;
                 paint_checkerboard(&painter, img_rect, dark, 8.0_f32);
                 painter.image(tex.id(), img_rect, UV_FULL, Color32::WHITE);
+                painter.rect_stroke(
+                    img_rect,
+                    CornerRadius::ZERO,
+                    Stroke::new(0.75_f32, p.hairline),
+                    StrokeKind::Outside,
+                );
 
-                // Glowing changed bounding box overlay
+                // Theme-calibrated changed bounding box overlay using `p.ink_on(p.amber, fill)`
                 if let Some([x0, y0, x1, y1]) = img.changed_bbox_norm {
                     if x1 > x0 && y1 > y0 {
                         let bx0 = img_rect.left() + img_rect.width() * x0.clamp(0.0_f32, 1.0_f32);
@@ -1671,17 +2152,17 @@ fn paint_image_inspector_body(
                         let bx1 = img_rect.left() + img_rect.width() * x1.clamp(0.0_f32, 1.0_f32);
                         let by1 = img_rect.top() + img_rect.height() * y1.clamp(0.0_f32, 1.0_f32);
                         let br = Rect::from_min_max(pos2(bx0, by0), pos2(bx1, by1)).expand(2.0_f32);
-                        let glow_col = Color32::from_rgb(245, 190, 88);
+                        let bbox_col = p.ink_on(p.amber, p.plinth);
                         painter.rect_stroke(
                             br.expand(1.5_f32),
                             CornerRadius::same(4),
-                            Stroke::new(3.0_f32, glow_col.gamma_multiply(0.28_f32)),
+                            Stroke::new(3.0_f32, bbox_col.gamma_multiply(if dark { 0.30_f32 } else { 0.22_f32 })),
                             StrokeKind::Outside,
                         );
                         painter.rect_stroke(
                             br,
                             CornerRadius::same(3),
-                            Stroke::new(1.5_f32, glow_col),
+                            Stroke::new(1.5_f32, bbox_col),
                             StrokeKind::Inside,
                         );
                     }
@@ -1689,12 +2170,12 @@ fn paint_image_inspector_body(
 
                 let chip_box = well.shrink(8.0_f32);
                 let badge = match img.changed_pct {
-                    Some(pct) => format!("Δ {pct:.1}% pixels changed"),
+                    Some(pct) => format!("Δ {pct:.1}% changed"),
                     None => "Initial image · no prior diff".to_owned(),
                 };
-                paint_corner_pill_bl(&painter, chip_box, &badge, p.amber, p, dark);
-                if !compact && img.heatmap_rgba.is_some() {
-                    paint_corner_pill_br(
+                paint_corner_pill_tl(&painter, chip_box, &badge, p.amber, p, dark);
+                if !compact && heat_img.is_some() {
+                    paint_corner_pill_tr(
                         &painter,
                         chip_box,
                         "Emerald + · Coral −",
@@ -1713,52 +2194,44 @@ fn paint_image_inspector_body(
                 );
             }
         }
-        ImageDiffMode::SideBySide => {
-            let gap = 6.0_f32;
-            let half_w = ((avail_w - gap) * 0.5_f32).max(80.0_f32);
-            ui.allocate_ui_with_layout(
-                vec2(avail_w, canvas_h),
-                egui::Layout::left_to_right(Align::Min),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    paint_single_image_well(
-                        ui,
-                        vec2(half_w, canvas_h),
-                        before_tex.as_ref(),
-                        "BEFORE",
-                        theme::CORAL,
-                        "No prior revision",
-                        p,
-                        dark,
-                    );
-                    paint_single_image_well(
-                        ui,
-                        vec2(half_w, canvas_h),
-                        after_tex.as_ref(),
-                        "AFTER",
-                        theme::GREEN,
-                        "Preparing preview…",
-                        p,
-                        dark,
-                    );
-                },
+    }
+
+    // Subtle dimension-change callout pill when before & after have different canvas sizes.
+    if dims_changed {
+        if let Some(ref callout) = dims_callout {
+            let painter = ui.painter().with_clip_rect(outer_well);
+            paint_corner_pill_tc(
+                &painter,
+                outer_well.shrink(8.0_f32),
+                callout,
+                p.amber,
+                p,
+                dark,
             );
         }
     }
+
+    // Floating glass bottom-center mode pill (`Split · Wipe · Onion · Heat` + Onion slider + Zoom reset).
+    paint_floating_image_mode_hud(ui, rev.id, outer_well, state, compact, p, dark);
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_single_image_well(
+fn paint_sync_split_well(
     ui: &mut Ui,
     size: Vec2,
     tex: Option<&egui::TextureHandle>,
+    before_dims: Option<Vec2>,
+    after_dims: Vec2,
+    is_before: bool,
     label: &str,
     tone: Color32,
     empty_msg: &str,
+    zoom: f32,
+    pan: Vec2,
     p: theme::Palette,
     dark: bool,
-) {
-    let (well, _) = ui.allocate_exact_size(size, Sense::hover());
+) -> egui::Response {
+    let (well, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
     let painter = ui.painter().with_clip_rect(well);
     painter.rect(
         well,
@@ -1770,10 +2243,20 @@ fn paint_single_image_well(
 
     if let Some(t) = tex {
         let stage = well.shrink(5.0_f32);
-        let sz = t.size_vec2();
-        let img_rect = aspect_fit_rect(stage, sz.x, sz.y);
+        let frame = compute_shared_image_frame(stage, before_dims, after_dims, zoom, pan);
+        let img_rect = if is_before {
+            frame.before_rect
+        } else {
+            frame.after_rect
+        };
         paint_checkerboard(&painter, img_rect, dark, 7.0_f32);
         painter.image(t.id(), img_rect, UV_FULL, Color32::WHITE);
+        painter.rect_stroke(
+            img_rect,
+            CornerRadius::ZERO,
+            Stroke::new(0.7_f32, p.hairline),
+            StrokeKind::Outside,
+        );
     } else {
         painter.text(
             well.center(),
@@ -1784,10 +2267,248 @@ fn paint_single_image_well(
         );
     }
     paint_corner_pill_tl(&painter, well.shrink(6.0_f32), label, tone, p, dark);
+    resp
+}
+
+fn paint_floating_image_mode_hud(
+    ui: &mut Ui,
+    rev_id: u64,
+    outer_well: Rect,
+    state: &mut DeltaInspectorState,
+    compact: bool,
+    p: theme::Palette,
+    dark: bool,
+) {
+    if outer_well.width() < 150.0_f32 || outer_well.height() < 64.0_f32 {
+        state.prev_image_hud_rect = None;
+        return;
+    }
+
+    let (glass_bg, glass_border, glass_text, glass_muted, glass_accent, glass_active_bg, glass_hover_bg) =
+        if dark {
+            (
+                Color32::from_rgba_unmultiplied(18, 20, 24, 228),
+                Color32::from_rgba_unmultiplied(92, 96, 106, 178),
+                Color32::from_rgb(240, 237, 230),
+                Color32::from_rgb(168, 170, 176),
+                p.ink_on(p.accent, Color32::from_rgb(18, 20, 24)),
+                Color32::from_rgba_unmultiplied(244, 174, 139, 36),
+                Color32::from_rgba_unmultiplied(255, 252, 246, 22),
+            )
+        } else {
+            (
+                Color32::from_rgba_unmultiplied(251, 249, 244, 238),
+                Color32::from_rgba_unmultiplied(178, 173, 162, 205),
+                Color32::from_rgb(32, 33, 30),
+                Color32::from_rgb(92, 93, 86),
+                p.ink_on(p.accent, Color32::from_rgb(251, 249, 244)),
+                Color32::from_rgba_unmultiplied(144, 63, 41, 26),
+                Color32::from_rgba_unmultiplied(32, 30, 26, 16),
+            )
+        };
+
+    let show_onion = state.image_mode == ImageDiffMode::Onion;
+    let is_transformed = (state.image_zoom - 1.0_f32).abs() > 0.02_f32
+        || state.image_pan.length_sq() > 9.0_f32;
+    let hud_key = (state.image_mode, is_transformed);
+    let max_hud_w = (outer_well.width() - 12.0_f32).max(120.0_f32);
+    let est_w = state
+        .prev_image_hud_rect
+        .filter(|_| state.prev_image_hud_key == Some(hud_key))
+        .map(|r| r.width())
+        .unwrap_or_else(|| {
+            let base = if compact { 182.0_f32 } else { 196.0_f32 };
+            base + if show_onion { 108.0_f32 } else { 0.0_f32 }
+                + if is_transformed { 52.0_f32 } else { 0.0_f32 }
+        })
+        .min(max_hud_w);
+    let hud_h = 28.0_f32;
+    let left = (outer_well.center().x - est_w * 0.5_f32)
+        .clamp(outer_well.left() + 6.0_f32, (outer_well.right() - 6.0_f32 - est_w).max(outer_well.left() + 6.0_f32));
+    let bottom = (outer_well.bottom() - 8.0_f32).max(outer_well.top() + hud_h + 4.0_f32);
+    let hud_max = Rect::from_min_max(
+        pos2(left, bottom - hud_h),
+        pos2((outer_well.right() - 6.0_f32).max(left + 120.0_f32), bottom),
+    );
+
+    let hud_resp = ui.scope_builder(
+        egui::UiBuilder::new()
+            .id_salt(("delta-img-glass-hud", rev_id))
+            .max_rect(hud_max)
+            .layout(egui::Layout::left_to_right(Align::Center)),
+        |ui| {
+            ui.set_clip_rect(outer_well.intersect(ui.clip_rect()));
+            {
+                let w = &mut ui.visuals_mut().widgets;
+                w.hovered.weak_bg_fill = glass_hover_bg;
+                w.hovered.bg_fill = glass_hover_bg;
+                w.hovered.bg_stroke = Stroke::NONE;
+                w.active.weak_bg_fill = glass_active_bg;
+                w.active.bg_fill = glass_active_bg;
+                w.active.bg_stroke = Stroke::NONE;
+            }
+            egui::Frame::new()
+                .fill(glass_bg)
+                .stroke(Stroke::new(0.95_f32, glass_border))
+                .corner_radius(CornerRadius::same(13))
+                .shadow(p.elevated_shadow())
+                .inner_margin(Margin::symmetric(6, 3))
+                .show(ui, |ui| {
+                    ui.set_height(20.0_f32);
+                    ui.spacing_mut().item_spacing = vec2(2.0_f32, 0.0_f32);
+                    ui.spacing_mut().button_padding = vec2(6.0_f32, 1.0_f32);
+
+                    let modes = [
+                        (ImageDiffMode::SideBySide, "Split", "Synchronized side-by-side comparison"),
+                        (ImageDiffMode::Wipe, "Wipe", "Interactive curtain wipe (Before ↔ After)"),
+                        (ImageDiffMode::Onion, "Onion", "Onion-skin opacity blend (0%–100%)"),
+                        (ImageDiffMode::Heatmap, "Heat", "Theme-calibrated pixel delta heatmap"),
+                    ];
+                    for (mode, label, tip) in modes {
+                        let active = state.image_mode == mode;
+                        let fill = if active {
+                            glass_active_bg
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        let fg = if active { glass_accent } else { glass_muted };
+                        let mut rt = RichText::new(label).monospace().size(10.0_f32).color(fg);
+                        if active {
+                            rt = rt.strong();
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(rt)
+                                    .fill(fill)
+                                    .stroke(if active {
+                                        Stroke::new(0.8_f32, glass_accent.gamma_multiply(0.55_f32))
+                                    } else {
+                                        Stroke::NONE
+                                    })
+                                    .corner_radius(CornerRadius::same(9))
+                                    .min_size(vec2(0.0_f32, 19.0_f32))
+                                    .wrap_mode(TextWrapMode::Extend),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            state.image_mode = mode;
+                        }
+                    }
+
+                    if show_onion && outer_well.width() >= 250.0_f32 {
+                        paint_glass_hud_divider(ui, glass_border);
+                        let slider_w = if compact { 54.0_f32 } else { 76.0_f32 };
+                        paint_onion_opacity_slider(
+                            ui,
+                            ("delta-onion-alpha", rev_id),
+                            &mut state.onion_alpha,
+                            slider_w,
+                            glass_accent,
+                            glass_border,
+                            glass_bg,
+                        );
+                        let pct = (state.onion_alpha.clamp(0.0_f32, 1.0_f32) * 100.0_f32).round() as u8;
+                        ui.label(
+                            RichText::new(format!("{pct:>3}%"))
+                                .monospace()
+                                .size(9.5_f32)
+                                .color(glass_text),
+                        );
+                    }
+
+                    if is_transformed {
+                        paint_glass_hud_divider(ui, glass_border);
+                        let z_pct = (state.image_zoom * 100.0_f32).round() as i32;
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!("{z_pct}%"))
+                                        .monospace()
+                                        .size(9.5_f32)
+                                        .color(glass_accent),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(vec2(0.0_f32, 19.0_f32))
+                                .wrap_mode(TextWrapMode::Extend),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text("Reset zoom & pan to Fit (or double-click canvas)")
+                            .clicked()
+                        {
+                            state.image_zoom = 1.0_f32;
+                            state.image_pan = Vec2::ZERO;
+                        }
+                    }
+                })
+                .response
+        },
+    );
+
+    let pill_rect = hud_resp.inner.rect;
+    // Top specular glass catchlight
+    if pill_rect.width() > 24.0_f32 {
+        ui.painter().line_segment(
+            [
+                pos2(pill_rect.left() + 10.0_f32, pill_rect.top() + 1.0_f32),
+                pos2(pill_rect.right() - 10.0_f32, pill_rect.top() + 1.0_f32),
+            ],
+            Stroke::new(0.8_f32, p.specular),
+        );
+    }
+    state.prev_image_hud_rect = Some(pill_rect);
+    state.prev_image_hud_key = Some(hud_key);
+}
+
+fn paint_glass_hud_divider(ui: &mut Ui, border: Color32) {
+    let (r, _) = ui.allocate_exact_size(vec2(5.0_f32, 14.0_f32), Sense::hover());
+    ui.painter().line_segment(
+        [pos2(r.center().x, r.top() + 1.0_f32), pos2(r.center().x, r.bottom() - 1.0_f32)],
+        Stroke::new(0.85_f32, border.gamma_multiply(0.65_f32)),
+    );
+}
+
+fn paint_onion_opacity_slider(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    alpha: &mut f32,
+    width: f32,
+    accent: Color32,
+    border: Color32,
+    knob_bg: Color32,
+) {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 18.0_f32), Sense::hover());
+    let resp = ui
+        .interact(rect, ui.id().with(id_salt), Sense::click_and_drag())
+        .on_hover_cursor(CursorIcon::ResizeHorizontal)
+        .on_hover_text("Drag to blend Before (0%) ↔ After (100%)");
+    let pad = 5.0_f32;
+    let x0 = rect.left() + pad;
+    let x1 = (rect.right() - pad).max(x0 + 1.0_f32);
+    if resp.dragged() || resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            *alpha = ((pos.x - x0) / (x1 - x0)).clamp(0.0_f32, 1.0_f32);
+        }
+    }
+    let t = alpha.clamp(0.0_f32, 1.0_f32);
+    let cy = rect.center().y;
+    let track = Rect::from_min_max(pos2(x0, cy - 2.0_f32), pos2(x1, cy + 2.0_f32));
+    let painter = ui.painter();
+    painter.rect_filled(track, CornerRadius::same(2), border.gamma_multiply(0.45_f32));
+    let fill_x = x0 + (x1 - x0) * t;
+    let filled = Rect::from_min_max(pos2(x0, cy - 2.0_f32), pos2(fill_x, cy + 2.0_f32));
+    painter.rect_filled(filled, CornerRadius::same(2), accent);
+    let knob_r = if resp.dragged() { 5.2_f32 } else { 4.4_f32 };
+    let knob_c = pos2(fill_x, cy);
+    painter.circle_filled(knob_c, knob_r, knob_bg);
+    painter.circle_stroke(knob_c, knob_r, Stroke::new(1.4_f32, accent));
 }
 
 // ---------------------------------------------------------------------------
-// Inspector Body 3: Structured Metrics Visual Delta Cards
+// Inspector Body 3: Structured Metrics Visual Delta Cards (Virtualized)
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
@@ -1796,6 +2517,7 @@ fn paint_metrics_inspector_body(
     rev: &FileRevision,
     m: &MetricsDeltaData,
     filter: &mut String,
+    cache: &mut FilteredListCache,
     body_h: f32,
     compact: bool,
     p: theme::Palette,
@@ -1824,7 +2546,7 @@ fn paint_metrics_inspector_body(
                 );
             },
             |ui| {
-                if m.rows.len() > 6 {
+                if m.rows.len() > 6 || !filter.is_empty() {
                     paint_compact_filter_input(
                         ui,
                         filter,
@@ -1839,39 +2561,68 @@ fn paint_metrics_inspector_body(
 
     let scroll_h = (body_bottom - ui.cursor().min.y).max(80.0_f32);
     let query = filter.trim().to_ascii_lowercase();
-    let matched: Vec<&MetricDeltaRow> = m
-        .rows
-        .iter()
-        .filter(|r| {
-            query.is_empty()
-                || r.key.to_ascii_lowercase().contains(&query)
-                || r.before.to_ascii_lowercase().contains(&query)
-                || r.after.to_ascii_lowercase().contains(&query)
-        })
-        .collect();
+    if !cache.matches(rev.id, FilterCacheKind::Metrics, m.rows.len(), &query) {
+        cache.indices.clear();
+        if query.is_empty() {
+            cache.indices.extend(0..m.rows.len());
+        } else {
+            for (idx, r) in m.rows.iter().enumerate() {
+                if contains_ascii_ci(&r.key, &query)
+                    || contains_ascii_ci(&r.before, &query)
+                    || contains_ascii_ci(&r.after, &query)
+                {
+                    cache.indices.push(idx);
+                }
+            }
+        }
+        cache.key = Some((rev.id, FilterCacheKind::Metrics, m.rows.len(), query));
+    }
 
+    if cache.indices.is_empty() {
+        let msg = if m.rows.is_empty() {
+            "No structured key changes detected."
+        } else {
+            "No metrics match the active filter."
+        };
+        if m.rows.is_empty() {
+            paint_calm_notice(ui, msg, p);
+        } else {
+            paint_calm_filter_notice(ui, msg, filter, p);
+        }
+        return;
+    }
+
+    let card_h = if compact { 66.0_f32 } else { 70.0_f32 };
+    let row_gap = 5.0_f32;
+    let row_pitch = card_h + row_gap;
+
+    ui.spacing_mut().item_spacing.y = 0.0_f32;
     egui::ScrollArea::vertical()
         .id_salt(("delta-metrics-scroll", rev.id))
         .min_scrolled_height(scroll_h)
         .max_height(scroll_h)
         .auto_shrink([false, false])
-        .show(ui, |ui| {
+        .show_rows(ui, row_pitch, cache.indices.len(), |ui, range| {
             let inner_w = ui.available_width().max(140.0_f32);
             ui.set_width(inner_w);
-            ui.spacing_mut().item_spacing.y = 5.0_f32;
+            ui.spacing_mut().item_spacing.y = 0.0_f32;
 
-            if matched.is_empty() {
-                let msg = if m.rows.is_empty() {
-                    "No structured key changes detected."
-                } else {
-                    "No metrics match the active filter."
-                };
-                paint_calm_notice(ui, msg, p);
-                return;
-            }
-
-            for row in matched {
-                paint_metric_delta_row(ui, row, inner_w, compact, p, dark);
+            for vis_idx in range {
+                let orig_idx = cache.indices[vis_idx];
+                let row = &m.rows[orig_idx];
+                let (slot_rect, _) =
+                    ui.allocate_exact_size(vec2(inner_w, row_pitch), Sense::hover());
+                let card_rect = Rect::from_min_size(slot_rect.min, vec2(inner_w, card_h));
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .id_salt(("delta-metric-row", rev.id, orig_idx))
+                        .max_rect(card_rect)
+                        .layout(egui::Layout::top_down(Align::Min)),
+                    |ui| {
+                        ui.set_clip_rect(card_rect.intersect(ui.clip_rect()));
+                        paint_metric_delta_row(ui, row, inner_w, card_h, compact, p, dark);
+                    },
+                );
             }
         });
 }
@@ -1880,22 +2631,26 @@ fn paint_metric_delta_row(
     ui: &mut Ui,
     row: &MetricDeltaRow,
     avail_w: f32,
+    card_h: f32,
     compact: bool,
     p: theme::Palette,
     dark: bool,
 ) {
     let is_numeric = row.numeric_before.is_some() || row.numeric_after.is_some();
     let tone = metric_row_tone(row, p);
+    let inner_h = (card_h - 12.0_f32).max(40.0_f32);
 
     egui::Frame::new()
         .fill(p.field)
         .stroke(Stroke::new(0.8_f32, p.hairline))
         .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(8, 6))
+        .inner_margin(Margin::symmetric(8, 5))
         .show(ui, |ui| {
             let w = (avail_w - 18.0_f32).max(120.0_f32);
             ui.set_width(w);
-            ui.spacing_mut().item_spacing.y = 3.5_f32;
+            ui.set_min_height(inner_h);
+            ui.set_max_height(inner_h);
+            ui.spacing_mut().item_spacing.y = 3.0_f32;
 
             if is_numeric {
                 // Row 1: key path | delta badge
@@ -2027,7 +2782,7 @@ fn paint_metric_delta_row(
                     );
                 }
             } else {
-                // Non-numeric key change: crisp `old → new` diff pills
+                // Non-numeric key change: fixed-height crisp `old → new` diff pills
                 let kind_lbl = match row.kind {
                     ChangeKind::Created | ChangeKind::PathRecreated => "ADDED",
                     ChangeKind::Retired => "REMOVED",
@@ -2061,23 +2816,34 @@ fn paint_metric_delta_row(
                         },
                     );
 
-                let max_chars = if compact { 26 } else { 52 };
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(4.0_f32, 3.0_f32);
-                    if !row.before.is_empty() {
-                        let b_clip = truncate_chars(&row.before, max_chars);
-                        paint_micro_inline_pill(ui, &b_clip, theme::CORAL, true, p)
-                            .on_hover_text(&row.before);
-                    }
-                    if !row.before.is_empty() && !row.after.is_empty() {
-                        ui.label(RichText::new("→").size(11.0_f32).color(p.muted));
-                    }
-                    if !row.after.is_empty() {
-                        let a_clip = truncate_chars(&row.after, max_chars);
-                        paint_micro_inline_pill(ui, &a_clip, theme::GREEN, true, p)
-                            .on_hover_text(&row.after);
-                    }
-                });
+                let both = !row.before.is_empty() && !row.after.is_empty();
+                let max_chars = if compact {
+                    if both { 16 } else { 32 }
+                } else if both {
+                    32
+                } else {
+                    68
+                };
+                ui.allocate_ui_with_layout(
+                    vec2(w, 22.0_f32),
+                    egui::Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0_f32;
+                        if !row.before.is_empty() {
+                            let b_clip = truncate_chars(&row.before, max_chars);
+                            paint_micro_inline_pill(ui, &b_clip, theme::CORAL, true, p)
+                                .on_hover_text(&row.before);
+                        }
+                        if both {
+                            ui.label(RichText::new("→").size(11.0_f32).color(p.muted));
+                        }
+                        if !row.after.is_empty() {
+                            let a_clip = truncate_chars(&row.after, max_chars);
+                            paint_micro_inline_pill(ui, &a_clip, theme::GREEN, true, p)
+                                .on_hover_text(&row.after);
+                        }
+                    },
+                );
             }
         });
 }
@@ -2092,6 +2858,7 @@ fn paint_code_inspector_body(
     rev: &FileRevision,
     c: &CodeDeltaData,
     filter: &mut String,
+    cache: &mut FilteredListCache,
     body_h: f32,
     compact: bool,
     p: theme::Palette,
@@ -2099,7 +2866,7 @@ fn paint_code_inspector_body(
 ) {
     let body_bottom = ui.cursor().min.y + body_h;
     let has_symbols = !c.changed_symbols.is_empty();
-    let show_filter = c.hunks.len() > 20;
+    let show_filter = c.hunks.len() > 20 || !filter.is_empty();
 
     if has_symbols || show_filter {
         let strip_h = 24.0_f32;
@@ -2154,8 +2921,11 @@ fn paint_code_inspector_body(
     paint_virtualized_hunks(
         ui,
         ("delta-code-hunks", rev.id),
+        rev.id,
+        FilterCacheKind::Code,
         &c.hunks,
         filter,
+        cache,
         diff_h,
         compact,
         p,
@@ -2181,6 +2951,7 @@ fn paint_document_inspector_body(
     rev: &FileRevision,
     d: &DocumentDeltaData,
     filter: &mut String,
+    cache: &mut FilteredListCache,
     body_h: f32,
     compact: bool,
     p: theme::Palette,
@@ -2190,8 +2961,9 @@ fn paint_document_inspector_body(
     let has_sections = !d.added_sections.is_empty()
         || !d.modified_sections.is_empty()
         || !d.removed_sections.is_empty();
+    let show_filter = d.hunks.len() > 20 || !filter.is_empty();
 
-    if has_sections {
+    if has_sections || show_filter {
         let strip_h = 24.0_f32;
         egui::Sides::new()
             .height(strip_h)
@@ -2200,47 +2972,22 @@ fn paint_document_inspector_body(
             .show(
                 ui,
                 |ui| {
-                    egui::ScrollArea::horizontal()
-                        .id_salt(("delta-doc-secs", rev.id))
-                        .scroll_bar_visibility(
-                            egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
-                        )
-                        .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0_f32;
-                            for sec in d.added_sections.iter().take(10) {
-                                paint_micro_inline_pill(
-                                    ui,
-                                    &format!("+{}", truncate_chars(sec, 28)),
-                                    theme::GREEN,
-                                    false,
-                                    p,
-                                )
-                                .on_hover_text(format!("Added section: {sec}"));
-                            }
-                            for sec in d.modified_sections.iter().take(10) {
-                                paint_micro_inline_pill(
-                                    ui,
-                                    &format!("~{}", truncate_chars(sec, 28)),
-                                    p.amber,
-                                    false,
-                                    p,
-                                )
-                                .on_hover_text(format!("Updated section: {sec}"));
-                            }
-                            for sec in d.removed_sections.iter().take(10) {
-                                paint_micro_inline_pill(
-                                    ui,
-                                    &format!("−{}", truncate_chars(sec, 28)),
-                                    theme::CORAL,
-                                    false,
-                                    p,
-                                )
-                                .on_hover_text(format!("Removed section: {sec}"));
-                            }
-                        });
+                    if has_sections {
+                        paint_document_section_strip(ui, d, compact, p);
+                    } else {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · +{} −{} lines",
+                                d.format_label, d.added_lines, d.removed_lines
+                            ))
+                            .monospace()
+                            .size(10.0_f32)
+                            .color(p.muted),
+                        );
+                    }
                 },
                 |ui| {
-                    if d.hunks.len() > 20 {
+                    if show_filter {
                         paint_compact_filter_input(
                             ui,
                             filter,
@@ -2265,8 +3012,11 @@ fn paint_document_inspector_body(
         paint_virtualized_hunks(
             ui,
             ("delta-doc-hunks", rev.id),
+            rev.id,
+            FilterCacheKind::Document,
             &d.hunks,
             filter,
+            cache,
             diff_h,
             compact,
             p,
@@ -2275,8 +3025,158 @@ fn paint_document_inspector_body(
     }
 }
 
+fn paint_document_section_strip(
+    ui: &mut Ui,
+    d: &DocumentDeltaData,
+    compact: bool,
+    p: theme::Palette,
+) {
+    const CHIP_GAP: f32 = 4.0_f32;
+    const MAX_VISIBLE_CHIPS: usize = 30;
+    let max_chars: usize = if compact { 20 } else { 28 };
+    let max_w = (ui.available_width() - 1.0_f32).max(0.0_f32);
+    if max_w < 16.0_f32 {
+        return;
+    }
+
+    struct SectionChip<'a> {
+        label: String,
+        hover_prefix: &'static str,
+        full_name: &'a str,
+        tone: Color32,
+        width: f32,
+    }
+
+    let total_sections = d
+        .added_sections
+        .len()
+        .saturating_add(d.modified_sections.len())
+        .saturating_add(d.removed_sections.len());
+    if total_sections == 0 {
+        return;
+    }
+
+    let all_sections = d
+        .added_sections
+        .iter()
+        .map(|s| ("+", "Added section", s.as_str(), theme::GREEN))
+        .chain(
+            d.modified_sections
+                .iter()
+                .map(|s| ("~", "Updated section", s.as_str(), p.amber)),
+        )
+        .chain(
+            d.removed_sections
+                .iter()
+                .map(|s| ("−", "Removed section", s.as_str(), theme::CORAL)),
+        );
+
+    let mut visible: Vec<SectionChip<'_>> = Vec::new();
+    let mut used_w = 0.0_f32;
+
+    for (sym, hover_prefix, sec, tone) in all_sections.take(MAX_VISIBLE_CHIPS) {
+        let label = format!("{sym}{}", truncate_chars(sec, max_chars));
+        let width = measure_micro_inline_pill_width(ui, &label, false);
+        let next_w = if visible.is_empty() {
+            width
+        } else {
+            used_w + CHIP_GAP + width
+        };
+        if next_w <= max_w {
+            visible.push(SectionChip {
+                label,
+                hover_prefix,
+                full_name: sec,
+                tone,
+                width,
+            });
+            used_w = next_w;
+        } else {
+            break;
+        }
+    }
+
+    let mut hidden_count = total_sections.saturating_sub(visible.len());
+    if hidden_count > 0 {
+        while !visible.is_empty() {
+            let badge_label = format!("+{hidden_count}");
+            let badge_w = measure_micro_inline_pill_width(ui, &badge_label, true);
+            if used_w + CHIP_GAP + badge_w <= max_w {
+                break;
+            }
+            if let Some(popped) = visible.pop() {
+                used_w = if visible.is_empty() {
+                    0.0_f32
+                } else {
+                    (used_w - popped.width - CHIP_GAP).max(0.0_f32)
+                };
+                hidden_count = total_sections.saturating_sub(visible.len());
+            }
+        }
+    }
+
+    ui.spacing_mut().item_spacing.x = CHIP_GAP;
+    for chip in &visible {
+        paint_micro_inline_pill(ui, &chip.label, chip.tone, false, p)
+            .on_hover_text(format!("{}: {}", chip.hover_prefix, chip.full_name));
+    }
+
+    if hidden_count > 0 {
+        let badge_label = if visible.is_empty() {
+            format!("§ {hidden_count}")
+        } else {
+            format!("+{hidden_count}")
+        };
+        let badge_w = measure_micro_inline_pill_width(ui, &badge_label, true);
+        let needed_w = if visible.is_empty() {
+            badge_w
+        } else {
+            used_w + CHIP_GAP + badge_w
+        };
+        if needed_w <= max_w {
+            let shown_count = visible.len();
+            paint_micro_inline_pill(ui, &badge_label, p.muted, true, p).on_hover_ui(|ui| {
+                let mut lines: Vec<String> = Vec::with_capacity(hidden_count.min(12) + 2);
+                lines.push(if shown_count == 0 {
+                    format!(
+                        "{hidden_count} changed {}:",
+                        if hidden_count == 1 {
+                            "section"
+                        } else {
+                            "sections"
+                        }
+                    )
+                } else {
+                    format!(
+                        "{hidden_count} more changed {}:",
+                        if hidden_count == 1 {
+                            "section"
+                        } else {
+                            "sections"
+                        }
+                    )
+                });
+                let hidden_iter = d
+                    .added_sections
+                    .iter()
+                    .map(|s| ("+", s.as_str()))
+                    .chain(d.modified_sections.iter().map(|s| ("~", s.as_str())))
+                    .chain(d.removed_sections.iter().map(|s| ("−", s.as_str())))
+                    .skip(shown_count);
+                for (sym, sec) in hidden_iter.take(12) {
+                    lines.push(format!("{sym} {sec}"));
+                }
+                if hidden_count > 12 {
+                    lines.push(format!("… and {} more", hidden_count - 12));
+                }
+                ui.label(lines.join("\n"));
+            });
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Inspector Body 6: Archive Diff (Added / Modified / Removed File Pills)
+// Inspector Body 6: Archive Diff (Virtualized Added / Modified / Removed Rows)
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
@@ -2285,6 +3185,7 @@ fn paint_archive_inspector_body(
     rev: &FileRevision,
     a: &ArchiveDeltaData,
     filter: &mut String,
+    cache: &mut FilteredListCache,
     body_h: f32,
     compact: bool,
     p: theme::Palette,
@@ -2322,7 +3223,7 @@ fn paint_archive_inspector_body(
                 );
             },
             |ui| {
-                if total_changed > 8 {
+                if total_changed > 8 || !filter.is_empty() {
                     paint_compact_filter_input(
                         ui,
                         filter,
@@ -2337,70 +3238,178 @@ fn paint_archive_inspector_body(
 
     let scroll_h = (body_bottom - ui.cursor().min.y).max(80.0_f32);
     let query = filter.trim().to_ascii_lowercase();
-
-    egui::ScrollArea::vertical()
-        .id_salt(("delta-archive-scroll", rev.id))
-        .min_scrolled_height(scroll_h)
-        .max_height(scroll_h)
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let inner_w = ui.available_width().max(140.0_f32);
-            ui.set_width(inner_w);
-            ui.spacing_mut().item_spacing.y = 8.0_f32;
-
-            let groups = [
-                ("ADDED FILES", "+", &a.added, theme::GREEN),
-                ("MODIFIED FILES", "~", &a.modified, p.amber),
-                ("REMOVED FILES", "−", &a.removed, theme::CORAL),
-            ];
-            let mut any_shown = false;
-            for (heading, sym, entries, tone) in groups {
-                let matching: Vec<&String> = entries
-                    .iter()
-                    .filter(|path| query.is_empty() || path.to_ascii_lowercase().contains(&query))
-                    .collect();
-                if matching.is_empty() {
-                    continue;
-                }
-                any_shown = true;
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0_f32;
-                    ui.label(
-                        RichText::new(format!("{heading} ({})", matching.len()))
-                            .monospace()
-                            .size(10.0_f32)
-                            .color(p.ink(tone)),
-                    );
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(4.0_f32, 4.0_f32);
-                        let cap_chars = if compact { 32 } else { 64 };
-                        for entry in matching {
-                            let label = format!("{sym} {}", truncate_chars(entry, cap_chars));
-                            paint_micro_inline_pill(ui, &label, tone, true, p)
-                                .on_hover_text(entry.as_str());
-                        }
+    let source_sig = total_changed.saturating_add(a.unchanged);
+    if !cache.matches(rev.id, FilterCacheKind::Archive, source_sig, &query) {
+        cache.archive_rows.clear();
+        let groups: [(u8, &[String]); 3] = [(0, &a.added), (1, &a.modified), (2, &a.removed)];
+        for (group_id, entries) in groups {
+            let header_pos = cache.archive_rows.len();
+            let mut matched_count = 0usize;
+            for (idx, path) in entries.iter().enumerate() {
+                if query.is_empty() || contains_ascii_ci(path, &query) {
+                    if matched_count == 0 {
+                        cache.archive_rows.push(ArchiveVirtualRow::SectionHeader {
+                            group: group_id,
+                            count: 0,
+                        });
+                    }
+                    cache.archive_rows.push(ArchiveVirtualRow::Entry {
+                        group: group_id,
+                        idx,
                     });
-                });
+                    matched_count += 1;
+                }
             }
-
-            if !any_shown {
-                let msg = if total_changed == 0 {
-                    "No file entries changed inside archive."
-                } else {
-                    "No archive entries match the active filter."
+            if matched_count > 0 {
+                cache.archive_rows[header_pos] = ArchiveVirtualRow::SectionHeader {
+                    group: group_id,
+                    count: matched_count,
                 };
-                paint_calm_notice(ui, msg, p);
+            }
+        }
+        if a.unchanged > 0 {
+            cache
+                .archive_rows
+                .push(ArchiveVirtualRow::UnchangedFooter { count: a.unchanged });
+        }
+        cache.key = Some((rev.id, FilterCacheKind::Archive, source_sig, query));
+    }
+
+    let has_any_entries = cache
+        .archive_rows
+        .iter()
+        .any(|r| matches!(r, ArchiveVirtualRow::Entry { .. }));
+
+    let avail_w = ui.available_width().max(140.0_f32);
+    egui::Frame::new()
+        .fill(p.field)
+        .stroke(Stroke::new(0.85_f32, p.hairline))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(6, 4))
+        .show(ui, |ui| {
+            let inner_w = (avail_w - 14.0_f32).max(120.0_f32);
+            ui.set_width(inner_w);
+            if !has_any_entries {
+                ui.set_min_height((scroll_h - 10.0_f32).max(48.0_f32));
+                ui.add_space(4.0_f32);
+                if total_changed == 0 {
+                    paint_calm_notice(ui, "No file entries changed inside archive.", p);
+                } else {
+                    paint_calm_filter_notice(
+                        ui,
+                        "No archive entries match the active filter.",
+                        filter,
+                        p,
+                    );
+                }
+                if a.unchanged > 0 {
+                    ui.add_space(4.0_f32);
+                    let noun = if a.unchanged == 1 { "file" } else { "files" };
+                    ui.label(
+                        RichText::new(format!("{} unchanged {noun} in archive", a.unchanged))
+                            .size(11.0_f32)
+                            .color(p.muted),
+                    );
+                }
+                return;
             }
 
-            if a.unchanged > 0 {
-                ui.add_space(2.0_f32);
-                let noun = if a.unchanged == 1 { "file" } else { "files" };
-                ui.label(
-                    RichText::new(format!("{} unchanged {noun} in archive", a.unchanged))
-                        .size(11.0_f32)
-                        .color(p.muted),
-                );
-            }
+            ui.spacing_mut().item_spacing.y = 0.0_f32;
+            egui::ScrollArea::vertical()
+                .id_salt(("delta-archive-scroll", rev.id))
+                .min_scrolled_height((scroll_h - 10.0_f32).max(60.0_f32))
+                .max_height((scroll_h - 10.0_f32).max(60.0_f32))
+                .auto_shrink([false, false])
+                .show_rows(ui, ROW_H_ARCHIVE, cache.archive_rows.len(), |ui, range| {
+                    let row_w = ui.available_width().max(120.0_f32);
+                    for vis_idx in range {
+                        let vrow = cache.archive_rows[vis_idx];
+                        let (r, resp) =
+                            ui.allocate_exact_size(vec2(row_w, ROW_H_ARCHIVE), Sense::hover());
+                        if !ui.is_rect_visible(r) {
+                            continue;
+                        }
+                        let painter = ui.painter().with_clip_rect(r);
+                        match vrow {
+                            ArchiveVirtualRow::SectionHeader { group, count } => {
+                                let (heading, tone) = match group {
+                                    0 => ("ADDED FILES", theme::GREEN),
+                                    1 => ("MODIFIED FILES", p.amber),
+                                    _ => ("REMOVED FILES", theme::CORAL),
+                                };
+                                let ink = p.ink_on(tone, p.field);
+                                let g = painter.layout_no_wrap(
+                                    format!("{heading} ({count})"),
+                                    FontId::monospace(9.8_f32),
+                                    ink,
+                                );
+                                painter.galley(
+                                    pos2(r.left() + 4.0_f32, r.center().y - g.size().y * 0.5_f32),
+                                    g,
+                                    ink,
+                                );
+                            }
+                            ArchiveVirtualRow::Entry { group, idx } => {
+                                let (sym, tone, path) = match group {
+                                    0 => ("+", theme::GREEN, a.added.get(idx).map(String::as_str).unwrap_or("")),
+                                    1 => ("~", p.amber, a.modified.get(idx).map(String::as_str).unwrap_or("")),
+                                    _ => ("−", theme::CORAL, a.removed.get(idx).map(String::as_str).unwrap_or("")),
+                                };
+                                if vis_idx % 2 == 1 {
+                                    painter.rect_filled(
+                                        r,
+                                        CornerRadius::same(3),
+                                        p.panel.gamma_multiply(0.45_f32),
+                                    );
+                                }
+                                let ink = p.ink_on(tone, p.field);
+                                let sym_g = painter.layout_no_wrap(
+                                    sym.to_owned(),
+                                    FontId::monospace(11.0_f32),
+                                    ink,
+                                );
+                                painter.galley(
+                                    pos2(r.left() + 6.0_f32, r.center().y - sym_g.size().y * 0.5_f32),
+                                    sym_g,
+                                    ink,
+                                );
+                                let path_x = r.left() + 20.0_f32;
+                                let max_path_w = (r.right() - path_x - 6.0_f32).max(24.0_f32);
+                                let path_g = WidgetText::from(
+                                    RichText::new(path).monospace().size(10.8_f32).color(p.text),
+                                )
+                                .into_galley(
+                                    ui,
+                                    Some(TextWrapMode::Truncate),
+                                    max_path_w,
+                                    TextStyle::Small,
+                                );
+                                let clipped = path_g.size().x >= max_path_w - 1.0_f32;
+                                painter.galley(
+                                    pos2(path_x, r.center().y - path_g.size().y * 0.5_f32),
+                                    path_g,
+                                    p.text,
+                                );
+                                if clipped || compact {
+                                    resp.on_hover_text(path);
+                                }
+                            }
+                            ArchiveVirtualRow::UnchangedFooter { count } => {
+                                let noun = if count == 1 { "file" } else { "files" };
+                                let g = painter.layout_no_wrap(
+                                    format!("{count} unchanged {noun} in archive"),
+                                    FontId::proportional(10.8_f32),
+                                    p.muted,
+                                );
+                                painter.galley(
+                                    pos2(r.left() + 4.0_f32, r.center().y - g.size().y * 0.5_f32),
+                                    g,
+                                    p.muted,
+                                );
+                            }
+                        }
+                    }
+                });
         });
 }
 
@@ -2544,22 +3553,30 @@ fn paint_loading_body(
 fn paint_virtualized_hunks(
     ui: &mut Ui,
     id_salt: impl std::hash::Hash,
+    rev_id: u64,
+    cache_kind: FilterCacheKind,
     hunks: &[CodeHunkLine],
-    filter: &str,
+    filter: &mut String,
+    cache: &mut FilteredListCache,
     max_h: f32,
     compact: bool,
     p: theme::Palette,
     dark: bool,
 ) {
     let query = filter.trim().to_ascii_lowercase();
-    let visible: Vec<usize> = hunks
-        .iter()
-        .enumerate()
-        .filter(|(_, line)| {
-            query.is_empty() || line.text.to_ascii_lowercase().contains(&query)
-        })
-        .map(|(i, _)| i)
-        .collect();
+    if !cache.matches(rev_id, cache_kind, hunks.len(), &query) {
+        cache.indices.clear();
+        if query.is_empty() {
+            cache.indices.extend(0..hunks.len());
+        } else {
+            for (i, line) in hunks.iter().enumerate() {
+                if contains_ascii_ci(&line.text, &query) {
+                    cache.indices.push(i);
+                }
+            }
+        }
+        cache.key = Some((rev_id, cache_kind, hunks.len(), query));
+    }
 
     let add_bg = p.wash(theme::GREEN);
     let del_bg = p.wash(theme::CORAL);
@@ -2577,15 +3594,14 @@ fn paint_virtualized_hunks(
         .inner_margin(Margin::symmetric(0, 3))
         .show(ui, |ui| {
             ui.set_width((avail_w - 2.0_f32).max(140.0_f32));
-            if visible.is_empty() {
+            if cache.indices.is_empty() {
                 ui.set_min_height(scroll_h);
                 ui.add_space(6.0_f32);
-                let msg = if hunks.is_empty() {
-                    "No textual diff hunks."
+                if hunks.is_empty() {
+                    paint_calm_notice(ui, "No textual diff hunks.", p);
                 } else {
-                    "No diff lines match the active filter."
-                };
-                paint_calm_notice(ui, msg, p);
+                    paint_calm_filter_notice(ui, "No diff lines match the active filter.", filter, p);
+                }
                 return;
             }
 
@@ -2596,11 +3612,11 @@ fn paint_virtualized_hunks(
                 .min_scrolled_height(scroll_h)
                 .max_height(scroll_h)
                 .auto_shrink([false, false])
-                .show_rows(ui, ROW_H_DIFF, visible.len(), |ui, range| {
+                .show_rows(ui, ROW_H_DIFF, cache.indices.len(), |ui, range| {
                     let row_w = ui.available_width().max(140.0_f32);
 
                     for vis_idx in range {
-                        let line = &hunks[visible[vis_idx]];
+                        let line = &hunks[cache.indices[vis_idx]];
                         let (row_rect, row_resp) =
                             ui.allocate_exact_size(vec2(row_w, ROW_H_DIFF), Sense::hover());
                         if !ui.is_rect_visible(row_rect) {
@@ -2967,6 +3983,33 @@ fn paint_bounded_label(
     resp
 }
 
+const MICRO_PILL_PAD_X: f32 = 5.0_f32;
+const MICRO_PILL_PAD_Y: f32 = 1.5_f32;
+
+fn micro_inline_pill_galley(
+    ui: &Ui,
+    text: &str,
+    ink: Color32,
+    mono: bool,
+) -> std::sync::Arc<egui::Galley> {
+    let rich = if mono {
+        RichText::new(text).monospace().size(9.5_f32).color(ink)
+    } else {
+        RichText::new(text).size(10.0_f32).color(ink)
+    };
+    WidgetText::from(rich).into_galley(
+        ui,
+        Some(TextWrapMode::Extend),
+        f32::INFINITY,
+        TextStyle::Small,
+    )
+}
+
+fn measure_micro_inline_pill_width(ui: &Ui, text: &str, mono: bool) -> f32 {
+    let galley = micro_inline_pill_galley(ui, text, Color32::TRANSPARENT, mono);
+    (galley.size().x + MICRO_PILL_PAD_X * 2.0_f32).ceil()
+}
+
 fn paint_micro_inline_pill(
     ui: &mut Ui,
     text: &str,
@@ -2977,22 +4020,12 @@ fn paint_micro_inline_pill(
     let fill = p.wash(tone);
     let ink = p.ink_on(tone, fill);
     let border = p.border_for(tone);
-    let rich = if mono {
-        RichText::new(text).monospace().size(9.5_f32).color(ink)
-    } else {
-        RichText::new(text).size(10.0_f32).color(ink)
-    };
-    let galley = WidgetText::from(rich).into_galley(
-        ui,
-        Some(TextWrapMode::Extend),
-        f32::INFINITY,
-        TextStyle::Small,
-    );
-    let pad_x = 5.0_f32;
-    let pad_y = 1.5_f32;
+    let galley = micro_inline_pill_galley(ui, text, ink, mono);
     let desired = vec2(
-        (galley.size().x + pad_x * 2.0_f32).ceil(),
-        (galley.size().y + pad_y * 2.0_f32).ceil().max(15.0_f32),
+        (galley.size().x + MICRO_PILL_PAD_X * 2.0_f32).ceil(),
+        (galley.size().y + MICRO_PILL_PAD_Y * 2.0_f32)
+            .ceil()
+            .max(15.0_f32),
     );
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter();
@@ -3005,7 +4038,10 @@ fn paint_micro_inline_pill(
     );
     let gsz = galley.size();
     painter.galley(
-        pos2(rect.left() + pad_x, rect.center().y - gsz.y * 0.5_f32),
+        pos2(
+            rect.left() + MICRO_PILL_PAD_X,
+            rect.center().y - gsz.y * 0.5_f32,
+        ),
         galley,
         ink,
     );
@@ -3051,6 +4087,41 @@ fn mode_pill_btn(
     .on_hover_cursor(CursorIcon::PointingHand)
 }
 
+/// Zero-allocation ASCII case-insensitive substring check.
+/// `needle_lower` must already be ASCII-lowercased.
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    let h = haystack.as_bytes();
+    if n.len() > h.len() {
+        return false;
+    }
+    let first = n[0];
+    let last_start = h.len() - n.len();
+    let mut i = 0usize;
+    while i <= last_start {
+        if h[i].to_ascii_lowercase() == first {
+            let mut matched = true;
+            let mut j = 1usize;
+            while j < n.len() {
+                if h[i + j].to_ascii_lowercase() != n[j] {
+                    matched = false;
+                    break;
+                }
+                j += 1;
+            }
+            if matched {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn paint_compact_filter_input(
     ui: &mut Ui,
     filter: &mut String,
@@ -3060,20 +4131,68 @@ fn paint_compact_filter_input(
     p: theme::Palette,
 ) {
     let edit_id = ui.id().with(id_salt);
-    ui.add_sized(
-        vec2(width, 20.0_f32),
-        egui::TextEdit::singleline(filter)
-            .id(edit_id)
-            .font(FontId::monospace(10.5_f32))
-            .hint_text(RichText::new(hint).size(10.5_f32).color(p.muted))
-            .margin(Margin::symmetric(6, 2)),
-    );
+    let has_text = !filter.is_empty();
+    let clear_w = if has_text { 20.0_f32 } else { 0.0_f32 };
+    let input_w = (width - clear_w).max(64.0_f32);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0_f32;
+        if has_text {
+            let clear_fill = p.wash(p.accent);
+            let clear_ink = p.ink_on(p.accent, clear_fill);
+            if ui
+                .add_sized(
+                    vec2(18.0_f32, 20.0_f32),
+                    egui::Button::new(RichText::new("×").size(11.5_f32).strong().color(clear_ink))
+                        .fill(clear_fill)
+                        .stroke(Stroke::new(0.75_f32, p.border_for(p.accent)))
+                        .corner_radius(CornerRadius::same(4)),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("Clear active filter")
+                .clicked()
+            {
+                filter.clear();
+            }
+        }
+        ui.add_sized(
+            vec2(input_w, 20.0_f32),
+            egui::TextEdit::singleline(filter)
+                .id(edit_id)
+                .font(FontId::monospace(10.5_f32))
+                .hint_text(RichText::new(hint).size(10.5_f32).color(p.muted))
+                .margin(Margin::symmetric(6, 2)),
+        );
+    });
 }
 
 fn paint_calm_notice(ui: &mut Ui, msg: &str, p: theme::Palette) {
     ui.horizontal(|ui| {
         ui.add_space(6.0_f32);
         ui.label(RichText::new(msg).size(11.5_f32).color(p.muted));
+    });
+}
+
+fn paint_calm_filter_notice(ui: &mut Ui, msg: &str, filter: &mut String, p: theme::Palette) {
+    ui.horizontal_wrapped(|ui| {
+        ui.add_space(6.0_f32);
+        ui.label(RichText::new(msg).size(11.5_f32).color(p.muted));
+        if !filter.is_empty() {
+            let fill = p.wash(p.accent);
+            let ink = p.ink_on(p.accent, fill);
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("× Clear filter").monospace().size(10.0_f32).color(ink))
+                        .fill(fill)
+                        .stroke(Stroke::new(0.8_f32, p.border_for(p.accent)))
+                        .corner_radius(CornerRadius::same(5))
+                        .min_size(vec2(0.0_f32, 18.0_f32)),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .clicked()
+            {
+                filter.clear();
+            }
+        }
     });
 }
 
@@ -3142,6 +4261,40 @@ fn paint_corner_pill_tl(
     painter.galley(pos2(r.left() + 4.0_f32, r.center().y - g.size().y * 0.5_f32), g, ink);
 }
 
+fn paint_corner_pill_tr(
+    painter: &egui::Painter,
+    bounds: Rect,
+    text: &str,
+    tone: Color32,
+    p: theme::Palette,
+    dark: bool,
+) {
+    let (bg, border) = corner_pill_backdrop(p, dark);
+    let ink = p.ink_on(tone, bg);
+    let g = painter.layout_no_wrap(text.to_owned(), FontId::monospace(9.0_f32), ink);
+    let sz = vec2(g.size().x + 8.0_f32, g.size().y + 3.0_f32);
+    let r = Rect::from_min_size(pos2(bounds.right() - sz.x, bounds.top()), sz);
+    painter.rect(r, CornerRadius::same(3), bg, Stroke::new(0.7_f32, border), StrokeKind::Inside);
+    painter.galley(pos2(r.left() + 4.0_f32, r.center().y - g.size().y * 0.5_f32), g, ink);
+}
+
+fn paint_corner_pill_tc(
+    painter: &egui::Painter,
+    bounds: Rect,
+    text: &str,
+    tone: Color32,
+    p: theme::Palette,
+    dark: bool,
+) {
+    let (bg, border) = corner_pill_backdrop(p, dark);
+    let ink = p.ink_on(tone, bg);
+    let g = painter.layout_no_wrap(text.to_owned(), FontId::monospace(9.0_f32), ink);
+    let sz = vec2(g.size().x + 8.0_f32, g.size().y + 3.0_f32);
+    let r = Rect::from_min_size(pos2(bounds.center().x - sz.x * 0.5_f32, bounds.top()), sz);
+    painter.rect(r, CornerRadius::same(3), bg, Stroke::new(0.7_f32, border), StrokeKind::Inside);
+    painter.galley(pos2(r.left() + 4.0_f32, r.center().y - g.size().y * 0.5_f32), g, ink);
+}
+
 fn paint_code_counts_pill_br(
     painter: &egui::Painter,
     bounds: Rect,
@@ -3170,29 +4323,42 @@ fn paint_code_counts_pill_br(
     );
 }
 
+fn checkerboard_texture(ctx: &egui::Context, dark: bool) -> egui::TextureHandle {
+    let id = egui::Id::new(("delta-checkerboard-gpu-2x2-v1", dark));
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_insert_with(id, || {
+            let (c0, c1) = if dark {
+                (Color32::from_rgb(31, 34, 38), Color32::from_rgb(40, 43, 48))
+            } else {
+                (Color32::from_rgb(234, 230, 221), Color32::from_rgb(245, 242, 235))
+            };
+            let img = egui::ColorImage {
+                size: [2, 2],
+                source_size: vec2(2.0_f32, 2.0_f32),
+                pixels: vec![c0, c1, c1, c0],
+            };
+            let name = if dark {
+                "delta-checkerboard-dark"
+            } else {
+                "delta-checkerboard-light"
+            };
+            ctx.load_texture(name, img, egui::TextureOptions::NEAREST_REPEAT)
+        })
+        .clone()
+    })
+}
+
 fn paint_checkerboard(painter: &egui::Painter, rect: Rect, dark: bool, cell: f32) {
-    let (c0, c1) = if dark {
-        (Color32::from_rgb(31, 34, 38), Color32::from_rgb(40, 43, 48))
-    } else {
-        (Color32::from_rgb(234, 230, 221), Color32::from_rgb(245, 242, 235))
-    };
-    let clipped = painter.with_clip_rect(rect);
-    clipped.rect_filled(rect, CornerRadius::ZERO, c0);
-    let step = cell.max(4.0_f32);
-    let cols = ((rect.width() / step).ceil() as usize).min(64);
-    let rows = ((rect.height() / step).ceil() as usize).min(64);
-    for row in 0..rows {
-        for col in 0..cols {
-            if (row + col) % 2 == 1 {
-                let x = rect.left() + col as f32 * step;
-                let y = rect.top() + row as f32 * step;
-                let tile = Rect::from_min_size(pos2(x, y), vec2(step, step)).intersect(rect);
-                if tile.width() > 0.0_f32 && tile.height() > 0.0_f32 {
-                    clipped.rect_filled(tile, CornerRadius::ZERO, c1);
-                }
-            }
-        }
+    if rect.width() <= 0.0_f32 || rect.height() <= 0.0_f32 {
+        return;
     }
+    let tex = checkerboard_texture(painter.ctx(), dark);
+    let period = cell.max(4.0_f32) * 2.0_f32;
+    let uv = Rect::from_min_max(
+        pos2(0.0_f32, 0.0_f32),
+        pos2(rect.width() / period, rect.height() / period),
+    );
+    painter.image(tex.id(), rect, uv, Color32::WHITE);
 }
 
 fn aspect_fit_rect(bounds: Rect, w: f32, h: f32) -> Rect {
@@ -3340,15 +4506,121 @@ fn card_key_chip(
     None
 }
 
+fn metric_key_words(key: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower = false;
+    for ch in key.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if ch.is_ascii_uppercase() && prev_lower && !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            cur.push(ch.to_ascii_lowercase());
+            prev_lower = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+        } else {
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            prev_lower = false;
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
 fn is_lower_better_metric(key: &str) -> bool {
-    let low = key.to_ascii_lowercase();
-    [
-        "err", "warn", "viol", "fail", "bug", "loss", "latenc", "delay", "cost", "drc", "erc",
-        "unrout", "missing", "temp", "power", "noise", "ripple", "thd", "drop", "miss", "short",
-        "clearance", "issue", "defect", "fault",
-    ]
-    .iter()
-    .any(|tok| low.contains(tok))
+    let words = metric_key_words(key);
+    for (idx, word) in words.iter().enumerate() {
+        let w = word.as_str();
+        let next = words.get(idx + 1).map(String::as_str);
+        if matches!(
+            w,
+            "err"
+                | "errs"
+                | "error"
+                | "errors"
+                | "warn"
+                | "warns"
+                | "warning"
+                | "warnings"
+                | "drc"
+                | "erc"
+                | "bug"
+                | "bugs"
+                | "fail"
+                | "fails"
+                | "failed"
+                | "failure"
+                | "failures"
+                | "loss"
+                | "losses"
+                | "cost"
+                | "costs"
+                | "delay"
+                | "delays"
+                | "temp"
+                | "temperature"
+                | "noise"
+                | "ripple"
+                | "thd"
+                | "drop"
+                | "drops"
+                | "dropped"
+                | "miss"
+                | "misses"
+                | "missed"
+                | "missing"
+                | "issue"
+                | "issues"
+                | "defect"
+                | "defects"
+                | "fault"
+                | "faults"
+                | "shorts"
+                | "shorted"
+                | "shorting"
+                | "unconnected"
+                | "unrouted"
+                | "power"
+                | "jitter"
+        ) || w.starts_with("violat")
+            || w.starts_with("unrout")
+            || w.starts_with("unconnect")
+            || w.starts_with("latenc")
+        {
+            return true;
+        }
+        // Match electrical "short" on word boundary, excluding non-electrical identifiers
+        // like "short_name", "short_desc", "short_label", "shortcut".
+        if w == "short"
+            && !matches!(
+                next,
+                Some(
+                    "name"
+                        | "names"
+                        | "label"
+                        | "labels"
+                        | "title"
+                        | "desc"
+                        | "description"
+                        | "text"
+                        | "id"
+                        | "key"
+                        | "hash"
+                        | "form"
+                        | "code"
+                        | "summary"
+                        | "cut"
+                        | "cuts"
+                )
+            )
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn metric_row_tone(row: &MetricDeltaRow, p: theme::Palette) -> Color32 {

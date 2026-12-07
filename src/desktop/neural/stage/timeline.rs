@@ -5,7 +5,7 @@
 //! with `HH:MM:SS` timestamps for recent activity.
 use super::{
     clock,
-    model::{clip, Entry, EntryKind, Node, PersonaNow, StageModel},
+    model::{clip, Entry, EntryKind, Node, PersonaNow, StageModel, Timeline},
     stream, Actions, Focus, View,
 };
 use crate::desktop::theme;
@@ -15,7 +15,6 @@ use eframe::egui::{
 };
 use std::{
     collections::BTreeSet,
-    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -300,7 +299,7 @@ fn scrubber_bucket_count(available_width: f32) -> usize {
     ((inner_width / 5.0_f32).floor() as usize).clamp(16, MAX_BUCKETS)
 }
 
-fn find_row_pos(timeline: &[Arc<Entry>], rows: &[usize], seq: i64) -> Option<usize> {
+fn find_row_pos(timeline: &Timeline, rows: &[usize], seq: i64) -> Option<usize> {
     rows.binary_search_by(|&idx| {
         timeline
             .get(idx)
@@ -1323,7 +1322,7 @@ fn bucket_index(
 }
 
 fn build_buckets(
-    timeline: &[Arc<Entry>],
+    timeline: &Timeline,
     rows_newest_first: &[usize],
     n_buckets: usize,
     t_min: i64,
@@ -1399,7 +1398,7 @@ fn build_collapsed_cache(model: &StageModel, scope_work: Option<&str>) -> Collap
 }
 
 fn focused_bucket_index(
-    timeline: &[Arc<Entry>],
+    timeline: &Timeline,
     rows: &[usize],
     t_min: i64,
     t_max: i64,

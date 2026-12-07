@@ -1,10 +1,10 @@
 //! Publish a complete input file into a shared tree without replacing a peer’s
 //! work. The directory descriptors remain anchored while the name is installed.
-use super::{descriptor_path, mkdir_child, open_relative, WorkspaceEntry};
+use super::{mkdir_child, open_relative, StagedFile, WorkspaceEntry};
 use crate::neural::{failure, Result};
 use sha2::{Digest, Sha256};
 use std::{
-    io::{self, Write},
+    io,
     path::{Component, Path},
 };
 
@@ -59,12 +59,9 @@ pub(crate) fn input(
     if existing()? {
         return Ok("present_identical");
     }
-    let dir = descriptor_path(&parent);
-    let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
-    temp.write_all(bytes)?;
-    temp.as_file().sync_all()?;
-    match temp.persist_noclobber(dir.join(leaf)) {
-        Ok(_) => {
+    let staged = StagedFile::create(&parent, bytes, None)?;
+    match staged.commit(leaf.as_os_str(), false) {
+        Ok(()) => {
             parent.sync_all().map_err(|e| {
                 failure(format!(
                     "Published {name:?}, but could not sync its directory: {e}"
@@ -72,9 +69,9 @@ pub(crate) fn input(
             })?;
             Ok("created")
         }
-        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists && existing()? => {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && existing()? => {
             Ok("present_identical")
         }
-        Err(e) => Err(e.error.into()),
+        Err(e) => Err(e.into()),
     }
 }

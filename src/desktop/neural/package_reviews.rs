@@ -1,5 +1,7 @@
 //! Compare a delivered or proposed file set with the actual scope of a finding.
-use super::{activity_title, card, data, excerpt, operator_call, s, theme, title, widgets, TEAL};
+use super::{
+    activity_title, card, data, design, excerpt, operator_call, s, theme, title, widgets, TEAL,
+};
 use ai_personas::neural::{
     self,
     cli::Command,
@@ -791,7 +793,7 @@ impl Desk {
                             self.posted = None;
                         }
                         if self.pending.is_some() {
-                            ui.spinner();
+                            design::inline_calm_spinner(ui, 14.0_f32, theme::palette(ui).accent);
                         }
                     });
                 }

@@ -82,10 +82,48 @@ impl Capture {
         let Ok(value) = serde_json::from_slice::<Value>(&self.bytes) else { return result; };
         result.json_observed = true;
         // Responses standalone error events can use flat code/message fields;
-        // HTTP and some streaming routes use the nested error object.
-        let error = value.get("error").filter(|error| error.is_object()).unwrap_or(&value);
-        if let Some(message) = error["message"].as_str().or_else(|| value["detail"].as_str()) {
-            let mut message = message.to_owned();
+        // HTTP and streaming routes use nested `error` or `response.error`.
+        let error = value
+            .get("error")
+            .filter(|error| error.is_object())
+            .or_else(|| {
+                value
+                    .get("response")
+                    .and_then(|r| r.get("error"))
+                    .filter(|error| error.is_object())
+            })
+            .unwrap_or(&value);
+        // OpenRouter often wraps the upstream provider error JSON string inside `error.metadata.raw`.
+        let metadata_raw_str = error
+            .get("metadata")
+            .and_then(|m| m.get("raw"))
+            .and_then(Value::as_str);
+        let metadata_raw_val = metadata_raw_str
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+        let raw_error = metadata_raw_val.as_ref().map(|v| {
+            v.get("error")
+                .filter(|e| e.is_object())
+                .unwrap_or(v)
+        });
+
+        let primary_msg = error["message"]
+            .as_str()
+            .or_else(|| value["detail"].as_str());
+        let upstream_msg = raw_error
+            .and_then(|e| e["message"].as_str().or_else(|| e["detail"].as_str()))
+            .or(metadata_raw_str);
+        let combined_raw_message: Option<String> = match (primary_msg, upstream_msg) {
+            (Some(msg), Some(up))
+                if msg.eq_ignore_ascii_case("Provider returned error")
+                    && !up.trim().is_empty() =>
+            {
+                Some(format!("{msg}: {}", up.trim()))
+            }
+            (Some(msg), _) => Some(msg.to_owned()),
+            (None, Some(up)) if !up.trim().is_empty() => Some(up.trim().to_owned()),
+            (None, _) => None,
+        };
+        if let Some(mut message) = combined_raw_message.clone() {
             // A provider can echo a fragment of an opaque input item. Keep the
             // response digest and structural error fields; never expose such
             // partial item bodies through ordinary recovery diagnostics.
@@ -94,29 +132,147 @@ impl Capture {
                 result.message_redacted = true;
             }
             for secret in &self.secrets {
-                if message.contains(secret.expose()) {
+                if !secret.expose().is_empty() && message.contains(secret.expose()) {
                     message = message.replace(secret.expose(), "[REDACTED]");
                     result.message_redacted = true;
                 }
             }
             result.message = Some(message);
         }
-        result.error_type = known(error["type"].as_str(), &[
-            "invalid_request_error", "authentication_error", "permission_error",
-            "not_found_error", "request_too_large", "billing_error",
-            "rate_limit_error", "insufficient_quota", "server_error",
-            "service_unavailable_error", "overloaded_error", "api_error",
-            "exceed_context_size_error",
-        ]);
-        result.error_code = known(error["code"].as_str(), &[
+
+        let raw_type_str = error["type"]
+            .as_str()
+            .or_else(|| raw_error.and_then(|e| e["type"].as_str()));
+        result.error_type = match raw_type_str {
+            Some("unavailable_error") => Some("service_unavailable_error"),
+            other => known(other, &[
+                "invalid_request_error", "authentication_error", "permission_error",
+                "not_found_error", "request_too_large", "billing_error",
+                "rate_limit_error", "insufficient_quota", "server_error",
+                "service_unavailable_error", "overloaded_error", "api_error",
+                "exceed_context_size_error",
+            ]),
+        };
+
+        let raw_code_str = error["code"]
+            .as_str()
+            .or_else(|| raw_error.and_then(|e| e["code"].as_str()));
+        result.error_code = known(raw_code_str, &[
             "unsupported_parameter", "unknown_parameter", "invalid_value", "invalid_api_key",
             "model_not_found", "context_length_exceeded", "exceed_context_size_error",
             "rate_limit_exceeded", "insufficient_quota", "server_error",
             "invalid_encrypted_content",
         ]);
-        if result.error_type == Some("exceed_context_size_error") && result.error_code.is_none() {
+
+        // OpenRouter and some gateways emit integer error codes (402, 429, 502, 503, etc.).
+        let int_code = error["code"]
+            .as_u64()
+            .or_else(|| raw_error.and_then(|e| e["code"].as_u64()));
+        if let Some(code) = int_code {
+            match code {
+                402 => {
+                    if result.error_type.is_none() {
+                        result.error_type = Some("billing_error");
+                    }
+                    if result.error_code.is_none() {
+                        result.error_code = Some("insufficient_quota");
+                    }
+                }
+                429 => {
+                    if result.error_type.is_none() {
+                        result.error_type = Some("rate_limit_error");
+                    }
+                    if result.error_code.is_none() {
+                        result.error_code = Some("rate_limit_exceeded");
+                    }
+                }
+                502 | 503 => {
+                    if result.error_type.is_none() {
+                        result.error_type = Some("service_unavailable_error");
+                    }
+                }
+                400 | 422 => {
+                    if result.error_type.is_none() {
+                        result.error_type = Some("invalid_request_error");
+                    }
+                }
+                401 => {
+                    if result.error_type.is_none() {
+                        result.error_type = Some("authentication_error");
+                    }
+                }
+                403 => {
+                    if result.error_type.is_none() {
+                        result.error_type = Some("permission_error");
+                    }
+                }
+                404 => {
+                    if result.error_type.is_none() {
+                        result.error_type = Some("not_found_error");
+                    }
+                }
+                413 => {
+                    if result.error_type.is_none() {
+                        result.error_type = Some("request_too_large");
+                    }
+                }
+                500..=599 => {
+                    if result.error_type.is_none() {
+                        result.error_type = Some("server_error");
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let all_messages: Vec<&str> = [
+            value["detail"].as_str(),
+            error["message"].as_str(),
+            raw_error.and_then(|e| e["message"].as_str()),
+            metadata_raw_str,
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+
+        // Normalize Anthropic, OpenRouter, and LocalLLM context-length-exceeded errors.
+        let context_exceeded_msg = all_messages.iter().any(|m| {
+            let lower = m.to_ascii_lowercase();
+            lower.contains("prompt is too long")
+                || lower.contains("maximum context length")
+                || lower.contains("context_length_exceeded")
+                || lower.contains("context length exceeded")
+                || lower.contains("exceeds the available context size")
+                || lower.contains("exceed_context_size_error")
+                || lower.contains("exceeds the model's maximum context")
+                || (lower.contains("context window") && lower.contains("exceed"))
+                || (lower.contains("token limit") && lower.contains("exceed"))
+                || lower.contains("input is too long")
+        });
+        if result.error_type == Some("exceed_context_size_error")
+            || result.error_code == Some("exceed_context_size_error")
+            || context_exceeded_msg
+        {
             result.error_code = Some("context_length_exceeded");
         }
+
+        // OpenRouter daily free-tier 429s are quota exhaustion, not transient backoff.
+        let is_rate_limited = int_code == Some(429)
+            || result.error_type == Some("rate_limit_error")
+            || result.error_code == Some("rate_limit_exceeded");
+        if is_rate_limited
+            && all_messages.iter().any(|m| {
+                let lower = m.to_ascii_lowercase();
+                lower.contains("free-models-per-day")
+                    || (lower.contains("free model") && lower.contains("per day"))
+                    || (lower.contains("rate limit exceeded") && lower.contains("per-day"))
+                    || lower.contains("daily free limit")
+            })
+        {
+            result.error_code = Some("insufficient_quota");
+            result.error_type = Some("insufficient_quota");
+        }
+
         const PARAMETERS: &[&str] = &[
             "model", "store", "stream", "instructions", "input", "reasoning", "text",
             "prompt_cache_options", "prompt_cache_breakpoint", "prompt_cache_key",
@@ -124,11 +280,16 @@ impl Capture {
             "max_output_tokens", "temperature", "top_p",
         ];
         if matches!(result.error_code, Some("unsupported_parameter" | "unknown_parameter")) {
-            result.unsupported_parameter = known(error["param"].as_str(), PARAMETERS);
+            result.unsupported_parameter = known(
+                error["param"]
+                    .as_str()
+                    .or_else(|| raw_error.and_then(|e| e["param"].as_str())),
+                PARAMETERS,
+            );
         }
         // The traditional ChatGPT route may use a JSON detail string instead
         // of the public API's error object. Recognize only complete fixed forms.
-        for message in [value["detail"].as_str(), error["message"].as_str()].into_iter().flatten() {
+        for message in all_messages {
             for parameter in PARAMETERS {
                 for prefix in ["Unsupported parameter: ", "Unknown parameter: ", "Unrecognized request argument supplied: "] {
                     if [format!("{prefix}{parameter}"), format!("{prefix}'{parameter}'"),

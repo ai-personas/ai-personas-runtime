@@ -14,19 +14,20 @@ pub use benchmarks::{
 };
 pub use catalog::{
     curated_catalog, find_curated_model, inspect_huggingface_repo, rank_models_for_hardware,
-    search_huggingface_gguf, BenchmarkStore, LocalModelSpec, RankedLocalModel,
+    search_huggingface_gguf, validate_hf_repo, BenchmarkStore, LocalModelSpec, RankedLocalModel,
 };
 pub use hardware::{
-    AcceleratorKind, DetectedGpu, ExecutionFit, LocalHardwareProfile, ModelHardwareEstimate,
+    sample_live_vitals, spawn_background_detect, try_cached_has_gpu, AcceleratorKind, DetectedGpu,
+    ExecutionFit, LiveVitalsSnapshot, LocalHardwareProfile, ModelHardwareEstimate,
 };
 pub use runtime::{
     chat_completions_url_from_base, default_endpoint_base, endpoint_matches_managed,
     ensure_llama_server, ensure_model_running, find_installed_llama_server,
     load_live_server_state, load_server_state, normalize_loopback_endpoint_base,
     probe_llama_gpu_devices, probe_server, probe_server_blocking, pull_model,
-    resolve_local_api_key, stop_managed_server, LocalServerStatus, ManagedServerState,
-    PullProgress, ResolvedLocalApiKey, DEFAULT_FALLBACK_LOCAL_API_KEY, DEFAULT_LOCAL_LLM_PORT,
-    LOCAL_LLM_API_KEY_ENV,
+    resolve_local_api_key, stop_if_owned_by_pid, stop_managed_server, LocalServerStatus,
+    ManagedServerState, PullProgress, ResolvedLocalApiKey, DEFAULT_FALLBACK_LOCAL_API_KEY,
+    DEFAULT_LOCAL_LLM_PORT, LOCAL_LLM_API_KEY_ENV,
 };
 
 /// Workspace-level Local LLM configuration stored in `config:runtime`.

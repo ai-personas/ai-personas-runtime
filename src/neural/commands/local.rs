@@ -16,9 +16,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs::File,
-    io::{ErrorKind, Read, Seek, Write},
+    io::{ErrorKind, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant},
@@ -31,10 +31,13 @@ use std::{
 
 const DEFAULT_EXCERPT_BYTES: usize = 2048;
 const MAX_INLINE_STREAM_BYTES: usize = 24_576;
+const MAX_CAPTURED_STREAM_BYTES: u64 = 32 * 1024 * 1024;
 const WORKSPACE_BIN_DIRS: &[&str] = &[
     ".bin",
     ".venv/bin",
+    ".venv/Scripts",
     ".local/bin",
+    ".local/Scripts",
     ".local/usr/bin",
     "node_modules/.bin",
 ];
@@ -79,10 +82,21 @@ fn is_executable_path(path: &Path) -> bool {
 }
 
 fn venv_site_package_dirs(venv_dir: &Path) -> Vec<PathBuf> {
+    let venv_root =
+        crate::platform::canonicalize(venv_dir).unwrap_or_else(|_| venv_dir.to_path_buf());
     let mut dirs = Vec::new();
     let mut seen = BTreeSet::new();
+    // Windows virtualenvs store packages directly under Lib/site-packages.
+    for direct_rel in ["Lib/site-packages", "lib/site-packages"] {
+        let sp = venv_root.join(direct_rel);
+        if let Ok(canon) = crate::platform::canonicalize(&sp) {
+            if canon.is_dir() && canon.starts_with(&venv_root) && seen.insert(canon.clone()) {
+                dirs.push(canon);
+            }
+        }
+    }
     for lib_rel in ["lib", "lib64"] {
-        let lib_dir = venv_dir.join(lib_rel);
+        let lib_dir = venv_root.join(lib_rel);
         let Ok(entries) = std::fs::read_dir(&lib_dir) else {
             continue;
         };
@@ -99,8 +113,8 @@ fn venv_site_package_dirs(venv_dir: &Path) -> Vec<PathBuf> {
         py_dirs.sort();
         for py in py_dirs {
             let sp = py.join("site-packages");
-            if let Ok(canon) = sp.canonicalize() {
-                if canon.is_dir() && canon.starts_with(venv_dir) && seen.insert(canon.clone()) {
+            if let Ok(canon) = crate::platform::canonicalize(&sp) {
+                if canon.is_dir() && canon.starts_with(&venv_root) && seen.insert(canon.clone()) {
                     dirs.push(canon);
                 }
             }
@@ -143,24 +157,43 @@ fn venv_includes_system_site_packages(venv_dir: &Path) -> bool {
     })
 }
 
+fn venv_bin_dirs(venv_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for sub in ["bin", "Scripts"] {
+        let candidate = venv_dir.join(sub);
+        if candidate.is_dir() {
+            dirs.push(candidate);
+        }
+    }
+    dirs
+}
+
+fn dir_has_executable(dir: &Path, names: &[&str]) -> bool {
+    names.iter().any(|name| {
+        crate::platform::executable_candidates(dir, name)
+            .iter()
+            .any(|candidate| is_executable_path(candidate))
+    })
+}
+
 /// Returns true iff `.venv` is usable and safe to activate on `PATH` / `VIRTUAL_ENV`.
 /// Rejects half-created virtualenvs left behind when `python3 -m venv` fails on missing
 /// `ensurepip` (which have `pyvenv.cfg` + `bin/python3` but `include-system-site-packages = false`,
 /// no `pip`, and an empty `site-packages/`).
 pub(in crate::neural) fn is_usable_venv(venv_dir: &Path) -> bool {
-    let bin_dir = venv_dir.join("bin");
-    if !bin_dir.is_dir() {
+    let bin_dirs = venv_bin_dirs(venv_dir);
+    if bin_dirs.is_empty() {
         return false;
     }
-    let has_python = ["python3", "python"]
+    let has_python = bin_dirs
         .iter()
-        .any(|name| is_executable_path(&bin_dir.join(name)));
+        .any(|dir| dir_has_executable(dir, &["python3", "python"]));
     if !has_python {
         return false;
     }
-    if ["pip", "pip3"]
+    if bin_dirs
         .iter()
-        .any(|name| is_executable_path(&bin_dir.join(name)))
+        .any(|dir| dir_has_executable(dir, &["pip", "pip3"]))
     {
         return true;
     }
@@ -175,7 +208,7 @@ fn canonical_workspace_dir(workspace_root: &Path, relative: &str) -> Option<Path
     if !candidate.is_dir() {
         return None;
     }
-    let canonical = candidate.canonicalize().ok()?;
+    let canonical = crate::platform::canonicalize(&candidate).ok()?;
     (canonical.is_dir() && canonical.starts_with(workspace_root)).then_some(canonical)
 }
 
@@ -217,7 +250,7 @@ fn ensure_workspace_subdir(workspace_root: &Path, components: &[&str]) -> Option
         parent = unsafe { File::from_raw_fd(fd) };
         joined.push(part);
     }
-    let canonical = joined.canonicalize().ok()?;
+    let canonical = crate::platform::canonicalize(&joined).ok()?;
     (canonical.is_dir() && canonical.starts_with(workspace_root)).then_some((parent, canonical))
 }
 
@@ -239,7 +272,7 @@ fn ensure_workspace_subdir(workspace_root: &Path, components: &[&str]) -> Option
             return None;
         }
     }
-    let canonical = joined.canonicalize().ok()?;
+    let canonical = crate::platform::canonicalize(&joined).ok()?;
     (canonical.is_dir() && canonical.starts_with(workspace_root)).then_some(((), canonical))
 }
 
@@ -305,7 +338,7 @@ fn collect_workspace_lib_dirs(workspace_root: &Path) -> Vec<PathBuf> {
             if !path.is_dir() {
                 continue;
             }
-            let Ok(canonical) = path.canonicalize() else {
+            let Ok(canonical) = crate::platform::canonicalize(&path) else {
                 continue;
             };
             if !canonical.is_dir() || !canonical.starts_with(workspace_root) {
@@ -342,7 +375,7 @@ fn collect_workspace_lib_dirs(workspace_root: &Path) -> Vec<PathBuf> {
             if !path.is_dir() {
                 continue;
             }
-            let Ok(canonical) = path.canonicalize() else {
+            let Ok(canonical) = crate::platform::canonicalize(&path) else {
                 continue;
             };
             if !canonical.is_dir() || !canonical.starts_with(workspace_root) {
@@ -389,7 +422,7 @@ fn collect_workspace_pkgconfig_dirs(workspace_root: &Path, lib_paths: &[PathBuf]
     let mut seen = BTreeSet::new();
     for base in lib_paths {
         let pc = base.join("pkgconfig");
-        if let Ok(canon) = pc.canonicalize() {
+        if let Ok(canon) = crate::platform::canonicalize(&pc) {
             if canon.is_dir() && canon.starts_with(workspace_root) && seen.insert(canon.clone()) {
                 out.push(canon);
             }
@@ -550,6 +583,13 @@ fn collect_workspace_python_site_dirs(workspace_root: &Path) -> Vec<PathBuf> {
     let mut seen_bases = BTreeSet::new();
     let mut seen_pkg_dirs = BTreeSet::new();
     let mut pkg_paths = Vec::new();
+    for direct_rel in [".local/Lib/site-packages", ".local/lib/site-packages"] {
+        if let Some(dir) = canonical_workspace_dir(workspace_root, direct_rel) {
+            if seen_pkg_dirs.insert(dir.clone()) {
+                pkg_paths.push(dir);
+            }
+        }
+    }
     for &rel in PYTHON_LIB_BASES {
         let Some(base) = canonical_workspace_dir(workspace_root, rel) else {
             continue;
@@ -572,7 +612,7 @@ fn collect_workspace_python_site_dirs(workspace_root: &Path) -> Vec<PathBuf> {
                 if !path.is_dir() {
                     return None;
                 }
-                let canonical = path.canonicalize().ok()?;
+                let canonical = crate::platform::canonicalize(&path).ok()?;
                 (canonical.is_dir() && canonical.starts_with(workspace_root)).then_some(canonical)
             })
             .collect();
@@ -583,7 +623,7 @@ fn collect_workspace_python_site_dirs(workspace_root: &Path) -> Vec<PathBuf> {
                 if !candidate.is_dir() {
                     continue;
                 }
-                if let Ok(canonical) = candidate.canonicalize() {
+                if let Ok(canonical) = crate::platform::canonicalize(&candidate) {
                     if canonical.is_dir()
                         && canonical.starts_with(workspace_root)
                         && seen_pkg_dirs.insert(canonical.clone())
@@ -600,7 +640,7 @@ fn collect_workspace_python_site_dirs(workspace_root: &Path) -> Vec<PathBuf> {
 fn collect_host_python_user_site_dirs(environment: &[(OsString, OsString)]) -> Vec<PathBuf> {
     let Some(user_base) = environment
         .iter()
-        .find(|(k, _)| k == "PYTHONUSERBASE")
+        .find(|(k, _)| env_key_matches(k, "PYTHONUSERBASE"))
         .map(|(_, v)| PathBuf::from(v))
         .filter(|p| !p.as_os_str().is_empty())
         .or_else(|| host_home_dir(environment).map(|home| home.join(".local")))
@@ -615,7 +655,7 @@ fn collect_host_python_user_site_dirs(environment: &[(OsString, OsString)]) -> V
         if !base_candidate.is_dir() {
             continue;
         }
-        let Ok(base) = base_candidate.canonicalize() else {
+        let Ok(base) = crate::platform::canonicalize(&base_candidate) else {
             continue;
         };
         if !base.is_dir() || !seen_bases.insert(base.clone()) {
@@ -636,7 +676,7 @@ fn collect_host_python_user_site_dirs(environment: &[(OsString, OsString)]) -> V
                 if !path.is_dir() {
                     return None;
                 }
-                let canonical = path.canonicalize().ok()?;
+                let canonical = crate::platform::canonicalize(&path).ok()?;
                 canonical.is_dir().then_some(canonical)
             })
             .collect();
@@ -647,7 +687,7 @@ fn collect_host_python_user_site_dirs(environment: &[(OsString, OsString)]) -> V
             if !candidate.is_dir() {
                 continue;
             }
-            if let Ok(canonical) = candidate.canonicalize() {
+            if let Ok(canonical) = crate::platform::canonicalize(&candidate) {
                 if canonical.is_dir() && seen_pkg_dirs.insert(canonical.clone()) {
                     pkg_paths.push(canonical);
                 }
@@ -657,8 +697,24 @@ fn collect_host_python_user_site_dirs(environment: &[(OsString, OsString)]) -> V
     pkg_paths
 }
 
+fn env_key_matches(existing: &OsStr, key: &str) -> bool {
+    #[cfg(windows)]
+    {
+        existing
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(key))
+    }
+    #[cfg(not(windows))]
+    {
+        existing == key
+    }
+}
+
 fn set_env_var(environment: &mut Vec<(OsString, OsString)>, key: &str, value: OsString) {
-    if let Some((_, existing)) = environment.iter_mut().find(|(k, _)| k == key) {
+    if let Some((_, existing)) = environment
+        .iter_mut()
+        .find(|(k, _)| env_key_matches(k, key))
+    {
         *existing = value;
     } else {
         environment.push((OsString::from(key), value));
@@ -667,7 +723,7 @@ fn set_env_var(environment: &mut Vec<(OsString, OsString)>, key: &str, value: Os
 }
 
 fn set_env_var_default(environment: &mut Vec<(OsString, OsString)>, key: &str, value: OsString) {
-    if !environment.iter().any(|(k, _)| k == key) {
+    if !environment.iter().any(|(k, _)| env_key_matches(k, key)) {
         set_env_var(environment, key, value);
     }
 }
@@ -733,7 +789,7 @@ fn prepend_env_paths(
     }
     let existing = environment
         .iter()
-        .find(|(k, _)| k == key)
+        .find(|(k, _)| env_key_matches(k, key))
         .map(|(_, v)| v.clone());
     let tail: Vec<PathBuf> = existing
         .as_deref()
@@ -756,17 +812,17 @@ fn append_env_path_if_missing(
 ) {
     let mut paths: Vec<PathBuf> = environment
         .iter()
-        .find(|(k, _)| k == key)
+        .find(|(k, _)| env_key_matches(k, key))
         .map(|(_, v)| v.as_os_str())
         .filter(|current| !current.is_empty())
         .map(|current| std::env::split_paths(current).collect())
         .unwrap_or_default();
-    let canonical_suffix = suffix.canonicalize().ok();
+    let canonical_suffix = crate::platform::canonicalize(suffix).ok();
     let already_present = paths.iter().any(|existing| {
         existing.as_path() == suffix
-            || canonical_suffix
-                .as_ref()
-                .is_some_and(|canon| existing.canonicalize().ok().as_ref() == Some(canon))
+            || canonical_suffix.as_ref().is_some_and(|canon| {
+                crate::platform::canonicalize(existing).ok().as_ref() == Some(canon)
+            })
     });
     if already_present {
         return;
@@ -994,11 +1050,65 @@ impl Run {
 fn read_stream(mut file: File) -> Result<Vec<u8>> {
     let end = file.metadata()?.len();
     file.rewind()?;
-    let mut bytes = Vec::new();
-    file.take(end).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 != end {
-        return Err(failure("Output changed while capturing the observed range"));
+    if end <= MAX_CAPTURED_STREAM_BYTES {
+        let mut bytes = Vec::with_capacity(end as usize);
+        file.take(end).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != end {
+            return Err(failure("Output changed while capturing the observed range"));
+        }
+        return Ok(bytes);
     }
+    // Bound captured output to prevent OOM on runaway stdout/stderr while
+    // retaining both head and tail slices and an explicit omission marker.
+    let max = MAX_CAPTURED_STREAM_BYTES as usize;
+    let head_len = max / 4;
+    let mut head = Vec::with_capacity(head_len);
+    std::io::Read::by_ref(&mut file)
+        .take(head_len as u64)
+        .read_to_end(&mut head)?;
+    // Trim up to 3 trailing bytes if they form an incomplete UTF-8 sequence.
+    let mut trim = 0usize;
+    while trim < 3 && !head.is_empty() {
+        let check_start = head.len().saturating_sub(4);
+        if std::str::from_utf8(&head[check_start..]).is_ok() {
+            break;
+        }
+        head.pop();
+        trim += 1;
+    }
+    let max_marker_len = format!(
+        "\n... [stream output exceeded {} MiB capture limit; omitted {} of {} total bytes] ...\n",
+        MAX_CAPTURED_STREAM_BYTES / (1024 * 1024),
+        end,
+        end
+    )
+    .len();
+    let tail_budget = max
+        .saturating_sub(head.len())
+        .saturating_sub(max_marker_len);
+    let tail_start = end.saturating_sub(tail_budget as u64);
+    let mut tail = Vec::with_capacity(tail_budget);
+    file.seek(SeekFrom::Start(tail_start))?;
+    file.take(tail_budget as u64).read_to_end(&mut tail)?;
+    // Skip up to 3 leading UTF-8 continuation bytes at the start of tail.
+    let mut skip = 0usize;
+    while skip < 3 && skip < tail.len() && (tail[skip] & 0xC0) == 0x80 {
+        skip += 1;
+    }
+    let tail_slice = &tail[skip..];
+    let actual_omitted = tail_start
+        .saturating_add(skip as u64)
+        .saturating_sub(head.len() as u64);
+    let marker = format!(
+        "\n... [stream output exceeded {} MiB capture limit; omitted {} of {} total bytes] ...\n",
+        MAX_CAPTURED_STREAM_BYTES / (1024 * 1024),
+        actual_omitted,
+        end
+    );
+    let mut bytes = Vec::with_capacity(head.len() + marker.len() + tail_slice.len());
+    bytes.extend_from_slice(&head);
+    bytes.extend_from_slice(marker.as_bytes());
+    bytes.extend_from_slice(tail_slice);
     Ok(bytes)
 }
 
@@ -1233,14 +1343,14 @@ pub(crate) fn run(
             "PIP_DISABLE_PIP_VERSION_CHECK",
             OsString::from("1"),
         );
-        if let Ok(workspace_root) = project.canonicalize() {
+        if let Ok(workspace_root) = crate::platform::canonicalize(project) {
             let usable_venv = canonical_workspace_dir(&workspace_root, ".venv")
                 .filter(|venv_dir| is_usable_venv(venv_dir));
 
             let mut bin_paths = Vec::new();
             let mut seen_bins = BTreeSet::new();
             for &rel in WORKSPACE_BIN_DIRS {
-                if rel == ".venv/bin" && usable_venv.is_none() {
+                if matches!(rel, ".venv/bin" | ".venv/Scripts") && usable_venv.is_none() {
                     continue;
                 }
                 if let Some(dir) = canonical_workspace_dir(&workspace_root, rel) {
@@ -1266,7 +1376,7 @@ pub(crate) fn run(
             if let Some(venv_dir) = usable_venv {
                 let includes_system_site_packages = venv_includes_system_site_packages(&venv_dir);
                 set_env_var(&mut environment, "VIRTUAL_ENV", venv_dir.into_os_string());
-                environment.retain(|(k, _)| k != "PYTHONHOME");
+                environment.retain(|(k, _)| !env_key_matches(k, "PYTHONHOME"));
                 if includes_system_site_packages {
                     let python_site_dirs = collect_workspace_python_site_dirs(&workspace_root);
                     let host_python_site_dirs = collect_host_python_user_site_dirs(&environment);
@@ -1289,7 +1399,7 @@ pub(crate) fn run(
             if !data_dirs.is_empty() {
                 let xdg_unset = environment
                     .iter()
-                    .find(|(k, _)| k == "XDG_DATA_DIRS")
+                    .find(|(k, _)| env_key_matches(k, "XDG_DATA_DIRS"))
                     .is_none_or(|(_, v)| v.is_empty());
                 if xdg_unset {
                     set_env_var(
@@ -1354,7 +1464,7 @@ pub(crate) fn run(
                 );
                 let tmpdir_unset = environment
                     .iter()
-                    .find(|(k, _)| k == "TMPDIR")
+                    .find(|(k, _)| env_key_matches(k, "TMPDIR"))
                     .is_none_or(|(_, v)| v.is_empty());
                 if tmpdir_unset {
                     if let Some((_, tmp_dir)) =
@@ -1422,11 +1532,13 @@ pub(crate) fn run(
             cancelled = true;
             return Err(failure("Stopped before launch"));
         }
+        let command_cwd =
+            crate::platform::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
         command
             .env_clear()
             .envs(environment.iter().cloned())
             .args(&input.arguments)
-            .current_dir(project)
+            .current_dir(&command_cwd)
             .stdin(stdin)
             .stdout(stdout.try_clone()?)
             .stderr(stderr.try_clone()?);

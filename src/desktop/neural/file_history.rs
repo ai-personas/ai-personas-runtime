@@ -49,6 +49,7 @@ pub(super) fn open_readonly(root: &Path) -> Result<Connection, String> {
         .map_err(|e| e.to_string())?;
     db.execute_batch(
         "PRAGMA query_only=ON;
+         PRAGMA trusted_schema=OFF;
          PRAGMA temp_store=MEMORY;
          PRAGMA cache_size=-16384;
          PRAGMA mmap_size=2147418112;",
@@ -580,6 +581,54 @@ fn read_history_page(
     let mut last_origin = Value::Null;
 
     for &rev in page_revs.iter().rev() {
+        let _ = resolver.version(rev);
+        if rev > 1 {
+            let _ = resolver.version(rev - 1);
+        }
+        let Some(file_body) = resolver
+            .versions
+            .get(&rev)
+            .and_then(Option::as_ref)
+            .map(|f| f.body.clone())
+        else {
+            // Gracefully emit a missing-revision node instead of panicking on missing/corrupt gaps.
+            let prior = (rev > 1)
+                .then(|| resolver.versions.get(&(rev - 1)).and_then(Option::as_ref))
+                .flatten();
+            let prior_ref = prior.map(|p| p.reference.clone());
+            let prior_path = prior.and_then(|p| p.body["path"].as_str().map(str::to_owned));
+            let reference = format!("asset:{id}@{rev}");
+            last_rev = None;
+            last_blob = None;
+            last_origin = Value::Null;
+            out_rows.push(json!({
+                "reference": reference,
+                "revision": rev,
+                "selected": rev == focus_rev,
+                "current": false,
+                "current_reference": head,
+                "created": 0,
+                "created_utc": Value::Null,
+                "path": Value::Null,
+                "retired": false,
+                "record_verified": false,
+                "bytes_verified": false,
+                "bytes": Value::Null,
+                "sha256": Value::Null,
+                "media": Value::Null,
+                "tool": Value::Null,
+                "editor": Value::Null,
+                "content_origin": Value::Null,
+                "previous": prior_ref,
+                "missing": true,
+                "changes": {
+                    "content": "unknown",
+                    "previous_path": prior_path,
+                    "fields": [],
+                },
+            }));
+            continue;
+        };
         let (
             reference,
             created,
@@ -595,16 +644,6 @@ fn read_history_page(
             prior_size,
             changed_fields,
         ) = {
-            let _ = resolver.version(rev);
-            if rev > 1 {
-                let _ = resolver.version(rev - 1);
-            }
-            let file_body = resolver
-                .versions
-                .get(&rev)
-                .and_then(Option::as_ref)
-                .map(|f| f.body.clone())
-                .unwrap_or(Value::Null);
             let blob_meta = resolver.blob_meta(&file_body);
             let prior_body = (rev > 1)
                 .then(|| {
@@ -618,7 +657,9 @@ fn read_history_page(
             let prior_size = prior_body
                 .as_ref()
                 .and_then(|pb| resolver.blob_meta(pb).map(|(sz, _)| sz));
-            let file = resolver.versions.get(&rev).and_then(Option::as_ref).unwrap();
+            let Some(file) = resolver.versions.get(&rev).and_then(Option::as_ref) else {
+                continue;
+            };
             let prior = (rev > 1)
                 .then(|| resolver.versions.get(&(rev - 1)).and_then(Option::as_ref))
                 .flatten();

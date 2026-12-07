@@ -1,7 +1,10 @@
 #!/bin/sh
 # Package a completed native build. No downloads, signing, or publishing.
 set -eu
-script_dir=$(CDPATH= cd -P "${0%/*}" && pwd -P)
+case "$0" in
+    */*) script_dir=$(CDPATH= cd -P "${0%/*}" && pwd -P) ;;
+    *)   script_dir=$(pwd -P) ;;
+esac
 checkout=$(CDPATH= cd -P "$script_dir/.." && pwd -P)
 build=${1:-"$checkout/target/release"}
 output=${2:-"$checkout/target/desktop-bundle"}
@@ -88,7 +91,14 @@ if [ "$platform" = Linux ]; then
     cat > "$output/Personas" <<'LAUNCHER'
 #!/bin/sh
 set -eu
-here=$(CDPATH= cd -P "${0%/*}" && pwd -P)
+case "$0" in
+    */*) here=$(CDPATH= cd -P "${0%/*}" && pwd -P) ;;
+    *)   self=$(command -v -- "$0")
+         case "$self" in
+             */*) here=$(CDPATH= cd -P "${self%/*}" && pwd -P) ;;
+             *)   here=$(pwd -P) ;;
+         esac ;;
+esac
 exec "$here/bin/personas-desktop" "$@"
 LAUNCHER
     chmod 755 "$output/Personas"

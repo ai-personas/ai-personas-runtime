@@ -571,7 +571,7 @@ impl Bench {
                 ui.add_space(6.0_f32);
                 if self.pending.is_some() {
                     ui.horizontal(|ui| {
-                        ui.spinner();
+                        design::inline_calm_spinner(ui, 14.0_f32, TEAL);
                         ui.weak("Waiting for the workspace…");
                     });
                     ui.add_space(4.0_f32);
@@ -592,16 +592,95 @@ impl Bench {
                         ui.add_enabled_ui(enabled, |ui| self.receipts(ui, app));
                     }
                     Tab::Run | Tab::Install => {
+                        let footer_h = 46.0_f32;
+                        let scroll_h = (ui.available_height() - footer_h).max(110.0_f32);
                         egui::ScrollArea::vertical()
                             .id_salt(("command-form", matches!(self.tab, Tab::Install)))
+                            .max_height(scroll_h)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 ui.add_enabled_ui(enabled, |ui| match self.tab {
-                                    Tab::Install => self.install_form(ui, app),
+                                    Tab::Install => self.install_form(ui),
                                     Tab::Run => self.run_form(ui, app),
                                     Tab::History => {}
                                 });
                             });
+                        ui.add_space(4.0_f32);
+                        design::divider_h(ui);
+                        ui.add_space(6.0_f32);
+                        let (primary_label, primary_valid) = match self.tab {
+                            Tab::Install => {
+                                let engine = self.engine.unwrap_or(Engine::Python);
+                                let has_src = if self.from_library {
+                                    !self.retained.trim().is_empty()
+                                } else {
+                                    !self.local.trim().is_empty()
+                                };
+                                ("Install command", engine != Engine::Wasi || has_src)
+                            }
+                            Tab::Run => (
+                                "Run command",
+                                !self.installations_cache.is_empty()
+                                    && !self.installation.is_empty()
+                                    && self.run_inputs_valid(),
+                            ),
+                            Tab::History => ("", false),
+                        };
+                        let can_submit = enabled && primary_valid;
+                        let cmd_enter = can_submit
+                            && !popup_open_before
+                            && !egui::Popup::is_any_open(ctx)
+                            && !app.workspace_find.open
+                            && ctx.memory(|m| m.top_modal_layer().is_none())
+                            && ctx.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
+                            });
+                        let mut trigger_submit = cmd_enter;
+                        ui.horizontal(|ui| {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 7.0_f32;
+                                if ui
+                                    .add_enabled_ui(can_submit, |ui| {
+                                        theme::primary_btn(ui, primary_label)
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    trigger_submit = true;
+                                }
+                                if theme::ghost_btn(ui, "Close").clicked() {
+                                    open = false;
+                                }
+                                ui.with_layout(
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                        let submit_key = if cfg!(target_os = "macos") {
+                                            "⌘↵"
+                                        } else {
+                                            "Ctrl+↵"
+                                        };
+                                        design::paint_keycap(ui, submit_key, p);
+                                        ui.label(
+                                            RichText::new(if self.tab == Tab::Install {
+                                                "to install"
+                                            } else {
+                                                "to run"
+                                            })
+                                            .size(11.0_f32)
+                                            .color(p.muted),
+                                        );
+                                    },
+                                );
+                            });
+                        });
+                        if trigger_submit {
+                            match self.tab {
+                                Tab::Install => self.submit_install(ui, app),
+                                Tab::Run => self.submit_run(ui, app),
+                                Tab::History => {}
+                            }
+                        }
                     }
                 }
             });
@@ -622,35 +701,120 @@ impl Bench {
             && !app.workspace_find.open
             && self.file_picker.is_none()
             && ctx.memory(|m| m.top_modal_layer().is_none())
-            && (scrim_resp.clicked()
-                || (!ctx.wants_keyboard_input()
-                    && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))))
         {
-            open = false;
+            if scrim_resp.clicked() {
+                open = false;
+            } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                // Two-step Escape: first blurs focused input / clears active filter; second closes.
+                let had_focus = ctx.wants_keyboard_input();
+                if had_focus {
+                    ctx.memory_mut(|m| {
+                        if let Some(id) = m.focused() {
+                            m.surrender_focus(id);
+                        }
+                    });
+                } else if self.tab == Tab::History && !self.filter.trim().is_empty() {
+                    self.filter.clear();
+                    self.page_reference = None;
+                    self.history = None;
+                    self.detail = None;
+                } else {
+                    open = false;
+                }
+            }
         }
         self.open &= open;
     }
-    fn install_form(&mut self, ui: &mut Ui, app: &mut App) {
-        ui.heading("Install a command");
-        ui.horizontal_wrapped(|ui| {
-            let engine = self.engine.get_or_insert(Engine::Python);
-            ui.selectable_value(engine, Engine::Python, "Python");
-            ui.selectable_value(engine, Engine::Wasi, "WASI program");
-            ui.selectable_value(engine, Engine::Ngspice, "ngspice");
-        });
+    fn submit_install(&mut self, ui: &Ui, app: &mut App) {
+        let engine = self.engine.unwrap_or(Engine::Python);
+        let retained = self
+            .from_library
+            .then(|| self.retained.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let local = (!self.from_library)
+            .then(|| self.local.trim())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        self.submit(
+            ui,
+            app,
+            Pending::Install,
+            Command::InstallCommand {
+                package: Install {
+                    engine,
+                    source: retained,
+                },
+                from_file: local,
+            },
+        );
+    }
+    fn submit_run(&mut self, ui: &Ui, app: &mut App) {
+        let files: BTreeMap<&str, &str> = self
+            .files
+            .iter()
+            .map(|(name, reference)| (name.as_str(), reference.trim()))
+            .collect();
+        self.submit(
+            ui,
+            app,
+            Pending::Run,
+            Command::RunCommand {
+                installation: self.installation.clone(),
+                arguments: serde_json::json!(self.arguments).to_string(),
+                files: serde_json::json!(files).to_string(),
+                outputs: self.outputs.clone(),
+                stdin: (!self.stdin.trim().is_empty()).then(|| self.stdin.trim().into()),
+            },
+        );
+    }
+    fn run_inputs_valid(&self) -> bool {
+        let files_ok = if self.files.len() <= 16 {
+            self.files.iter().enumerate().all(|(i, (name, reference))| {
+                !name.is_empty()
+                    && !reference.trim().is_empty()
+                    && !self.files[..i].iter().any(|(prev, _)| prev == name)
+            })
+        } else {
+            let mut seen = BTreeSet::new();
+            self.files.iter().all(|(name, reference)| {
+                !name.is_empty()
+                    && !reference.trim().is_empty()
+                    && seen.insert(name.as_str())
+            })
+        };
+        files_ok && self.outputs.iter().all(|path| !path.is_empty())
+    }
+    fn install_form(&mut self, ui: &mut Ui) {
+        let p = theme::palette(ui);
+        design::section_header(ui, "Install portable command", None);
+        let engine = self.engine.get_or_insert(Engine::Python);
+        design::segmented_tabs(
+            ui,
+            "command-bench-engine",
+            engine,
+            &[
+                (Engine::Python, "Python", None),
+                (Engine::Wasi, "WASI program", None),
+                (Engine::Ngspice, "ngspice", None),
+            ],
+            None,
+        );
         ui.add_space(7.0_f32);
         let engine = self.engine.unwrap_or(Engine::Python);
-        if engine == Engine::Wasi {
-            ui.label("Select a module with an exported _start function and memory.");
+        let desc = if engine == Engine::Wasi {
+            "Select a module with an exported _start function and memory."
         } else if engine == Engine::Python {
-            ui.label("CPython 3.12 with its bundled standard library. Studio checks the published module and runs its version command.");
+            "CPython 3.12 with its bundled standard library. Studio checks the published module and runs its version command."
         } else {
-            ui.label("Studio verifies the published simulator and runs its version command. An exact local copy can also supply the package.");
-        }
+            "Studio verifies the published simulator and runs its version command. An exact local copy can also supply the package."
+        };
+        ui.add(egui::Label::new(RichText::new(desc).size(theme::SMALL_TEXT).color(p.muted)).wrap());
+        ui.add_space(5.0_f32);
         ui.horizontal(|ui| {
             ui.radio_value(&mut self.from_library, false, "Local file");
             ui.radio_value(&mut self.from_library, true, "Retained bytes");
         });
+        ui.add_space(4.0_f32);
         if self.from_library {
             ui.add(
                 egui::TextEdit::singleline(&mut self.retained)
@@ -660,65 +824,41 @@ impl Bench {
         } else {
             let picking = self.file_picker.is_some();
             ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.local)
-                        .hint_text(if engine == Engine::Wasi {
-                            "Path to a .wasm or .wat file"
-                        } else {
-                            "Leave empty to download the published release"
-                        })
-                        .desired_width((ui.available_width() - 108.0_f32).max(96.0_f32)),
-                );
-                if ui
-                    .add_enabled(
-                        !picking,
-                        egui::Button::new(if picking { "Choosing…" } else { "Browse…" })
-                            .wrap_mode(egui::TextWrapMode::Extend),
-                    )
-                    .on_hover_text("Choose a local command package file")
-                    .on_disabled_hover_text("File chooser is open…")
-                    .clicked()
-                {
-                    let (tx, rx) = mpsc::channel();
-                    self.file_picker = Some(rx);
-                    let ctx = ui.ctx().clone();
-                    std::thread::spawn(move || {
-                        let picked = rfd::FileDialog::new()
-                            .set_title("Select a command package")
-                            .pick_file();
-                        let _ = tx.send(picked);
-                        ctx.request_repaint();
-                    });
-                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                    if ui
+                        .add_enabled(
+                            !picking,
+                            egui::Button::new(if picking { "Choosing…" } else { "Browse…" })
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Choose a local command package file")
+                        .on_disabled_hover_text("File chooser is open…")
+                        .clicked()
+                    {
+                        let (tx, rx) = mpsc::channel();
+                        self.file_picker = Some(rx);
+                        let ctx = ui.ctx().clone();
+                        std::thread::spawn(move || {
+                            let picked = rfd::FileDialog::new()
+                                .set_title("Select a command package")
+                                .pick_file();
+                            let _ = tx.send(picked);
+                            ctx.request_repaint();
+                        });
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.local)
+                            .hint_text(if engine == Engine::Wasi {
+                                "Path to a .wasm or .wat file"
+                            } else {
+                                "Leave empty to download the published release"
+                            })
+                            .desired_width(ui.available_width().max(80.0_f32)),
+                    );
+                });
             });
-        }
-        let retained = self
-            .from_library
-            .then(|| self.retained.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        let local = (!self.from_library)
-            .then(|| self.local.trim())
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-        if ui
-            .add_enabled(
-                engine != Engine::Wasi || retained.is_some() || local.is_some(),
-                theme::primary("Install command"),
-            )
-            .clicked()
-        {
-            self.submit(
-                ui,
-                app,
-                Pending::Install,
-                Command::InstallCommand {
-                    package: Install {
-                        engine,
-                        source: retained,
-                    },
-                    from_file: local,
-                },
-            );
         }
     }
     fn ensure_installations_cache(&mut self, app: &App) {
@@ -800,25 +940,38 @@ impl Bench {
                 self.installation = first.reference.clone();
             }
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.heading("Run an installed command");
-            if (!self.arguments.is_empty()
-                || !self.files.is_empty()
-                || !self.outputs.is_empty()
-                || !self.stdin.is_empty())
-                && ui.small_button("Clear form").clicked()
-            {
-                self.arguments.clear();
-                self.files.clear();
-                self.outputs.clear();
-                self.stdin.clear();
-            }
+        let p = theme::palette(ui);
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if (!self.arguments.is_empty()
+                    || !self.files.is_empty()
+                    || !self.outputs.is_empty()
+                    || !self.stdin.is_empty())
+                    && theme::ghost_btn(ui, "Clear form").clicked()
+                {
+                    self.arguments.clear();
+                    self.files.clear();
+                    self.outputs.clear();
+                    self.stdin.clear();
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.label(design::caption("Installed command", p.muted));
+                });
+            });
         });
+        ui.add_space(4.0_f32);
         if self.installations_cache.is_empty() {
-            ui.label("This workspace has no portable commands installed.");
-            if ui.button("Choose a command to install").clicked() {
-                self.tab = Tab::Install;
-            }
+            design::state_card(
+                ui,
+                design::StateKind::Empty,
+                "No portable commands installed",
+                "Install Python, ngspice, or a WASI module to run reproducible commands in this workspace.",
+                |ui| {
+                    if theme::tinted_btn(ui, "Choose a command to install", TEAL).clicked() {
+                        self.tab = Tab::Install;
+                    }
+                },
+            );
             return;
         }
         let selected_installation = &mut self.installation;
@@ -856,27 +1009,30 @@ impl Bench {
         let mut remove = None;
         for (i, (name, reference)) in self.files.iter_mut().enumerate() {
             ui.push_id(("command-file", i), |ui| {
-                let avail = ui.available_width();
-                if avail >= 360.0_f32 {
-                    let remove_w = 72.0_f32;
-                    let spacing = ui.spacing().item_spacing.x * 2.0_f32;
-                    let usable = (avail - remove_w - spacing).max(160.0_f32);
-                    let name_w = (usable * 0.34_f32).clamp(96.0_f32, 240.0_f32);
-                    let ref_w = (usable - name_w).max(96.0_f32);
+                if ui.available_width() >= 360.0_f32 {
                     ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(name)
-                                .desired_width(name_w)
-                                .hint_text("Relative filename"),
-                        );
-                        ui.add(
-                            egui::TextEdit::singleline(reference)
-                                .desired_width(ref_w)
-                                .hint_text("Exact asset or object"),
-                        );
-                        if ui.small_button("Remove").clicked() {
-                            remove = Some(i);
-                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0_f32;
+                            if ui.small_button("Remove").clicked() {
+                                remove = Some(i);
+                            }
+                            let usable = ui.available_width().max(120.0_f32);
+                            let gap = ui.spacing().item_spacing.x;
+                            let name_w = ((usable - gap) * 0.36_f32).clamp(80.0_f32, 240.0_f32);
+                            let ref_w = (usable - gap - name_w).max(60.0_f32);
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(name)
+                                        .desired_width(name_w)
+                                        .hint_text("Relative filename"),
+                                );
+                                ui.add(
+                                    egui::TextEdit::singleline(reference)
+                                        .desired_width(ref_w)
+                                        .hint_text("Exact asset or object"),
+                                );
+                            });
+                        });
                     });
                 } else {
                     let p = theme::palette(ui);
@@ -968,71 +1124,97 @@ impl Bench {
             "Add output",
             "Relative output filename",
         );
-        let valid = {
-            let files_ok = if self.files.len() <= 16 {
-                self.files.iter().enumerate().all(|(i, (name, reference))| {
-                    !name.is_empty()
-                        && !reference.trim().is_empty()
-                        && !self.files[..i].iter().any(|(prev, _)| prev == name)
-                })
-            } else {
-                let mut seen = BTreeSet::new();
-                self.files.iter().all(|(name, reference)| {
-                    !name.is_empty()
-                        && !reference.trim().is_empty()
-                        && seen.insert(name.as_str())
-                })
-            };
-            files_ok && self.outputs.iter().all(|path| !path.is_empty())
-        };
-        if !valid {
+        if !self.run_inputs_valid() {
+            ui.add_space(4.0_f32);
             ui.weak("Give each mounted file a unique filename and reference, and name every requested output.");
-        }
-        ui.add_space(5.0_f32);
-        if ui
-            .add_enabled(
-                valid && !self.installation.is_empty(),
-                theme::primary("Run command"),
-            )
-            .clicked()
-        {
-            let files: BTreeMap<&str, &str> = self
-                .files
-                .iter()
-                .map(|(name, reference)| (name.as_str(), reference.trim()))
-                .collect();
-            self.submit(
-                ui,
-                app,
-                Pending::Run,
-                Command::RunCommand {
-                    installation: self.installation.clone(),
-                    arguments: serde_json::json!(self.arguments).to_string(),
-                    files: serde_json::json!(files).to_string(),
-                    outputs: self.outputs.clone(),
-                    stdin: (!self.stdin.trim().is_empty()).then(|| self.stdin.trim().into()),
-                },
-            );
         }
     }
     fn receipts(&mut self, ui: &mut Ui, app: &mut App) {
-        ui.horizontal_wrapped(|ui| {
-            let field = ui.add(
-                egui::TextEdit::singleline(&mut self.filter)
-                    .desired_width((ui.available_width() - 120.0_f32).max(120.0_f32))
-                    .hint_text("All activity, or filter by exact reference"),
-            );
-            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if theme::tinted_btn(ui, "Find receipts", TEAL).clicked() || enter {
-                self.lookup(
-                    ui,
-                    app,
-                    (!self.filter.trim().is_empty()).then(|| self.filter.trim().into()),
-                    0,
-                    false,
+        let mut do_find = false;
+        let mut do_clear = false;
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                if theme::tinted_btn(ui, "Find receipts", TEAL).clicked() {
+                    do_find = true;
+                }
+                if !self.filter.is_empty()
+                    && theme::ghost_btn(ui, "×")
+                        .on_hover_text("Clear filter and show all receipts")
+                        .clicked()
+                {
+                    do_clear = true;
+                }
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut self.filter)
+                        .desired_width(ui.available_width().max(80.0_f32))
+                        .hint_text("All activity, or filter by exact reference"),
                 );
-            }
+                if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    do_find = true;
+                }
+            });
         });
+        if do_clear {
+            self.filter.clear();
+            self.lookup(ui, app, None, 0, false);
+        } else if do_find {
+            self.lookup(
+                ui,
+                app,
+                (!self.filter.trim().is_empty()).then(|| self.filter.trim().into()),
+                0,
+                false,
+            );
+        }
+        // ↑ / ↓ keyboard receipt navigation when History list is active and input isn't focused
+        if !ui.ctx().wants_keyboard_input()
+            && !egui::Popup::is_any_open(ui.ctx())
+            && ui.ctx().memory(|m| m.top_modal_layer().is_none())
+        {
+            let nav_delta = ui.input_mut(|i| {
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                    Some(1_isize)
+                } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                    Some(-1_isize)
+                } else {
+                    None
+                }
+            });
+            if let Some(delta) = nav_delta {
+                let target_receipt = self.history.as_ref().and_then(|h| {
+                    if h.rows.is_empty() {
+                        return None;
+                    }
+                    let cur = self
+                        .detail
+                        .as_ref()
+                        .and_then(|d| h.rows.iter().position(|r| r.receipt == d.receipt));
+                    let next = match cur {
+                        Some(idx) => {
+                            if delta > 0 {
+                                (idx + 1).min(h.rows.len() - 1)
+                            } else {
+                                idx.saturating_sub(1)
+                            }
+                        }
+                        None => {
+                            if delta > 0 {
+                                0
+                            } else {
+                                h.rows.len() - 1
+                            }
+                        }
+                    };
+                    let candidate = h.rows[next].receipt.clone();
+                    (self.detail.as_ref().map(|d| d.receipt.as_str()) != Some(candidate.as_str()))
+                        .then_some(candidate)
+                });
+                if let Some(receipt) = target_receipt {
+                    self.lookup(ui, app, Some(receipt), 0, true);
+                }
+            }
+        }
         ui.add_space(6.0_f32);
         let wide = ui.available_width() >= 640.0_f32;
         if wide {
@@ -1622,14 +1804,17 @@ fn rows(ui: &mut Ui, label: &str, items: &mut Vec<String>, add: &str, hint: &str
         for (i, value) in items.iter_mut().enumerate() {
             ui.push_id(i, |ui| {
                 ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(value)
-                            .desired_width((ui.available_width() - 80.0_f32).max(96.0_f32))
-                            .hint_text(hint),
-                    );
-                    if ui.small_button("Remove").clicked() {
-                        remove = Some(i);
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                        if ui.small_button("Remove").clicked() {
+                            remove = Some(i);
+                        }
+                        ui.add(
+                            egui::TextEdit::singleline(value)
+                                .desired_width(ui.available_width().max(80.0_f32))
+                                .hint_text(hint),
+                        );
+                    });
                 })
             });
         }

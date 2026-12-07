@@ -170,12 +170,8 @@ pub fn catalogue(provider: ApiProvider, key: String, cancel: super::helpers::Can
                 let id = m["id"].as_str().filter(|s| !s.is_empty() && !s.chars().any(char::is_whitespace)).ok_or("The provider returned an invalid model ID.")?;
                 let is_free = provider == ApiProvider::OpenRouter
                     && (id.ends_with(":free")
-                        || (m["pricing"]["prompt"]
-                            .as_str()
-                            .is_some_and(|v| v == "0" || v == "0.0")
-                            && m["pricing"]["completion"]
-                                .as_str()
-                                .is_some_and(|v| v == "0" || v == "0.0")));
+                        || (parse_per_token_to_per_m(&m["pricing"]["prompt"]) == Some(0.0)
+                            && parse_per_token_to_per_m(&m["pricing"]["completion"]) == Some(0.0)));
                 models.push(json!({
                     "slug": id,
                     "display_name": m["display_name"].as_str().or(m["name"].as_str()).unwrap_or(id),
@@ -286,11 +282,14 @@ pub fn fetch_openrouter_market_pricing() -> Result<BTreeMap<String, CatalogModel
                 continue;
             };
             let pricing = &m["pricing"];
-            let input_per_m = parse_per_token_to_per_m(&pricing["prompt"]).unwrap_or(0.0);
-            let output_per_m = parse_per_token_to_per_m(&pricing["completion"]).unwrap_or(0.0);
+            let parsed_input = parse_per_token_to_per_m(&pricing["prompt"]);
+            let parsed_output = parse_per_token_to_per_m(&pricing["completion"]);
+            let input_per_m = parsed_input.unwrap_or(0.0);
+            let output_per_m = parsed_output.unwrap_or(0.0);
             let cached_read_per_m = parse_per_token_to_per_m(&pricing["input_cache_read"]);
             let cache_write_per_m = parse_per_token_to_per_m(&pricing["input_cache_write"]);
-            let is_free = id.ends_with(":free") || (input_per_m == 0.0 && output_per_m == 0.0);
+            let is_free = id.ends_with(":free")
+                || (parsed_input == Some(0.0) && parsed_output == Some(0.0));
             out.insert(
                 id.to_owned(),
                 CatalogModelPrice {
@@ -308,21 +307,7 @@ pub fn fetch_openrouter_market_pricing() -> Result<BTreeMap<String, CatalogModel
 }
 
 fn extract_openrouter_key_from_file(path: &std::path::Path) -> Option<String> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let key = if trimmed.starts_with('{') {
-        let val: Value = serde_json::from_str(trimmed).ok()?;
-        val["keys"]["open_router"].as_str()?.trim().to_owned()
-    } else {
-        trimmed.to_owned()
-    };
-    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) {
-        return None;
-    }
-    Some(key)
+    ai_personas::neural::platform_key::read_key_for_mode(AccessMode::OpenRouterApiKey, path).ok()
 }
 
 /// Locate all unique local OpenRouter API keys (env, default state key file, and
@@ -350,7 +335,7 @@ pub fn locate_openrouter_keys(extra_files: &[std::path::PathBuf]) -> Vec<String>
         .filter(|s| !s.is_empty())
         .map(std::path::PathBuf::from)
         .or_else(|| {
-            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/state"))
+            ai_personas::platform::home_dir().map(|h| h.join(".local/state"))
         })
     {
         if let Some(k) = extract_openrouter_key_from_file(&state_base.join("ai-personas/keys/openrouter.key")) {

@@ -323,6 +323,7 @@ pub struct ImageDeltaData {
     pub before_rgba: Option<Arc<eframe::egui::ColorImage>>,
     pub after_rgba: Arc<eframe::egui::ColorImage>,
     pub heatmap_rgba: Option<Arc<eframe::egui::ColorImage>>,
+    pub heatmap_light_rgba: Option<Arc<eframe::egui::ColorImage>>,
     pub changed_pct: Option<f32>,
     pub changed_bbox_norm: Option<[f32; 4]>,
 }

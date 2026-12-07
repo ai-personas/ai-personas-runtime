@@ -976,7 +976,7 @@ impl VisualHistory {
                 submit |= btn.clicked();
             }
             if is_loading && has_result {
-                ui.spinner();
+                design::inline_calm_spinner(ui, 14.0_f32, p.accent);
                 ui.label(RichText::new("Updating…").size(11.5_f32).color(p.muted));
             }
         });

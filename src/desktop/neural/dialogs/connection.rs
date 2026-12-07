@@ -22,6 +22,13 @@ enum WorkspaceRouteKind {
     Unknown,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsFilePick {
+    OpenRouterKey,
+    PlatformKey,
+    BackupArchive,
+}
+
 struct RecalledSettings {
     platform_key_file: Option<String>,
     openrouter_key_file: Option<String>,
@@ -29,6 +36,14 @@ struct RecalledSettings {
     codex_model_effort: Option<(String, String)>,
     platform_model_effort: Option<(String, String)>,
     openrouter_model_effort: Option<(String, String)>,
+}
+
+pub(super) struct SettingsBodyOutcome {
+    pub immediate_command: Option<Command>,
+    pub primary_label: Option<String>,
+    pub primary_enabled: bool,
+    pub primary_hover: Option<String>,
+    pub backup_path: Option<std::path::PathBuf>,
 }
 
 fn parse_access_mode(value: &Value) -> Option<AccessMode> {
@@ -67,8 +82,7 @@ fn default_openrouter_key_path() -> std::path::PathBuf {
         .filter(|p| !p.is_empty())
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
-            std::env::var_os("HOME")
-                .map(std::path::PathBuf::from)
+            ai_personas::platform::home_dir()
                 .unwrap_or_else(|| std::path::PathBuf::from("."))
                 .join(".local/state")
         })
@@ -84,6 +98,27 @@ fn valid_identifier(value: &str) -> bool {
     !trimmed.is_empty() && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
+fn spawn_file_dialog(
+    ctx: &egui::Context,
+    title: &'static str,
+    save_name: Option<&'static str>,
+) -> std::sync::mpsc::Receiver<Option<std::path::PathBuf>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let wake_ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let mut picker = rfd::FileDialog::new().set_title(title);
+        let chosen = if let Some(name) = save_name {
+            picker = picker.set_file_name(name);
+            picker.save_file()
+        } else {
+            picker.pick_file()
+        };
+        let _ = tx.send(chosen);
+        wake_ctx.request_repaint_of(egui::ViewportId::ROOT);
+    });
+    rx
+}
+
 pub(in crate::desktop::neural) struct Form {
     choice: Option<Choice>,
     codex: CodexPaths,
@@ -95,6 +130,7 @@ pub(in crate::desktop::neural) struct Form {
     local_llm: LocalLlmPanel,
     local_llm_active: bool,
     local_llm_edited: bool,
+    pending_apply_after_local_llm: bool,
     workspace_local_model: Option<String>,
     codex_switch_model: String,
     codex_switch_effort: String,
@@ -105,6 +141,17 @@ pub(in crate::desktop::neural) struct Form {
     switch_fields_edited: bool,
     key_file_root: Option<std::path::PathBuf>,
     key_file_rx: Option<std::sync::mpsc::Receiver<RecalledSettings>>,
+    file_picker: Option<(
+        SettingsFilePick,
+        std::sync::mpsc::Receiver<Option<std::path::PathBuf>>,
+    )>,
+    picked_backup: Option<std::path::PathBuf>,
+    key_save_rx: Option<
+        std::sync::mpsc::Receiver<(
+            Result<std::path::PathBuf, String>,
+            Option<PendingConnectionOverride>,
+        )>,
+    >,
     persona_count_pill: (usize, String),
     edit_persona_id: String,
     edit_model: String,
@@ -115,6 +162,7 @@ pub(in crate::desktop::neural) struct Form {
 
 impl Drop for Form {
     fn drop(&mut self) {
+        self.pending_apply_after_local_llm = false;
         if self.local_llm.busy_pulling {
             self.local_llm.cancel_pull();
         }
@@ -127,6 +175,7 @@ impl Form {
     }
 
     pub(in crate::desktop::neural) fn cancel_local_llm_pull(&mut self) {
+        self.pending_apply_after_local_llm = false;
         if self.local_llm.busy_pulling {
             self.local_llm.cancel_pull();
         }
@@ -135,6 +184,38 @@ impl Form {
     pub(in crate::desktop::neural) fn poll_local_llm_if_pulling(&mut self, ctx: &egui::Context) {
         if self.local_llm.busy_pulling {
             let _ = self.local_llm.poll(ctx);
+        }
+    }
+
+    pub(super) fn is_clean(&self) -> bool {
+        !self.local_llm.busy_pulling
+            && !self.pending_apply_after_local_llm
+            && self.key_save_rx.is_none()
+            && self.file_picker.is_none()
+            && !self.key_file_edited
+            && !self.openrouter_key_file_edited
+            && self.openrouter_key_input.trim().is_empty()
+            && !self.local_llm_edited
+            && !self.switch_fields_edited
+            && self.edit_reason.trim().is_empty()
+    }
+
+    pub(super) fn is_picking_backup(&self) -> bool {
+        self.file_picker
+            .as_ref()
+            .is_some_and(|(kind, _)| *kind == SettingsFilePick::BackupArchive)
+    }
+
+    pub(super) fn pick_backup_archive(&mut self, ctx: &egui::Context) {
+        if self.file_picker.is_none() {
+            self.file_picker = Some((
+                SettingsFilePick::BackupArchive,
+                spawn_file_dialog(
+                    ctx,
+                    "Save workspace archive",
+                    Some("personas-workspace.sqlite"),
+                ),
+            ));
         }
     }
 
@@ -161,11 +242,20 @@ impl Form {
             | WorkspaceRouteKind::Empty => None,
         };
         let codex = helpers::codex(None).unwrap_or_else(|| {
-            let home = std::env::var("HOME").unwrap_or_default();
+            let home_path = ai_personas::platform::home_dir();
+            let home = home_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let codex_home = std::env::var("CODEX_HOME").unwrap_or_else(|_| {
+                home_path
+                    .as_ref()
+                    .map(|p| p.join(".codex").to_string_lossy().into_owned())
+                    .unwrap_or_else(|| ".codex".to_owned())
+            });
             CodexPaths {
                 executable: String::new(),
-                codex_home: std::env::var("CODEX_HOME")
-                    .unwrap_or_else(|_| format!("{home}/.codex")),
+                codex_home,
                 host_home: home,
             }
         });
@@ -181,18 +271,9 @@ impl Form {
             })
             .flatten();
         if let Some(active_model) = &workspace_local_model {
-            if let Some(matched) = local_llm
-                .ranked
-                .iter()
-                .find(|m| m.spec.model_id == *active_model)
-                .map(|m| m.spec.clone())
-            {
-                local_llm.select_model(&matched);
-            } else {
-                local_llm.selected_model_id = active_model.clone();
-                local_llm.selected_hf_repo = None;
-                local_llm.selected_hf_file = None;
-            }
+            local_llm.selected_model_id = active_model.clone();
+            local_llm.selected_hf_repo = None;
+            local_llm.selected_hf_file = None;
         }
         Self {
             choice,
@@ -205,6 +286,7 @@ impl Form {
             local_llm,
             local_llm_active,
             local_llm_edited: false,
+            pending_apply_after_local_llm: false,
             workspace_local_model,
             codex_switch_model: if any_local {
                 "gpt-5.4".into()
@@ -219,6 +301,9 @@ impl Form {
             switch_fields_edited: false,
             key_file_root: Some(app.root.clone()),
             key_file_rx: None,
+            file_picker: None,
+            picked_backup: None,
+            key_save_rx: None,
             persona_count_pill: (0, String::new()),
             edit_persona_id: String::new(),
             edit_model: String::new(),
@@ -228,14 +313,90 @@ impl Form {
         }
     }
 
+    fn poll_async(&mut self, ctx: &egui::Context, app: &mut App) -> Option<Command> {
+        self.poll_key_file(ctx);
+        if let Some((kind, rx)) = &self.file_picker {
+            match rx.try_recv() {
+                Ok(chosen) => {
+                    let kind = *kind;
+                    self.file_picker = None;
+                    if let Some(path) = chosen {
+                        match kind {
+                            SettingsFilePick::OpenRouterKey => {
+                                self.openrouter_key_file = path.display().to_string();
+                                self.openrouter_key_file_edited = true;
+                            }
+                            SettingsFilePick::PlatformKey => {
+                                self.key_file = path.display().to_string();
+                                self.key_file_edited = true;
+                            }
+                            SettingsFilePick::BackupArchive => {
+                                self.picked_backup = Some(path);
+                            }
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.file_picker = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.key_save_rx {
+            match rx.try_recv() {
+                Ok((res, next_override)) => {
+                    self.key_save_rx = None;
+                    match res {
+                        Ok(saved) => {
+                            self.openrouter_key_input.clear();
+                            self.openrouter_key_file = saved.display().to_string();
+                            app.pending_connection_override = next_override;
+                            return Some(Command::ConnectOpenRouter {
+                                openrouter_key_file: saved,
+                            });
+                        }
+                        Err(err) => {
+                            self.local_error = Some(err);
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.key_save_rx = None;
+                    self.local_error = Some("Saving private key stopped unexpectedly.".into());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if self.choice != Some(Choice::LocalLlm) {
+            let _ = self.local_llm.poll(ctx);
+        }
+        if self.pending_apply_after_local_llm && !self.local_llm.busy_pulling {
+            self.pending_apply_after_local_llm = false;
+            if self.choice == Some(Choice::LocalLlm)
+                && self.local_llm.error.is_none()
+                && self.local_llm.is_selected_running()
+            {
+                let endpoint_trimmed = self.local_llm.endpoint_base.trim();
+                self.local_error = None;
+                app.pending_connection_override = None;
+                return Some(Command::ConnectLocalLlm {
+                    endpoint: (!endpoint_trimmed.is_empty()).then(|| endpoint_trimmed.to_owned()),
+                    model: Some(self.local_llm.selected_model_id.trim().to_owned()),
+                    hf_repo: self.local_llm.selected_hf_repo.clone(),
+                    hf_file: self.local_llm.selected_hf_file.clone(),
+                    auto_start: false,
+                });
+            }
+        }
+        None
+    }
+
     fn poll_key_file(&mut self, ctx: &egui::Context) {
         if let Some(root) = self.key_file_root.take() {
             let (tx, rx) = std::sync::mpsc::channel();
             let ctx = ctx.clone();
             self.key_file_rx = Some(rx);
             std::thread::spawn(move || {
-                // Only recall the paths explicitly selected in this workspace; do not
-                // open keys, inspect the environment or discover other accounts.
                 let db = data::open(&root).ok();
                 let query_field = |field: &str| -> Option<String> {
                     let db = db.as_ref()?;
@@ -250,8 +411,6 @@ impl Form {
                     )
                     .ok()
                 };
-                // Read ONLY the current workspace runtime config from `heads` so stale
-                // historical Local LLM configs from prior switches do not resurrect.
                 let local_cfg = db.as_ref().and_then(|db| {
                     let raw: String = db
                         .query_row(
@@ -349,34 +508,6 @@ impl Form {
                         let active_model = self.workspace_local_model.clone();
                         self.local_llm
                             .apply_workspace_config(&cfg, active_model.as_deref());
-                        if cfg.hf_repo.is_none() || cfg.hf_file.is_none() {
-                            if let Some(matched) = active_model.as_deref().and_then(|id| {
-                                self.local_llm
-                                    .ranked
-                                    .iter()
-                                    .find(|m| m.spec.model_id == id)
-                                    .map(|m| m.spec.clone())
-                            }) {
-                                self.local_llm.select_model(&matched);
-                            } else {
-                                self.local_llm.selected_hf_repo = cfg.hf_repo.clone();
-                                self.local_llm.selected_hf_file = cfg.hf_file.clone();
-                            }
-                        } else if active_model.is_none() {
-                            if let (Some(repo), Some(file)) = (&cfg.hf_repo, &cfg.hf_file) {
-                                if let Some(matched) = self
-                                    .local_llm
-                                    .ranked
-                                    .iter()
-                                    .find(|m| &m.spec.hf_repo == repo && &m.spec.hf_file == file)
-                                    .map(|m| m.spec.clone())
-                                {
-                                    self.local_llm.select_model(&matched);
-                                } else {
-                                    self.local_llm.selected_model_id = format!("hf/{repo}:GGUF");
-                                }
-                            }
-                        }
                     }
                 }
                 if !self.switch_fields_edited {
@@ -511,8 +642,129 @@ impl Form {
         model_ok && effort_ok
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui, app: &mut App) -> Option<Command> {
-        self.poll_key_file(ui.ctx());
+    pub(super) fn submit_primary(&mut self, ctx: &egui::Context, app: &mut App) -> Option<Command> {
+        let personas_snapshot = app.records("personas");
+        let any_local_llm = personas_snapshot.iter().any(|p| {
+            parse_access_mode(&p["body"]["provider"]["mode"]) == Some(AccessMode::LocalLlm)
+                || is_local_model_slug(s(&p["body"]["provider"], "model"))
+        });
+        let any_default_effort = personas_snapshot
+            .iter()
+            .any(|p| s(&p["body"]["provider"], "effort").trim() == "default");
+        let persona_ids: Vec<String> = personas_snapshot
+            .iter()
+            .map(|p| s(&p["body"], "id").to_owned())
+            .filter(|id| !id.is_empty())
+            .collect();
+
+        match self.choice {
+            None => None,
+            Some(Choice::LocalLlm) => {
+                let endpoint_trimmed = self.local_llm.endpoint_base.trim();
+                if ai_personas::local_llm::normalize_loopback_endpoint_base(endpoint_trimmed)
+                    .is_err()
+                {
+                    return None;
+                }
+                let will_auto_start = !self.local_llm.is_selected_running()
+                    && self.local_llm.selected_hf_repo.is_some();
+                if will_auto_start {
+                    self.local_error = None;
+                    self.pending_apply_after_local_llm = true;
+                    self.local_llm.trigger_pull_and_start(ctx);
+                    return None;
+                }
+                self.local_error = None;
+                app.pending_connection_override = None;
+                Some(Command::ConnectLocalLlm {
+                    endpoint: (!endpoint_trimmed.is_empty()).then(|| endpoint_trimmed.to_owned()),
+                    model: Some(self.local_llm.selected_model_id.trim().to_owned()),
+                    hf_repo: self.local_llm.selected_hf_repo.clone(),
+                    hf_file: self.local_llm.selected_hf_file.clone(),
+                    auto_start: false,
+                })
+            }
+            Some(Choice::OpenRouter) => {
+                if self.key_save_rx.is_some() {
+                    return None;
+                }
+                self.local_error = None;
+                let target_path = if !self.openrouter_key_file.trim().is_empty() {
+                    journal::expand(std::path::Path::new(self.openrouter_key_file.trim()))
+                } else {
+                    default_openrouter_key_path()
+                };
+                let next_override = any_local_llm.then(|| PendingConnectionOverride {
+                    personas: persona_ids,
+                    model: Some(self.openrouter_switch_model.trim().to_owned()),
+                    effort: Some(self.openrouter_switch_effort.trim().to_owned()),
+                    reason:
+                        "Operator switched workspace from Local LLM to OpenRouter in Studio settings"
+                            .to_owned(),
+                });
+                let raw_key = self.openrouter_key_input.trim().to_owned();
+                if !raw_key.is_empty() {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let wake_ctx = ctx.clone();
+                    self.key_save_rx = Some(rx);
+                    std::thread::spawn(move || {
+                        let res = ai_personas::neural::platform_key::save_private_key(
+                            &target_path,
+                            &raw_key,
+                        )
+                        .map_err(|e| e.to_string());
+                        let _ = tx.send((res, next_override));
+                        wake_ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    });
+                    None
+                } else {
+                    app.pending_connection_override = next_override;
+                    Some(Command::ConnectOpenRouter {
+                        openrouter_key_file: target_path,
+                    })
+                }
+            }
+            Some(Choice::Platform) => {
+                self.local_error = None;
+                app.pending_connection_override = any_local_llm.then(|| PendingConnectionOverride {
+                    personas: persona_ids,
+                    model: Some(self.platform_switch_model.trim().to_owned()),
+                    effort: Some(self.platform_switch_effort.trim().to_owned()),
+                    reason: "Operator switched workspace from Local LLM to OpenAI API key in Studio settings"
+                        .to_owned(),
+                });
+                Some(Command::ConnectPlatform {
+                    platform_key_file: journal::expand(std::path::Path::new(self.key_file.trim())),
+                })
+            }
+            Some(Choice::Codex) => {
+                let needs_codex_transition = any_local_llm || any_default_effort;
+                self.local_error = None;
+                app.pending_connection_override = needs_codex_transition.then(|| {
+                    let model_trimmed = self.codex_switch_model.trim();
+                    PendingConnectionOverride {
+                        personas: persona_ids,
+                        model: (!model_trimmed.is_empty()).then(|| model_trimmed.to_owned()),
+                        effort: Some(self.codex_switch_effort.trim().to_owned()),
+                        reason: "Operator switched workspace to Codex login in Studio settings"
+                            .to_owned(),
+                    }
+                });
+                Some(Command::ConnectCodex(AuthRoute {
+                    codex_executable: journal::expand(std::path::Path::new(
+                        self.codex.executable.trim(),
+                    )),
+                    host_home: journal::expand(std::path::Path::new(self.codex.host_home.trim())),
+                    codex_home: journal::expand(std::path::Path::new(self.codex.codex_home.trim())),
+                }))
+            }
+        }
+    }
+
+    pub(super) fn show_body(&mut self, ui: &mut Ui, app: &mut App) -> SettingsBodyOutcome {
+        let ctx = ui.ctx().clone();
+        let async_cmd = self.poll_async(&ctx, app);
+        let backup_path = self.picked_backup.take();
         let palette = theme::palette(ui);
         let personas_len = app.records("personas").len();
         if personas_len > 0 && self.persona_count_pill.0 != personas_len {
@@ -527,7 +779,10 @@ impl Form {
             let personas = app.records("personas");
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0_f32;
-                ui.label(design::caption("Model connection · current ensemble", palette.muted));
+                ui.label(design::caption(
+                    "Model connection · current ensemble",
+                    palette.muted,
+                ));
                 if let Some(pill) = count_pill {
                     modal_pill(ui, pill, TEAL);
                 }
@@ -595,11 +850,17 @@ impl Form {
                     app.finish_run_button(ui);
                 });
             });
-            return None;
+            return SettingsBodyOutcome {
+                immediate_command: async_cmd,
+                primary_label: None,
+                primary_enabled: false,
+                primary_hover: None,
+                backup_path,
+            };
         }
         ui.add_space(6.0_f32);
-        let ready = app.can_start_run();
-        let editable = !app.busy;
+        let ready = app.can_start_run() && self.key_save_rx.is_none();
+        let editable = !app.busy && self.key_save_rx.is_none();
         let personas_snapshot = app.records("personas");
         let workspace_route = detect_workspace_route(personas_snapshot);
         let any_local_llm = personas_snapshot.iter().any(|p| {
@@ -609,22 +870,37 @@ impl Form {
         let any_default_effort = personas_snapshot
             .iter()
             .any(|p| s(&p["body"]["provider"], "effort").trim() == "default");
-        let persona_ids: Vec<String> = personas_snapshot
-            .iter()
-            .map(|p| s(&p["body"], "id").to_owned())
-            .filter(|id| !id.is_empty())
-            .collect();
         if any_local_llm && self.codex_switch_model.trim().is_empty() && !self.switch_fields_edited
         {
             self.codex_switch_model = "gpt-5.4".into();
         }
-        let mut command = None;
-        if let Some(err) = &self.local_error {
-            ui.label(RichText::new(err).size(11.5_f32).color(palette.ink(theme::CORAL)));
+
+        let mut immediate_command = async_cmd;
+        let mut primary_label: Option<String> = None;
+        let mut primary_enabled = false;
+        let mut primary_hover: Option<String> = None;
+
+        if self.key_save_rx.is_some() {
+            ui.horizontal(|ui| {
+                design::inline_calm_spinner(ui, 13.0_f32, palette.accent);
+                ui.label(
+                    RichText::new("Saving private OpenRouter key…")
+                        .size(11.5_f32)
+                        .color(palette.muted),
+                );
+            });
             ui.add_space(4.0_f32);
         }
+        if let Some(err) = &self.local_error {
+            modal_notice(ui, theme::CORAL, err);
+            ui.add_space(4.0_f32);
+        }
+
         modal_plate(ui, None, |ui| {
-            ui.label(design::caption("Connection for future calls", palette.muted));
+            ui.label(design::caption(
+                "Connection for future calls",
+                palette.muted,
+            ));
             ui.add_space(4.0_f32);
             let prev_choice = self.choice;
             let tab_changed = ui
@@ -645,15 +921,13 @@ impl Form {
                 .inner;
             if tab_changed && self.choice != prev_choice {
                 self.local_error = None;
+                self.pending_apply_after_local_llm = false;
                 if prev_choice == Some(Choice::LocalLlm) && self.local_llm.busy_pulling {
                     self.local_llm.cancel_pull();
                 }
             }
-            if self.choice != Some(Choice::LocalLlm) && self.local_llm.busy_pulling {
-                let _ = self.local_llm.poll(ui.ctx());
-            }
             ui.add_space(4.0_f32);
-            command = match self.choice {
+            match self.choice {
                 None => {
                     let summary = match workspace_route {
                         WorkspaceRouteKind::Uniform(AccessMode::AnthropicApiKey) => {
@@ -672,10 +946,8 @@ impl Form {
                             .size(11.5_f32)
                             .color(palette.muted),
                     );
-                    None
                 }
                 Some(Choice::LocalLlm) => {
-                    let ctx = ui.ctx().clone();
                     let snapshot_before = (!self.local_llm_edited).then(|| {
                         (
                             self.local_llm.selected_model_id.clone(),
@@ -684,7 +956,9 @@ impl Form {
                             self.local_llm.endpoint_base.clone(),
                         )
                     });
-                    let selection_changed = self.local_llm.show(ui, &ctx, editable, 260.0_f32);
+                    // Inline without nested ScrollArea and without duplicate standalone CTA;
+                    // Settings uses the ONE unified primary CTA pinned in the modal footer.
+                    let selection_changed = self.local_llm.show(ui, &ctx, editable, None, false);
                     if let Some(before) = snapshot_before {
                         if selection_changed
                             || before.0 != self.local_llm.selected_model_id
@@ -695,55 +969,33 @@ impl Form {
                             self.local_llm_edited = true;
                         }
                     }
-                    ui.add_space(6.0_f32);
-                    let endpoint_trimmed = self.local_llm.endpoint_base.trim();
-                    let endpoint_validation =
-                        ai_personas::local_llm::normalize_loopback_endpoint_base(endpoint_trimmed);
-                    if let Err(err) = &endpoint_validation {
-                        ui.label(
-                            RichText::new(err)
-                                .size(11.5_f32)
-                                .color(palette.ink(theme::CORAL)),
-                        );
-                        ui.add_space(4.0_f32);
-                    }
+                    let endpoint_ok = ai_personas::local_llm::normalize_loopback_endpoint_base(
+                        self.local_llm.endpoint_base.trim(),
+                    )
+                    .is_ok();
                     let has_model = !self.local_llm.selected_model_id.trim().is_empty();
-                    let can_apply = ready
-                        && has_model
-                        && endpoint_validation.is_ok()
-                        && !self.local_llm.busy_pulling;
                     let will_auto_start = !self.local_llm.is_selected_running()
                         && self.local_llm.selected_hf_repo.is_some();
-                    let apply_label = if will_auto_start {
-                        "Pull, Start & Use Local LLM"
-                    } else {
-                        "Save & Use Local LLM"
-                    };
-                    let apply_hover = if will_auto_start {
-                        "Connect this workspace to the selected local Hugging Face model (auto-pulling and starting llama-server if needed; use 'Pull & Start Local LLM' above for live download progress and Cancel)."
-                    } else {
-                        "Save this loopback Local LLM endpoint and model selection for this workspace."
-                    };
-                    if ui
-                        .add_enabled_ui(can_apply, |ui| {
-                            theme::primary_btn(ui, apply_label).on_hover_text(apply_hover)
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        self.local_error = None;
-                        app.pending_connection_override = None;
-                        Some(Command::ConnectLocalLlm {
-                            endpoint: (!endpoint_trimmed.is_empty())
-                                .then(|| endpoint_trimmed.to_owned()),
-                            model: Some(self.local_llm.selected_model_id.trim().to_owned()),
-                            hf_repo: self.local_llm.selected_hf_repo.clone(),
-                            hf_file: self.local_llm.selected_hf_file.clone(),
-                            auto_start: will_auto_start,
-                        })
-                    } else {
-                        None
-                    }
+                    primary_label = Some(
+                        if self.local_llm.busy_pulling {
+                            "Pulling & starting…"
+                        } else if will_auto_start {
+                            "Pull, Start & Use Local LLM"
+                        } else {
+                            "Save & Use Local LLM"
+                        }
+                        .to_owned(),
+                    );
+                    primary_enabled =
+                        ready && has_model && endpoint_ok && !self.local_llm.busy_pulling;
+                    primary_hover = Some(
+                        if will_auto_start {
+                            "Pull the selected Hugging Face GGUF (with cancellable live progress), start llama-server on loopback, and connect this workspace."
+                        } else {
+                            "Save this loopback Local LLM endpoint and model selection for this workspace."
+                        }
+                        .to_owned(),
+                    );
                 }
                 Some(Choice::OpenRouter) => {
                     ui.label(
@@ -769,21 +1021,29 @@ impl Form {
                     } else {
                         "~/.local/state/ai-personas/keys/openrouter.key"
                     };
+                    let picking = self
+                        .file_picker
+                        .as_ref()
+                        .is_some_and(|(k, _)| *k == SettingsFilePick::OpenRouterKey);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0_f32;
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
-                                .add_enabled(editable, egui::Button::new("Choose file…"))
+                                .add_enabled(
+                                    editable && self.file_picker.is_none(),
+                                    egui::Button::new(if picking {
+                                        "Choosing…"
+                                    } else {
+                                        "Choose file…"
+                                    }),
+                                )
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .clicked()
                             {
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .set_title("Choose OpenRouter key file")
-                                    .pick_file()
-                                {
-                                    self.openrouter_key_file = path.display().to_string();
-                                    self.openrouter_key_file_edited = true;
-                                }
+                                self.file_picker = Some((
+                                    SettingsFilePick::OpenRouterKey,
+                                    spawn_file_dialog(&ctx, "Choose OpenRouter key file", None),
+                                ));
                             }
                             ui.with_layout(
                                 egui::Layout::left_to_right(egui::Align::Center),
@@ -823,61 +1083,18 @@ impl Form {
                     } else {
                         true
                     };
-                    ui.add_space(6.0_f32);
                     let has_input = !self.openrouter_key_input.trim().is_empty()
                         || !self.openrouter_key_file.trim().is_empty();
-                    let hover = if any_local_llm {
-                        "Save this OpenRouter connection and update personas to the selected OpenRouter model and effort."
-                    } else {
-                        "Save this OpenRouter connection for the ensemble. Each persona keeps its model and effort."
-                    };
-                    if ui
-                        .add_enabled_ui(ready && has_input && transition_ok, |ui| {
-                            theme::primary_btn(ui, "Use OpenRouter").on_hover_text(hover)
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        self.local_error = None;
-                        let target_path = if !self.openrouter_key_file.trim().is_empty() {
-                            journal::expand(std::path::Path::new(self.openrouter_key_file.trim()))
+                    primary_label = Some("Use OpenRouter".to_owned());
+                    primary_enabled = ready && has_input && transition_ok;
+                    primary_hover = Some(
+                        if any_local_llm {
+                            "Save this OpenRouter connection and update personas to the selected OpenRouter model and effort."
                         } else {
-                            default_openrouter_key_path()
-                        };
-                        let next_override = any_local_llm.then(|| PendingConnectionOverride {
-                            personas: persona_ids.clone(),
-                            model: Some(self.openrouter_switch_model.trim().to_owned()),
-                            effort: Some(self.openrouter_switch_effort.trim().to_owned()),
-                            reason: "Operator switched workspace from Local LLM to OpenRouter in Studio settings"
-                                .to_owned(),
-                        });
-                        if !self.openrouter_key_input.trim().is_empty() {
-                            match ai_personas::neural::platform_key::save_private_key(
-                                &target_path,
-                                self.openrouter_key_input.trim(),
-                            ) {
-                                Ok(saved) => {
-                                    self.openrouter_key_input.clear();
-                                    self.openrouter_key_file = saved.display().to_string();
-                                    app.pending_connection_override = next_override;
-                                    Some(Command::ConnectOpenRouter {
-                                        openrouter_key_file: saved,
-                                    })
-                                }
-                                Err(err) => {
-                                    self.local_error = Some(err.to_string());
-                                    None
-                                }
-                            }
-                        } else {
-                            app.pending_connection_override = next_override;
-                            Some(Command::ConnectOpenRouter {
-                                openrouter_key_file: target_path,
-                            })
+                            "Save this OpenRouter connection for the ensemble. Each persona keeps its model and effort."
                         }
-                    } else {
-                        None
-                    }
+                        .to_owned(),
+                    );
                 }
                 Some(Choice::Platform) => {
                     ui.label(
@@ -891,21 +1108,29 @@ impl Form {
                     } else {
                         "Path to key file"
                     };
+                    let picking = self
+                        .file_picker
+                        .as_ref()
+                        .is_some_and(|(k, _)| *k == SettingsFilePick::PlatformKey);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0_f32;
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
-                                .add_enabled(editable, egui::Button::new("Choose file…"))
+                                .add_enabled(
+                                    editable && self.file_picker.is_none(),
+                                    egui::Button::new(if picking {
+                                        "Choosing…"
+                                    } else {
+                                        "Choose file…"
+                                    }),
+                                )
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .clicked()
                             {
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .set_title("Choose OpenAI key file")
-                                    .pick_file()
-                                {
-                                    self.key_file = path.display().to_string();
-                                    self.key_file_edited = true;
-                                }
+                                self.file_picker = Some((
+                                    SettingsFilePick::PlatformKey,
+                                    spawn_file_dialog(&ctx, "Choose OpenAI key file", None),
+                                ));
                             }
                             ui.with_layout(
                                 egui::Layout::left_to_right(egui::Align::Center),
@@ -943,38 +1168,16 @@ impl Form {
                     } else {
                         true
                     };
-                    ui.add_space(6.0_f32);
-                    let hover = if any_local_llm {
-                        "Save this OpenAI API key connection and update personas to the selected OpenAI model and reasoning effort."
-                    } else {
-                        "Save this connection for the ensemble. Each persona keeps its model and effort."
-                    };
-                    if ui
-                        .add_enabled_ui(
-                            ready && !self.key_file.trim().is_empty() && transition_ok,
-                            |ui| theme::primary_btn(ui, "Use key file").on_hover_text(hover),
-                        )
-                        .inner
-                        .clicked()
-                    {
-                        self.local_error = None;
-                        app.pending_connection_override = any_local_llm.then(|| {
-                            PendingConnectionOverride {
-                                personas: persona_ids.clone(),
-                                model: Some(self.platform_switch_model.trim().to_owned()),
-                                effort: Some(self.platform_switch_effort.trim().to_owned()),
-                                reason: "Operator switched workspace from Local LLM to OpenAI API key in Studio settings"
-                                    .to_owned(),
-                            }
-                        });
-                        Some(Command::ConnectPlatform {
-                            platform_key_file: journal::expand(std::path::Path::new(
-                                self.key_file.trim(),
-                            )),
-                        })
-                    } else {
-                        None
-                    }
+                    primary_label = Some("Use key file".to_owned());
+                    primary_enabled = ready && !self.key_file.trim().is_empty() && transition_ok;
+                    primary_hover = Some(
+                        if any_local_llm {
+                            "Save this OpenAI API key connection and update personas to the selected OpenAI model and reasoning effort."
+                        } else {
+                            "Save this connection for the ensemble. Each persona keeps its model and effort."
+                        }
+                        .to_owned(),
+                    );
                 }
                 Some(Choice::Codex) => {
                     ui.label(
@@ -1027,49 +1230,21 @@ impl Form {
                     ]
                     .iter()
                     .all(|s| !s.trim().is_empty());
-                    ui.add_space(6.0_f32);
-                    let hover = if needs_codex_transition {
-                        "Save this Codex connection and update personas to the selected cloud model and reasoning effort."
-                    } else {
-                        "Save this connection for the ensemble. Each persona keeps its model and effort."
-                    };
-                    if ui
-                        .add_enabled_ui(ready && complete && transition_ok, |ui| {
-                            theme::primary_btn(ui, "Use Codex login").on_hover_text(hover)
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        self.local_error = None;
-                        app.pending_connection_override = needs_codex_transition.then(|| {
-                            let model_trimmed = self.codex_switch_model.trim();
-                            PendingConnectionOverride {
-                                personas: persona_ids.clone(),
-                                model: (!model_trimmed.is_empty())
-                                    .then(|| model_trimmed.to_owned()),
-                                effort: Some(self.codex_switch_effort.trim().to_owned()),
-                                reason: "Operator switched workspace to Codex login in Studio settings"
-                                    .to_owned(),
-                            }
-                        });
-                        Some(Command::ConnectCodex(AuthRoute {
-                            codex_executable: journal::expand(std::path::Path::new(
-                                self.codex.executable.trim(),
-                            )),
-                            host_home: journal::expand(std::path::Path::new(
-                                self.codex.host_home.trim(),
-                            )),
-                            codex_home: journal::expand(std::path::Path::new(
-                                self.codex.codex_home.trim(),
-                            )),
-                        }))
-                    } else {
-                        None
-                    }
+                    primary_label = Some("Use Codex login".to_owned());
+                    primary_enabled = ready && complete && transition_ok;
+                    primary_hover = Some(
+                        if needs_codex_transition {
+                            "Save this Codex connection and update personas to the selected cloud model and reasoning effort."
+                        } else {
+                            "Save this connection for the ensemble. Each persona keeps its model and effort."
+                        }
+                        .to_owned(),
+                    );
                 }
-            };
+            }
         });
-        if command.is_none() && self.choice != Some(Choice::LocalLlm) {
+
+        if immediate_command.is_none() && self.choice != Some(Choice::LocalLlm) {
             let personas = app.records("personas");
             if !personas.is_empty() {
                 ui.add_space(6.0_f32);
@@ -1136,7 +1311,9 @@ impl Form {
                         && !self.edit_model.trim().is_empty()
                         && !self.edit_effort.trim().is_empty();
                     if ui
-                        .add_enabled_ui(can_save, |ui| theme::primary_btn(ui, "Update model"))
+                        .add_enabled_ui(can_save, |ui| {
+                            theme::tinted_btn(ui, "Update persona model", palette.teal)
+                        })
                         .inner
                         .clicked()
                     {
@@ -1146,7 +1323,7 @@ impl Form {
                         } else {
                             self.edit_reason.trim().to_owned()
                         };
-                        command = Some(Command::Configure {
+                        immediate_command = Some(Command::Configure {
                             persona: self.edit_persona_id.trim().to_owned(),
                             model: Some(self.edit_model.trim().to_owned()),
                             effort: Some(self.edit_effort.trim().to_owned()),
@@ -1157,6 +1334,12 @@ impl Form {
                 });
             }
         }
-        command
+        SettingsBodyOutcome {
+            immediate_command,
+            primary_label,
+            primary_enabled,
+            primary_hover,
+            backup_path,
+        }
     }
 }

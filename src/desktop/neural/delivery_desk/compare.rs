@@ -595,8 +595,11 @@ impl Window {
                 }
             }
             None => {
-                ui.spinner();
-                ui.label("Verifying editions and reading member bytes…");
+                let p = theme::palette(ui);
+                ui.horizontal(|ui| {
+                    design::inline_calm_spinner(ui, 14.0, p.accent);
+                    ui.label("Verifying editions and reading member bytes…");
+                });
                 return;
             }
         }

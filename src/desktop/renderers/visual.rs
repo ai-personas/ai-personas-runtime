@@ -424,14 +424,25 @@ pub fn show(
             } else {
                 0.0_f32
             };
+        let safe = super::shell::hud_safe_zones(ui.ctx());
+        let right_reserve = if safe.bottom_right_width > 0.0_f32 {
+            safe.bottom_right_width + 8.0_f32
+        } else {
+            0.0_f32
+        };
         let max_avail_w = (rect.width() - inset * 2.0_f32).max(80.0_f32);
         let prev_w = state.prev_hud_rect.map(|r| r.width());
         let desired_w = prev_w.unwrap_or(est_w).min(max_avail_w);
-        let left = (rect.center().x - desired_w * 0.5_f32)
-            .clamp(rect.left() + inset, (rect.right() - inset - desired_w).max(rect.left() + inset));
+        let right_limit = (rect.right() - inset - right_reserve).max(rect.left() + inset + 40.0_f32);
+        let ideal_left = rect.center().x - desired_w * 0.5_f32;
+        let left = if ideal_left + desired_w <= right_limit {
+            ideal_left.max(rect.left() + inset)
+        } else {
+            (right_limit - desired_w).max(rect.left() + inset)
+        };
         let hud_max = Rect::from_min_max(
             egui::pos2(left, rect.bottom() - inset - capsule_h),
-            egui::pos2((rect.right() - inset).max(left + 40.0_f32), rect.bottom() - inset),
+            egui::pos2(right_limit.max(left + 40.0_f32), rect.bottom() - inset),
         );
 
         let (hud_bg, hud_border, hud_text, hud_muted, hud_accent, hud_active_bg, hud_hover_bg) =
@@ -1036,6 +1047,11 @@ impl FileRenderer for RasterImageRenderer {
                     reader.set_format(fmt);
                 }
             }
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(16_384);
+            limits.max_image_height = Some(16_384);
+            limits.max_alloc = Some(256 * 1024 * 1024);
+            reader.limits(limits);
             reader
         };
 
@@ -1043,9 +1059,9 @@ impl FileRenderer for RasterImageRenderer {
         let detected_fmt = probe_reader.format();
         if let Ok((w, h)) = probe_reader.into_dimensions() {
             let pixels = u64::from(w).saturating_mul(u64::from(h));
-            if pixels > HARD_DECODE_PIXELS_LIMIT {
+            if w > 16_384 || h > 16_384 || pixels > HARD_DECODE_PIXELS_LIMIT {
                 return Err(format!(
-                    "Image dimensions {w} × {h} px exceed the safe 256 MP decode ceiling."
+                    "Image dimensions {w} × {h} px exceed the safe 16384px / 256 MiB decode ceiling."
                 ));
             }
         }

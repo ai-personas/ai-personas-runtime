@@ -1,10 +1,95 @@
 //! Studio surfaces and persona visual instruments shared by the launcher and workspace.
 use super::theme::{self, Icon};
 use eframe::egui::{self, Align, Color32, FontFamily, FontId, Pos2, Rect, RichText, Stroke, Ui};
-use std::sync::OnceLock;
+use std::{
+    cell::RefCell,
+    sync::{Arc, OnceLock},
+};
 
 pub fn display(text: impl Into<String>, size: f32) -> RichText {
     RichText::new(text).font(FontId::new(size, FontFamily::Name("Studio display".into())))
+}
+
+fn is_editorial_latin(c: char) -> bool {
+    c.is_ascii()
+        || matches!(
+            c,
+            '“' | '”' | '‘' | '’' | '—' | '–' | '…' | '·' | '•' | '×' | '÷' | '°' | '−'
+                | 'À'..='Ö'
+                | 'Ø'..='ö'
+                | 'ø'..='ÿ'
+        )
+}
+
+fn is_display_safe(text: &str) -> bool {
+    let mut has_whitespace = false;
+    let mut underscores = 0usize;
+    let mut tight_slashes = 0usize;
+    let bytes = text.as_bytes();
+
+    for (i, ch) in text.char_indices() {
+        if !is_editorial_latin(ch) {
+            return false;
+        }
+        if ch.is_ascii_whitespace() {
+            has_whitespace = true;
+            continue;
+        }
+        match ch {
+            '`' | '{' | '}' | '[' | ']' | '<' | '>' | '\\' | '|' | '~' | '^' | ';' => {
+                return false;
+            }
+            '_' => {
+                underscores += 1;
+                if underscores >= 2 {
+                    return false;
+                }
+            }
+            '/' => {
+                let prev_non_ws = i > 0 && !bytes[i - 1].is_ascii_whitespace();
+                let next_non_ws = i + 1 < bytes.len() && !bytes[i + 1].is_ascii_whitespace();
+                if prev_non_ws && next_non_ws {
+                    tight_slashes += 1;
+                    if tight_slashes >= 2 {
+                        return false;
+                    }
+                }
+            }
+            ':' => {
+                if bytes.get(i + 1) == Some(&b':')
+                    || (bytes.get(i + 1) == Some(&b'/') && bytes.get(i + 2) == Some(&b'/'))
+                {
+                    return false;
+                }
+            }
+            '-' | '=' => {
+                if bytes.get(i + 1) == Some(&b'>') {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if underscores > 0 && !has_whitespace {
+        return false;
+    }
+    true
+}
+
+/// Editorial display serif (`Instrument Serif`) for clean Latin titles,
+/// gracefully falling back to strong proportional sans for non-Latin scripts
+/// or code/path-heavy strings.
+pub fn safe_display(text: impl Into<String>, size: f32, color: egui::Color32) -> egui::RichText {
+    let text = text.into();
+    if is_display_safe(&text) {
+        display(text, size).color(color)
+    } else {
+        RichText::new(text)
+            .size((size * 0.88_f32).max(13.0_f32))
+            .strong()
+            .color(color)
+    }
 }
 
 pub fn caption(text: &str, color: Color32) -> RichText {
@@ -42,7 +127,7 @@ pub fn file_stamp(ui: &Ui, rect: Rect, extension: &str) {
     let center = rect.center();
     let mark: String = extension
         .chars()
-        .take(4)
+        .take(5)
         .flat_map(char::to_uppercase)
         .collect();
     if mark.is_empty() {
@@ -53,7 +138,11 @@ pub fn file_stamp(ui: &Ui, rect: Rect, extension: &str) {
             color,
         );
     } else {
-        let size = (rect.width() / (mark.len() as f32 * 0.7 + 1.0)).clamp(9.0, 13.0);
+        let size = if mark.len() >= 5 {
+            (rect.width() / (mark.len() as f32 * 0.68 + 0.6)).clamp(7.0, 9.5)
+        } else {
+            (rect.width() / (mark.len() as f32 * 0.7 + 1.0)).clamp(9.0, 13.0)
+        };
         ui.painter().text(
             center,
             egui::Align2::CENTER_CENTER,
@@ -137,7 +226,7 @@ impl SigilLod {
             Self::Micro
         } else if size < 34.0_f32 {
             Self::Compact
-        } else if size < 52.0_f32 {
+        } else if size < 46.0_f32 {
             Self::Standard
         } else {
             Self::Portrait
@@ -529,6 +618,56 @@ pub fn persona_sigil(ui: &Ui, rect: Rect, _label: &str, color: Color32, spec: &P
                 let pip_r = (well_r + channel_span * 0.92_f32).min(max_outer_r);
                 let north = center + egui::vec2(0.0_f32, -pip_r);
                 painter.circle_filled(north, 1.05_f32, cardinal_col);
+
+                // Dominant-axis cardinal vernier ticks derived strictly from the persona's
+                // top 2 strongest `|inclination|` values for an unmistakable trait silhouette.
+                if let Some(vals) = spec.inclinations {
+                    let mut by_mag: [(usize, f32, f32); 12] = std::array::from_fn(|i| {
+                        let raw = vals[i];
+                        let clamped = if raw.is_finite() {
+                            raw.clamp(-1.0_f32, 1.0_f32)
+                        } else {
+                            0.0_f32
+                        };
+                        (i, clamped.abs(), clamped)
+                    });
+                    by_mag.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    let trig24 = vernier_trig_24();
+                    for (rank, &(axis_idx, mag, signed_val)) in by_mag.iter().take(2).enumerate() {
+                        if mag <= 0.08_f32 {
+                            continue;
+                        }
+                        let (ca, sa) = trig24[axis_idx * 2];
+                        let tick_col = if rank == 0 {
+                            if dark {
+                                color
+                                    .lerp_to_gamma(p.amber, 0.32_f32)
+                                    .gamma_multiply(0.92_f32)
+                            } else {
+                                ink.lerp_to_gamma(p.amber, 0.22_f32)
+                                    .gamma_multiply(0.88_f32)
+                            }
+                        } else if signed_val >= 0.0_f32 {
+                            ink.gamma_multiply(if dark { 0.72_f32 } else { 0.68_f32 })
+                        } else {
+                            p.muted
+                                .lerp_to_gamma(ink, 0.45_f32)
+                                .gamma_multiply(0.72_f32)
+                        };
+                        let tick_w = if rank == 0 { 1.45_f32 } else { 1.10_f32 };
+                        let r_in = (well_r + 0.25_f32).min(max_outer_r - 0.35_f32);
+                        let r_out = (r_in + (max_outer_r - r_in) * (0.72_f32 + 0.28_f32 * mag))
+                            .min(max_outer_r);
+                        if r_out > r_in + 0.25_f32 {
+                            let q0 = center + egui::vec2(ca * r_in, sa * r_in);
+                            let q1 = center + egui::vec2(ca * r_out, sa * r_out);
+                            painter.line_segment([q0, q1], Stroke::new(tick_w, tick_col));
+                            if rank == 0 {
+                                painter.circle_filled(q1, 1.15_f32, tick_col);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1284,6 +1423,7 @@ pub fn specimen_card_chrome(
     if x1 <= x0 {
         return;
     }
+    let light_ivory_catchlight = Color32::from_rgba_unmultiplied(255, 255, 255, 195);
     if let Some(col) = accent {
         let ink = p.ink(col);
         let accent_alpha = if dark { 0.76_f32 } else { 0.70_f32 };
@@ -1299,7 +1439,14 @@ pub fn specimen_card_chrome(
                 egui::pos2(x0, rect.top() + 2.35_f32),
                 egui::pos2(x1, rect.top() + 2.35_f32),
             ],
-            Stroke::new(1.0_f32, p.specular.gamma_multiply(0.65_f32)),
+            Stroke::new(
+                1.0_f32,
+                if dark {
+                    p.specular.gamma_multiply(0.65_f32)
+                } else {
+                    light_ivory_catchlight
+                },
+            ),
         );
     } else {
         draw.line_segment(
@@ -1307,7 +1454,14 @@ pub fn specimen_card_chrome(
                 egui::pos2(x0, rect.top() + 1.0_f32),
                 egui::pos2(x1, rect.top() + 1.0_f32),
             ],
-            Stroke::new(1.0_f32, p.specular),
+            Stroke::new(
+                1.0_f32,
+                if dark {
+                    p.specular
+                } else {
+                    light_ivory_catchlight
+                },
+            ),
         );
     }
 }
@@ -1714,6 +1868,8 @@ pub fn init_gl_renderer(gl: Option<&eframe::glow::Context>) {
             || lower.contains("swiftshader")
             || lower.contains("lavapipe")
             || lower.contains("software")
+            || lower.contains("gdi generic")
+            || lower.contains("microsoft basic render")
     });
 }
 
@@ -1732,7 +1888,7 @@ pub fn is_software_gl() -> bool {
 /// UI redraws do not burn CPU cores or starve a local LLM server.
 pub fn calm_animation_interval(default_ms: u64) -> std::time::Duration {
     let ms = if is_software_gl()
-        || !ai_personas::local_llm::LocalHardwareProfile::detect_cached().has_gpu()
+        || !ai_personas::local_llm::hardware::try_cached_has_gpu().unwrap_or(false)
     {
         default_ms.max(300)
     } else {
@@ -1783,6 +1939,263 @@ pub fn calm_spinner(ui: &mut Ui, rect: Rect, color: Color32) {
     let p_end = center + egui::vec2(end_angle.cos() * radius, end_angle.sin() * radius);
     painter.circle_filled(p_start, cap_r, color);
     painter.circle_filled(p_end, cap_r, color);
+}
+
+/// Inline calm spinner allocating a square `diameter x diameter` slot with hover sense.
+pub fn inline_calm_spinner(ui: &mut egui::Ui, diameter: f32, color: egui::Color32) -> egui::Response {
+    let side = if diameter.is_finite() {
+        diameter.max(2.0_f32)
+    } else {
+        14.0_f32
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(side), egui::Sense::hover());
+    calm_spinner(ui, rect, color);
+    response
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DotGridKey {
+    cols: usize,
+    rows: usize,
+    pitch_q: u32,
+    crosshairs: bool,
+    col_mod4: u8,
+    row_mod4: u8,
+    dot_col: Color32,
+    cross_col: Color32,
+}
+
+struct DotGridEntry {
+    key: DotGridKey,
+    origin: Pos2,
+    mesh: Arc<egui::Mesh>,
+}
+
+const DOT_GRID_CACHE_CAP: usize = 16;
+
+thread_local! {
+    static DOT_GRID_CACHE: RefCell<Vec<DotGridEntry>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Paints a cached, single-`Arc<egui::Mesh>` Swiss calibration dot grid clipped to
+/// `painter.clip_rect()`, optionally embedding every-4th `+` crosshair ticks inside
+/// the same mesh. Automatically coarsens on `is_software_gl()` so software OpenGL
+/// stays fast.
+#[allow(dead_code)]
+pub fn paint_cached_dot_grid(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    p: crate::desktop::theme::Palette,
+    pitch: f32,
+    crosshairs: bool,
+) {
+    if !rect.is_finite()
+        || rect.width() <= 0.0_f32
+        || rect.height() <= 0.0_f32
+        || !pitch.is_finite()
+        || pitch < 2.0_f32
+    {
+        return;
+    }
+    let clip = painter.clip_rect().intersect(rect);
+    if !clip.is_finite() || clip.width() <= 0.0_f32 || clip.height() <= 0.0_f32 {
+        return;
+    }
+
+    let sw_gl = is_software_gl();
+    let draw_crosshairs = crosshairs && !sw_gl;
+    let max_dots: usize = if sw_gl { 2_048 } else { 16_384 };
+    let base_pitch = if sw_gl {
+        (pitch * 2.0_f32).max(40.0_f32)
+    } else {
+        pitch.max(8.0_f32)
+    };
+    let est_cols = (clip.width() / base_pitch).ceil().max(1.0_f32);
+    let est_rows = (clip.height() / base_pitch).ceil().max(1.0_f32);
+    let eff_pitch = if est_cols * est_rows > max_dots as f32 {
+        let mult = ((est_cols * est_rows) / (max_dots as f32)).sqrt().ceil().max(1.0_f32);
+        base_pitch * mult
+    } else {
+        base_pitch
+    };
+
+    let margin = if draw_crosshairs { 3.5_f32 } else { 1.0_f32 };
+    let first_col = ((clip.left() - margin - rect.left() - eff_pitch * 0.5_f32) / eff_pitch)
+        .ceil()
+        .max(0.0_f32) as usize;
+    let first_row = ((clip.top() - margin - rect.top() - eff_pitch * 0.5_f32) / eff_pitch)
+        .ceil()
+        .max(0.0_f32) as usize;
+    let last_col_f = ((clip.right() + margin - rect.left() - eff_pitch * 0.5_f32) / eff_pitch).floor();
+    let last_row_f = ((clip.bottom() + margin - rect.top() - eff_pitch * 0.5_f32) / eff_pitch).floor();
+    if last_col_f < first_col as f32 || last_row_f < first_row as f32 {
+        return;
+    }
+    let cols = (last_col_f as usize).saturating_sub(first_col) + 1;
+    let rows = (last_row_f as usize).saturating_sub(first_row) + 1;
+    let total = cols.saturating_mul(rows);
+    if total == 0 || total > max_dots.saturating_mul(2) {
+        return;
+    }
+
+    let origin = egui::pos2(
+        rect.left() + eff_pitch * (first_col as f32 + 0.5_f32),
+        rect.top() + eff_pitch * (first_row as f32 + 0.5_f32),
+    );
+    let dot_col = p.muted.gamma_multiply(if p.dark { 0.08_f32 } else { 0.09_f32 });
+    let cross_col = p.muted.gamma_multiply(if p.dark { 0.14_f32 } else { 0.16_f32 });
+    let key = DotGridKey {
+        cols,
+        rows,
+        pitch_q: (eff_pitch * 16.0_f32).round() as u32,
+        crosshairs: draw_crosshairs,
+        col_mod4: (first_col % 4) as u8,
+        row_mod4: (first_row % 4) as u8,
+        dot_col,
+        cross_col,
+    };
+
+    let mesh = DOT_GRID_CACHE.with(|cache| {
+        let mut entries = cache.borrow_mut();
+        if let Some(pos) = entries.iter().position(|e| e.key == key) {
+            if pos > 0 {
+                let entry = entries.remove(pos);
+                entries.insert(0, entry);
+            }
+            let entry = &mut entries[0];
+            let delta = origin - entry.origin;
+            if delta.x.abs() > 0.01_f32 || delta.y.abs() > 0.01_f32 {
+                let mesh_mut = Arc::make_mut(&mut entry.mesh);
+                for v in &mut mesh_mut.vertices {
+                    v.pos += delta;
+                }
+                entry.origin = origin;
+            }
+            return Arc::clone(&entry.mesh);
+        }
+
+        let extra_quads = if draw_crosshairs { total / 16 + 1 } else { 0 };
+        let quad_cap = total.saturating_add(extra_quads);
+        let mut built = egui::Mesh::default();
+        built.reserve_vertices(quad_cap.saturating_mul(4));
+        built.reserve_triangles(quad_cap.saturating_mul(2));
+
+        let half = 0.85_f32;
+        let arm = 3.0_f32;
+        let thick = 0.45_f32;
+        for r in 0..rows {
+            let y = origin.y + (r as f32) * eff_pitch;
+            let is_cross_row = draw_crosshairs && ((first_row + r) % 4 == 0);
+            for c in 0..cols {
+                let x = origin.x + (c as f32) * eff_pitch;
+                if is_cross_row && ((first_col + c) % 4 == 0) {
+                    built.add_colored_rect(
+                        Rect::from_min_max(egui::pos2(x - arm, y - thick), egui::pos2(x + arm, y + thick)),
+                        cross_col,
+                    );
+                    built.add_colored_rect(
+                        Rect::from_min_max(egui::pos2(x - thick, y - arm), egui::pos2(x + thick, y + arm)),
+                        cross_col,
+                    );
+                } else {
+                    built.add_colored_rect(
+                        Rect::from_min_max(egui::pos2(x - half, y - half), egui::pos2(x + half, y + half)),
+                        dot_col,
+                    );
+                }
+            }
+        }
+        let arc_mesh = Arc::new(built);
+        entries.insert(
+            0,
+            DotGridEntry {
+                key,
+                origin,
+                mesh: Arc::clone(&arc_mesh),
+            },
+        );
+        if entries.len() > DOT_GRID_CACHE_CAP {
+            entries.truncate(DOT_GRID_CACHE_CAP);
+        }
+        arc_mesh
+    });
+
+    if !mesh.is_empty() {
+        painter
+            .with_clip_rect(clip)
+            .add(egui::Shape::mesh(mesh));
+    }
+}
+
+/// Crisp Studio keycap badge (`p.plinth` fill, `0.75px p.border`, `CornerRadius::same(4)`, mono `10.5pt`).
+pub fn paint_keycap(ui: &mut egui::Ui, label: &str, p: crate::desktop::theme::Palette) {
+    let galley = egui::WidgetText::from(
+        RichText::new(label)
+            .monospace()
+            .size(10.5_f32)
+            .color(p.muted),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::FontSelection::Default,
+    );
+    let sz = egui::vec2(
+        (galley.size().x + 10.0_f32).ceil(),
+        (galley.size().y + 5.0_f32).ceil(),
+    );
+    let (rect, _) = ui.allocate_exact_size(sz, egui::Sense::hover());
+    ui.painter().rect(
+        rect,
+        egui::CornerRadius::same(4),
+        p.plinth,
+        Stroke::new(0.75_f32, p.border),
+        egui::StrokeKind::Inside,
+    );
+    let g_sz = galley.size();
+    ui.painter().galley(
+        egui::pos2(
+            rect.center().x - g_sz.x * 0.5_f32,
+            rect.center().y - g_sz.y * 0.5_f32,
+        ),
+        galley,
+        p.muted,
+    );
+}
+
+/// Stores measured layout height under `id` and caps convergence `request_repaint()`
+/// to at most 2 consecutive frames so fractional scrollbar or wrapping rounding can
+/// never oscillate into an infinite repaint loop. Returns the effective stored height.
+#[allow(dead_code)]
+pub fn update_layout_height_bounded(ctx: &egui::Context, id: egui::Id, measured: f32) -> f32 {
+    let prev = ctx.data(|d| d.get_temp::<f32>(id));
+    if !measured.is_finite() {
+        return prev.unwrap_or(0.0_f32);
+    }
+    if let Some(p) = prev {
+        if (p - measured).abs() <= 1.0_f32 {
+            return p;
+        }
+    }
+    let frame = ctx.cumulative_frame_nr();
+    let streak_id = id.with("layout-conv-streak");
+    let (prev_frame, prev_streak) = ctx
+        .data(|d| d.get_temp::<(u64, u8)>(streak_id))
+        .unwrap_or((0, 0));
+    let streak = if prev_streak > 0 && frame <= prev_frame.saturating_add(1) {
+        prev_streak.saturating_add(1)
+    } else {
+        1
+    };
+    ctx.data_mut(|d| d.insert_temp(streak_id, (frame, streak)));
+    if streak <= 2 {
+        ctx.data_mut(|d| d.insert_temp(id, measured));
+        ctx.request_repaint();
+        measured
+    } else {
+        prev.unwrap_or(measured)
+    }
 }
 
 /// Visual state classification for [`state_card`].
@@ -2374,35 +2787,7 @@ pub fn sheet_header_bar(
                 closed = true;
             }
             if show_esc_hint {
-                let galley =
-                    egui::WidgetText::from(RichText::new("ESC").monospace().size(10.0_f32))
-                        .into_galley(
-                            ui,
-                            Some(egui::TextWrapMode::Extend),
-                            f32::INFINITY,
-                            egui::FontSelection::Default,
-                        );
-                let sz = egui::vec2(
-                    (galley.size().x + 10.0_f32).ceil(),
-                    (galley.size().y + 5.0_f32).ceil(),
-                );
-                let (rect, _) = ui.allocate_exact_size(sz, egui::Sense::hover());
-                ui.painter().rect(
-                    rect,
-                    4.0_f32,
-                    p.field,
-                    Stroke::new(0.85_f32, p.hairline),
-                    egui::StrokeKind::Inside,
-                );
-                let g_sz = galley.size();
-                ui.painter().galley(
-                    egui::pos2(
-                        rect.center().x - g_sz.x * 0.5_f32,
-                        rect.center().y - g_sz.y * 0.5_f32,
-                    ),
-                    galley,
-                    p.muted,
-                );
+                paint_keycap(ui, "ESC", p);
             }
             ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
                 ui.add(egui::Label::new(display(title, 22.0_f32).color(p.text)).truncate());

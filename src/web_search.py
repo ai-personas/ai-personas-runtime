@@ -31,6 +31,7 @@ PREFERRED_DDGS_BACKENDS = ["auto", "duckduckgo", "brave", "startpage", "yahoo", 
 MAX_TITLE_CHARS = 200
 MAX_SNIPPET_CHARS = 300
 MAX_URL_CHARS = 360
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 
 
 def is_bot_challenge_error(msg):
@@ -341,11 +342,11 @@ def search_ddg_lite(query, max_results, region, timelimit, deadline=None):
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             status = getattr(resp, "status", 200)
-            body = resp.read().decode("utf-8", errors="replace")
+            body = resp.read(MAX_RESPONSE_BYTES).decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         status = getattr(exc, "code", None)
         try:
-            err_body = exc.read().decode("utf-8", errors="replace")
+            err_body = exc.read(MAX_RESPONSE_BYTES).decode("utf-8", errors="replace")
         except Exception:
             err_body = ""
         err_lower = err_body.lower()
@@ -401,7 +402,7 @@ def search_ddg_lite(query, max_results, region, timelimit, deadline=None):
 
 def main():
     try:
-        req = json.loads(sys.stdin.read() or "{}")
+        req = json.loads(sys.stdin.read(1024 * 1024) or "{}")
     except Exception as exc:
         print(json.dumps({"success": False, "error": f"Invalid search input: {exc}", "results": []}))
         return 1

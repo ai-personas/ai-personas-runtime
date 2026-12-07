@@ -2,10 +2,12 @@
 
 import base64
 from html.parser import HTMLParser
+import ipaddress
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -65,6 +67,105 @@ class SelectorFailure(RuntimeError):
     """Raised when an explicit selector or wait_selector check fails."""
 
 
+class BlockedUrlError(RuntimeError):
+    """Raised when a URL or redirect is blocked by the SSRF/scheme guard."""
+
+
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_BLOCKED_V4_NETS = (
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("192.0.0.0/24"),
+    ipaddress.ip_network("192.0.2.0/24"),
+    ipaddress.ip_network("198.18.0.0/15"),
+    ipaddress.ip_network("198.51.100.0/24"),
+    ipaddress.ip_network("203.0.113.0/24"),
+    ipaddress.ip_network("240.0.0.0/4"),
+)
+_BLOCKED_V6_NETS = (
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("fec0::/10"),
+    ipaddress.ip_network("ff00::/8"),
+    ipaddress.ip_network("2001:db8::/32"),
+    ipaddress.ip_network("100::/64"),
+    ipaddress.ip_network("64:ff9b:1::/48"),
+)
+
+
+def is_blocked_ip(ip_obj):
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None:
+            return True
+        if ip_obj.sixtofour is not None and is_blocked_ip(ip_obj.sixtofour):
+            return True
+        if ip_obj.teredo is not None:
+            return True
+    if (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    ):
+        return True
+    if isinstance(ip_obj, ipaddress.IPv4Address):
+        if ip_obj in _CGNAT_NET or ip_obj == ipaddress.IPv4Address("255.255.255.255"):
+            return True
+        return any(ip_obj in net for net in _BLOCKED_V4_NETS)
+    return any(ip_obj in net for net in _BLOCKED_V6_NETS)
+
+
+def check_url_allowed(raw_url):
+    """Return (True, None) only for public http(s) URLs without userinfo."""
+    try:
+        parsed = urllib.parse.urlsplit(str(raw_url or "").strip())
+    except Exception as exc:
+        return False, f"Invalid URL: {exc}"
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return False, f"Blocked non-http(s) URL scheme: {scheme!r}"
+    if parsed.username is not None or parsed.password is not None:
+        return False, "Blocked URL containing userinfo credentials"
+    host = (parsed.hostname or "").strip().rstrip(".")
+    if not host:
+        return False, "URL missing hostname"
+    low_host = host.lower()
+    if low_host in ("localhost", "metadata.google.internal", "metadata") or low_host.endswith(".localhost"):
+        return False, f"Blocked private/local hostname: {host}"
+    host_for_ip = host.split("%", 1)[0]
+    try:
+        ip_obj = ipaddress.ip_address(host_for_ip)
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None:
+        if is_blocked_ip(ip_obj):
+            return False, f"Blocked non-public IP address: {host}"
+        return True, None
+    port = parsed.port or (443 if scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        return False, f"DNS resolution failed for {host}: {exc}"
+    if not infos:
+        return False, f"DNS returned no addresses for {host}"
+    for info in infos:
+        addr = info[4][0].split("%", 1)[0]
+        try:
+            resolved_ip = ipaddress.ip_address(addr)
+        except ValueError:
+            return False, f"Unparseable resolved address for {host}: {addr}"
+        if is_blocked_ip(resolved_ip):
+            return False, f"Blocked host {host} resolving to non-public IP {resolved_ip}"
+    return True, None
+
+
+def chrome_sandbox_args():
+    if os.environ.get("PERSONAS_CHROME_NO_SANDBOX") == "1":
+        return ["--no-sandbox"]
+    return []
+
+
 def find_system_browser():
     candidates = [
         os.environ.get("PERSONAS_BROWSER_PATH"),
@@ -73,14 +174,28 @@ def find_system_browser():
         shutil.which("chromium"),
         shutil.which("chromium-browser"),
         shutil.which("chrome"),
+        shutil.which("msedge"),
         "/usr/bin/google-chrome",
         "/usr/bin/chromium",
         "/usr/bin/chromium-browser",
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
         "/Applications/Chromium.app/Contents/MacOS/Chromium",
     ]
+    if os.name == "nt" or sys.platform.startswith("win"):
+        pf = os.environ.get("PROGRAMFILES") or r"C:\Program Files"
+        pf86 = os.environ.get("PROGRAMFILES(X86)") or r"C:\Program Files (x86)"
+        local_app = os.environ.get("LOCALAPPDATA")
+        win_rel_paths = (
+            r"Google\Chrome\Application\chrome.exe",
+            r"Chromium\Application\chrome.exe",
+            r"Microsoft\Edge\Application\msedge.exe",
+        )
+        for base in (pf, pf86, local_app):
+            if base:
+                for rel in win_rel_paths:
+                    candidates.append(os.path.join(base, rel))
     for path in candidates:
-        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+        if path and os.path.isfile(path) and (os.name == "nt" or os.access(path, os.X_OK)):
             return path
     return None
 
@@ -137,7 +252,7 @@ def browse_with_playwright(req, deadline=None):
             rem = min(rem, cap)
         return rem
 
-    launch_args = ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]
+    launch_args = ["--disable-dev-shm-usage", "--disable-gpu"] + chrome_sandbox_args()
     system_chrome = find_system_browser()
 
     with sync_playwright() as p:
@@ -183,13 +298,39 @@ def browse_with_playwright(req, deadline=None):
                 user_agent=USER_AGENT,
                 locale="en-US",
             )
+            blocked_reason = []
+
+            def _guard_route(route):
+                ok, reason = check_url_allowed(route.request.url)
+                if not ok:
+                    if route.request.is_navigation_request() and not blocked_reason:
+                        blocked_reason.append(reason)
+                    route.abort("blockedbyclient")
+                    return
+                route.continue_()
+
+            context.route("**/*", _guard_route)
             page = context.new_page()
             page.set_default_timeout(max(1000, rem_ms()))
+
+            ok_url, reason = check_url_allowed(url)
+            if not ok_url:
+                raise BlockedUrlError(reason)
 
             goto_timeout = rem_ms()
             if goto_timeout <= 0:
                 raise TimeoutError(f"Overall browse timeout ({timeout_secs}s) exceeded before navigation")
-            response = page.goto(url, wait_until="domcontentloaded", timeout=max(1000, goto_timeout))
+            try:
+                response = page.goto(url, wait_until="domcontentloaded", timeout=max(1000, goto_timeout))
+            except Exception as exc:
+                if blocked_reason:
+                    raise BlockedUrlError(blocked_reason[0]) from exc
+                raise
+            if blocked_reason:
+                raise BlockedUrlError(blocked_reason[0])
+            ok_final, final_reason = check_url_allowed(page.url)
+            if not ok_final:
+                raise BlockedUrlError(final_reason)
             http_status = response.status if response is not None else None
             content_type = response.headers.get("content-type") if response is not None else None
 
@@ -270,7 +411,15 @@ def browse_with_playwright(req, deadline=None):
                     elif kind == "select_option":
                         page.locator(act["selector"]).first.select_option(act["value"], timeout=step_timeout)
                     elif kind == "goto":
+                        ok_goto, goto_reason = check_url_allowed(act["url"])
+                        if not ok_goto:
+                            raise BlockedUrlError(goto_reason)
                         resp2 = page.goto(act["url"], wait_until="domcontentloaded", timeout=step_timeout)
+                        if blocked_reason:
+                            raise BlockedUrlError(blocked_reason[0])
+                        ok_after, after_reason = check_url_allowed(page.url)
+                        if not ok_after:
+                            raise BlockedUrlError(after_reason)
                         if resp2 is not None:
                             http_status = resp2.status
                             content_type = resp2.headers.get("content-type")
@@ -458,6 +607,16 @@ class SimpleHtmlExtractor(HTMLParser):
 
 def browse_with_chrome_cli(req, chrome_path, deadline=None):
     url = req["url"]
+    ok_url, reason = check_url_allowed(url)
+    if not ok_url:
+        return {
+            "success": False,
+            "engine": os.path.basename(chrome_path),
+            "error": reason,
+            "text": "",
+            "links": [],
+            "bot_challenge_detected": False,
+        }
     if req.get("actions"):
         return {
             "success": False,
@@ -476,7 +635,7 @@ def browse_with_chrome_cli(req, chrome_path, deadline=None):
         chrome_path,
         "--headless=new",
         "--disable-gpu",
-        "--no-sandbox",
+        *chrome_sandbox_args(),
         "--disable-dev-shm-usage",
         f"--virtual-time-budget={wait_ms}",
         "--window-size=1440,900",
@@ -503,7 +662,7 @@ def browse_with_chrome_cli(req, chrome_path, deadline=None):
                         chrome_path,
                         "--headless=new",
                         "--disable-gpu",
-                        "--no-sandbox",
+                        *chrome_sandbox_args(),
                         "--disable-dev-shm-usage",
                         "--window-size=1440,900",
                         f"--screenshot={shot_path}",
@@ -545,15 +704,36 @@ def browse_with_chrome_cli(req, chrome_path, deadline=None):
 
 def main():
     try:
-        req = json.loads(sys.stdin.read() or "{}")
+        req = json.loads(sys.stdin.read(2 * 1024 * 1024) or "{}")
     except Exception as exc:
         print(json.dumps({"success": False, "error": f"Invalid browse input: {exc}"}))
         return 1
 
     url = str(req.get("url") or "").strip()
-    if not (url.startswith("http://") or url.startswith("https://")):
-        print(json.dumps({"success": False, "error": "An http:// or https:// URL is required"}))
-        return 1
+    ok_url, url_reason = check_url_allowed(url)
+    if not ok_url:
+        print(json.dumps({
+            "success": False,
+            "engine": "guard",
+            "error": url_reason,
+            "text": "",
+            "links": [],
+            "bot_challenge_detected": False,
+        }, ensure_ascii=False))
+        return 0
+    for act in req.get("actions") or []:
+        if isinstance(act, dict) and act.get("kind") == "goto":
+            ok_goto, goto_reason = check_url_allowed(act.get("url"))
+            if not ok_goto:
+                print(json.dumps({
+                    "success": False,
+                    "engine": "guard",
+                    "error": goto_reason,
+                    "text": "",
+                    "links": [],
+                    "bot_challenge_detected": False,
+                }, ensure_ascii=False))
+                return 0
 
     timeout_secs = max(5, min(180, int(req.get("timeout_seconds") or 45)))
     deadline = time.monotonic() + timeout_secs
@@ -574,7 +754,7 @@ def main():
             can_fallback = (
                 chrome_path
                 and not req.get("actions")
-                and not isinstance(exc, SelectorFailure)
+                and not isinstance(exc, (SelectorFailure, BlockedUrlError))
                 and (deadline - time.monotonic()) >= 5.0
             )
             if can_fallback:

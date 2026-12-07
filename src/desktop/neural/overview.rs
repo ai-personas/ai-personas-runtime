@@ -161,30 +161,6 @@ fn collect_active_in_work<'a>(app: &'a App, work: &str) -> HashSet<&'a str> {
     active
 }
 
-fn is_display_safe(text: &str) -> bool {
-    text.chars().all(|c| {
-        c.is_ascii()
-            || matches!(
-                c,
-                '“' | '”' | '‘' | '’' | '—' | '–' | '…' | '·' | '•' | '×' | '÷' | '°' | '−'
-                    | 'À'..='Ö'
-                    | 'Ø'..='ö'
-                    | 'ø'..='ÿ'
-            )
-    })
-}
-
-fn safe_display(text: &str, size: f32, color: Color32) -> RichText {
-    if is_display_safe(text) {
-        design::display(text, size).color(color)
-    } else {
-        RichText::new(text)
-            .size((size * 0.88_f32).max(13.0_f32))
-            .strong()
-            .color(color)
-    }
-}
-
 fn paint_human_crest(ui: &Ui, rect: egui::Rect, accent: Color32, active: bool) {
     let size = rect.width().min(rect.height());
     if !(size.is_finite() && size > 1.0_f32) {
@@ -739,7 +715,8 @@ impl App {
                     });
                     ui.add_space(4.0_f32);
                     ui.add(
-                        egui::Label::new(safe_display("Your workspace", 26.0_f32, p.text)).wrap(),
+                        egui::Label::new(design::safe_display("Your workspace", 26.0_f32, p.text))
+                            .wrap(),
                     );
                     ui.add_space(3.0_f32);
                     ui.add(
@@ -927,7 +904,12 @@ impl App {
 
                 ui.add_space(4.0_f32);
                 ui.add(
-                    egui::Label::new(safe_display(&cache.brief_excerpt, 22.0_f32, p.text)).wrap(),
+                    egui::Label::new(design::safe_display(
+                        cache.brief_excerpt.as_str(),
+                        22.0_f32,
+                        p.text,
+                    ))
+                    .wrap(),
                 );
                 if cache.brief_truncated {
                     ui.collapsing("Read full brief", |ui| {
@@ -1250,7 +1232,7 @@ impl App {
                                             ui.style_mut().wrap_mode =
                                                 Some(egui::TextWrapMode::Truncate);
                                             if ui
-                                                .link(safe_display(name, 19.0_f32, ink))
+                                                .link(design::safe_display(name, 19.0_f32, ink))
                                                 .on_hover_text(name)
                                                 .clicked()
                                             {
@@ -1650,7 +1632,8 @@ impl App {
                         );
                     }
                     ui.add(
-                        egui::Label::new(safe_display(s(b, "title"), 19.5_f32, p.text)).wrap(),
+                        egui::Label::new(design::safe_display(s(b, "title"), 19.5_f32, p.text))
+                            .wrap(),
                     );
                 });
                 ui.add_space(4.0_f32);

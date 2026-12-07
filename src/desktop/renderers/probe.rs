@@ -477,6 +477,194 @@ fn inspect_zip_container<R: Read + Seek>(reader: R) -> Option<&'static str> {
     None
 }
 
+/// Validate a Windows/OS2 BMP magic header (`BM`) without misclassifying
+/// plain text starting with `"BM"` (e.g. `"BMP note..."`, `"BM-123"`).
+pub(crate) fn is_bmp_magic(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(b"BM") {
+        return false;
+    }
+    if bytes.len() >= 14 {
+        let file_size = u32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]);
+        let reserved_zero = &bytes[6..10] == b"\0\0\0\0";
+        let pixel_offset = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]);
+        reserved_zero && file_size >= 14 && pixel_offset >= 14 && pixel_offset <= 64 * 1024 * 1024
+    } else if bytes.len() >= 6 {
+        bytes[2..6].contains(&0)
+    } else {
+        false
+    }
+}
+
+/// Returns true if `trimmed` (starting with `{`) is a valid top-level Jupyter
+/// notebook JSON object (numeric top-level `"nbformat"` plus array `"cells"` or
+/// `"worksheets"`), preventing arbitrary `.json` files that merely mention
+/// `"nbformat"` inside nested objects or string values from hijacking to `ipynb`.
+pub(crate) fn is_top_level_notebook_json(trimmed: &str) -> bool {
+    if !trimmed.starts_with('{') {
+        return false;
+    }
+    match serde_json::from_str::<serde_json::Value>(trimmed) {
+        Ok(val) => {
+            let Some(obj) = val.as_object() else {
+                return false;
+            };
+            let has_nbformat = obj
+                .get("nbformat")
+                .and_then(serde_json::Value::as_u64)
+                .is_some();
+            let has_cells = obj.get("cells").is_some_and(serde_json::Value::is_array)
+                || obj
+                    .get("worksheets")
+                    .is_some_and(serde_json::Value::is_array);
+            has_nbformat && has_cells
+        }
+        Err(err) if err.is_eof() => {
+            // Sniff window truncated a large JSON file: scan strictly at depth 1.
+            scan_top_level_notebook_keys(trimmed)
+        }
+        Err(_) => false,
+    }
+}
+
+fn scan_top_level_notebook_keys(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut i = 0_usize;
+    let mut depth = 0_usize;
+    let mut expect_key = false;
+    let mut has_nbformat = false;
+    let mut has_cells = false;
+
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        match b {
+            b'{' => {
+                depth += 1;
+                if depth == 1 {
+                    expect_key = true;
+                }
+                i += 1;
+            }
+            b'}' => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+                i += 1;
+            }
+            b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b']' => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+                i += 1;
+            }
+            b',' => {
+                if depth == 1 {
+                    expect_key = true;
+                }
+                i += 1;
+            }
+            b'"' => {
+                let start = i + 1;
+                i += 1;
+                while i < len {
+                    match bytes[i] {
+                        b'\\' => {
+                            i += 1;
+                            if i < len {
+                                i += 1;
+                            }
+                        }
+                        b'"' => break,
+                        _ => i += 1,
+                    }
+                }
+                if i >= len {
+                    break;
+                }
+                let end = i;
+                i += 1; // closing quote
+                if depth == 1 && expect_key {
+                    expect_key = false;
+                    let key = &bytes[start..end];
+                    while i < len && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if i < len && bytes[i] == b':' {
+                        i += 1;
+                        while i < len && bytes[i].is_ascii_whitespace() {
+                            i += 1;
+                        }
+                        if i < len {
+                            if key == b"nbformat" && bytes[i].is_ascii_digit() {
+                                has_nbformat = true;
+                            } else if (key == b"cells" || key == b"worksheets") && bytes[i] == b'['
+                            {
+                                has_cells = true;
+                            }
+                            if has_nbformat && has_cells {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    has_nbformat && has_cells
+}
+
+fn decode_windows_1252(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        let ch = match b {
+            0x80 => '\u{20AC}',
+            0x82 => '\u{201A}',
+            0x83 => '\u{0192}',
+            0x84 => '\u{201E}',
+            0x85 => '\u{2026}',
+            0x86 => '\u{2020}',
+            0x87 => '\u{2021}',
+            0x88 => '\u{02C6}',
+            0x89 => '\u{2030}',
+            0x8A => '\u{0160}',
+            0x8B => '\u{2039}',
+            0x8C => '\u{0152}',
+            0x8E => '\u{017D}',
+            0x91 => '\u{2018}',
+            0x92 => '\u{2019}',
+            0x93 => '\u{201C}',
+            0x94 => '\u{201D}',
+            0x95 => '\u{2022}',
+            0x96 => '\u{2013}',
+            0x97 => '\u{2014}',
+            0x98 => '\u{02DC}',
+            0x99 => '\u{2122}',
+            0x9A => '\u{0161}',
+            0x9B => '\u{203A}',
+            0x9C => '\u{0153}',
+            0x9E => '\u{017E}',
+            0x9F => '\u{0178}',
+            _ => char::from(b),
+        };
+        out.push(ch);
+    }
+    out
+}
+
 fn detect_magic_bytes(
     bytes: &[u8],
     ext: &str,
@@ -624,10 +812,7 @@ fn detect_magic_bytes(
     }
 
     // BMP: `BM` guarded against plain ASCII text starting with "BM"
-    if bytes.starts_with(b"BM")
-        && ((bytes.len() >= 14 && &bytes[6..10] == b"\0\0\0\0")
-            || (bytes.len() >= 6 && bytes.len() < 14 && bytes[2..6].contains(&0)))
-    {
+    if is_bmp_magic(bytes) {
         return Some(("bmp", ProbeConfidence::MagicBytes));
     }
 
@@ -678,10 +863,15 @@ fn decode_sniff_sample(bytes: &[u8]) -> (&'static str, bool, String) {
         Some(rest) => ("UTF-8 BOM", rest),
         None => ("UTF-8", sample),
     };
-    if body
+    if body.contains(&0) {
+        return ("Binary", false, String::new());
+    }
+    let ctrl_count = body
         .iter()
-        .any(|b| matches!(b, 0..=7 | 14..=26 | 28..=31 | 127))
-    {
+        .filter(|&&b| matches!(b, 1..=7 | 14..=26 | 28..=31 | 127))
+        .count();
+    let ctrl_ok = ctrl_count == 0 || (body.len() >= 50 && ctrl_count * 50 < body.len());
+    if !ctrl_ok {
         return ("Binary", false, String::new());
     }
     match std::str::from_utf8(body) {
@@ -695,7 +885,11 @@ fn decode_sniff_sample(bytes: &[u8]) -> (&'static str, bool, String) {
                 std::str::from_utf8(valid).unwrap_or("").to_owned(),
             )
         }
-        Err(_) => ("Binary", false, String::new()),
+        Err(_) => {
+            // Single-byte Latin-1 / Windows-1252 text (°, µ, ±, smart quotes) with
+            // zero NULs and < 2% control bytes still classifies cleanly as text.
+            ("Latin-1", true, decode_windows_1252(body))
+        }
     }
 }
 
@@ -786,11 +980,10 @@ fn sniff_text_content(
         return Some("xml");
     }
 
-    // 5. Jupyter Notebook (`"nbformat"` + `"cells"` inside JSON object)
+    // 5. Jupyter Notebook (require `.ipynb` extension or valid top-level notebook JSON)
     if trimmed.starts_with('{')
-        && sample.contains("\"nbformat\"")
-        && sample.contains("\"cells\"")
-        && (generic || matches!(ext, "ipynb" | "json"))
+        && ((ext == "ipynb" && sample.contains("\"nbformat\""))
+            || ((generic || ext == "json") && is_top_level_notebook_json(trimmed)))
     {
         return Some("ipynb");
     }

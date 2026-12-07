@@ -249,7 +249,8 @@ fn finding(
         for f in &review.attachments {
             html.push_str("<li dir=\"auto\">");
             append_text(html, &f.name);
-            html.push_str(&format!(" · {} bytes · SHA-256 {}", f.bytes, f.sha256));
+            html.push_str(&format!(" · {} bytes · SHA-256 ", f.bytes));
+            append_text(html, &f.sha256);
             html.push_str("</li>");
         }
         html.push_str("</ul></dd></div>");

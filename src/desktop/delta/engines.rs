@@ -26,8 +26,11 @@ const CAP_ARCHIVE: u64 = 32 * 1024 * 1024;
 const CAP_CODE: u64 = 4 * 1024 * 1024;
 
 const IMAGE_MAX_PIXELS: u64 = 64 * 1024 * 1024;
+const IMAGE_MAX_DIM: u32 = 8192;
+const IMAGE_MAX_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
 const IMAGE_THUMB_MAX_DIM: u32 = 512;
 const HEATMAP_DELTA_THRESHOLD: i16 = 14;
+const MAX_ZIP_ENTRIES: usize = 50_000;
 
 const JSON_DEPTH_CAP: usize = 16;
 const METRIC_MAX_ROWS: usize = 200;
@@ -76,23 +79,42 @@ enum DispatchKind {
 ///
 /// Performs a stat-before-read guard against `objects` before loading any blob bytes.
 pub fn compute_delta(conn: &Connection, key: &DeltaKey) -> DeltaResult {
+    match compute_delta_checked(conn, key) {
+        Ok(res) => res,
+        Err(err) => finish_result(
+            key.clone(),
+            "Read error".to_owned(),
+            vec![("Error".to_owned(), CHIP_DEL)],
+            DeltaVisual::SummaryOnly {
+                detail: format!("Could not read object from workspace store: {err}"),
+            },
+        ),
+    }
+}
+
+/// Like [`compute_delta`], but surfaces transient SQLite I/O or interruption errors as `Err`
+/// so background workers can drop and reconnect without permanently caching transient failures.
+pub(crate) fn compute_delta_checked(
+    conn: &Connection,
+    key: &DeltaKey,
+) -> Result<DeltaResult, rusqlite::Error> {
     // Instant metadata-only fast path with 0 blob reads.
     if key.prev_digest.as_deref() == Some(key.curr_digest.as_str()) {
-        return finish_result(
+        return Ok(finish_result(
             key.clone(),
             "Unchanged".to_owned(),
             vec![("Metadata".to_owned(), CHIP_MUTED)],
             DeltaVisual::SummaryOnly {
                 detail: "Content unchanged (metadata / path update)".to_owned(),
             },
-        );
+        ));
     }
 
     // Stat-before-read guard: query length(bytes) and media first.
-    let curr_stat = match stat_object(conn, &key.curr_digest) {
-        Ok(Some(stat)) => stat,
-        Ok(None) => {
-            return finish_result(
+    let curr_stat = match stat_object(conn, &key.curr_digest)? {
+        Some(stat) => stat,
+        None => {
+            return Ok(finish_result(
                 key.clone(),
                 "Blob unavailable".to_owned(),
                 vec![("Missing".to_owned(), CHIP_MUTED)],
@@ -100,25 +122,12 @@ pub fn compute_delta(conn: &Connection, key: &DeltaKey) -> DeltaResult {
                     detail: "Current revision bytes are not retained in the object store."
                         .to_owned(),
                 },
-            );
-        }
-        Err(err) => {
-            return finish_result(
-                key.clone(),
-                "Read error".to_owned(),
-                vec![("Error".to_owned(), CHIP_DEL)],
-                DeltaVisual::SummaryOnly {
-                    detail: format!("Could not stat object: {err}"),
-                },
-            );
+            ));
         }
     };
 
     let prev_stat = match key.prev_digest.as_deref() {
-        Some(prev) => match stat_object(conn, prev) {
-            Ok(stat) => stat,
-            Err(_) => None,
-        },
+        Some(prev) => stat_object(conn, prev)?,
         None => None,
     };
 
@@ -151,12 +160,17 @@ pub fn compute_delta(conn: &Connection, key: &DeltaKey) -> DeltaResult {
         DispatchKind::Archive => CAP_ARCHIVE,
         DispatchKind::Code | DispatchKind::UnknownMaybeText => CAP_CODE,
         DispatchKind::Binary => {
-            return binary_summary_result(key, prev_bytes_len, curr_stat.bytes, None);
+            return Ok(binary_summary_result(
+                key,
+                prev_bytes_len,
+                curr_stat.bytes,
+                None,
+            ));
         }
     };
 
     if max_blob_len > cap {
-        return binary_summary_result(
+        return Ok(binary_summary_result(
             key,
             prev_bytes_len,
             curr_stat.bytes,
@@ -164,38 +178,27 @@ pub fn compute_delta(conn: &Connection, key: &DeltaKey) -> DeltaResult {
                 "Exceeds {} inline diff cap",
                 format_bytes(cap)
             )),
-        );
+        ));
     }
 
-    let curr_bytes = match read_object_bytes(conn, &key.curr_digest) {
-        Ok(Some(b)) => b,
-        Ok(None) => {
-            return binary_summary_result(
+    let curr_bytes = match read_object_bytes(conn, &key.curr_digest)? {
+        Some(b) => b,
+        None => {
+            return Ok(binary_summary_result(
                 key,
                 prev_bytes_len,
                 curr_stat.bytes,
                 Some("Current blob bytes unavailable".to_owned()),
-            );
-        }
-        Err(err) => {
-            return binary_summary_result(
-                key,
-                prev_bytes_len,
-                curr_stat.bytes,
-                Some(format!("Blob read error: {err}")),
-            );
+            ));
         }
     };
 
     let prev_bytes = match (key.prev_digest.as_deref(), prev_stat.is_some()) {
-        (Some(prev), true) => match read_object_bytes(conn, prev) {
-            Ok(b) => b,
-            Err(_) => None,
-        },
+        (Some(prev), true) => read_object_bytes(conn, prev)?,
         _ => None,
     };
 
-    match kind {
+    Ok(match kind {
         DispatchKind::Kicad => compute_kicad_result(
             key,
             &ext,
@@ -297,30 +300,25 @@ pub fn compute_delta(conn: &Connection, key: &DeltaKey) -> DeltaResult {
             curr_stat.bytes,
         ),
         DispatchKind::Binary => binary_summary_result(key, prev_bytes_len, curr_stat.bytes, None),
-    }
+    })
 }
 
-fn stat_object(conn: &Connection, digest: &str) -> Result<Option<BlobStat>, String> {
-    let mut stmt = conn
-        .prepare_cached("SELECT length(bytes), media FROM objects WHERE digest = ?1")
-        .map_err(|e| e.to_string())?;
+fn stat_object(conn: &Connection, digest: &str) -> Result<Option<BlobStat>, rusqlite::Error> {
+    let mut stmt =
+        conn.prepare_cached("SELECT length(bytes), media FROM objects WHERE digest = ?1")?;
     let row: Option<(i64, String)> = stmt
         .query_row([digest], |r| Ok((r.get(0)?, r.get(1)?)))
-        .optional()
-        .map_err(|e| e.to_string())?;
+        .optional()?;
     Ok(row.map(|(len, media)| BlobStat {
         bytes: u64::try_from(len).unwrap_or(0),
         media,
     }))
 }
 
-fn read_object_bytes(conn: &Connection, digest: &str) -> Result<Option<Vec<u8>>, String> {
-    let mut stmt = conn
-        .prepare_cached("SELECT bytes FROM objects WHERE digest = ?1")
-        .map_err(|e| e.to_string())?;
+fn read_object_bytes(conn: &Connection, digest: &str) -> Result<Option<Vec<u8>>, rusqlite::Error> {
+    let mut stmt = conn.prepare_cached("SELECT bytes FROM objects WHERE digest = ?1")?;
     stmt.query_row([digest], |r| r.get::<_, Vec<u8>>(0))
         .optional()
-        .map_err(|e| e.to_string())
 }
 
 fn extract_ext(path: &str) -> String {
@@ -743,6 +741,14 @@ fn decode_svg_thumb(bytes: &[u8]) -> Result<([usize; 2], ColorImage), String> {
     Ok((orig_dims, img))
 }
 
+fn image_decode_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(IMAGE_MAX_DIM);
+    limits.max_image_height = Some(IMAGE_MAX_DIM);
+    limits.max_alloc = Some(IMAGE_MAX_ALLOC_BYTES);
+    limits
+}
+
 fn decode_raster_thumb(bytes: &[u8], ext: &str) -> Result<([usize; 2], ColorImage), String> {
     let make_reader = || {
         let mut r = image::ImageReader::new(Cursor::new(bytes))
@@ -753,10 +759,16 @@ fn decode_raster_thumb(bytes: &[u8], ext: &str) -> Result<([usize; 2], ColorImag
                 r.set_format(fmt);
             }
         }
+        r.limits(image_decode_limits());
         r
     };
 
     if let Ok((w, h)) = make_reader().into_dimensions() {
+        if w > IMAGE_MAX_DIM || h > IMAGE_MAX_DIM {
+            return Err(format!(
+                "Image {w}\u{00d7}{h} exceeds {IMAGE_MAX_DIM}px safety limit"
+            ));
+        }
         let pixels = u64::from(w).saturating_mul(u64::from(h));
         if pixels > IMAGE_MAX_PIXELS {
             return Err(format!("Image {w}\u{00d7}{h} exceeds 64 MP safety limit"));
@@ -765,11 +777,15 @@ fn decode_raster_thumb(bytes: &[u8], ext: &str) -> Result<([usize; 2], ColorImag
 
     let decoded = make_reader()
         .decode()
-        .or_else(|_| image::load_from_memory(bytes))
         .map_err(|e| format!("Image decode failed: {e}"))?;
 
     let orig_w = decoded.width().max(1);
     let orig_h = decoded.height().max(1);
+    if orig_w > IMAGE_MAX_DIM || orig_h > IMAGE_MAX_DIM {
+        return Err(format!(
+            "Image {orig_w}\u{00d7}{orig_h} exceeds {IMAGE_MAX_DIM}px safety limit"
+        ));
+    }
     if u64::from(orig_w).saturating_mul(u64::from(orig_h)) > IMAGE_MAX_PIXELS {
         return Err(format!(
             "Image {orig_w}\u{00d7}{orig_h} exceeds 64 MP safety limit"
@@ -845,7 +861,7 @@ fn resample_color_image(src: &ColorImage, target_w: usize, target_h: usize) -> C
 fn compute_pixel_heatmap(
     before: &ColorImage,
     after: &ColorImage,
-) -> (ColorImage, f32, Option<[f32; 4]>) {
+) -> (ColorImage, ColorImage, f32, Option<[f32; 4]>) {
     let w = after.size[0].max(1);
     let h = after.size[1].max(1);
     let aligned_before;
@@ -857,7 +873,8 @@ fn compute_pixel_heatmap(
     };
 
     let total = w.saturating_mul(h);
-    let mut out_pixels = Vec::with_capacity(total);
+    let mut dark_pixels = Vec::with_capacity(total);
+    let mut light_pixels = Vec::with_capacity(total);
     let mut changed_count: usize = 0;
     let mut min_x = w;
     let mut min_y = h;
@@ -877,12 +894,13 @@ fn compute_pixel_heatmap(
             let da = (pa.a() as i16 - pb.a() as i16).abs();
             let max_delta = dr.max(dg).max(db).max(da);
 
-            // Dimmed desaturated base luminance from after image.
+            // Recover approximate unpremultiplied luminance for clean contrast on both themes.
             let lum = ((u32::from(pa.r()) * 77
                 + u32::from(pa.g()) * 150
                 + u32::from(pa.b()) * 29)
                 >> 8) as u8;
-            let base = (lum / 3).saturating_add(16);
+            let dark_base = (lum / 3).saturating_add(22);
+            let light_base = 224u8.saturating_sub((255u8.saturating_sub(lum)) / 4);
 
             if max_delta > HEATMAP_DELTA_THRESHOLD {
                 changed_count += 1;
@@ -899,34 +917,68 @@ fn compute_pixel_heatmap(
                     max_y = y;
                 }
 
-                let t = ((max_delta - HEATMAP_DELTA_THRESHOLD) as f32 / 140.0).clamp(0.32, 1.0);
-                let after_energy = i32::from(pa.r())
-                    + i32::from(pa.g())
-                    + i32::from(pa.b())
-                    + i32::from(pa.a());
-                let before_energy = i32::from(pb.r())
-                    + i32::from(pb.g())
-                    + i32::from(pb.b())
-                    + i32::from(pb.a());
-
-                // Glowing emerald for added/brightened pixels, glowing coral for removed/darkened.
-                let (hr, hg, hb) = if after_energy >= before_energy {
-                    (82.0_f32, 230.0_f32, 160.0_f32)
+                let t = ((max_delta - HEATMAP_DELTA_THRESHOLD) as f32 / 140.0).clamp(0.42, 1.0);
+                let is_added = if pa.a() > pb.a().saturating_add(16) {
+                    true
+                } else if pb.a() > pa.a().saturating_add(16) {
+                    false
                 } else {
-                    (246.0_f32, 108.0_f32, 102.0_f32)
+                    let after_energy = i32::from(pa.r())
+                        + i32::from(pa.g())
+                        + i32::from(pa.b())
+                        + i32::from(pa.a());
+                    let before_energy = i32::from(pb.r())
+                        + i32::from(pb.g())
+                        + i32::from(pb.b())
+                        + i32::from(pb.a());
+                    after_energy >= before_energy
                 };
 
-                let base_f = base as f32;
-                let r = (base_f + (hr - base_f) * t).round().clamp(0.0, 255.0) as u8;
-                let g = (base_f + (hg - base_f) * t).round().clamp(0.0, 255.0) as u8;
-                let b = (base_f + (hb - base_f) * t).round().clamp(0.0, 255.0) as u8;
-                out_pixels.push(Color32::from_rgba_premultiplied(r, g, b, 255));
+                // Graphite Dark: luminous emerald (+) / glowing coral (−)
+                let (dhr, dhg, dhb) = if is_added {
+                    (74.0_f32, 232.0_f32, 162.0_f32)
+                } else {
+                    (248.0_f32, 106.0_f32, 100.0_f32)
+                };
+                let db_f = dark_base as f32;
+                let dr_out = (db_f + (dhr - db_f) * t).round().clamp(0.0, 255.0) as u8;
+                let dg_out = (db_f + (dhg - db_f) * t).round().clamp(0.0, 255.0) as u8;
+                let db_out = (db_f + (dhb - db_f) * t).round().clamp(0.0, 255.0) as u8;
+                let alpha_out = (180.0_f32 + 75.0_f32 * t).round().clamp(0.0, 255.0) as u8;
+                dark_pixels.push(Color32::from_rgba_unmultiplied(
+                    dr_out, dg_out, db_out, alpha_out,
+                ));
+
+                // Paper Light: crisp studio emerald (+) / deep vermilion-coral (−) on warm vellum
+                let (lhr, lhg, lhb) = if is_added {
+                    (18.0_f32, 144.0_f32, 92.0_f32)
+                } else {
+                    (204.0_f32, 52.0_f32, 58.0_f32)
+                };
+                let lb_f = light_base as f32;
+                let lr_out = (lb_f + (lhr - lb_f) * t).round().clamp(0.0, 255.0) as u8;
+                let lg_out = (lb_f + (lhg - lb_f) * t).round().clamp(0.0, 255.0) as u8;
+                let lb_out = (lb_f + (lhb - lb_f) * t).round().clamp(0.0, 255.0) as u8;
+                light_pixels.push(Color32::from_rgba_unmultiplied(
+                    lr_out, lg_out, lb_out, alpha_out,
+                ));
             } else {
                 let alpha = pa.a().max(pb.a());
                 if alpha < 12 {
-                    out_pixels.push(Color32::from_rgba_premultiplied(18, 20, 22, 255));
+                    // Keep transparent regions genuinely transparent so theme checkerboard shines through.
+                    dark_pixels.push(Color32::TRANSPARENT);
+                    light_pixels.push(Color32::TRANSPARENT);
                 } else {
-                    out_pixels.push(Color32::from_rgba_premultiplied(base, base, base, 255));
+                    let ghost_a = ((u32::from(alpha) * 204) / 255) as u8;
+                    dark_pixels.push(Color32::from_rgba_unmultiplied(
+                        dark_base, dark_base, dark_base, ghost_a,
+                    ));
+                    light_pixels.push(Color32::from_rgba_unmultiplied(
+                        light_base,
+                        light_base.saturating_sub(2),
+                        light_base.saturating_sub(6),
+                        ghost_a,
+                    ));
                 }
             }
         }
@@ -948,12 +1000,17 @@ fn compute_pixel_heatmap(
         None
     };
 
-    let heatmap = ColorImage {
+    let heatmap_dark = ColorImage {
         size: [w, h],
         source_size: eframe::egui::vec2(w as f32, h as f32),
-        pixels: out_pixels,
+        pixels: dark_pixels,
     };
-    (heatmap, changed_pct, bbox)
+    let heatmap_light = ColorImage {
+        size: [w, h],
+        source_size: eframe::egui::vec2(w as f32, h as f32),
+        pixels: light_pixels,
+    };
+    (heatmap_dark, heatmap_light, changed_pct, bbox)
 }
 
 fn compute_image_result(
@@ -981,56 +1038,62 @@ fn compute_image_result(
     };
 
     let before_decoded = prev_bytes.and_then(|b| decode(b).ok());
-    let (before_size, before_rgba, heatmap_rgba, changed_pct, changed_bbox_norm, headline, chips) =
-        match before_decoded {
-            Some((b_size, b_img)) => {
-                let (heatmap, pct, bbox) = compute_pixel_heatmap(&b_img, &after_img);
-                let dims = if b_size == after_size {
-                    format!("{}\u{00d7}{}", after_size[0], after_size[1])
-                } else {
-                    format!(
-                        "{}\u{00d7}{} \u{2192} {}\u{00d7}{}",
-                        b_size[0], b_size[1], after_size[0], after_size[1]
-                    )
-                };
-                let headline = format!("{pct:.1}% visual delta \u{00b7} {dims}");
-                let mut chips = vec![
-                    (
-                        format!("{pct:.1}% changed"),
-                        if pct > 0.05 { CHIP_MOD } else { CHIP_MUTED },
-                    ),
-                    (
-                        format!("{}\u{00d7}{}", after_size[0], after_size[1]),
-                        CHIP_INFO,
-                    ),
-                ];
-                if is_svg {
-                    chips.push(("SVG".to_owned(), CHIP_INFO));
-                }
-                (
-                    Some(b_size),
-                    Some(Arc::new(b_img)),
-                    Some(Arc::new(heatmap)),
-                    Some(pct),
-                    bbox,
-                    headline,
-                    chips,
+    let (
+        before_size,
+        before_rgba,
+        heatmap_rgba,
+        heatmap_light_rgba,
+        changed_pct,
+        changed_bbox_norm,
+        headline,
+        chips,
+    ) = match before_decoded {
+        Some((b_size, b_img)) => {
+            let (heatmap_dark, heatmap_light, pct, bbox) = compute_pixel_heatmap(&b_img, &after_img);
+            let dims = if b_size == after_size {
+                format!("{}\u{00d7}{}", after_size[0], after_size[1])
+            } else {
+                format!(
+                    "{}\u{00d7}{} \u{2192} {}\u{00d7}{}",
+                    b_size[0], b_size[1], after_size[0], after_size[1]
                 )
+            };
+            let headline = format!("{pct:.1}% visual delta \u{00b7} {dims}");
+            let mut chips = vec![
+                (
+                    format!("{pct:.1}% changed"),
+                    if pct > 0.05 { CHIP_MOD } else { CHIP_MUTED },
+                ),
+                (
+                    format!("{}\u{00d7}{}", after_size[0], after_size[1]),
+                    CHIP_INFO,
+                ),
+            ];
+            if is_svg {
+                chips.push(("SVG".to_owned(), CHIP_INFO));
             }
-            None => {
-                let dims = format!("{}\u{00d7}{}", after_size[0], after_size[1]);
-                let label = if is_svg { "New SVG" } else { "New image" };
-                let headline = format!("{label} \u{00b7} {dims}");
-                let mut chips = vec![
-                    ("New".to_owned(), CHIP_ADD),
-                    (dims, CHIP_INFO),
-                ];
-                if is_svg {
-                    chips.push(("SVG".to_owned(), CHIP_INFO));
-                }
-                (None, None, None, None, None, headline, chips)
+            (
+                Some(b_size),
+                Some(Arc::new(b_img)),
+                Some(Arc::new(heatmap_dark)),
+                Some(Arc::new(heatmap_light)),
+                Some(pct),
+                bbox,
+                headline,
+                chips,
+            )
+        }
+        None => {
+            let dims = format!("{}\u{00d7}{}", after_size[0], after_size[1]);
+            let label = if is_svg { "New SVG" } else { "New image" };
+            let headline = format!("{label} \u{00b7} {dims}");
+            let mut chips = vec![("New".to_owned(), CHIP_ADD), (dims, CHIP_INFO)];
+            if is_svg {
+                chips.push(("SVG".to_owned(), CHIP_INFO));
             }
-        };
+            (None, None, None, None, None, None, headline, chips)
+        }
+    };
 
     finish_result(
         key.clone(),
@@ -1042,6 +1105,7 @@ fn compute_image_result(
             before_rgba,
             after_rgba: Arc::new(after_img),
             heatmap_rgba,
+            heatmap_light_rgba,
             changed_pct,
             changed_bbox_norm,
         }),
@@ -3141,8 +3205,14 @@ fn compute_notebook_result(
 
 fn read_zip_manifest(bytes: &[u8]) -> Result<BTreeMap<String, (u32, u64)>, String> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
+    let entry_count = archive.len();
+    if entry_count > MAX_ZIP_ENTRIES {
+        return Err(format!(
+            "Archive has {entry_count} entries, exceeding {MAX_ZIP_ENTRIES} entry safety cap"
+        ));
+    }
     let mut manifest = BTreeMap::new();
-    for i in 0..archive.len() {
+    for i in 0..entry_count {
         let Ok(entry) = archive.by_index_raw(i) else {
             continue;
         };
@@ -4011,6 +4081,9 @@ fn estimate_visual_bytes(visual: &DeltaVisual) -> usize {
             }
             if let Some(h) = &img.heatmap_rgba {
                 total += img_bytes(h);
+            }
+            if let Some(hl) = &img.heatmap_light_rgba {
+                total += img_bytes(hl);
             }
             total + 128
         }

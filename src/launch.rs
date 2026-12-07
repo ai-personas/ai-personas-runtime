@@ -261,7 +261,8 @@ pub fn state_root(explicit: Option<&Path>) -> Result<PathBuf> {
     }
     let base = match std::env::var_os("XDG_STATE_HOME") {
         Some(value) => PathBuf::from(value),
-        None => PathBuf::from(std::env::var_os("HOME").ok_or_else(|| invalid("HOME is absent"))?)
+        None => crate::platform::home_dir()
+            .ok_or_else(|| invalid("HOME is absent"))?
             .join(".local/state"),
     };
     Ok(base.join("ai-personas"))
@@ -380,7 +381,7 @@ fn setup_parts(operator: &str, settings: Setup) -> Result<(Config, Saved)> {
     config.max_work_attempts = 0;
     settings.provider.validate()?;
 
-    let working = fs::canonicalize(&settings.working_directory)?;
+    let working = crate::platform::canonicalize(&settings.working_directory)?;
     require(working.is_dir(), "working directory must exist")?;
     // Keep the retained record shape and old values on continuation. Fresh
     // setup declares no quota: zero allocation metadata never limits calls.
@@ -894,9 +895,13 @@ async fn run_with_options<D: Driver>(
     owner: &s::ExecutionOwner,
     yield_after_step: bool,
 ) -> Result<Output> {
+    const MAX_CONSECUTIVE_FAILED_STEPS: u32 = 8;
+    const FAILURE_BACKOFF_BASE_SECS: u64 = 1;
+    const FAILURE_BACKOFF_MAX_SECS: u64 = 60;
     let (_, saved) = load(app)?;
     saved.execution_provider()?;
     require(saved.works.contains_key(work), "unknown launch work")?;
+    let mut consecutive_failures: u32 = 0;
     let stop = loop {
         if crate::process_control::signal().is_some() {
             break "interrupted";
@@ -948,7 +953,7 @@ async fn run_with_options<D: Driver>(
                     // Independent peers may proceed; nothing is replayed,
                     // reclassified or refunded.
                     if quiescent_call_allows_peer_progress(app, &invocation_id)? {
-                        return Ok("continue");
+                        return Ok("continue_after_failure");
                     }
                     return Err(error);
                 }
@@ -958,10 +963,10 @@ async fn run_with_options<D: Driver>(
                 if app.retire_rejected_continuation(&invocation_id, unix_now()?)? {
                     // A fresh admission uses the existing accepted continuation,
                     // actual rejection observations and the remaining session bound.
-                    return Ok("continue");
+                    return Ok("continue_after_failure");
                 }
                 return Ok(if quiescent_call_allows_peer_progress(app, &invocation_id)? {
-                    "continue"
+                    "continue_after_failure"
                 } else {
                     "held"
                 });
@@ -976,8 +981,37 @@ async fn run_with_options<D: Driver>(
             break "interrupted";
         }
         match attempt {
-            Ok("activity_ready" | "continue") if yield_after_step => break "work_step_yielded",
-            Ok("activity_ready" | "continue") => (),
+            Ok("activity_ready" | "continue" | "continue_after_failure") if yield_after_step => {
+                break "work_step_yielded"
+            }
+            Ok("continue") => {
+                consecutive_failures = 0;
+            }
+            Ok("activity_ready") => (),
+            Ok("continue_after_failure") => {
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                if consecutive_failures >= MAX_CONSECUTIVE_FAILED_STEPS {
+                    break "consecutive_failure_limit";
+                }
+                let shift = consecutive_failures.saturating_sub(1).min(6);
+                let delay_secs = FAILURE_BACKOFF_BASE_SECS
+                    .saturating_mul(1u64 << shift)
+                    .min(FAILURE_BACKOFF_MAX_SECS);
+                let deadline =
+                    std::time::Instant::now() + std::time::Duration::from_secs(delay_secs);
+                while std::time::Instant::now() < deadline {
+                    if crate::process_control::signal().is_some() {
+                        break;
+                    }
+                    let remaining =
+                        deadline.saturating_duration_since(std::time::Instant::now());
+                    tokio::time::sleep(remaining.min(std::time::Duration::from_millis(200)))
+                        .await;
+                }
+                if crate::process_control::signal().is_some() {
+                    break "interrupted";
+                }
+            }
             Ok(reason) => break reason,
             Err(error) => break stop_for_error(&error),
         }

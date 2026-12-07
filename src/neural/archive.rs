@@ -3,7 +3,7 @@ use rusqlite::{backup::Backup, Connection, OpenFlags};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::File,
+    fs::{File, OpenOptions},
     io::{Read, Seek},
     path::Path,
     time::Duration,
@@ -15,7 +15,7 @@ pub(super) fn parent(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-pub(super) fn publish_directory(from: &Path, to: &Path) -> Result<()> {
+fn publish_noclobber(from: &Path, to: &Path) -> Result<()> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use std::{ffi::CString, os::unix::ffi::OsStrExt};
@@ -39,7 +39,38 @@ pub(super) fn publish_directory(from: &Path, to: &Path) -> Result<()> {
             return Err(std::io::Error::last_os_error().into());
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MoveFileExW(
+                lpExistingFileName: *const u16,
+                lpNewFileName: *const u16,
+                dwFlags: u32,
+            ) -> i32;
+        }
+        let encode = |p: &Path| -> Result<Vec<u16>> {
+            let mut wide: Vec<u16> = p.as_os_str().encode_wide().collect();
+            if wide.contains(&0) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "path contains interior NUL",
+                )
+                .into());
+            }
+            wide.push(0);
+            Ok(wide)
+        };
+        let from_w = encode(from)?;
+        let to_w = encode(to)?;
+        // MoveFileExW with flags = 0 atomically fails with ERROR_ALREADY_EXISTS
+        // if `to` exists (no MOVEFILE_REPLACE_EXISTING), preventing TOCTOU races.
+        if unsafe { MoveFileExW(from_w.as_ptr(), to_w.as_ptr(), 0) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         if to.try_exists()? {
             return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
@@ -47,6 +78,10 @@ pub(super) fn publish_directory(from: &Path, to: &Path) -> Result<()> {
         std::fs::rename(from, to)?;
     }
     Ok(())
+}
+
+pub(super) fn publish_directory(from: &Path, to: &Path) -> Result<()> {
+    publish_noclobber(from, to)
 }
 
 fn digest(file: &mut File) -> Result<String> {
@@ -94,21 +129,54 @@ fn inspect(path: &Path) -> Result<()> {
 }
 
 pub(super) fn backup(store: &Store, path: &Path) -> Result<Value> {
-    let mut file = tempfile::NamedTempFile::new_in(parent(path))?;
-    {
-        let mut destination = Connection::open(file.path())?;
-        Backup::new(&store.db, &mut destination)?.run_to_completion(
-            256,
-            Duration::from_millis(2),
-            None,
-        )?;
+    let stage = tempfile::Builder::new()
+        .prefix(".personas-archive-")
+        .tempdir_in(parent(path))?;
+    let staged_path = stage.path().join("archive.sqlite");
+    if let Some(dest_str) = staged_path.to_str() {
+        // VACUUM INTO copies a single consistent WAL read snapshot without
+        // restarting when concurrent writers commit, preventing online-backup livelock.
+        store.db.execute("VACUUM INTO ?1", [dest_str])?;
+        let destination = Connection::open(&staged_path)?;
         // A portable archive has no outstanding WAL or platform sidecar files.
         destination.execute_batch("PRAGMA journal_mode=DELETE")?;
+        destination.close().map_err(|(_, e)| e)?;
+    } else {
+        // Non-UTF-8 path fallback: bounded single-shot snapshot backup.
+        let mut destination = Connection::open(&staged_path)?;
+        {
+            let backup = Backup::new(&store.db, &mut destination)?;
+            let mut completed = false;
+            for _ in 0..32 {
+                match backup.step(-1)? {
+                    rusqlite::backup::StepResult::Done => {
+                        completed = true;
+                        break;
+                    }
+                    rusqlite::backup::StepResult::Busy
+                    | rusqlite::backup::StepResult::Locked => {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    rusqlite::backup::StepResult::More | _ => {}
+                }
+            }
+            if !completed {
+                return Err(failure("Timed out waiting for a consistent archive snapshot"));
+            }
+        }
+        destination.execute_batch("PRAGMA journal_mode=DELETE")?;
+        destination.close().map_err(|(_, e)| e)?;
     }
-    inspect(file.path())?;
-    file.as_file().sync_all()?;
-    let sha256 = digest(file.as_file_mut())?;
-    file.persist_noclobber(path).map_err(|e| e.error)?;
+    inspect(&staged_path)?;
+    let sha256 = {
+        let mut staged_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&staged_path)?;
+        staged_file.sync_all()?;
+        digest(&mut staged_file)?
+    };
+    publish_noclobber(&staged_path, path)?;
     #[cfg(unix)]
     File::open(parent(path))?.sync_all()?;
     Ok(
@@ -119,12 +187,12 @@ pub(super) fn backup(store: &Store, path: &Path) -> Result<Value> {
 /// Select the backing directory for future work. All earlier decision inputs,
 /// effect receipts and issued files keep their original paths and identities.
 fn select_project(db: &Connection, directory: &Path, root: &Path, archive: &Path) -> Result<Value> {
-    let next = directory.canonicalize().map_err(|error| {
+    let next = crate::platform::canonicalize(directory).map_err(|error| {
         failure(format!("Cannot open the selected project folder {}: {error}", directory.display()))
     })?;
-    let destination = root.canonicalize()?;
+    let destination = crate::platform::canonicalize(root)?;
     if !next.is_dir() || next.starts_with(&destination) || destination.starts_with(&next)
-        || archive.canonicalize()?.starts_with(&next)
+        || crate::platform::canonicalize(archive)?.starts_with(&next)
     {
         return Err(failure("Choose an existing project folder separate from the archive and private workspace."));
     }

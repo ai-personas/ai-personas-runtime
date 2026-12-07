@@ -299,7 +299,9 @@ struct ReplyCarrier {
 }
 
 pub(super) struct Collector {
+    mode: super::AccessMode,
     model: String,
+    pub reported_model: Option<String>,
     public_reply: Option<ReplyCarrier>,
     decision_carrier: bool,
     web_search: bool,
@@ -338,6 +340,7 @@ pub(super) struct Collector {
     pub diagnostic: Option<StreamDiagnostic>,
     pub observed: usize,
     pub events: usize,
+    substantive_events: u64,
     pub completed: bool,
     saw_done_sentinel: bool,
     pub reported_terminal_status: Option<ReportedTerminalStatus>,
@@ -379,7 +382,9 @@ impl Collector {
 
     pub fn new(model: &str) -> Self {
         Self {
+            mode: super::AccessMode::PlatformApiKey,
             model: model.into(),
+            reported_model: None,
             public_reply: None,
             decision_carrier: false,
             web_search: false,
@@ -415,6 +420,7 @@ impl Collector {
             diagnostic: None,
             observed: 0,
             events: 0,
+            substantive_events: 0,
             completed: false,
             saw_done_sentinel: false,
             reported_terminal_status: None,
@@ -425,8 +431,67 @@ impl Collector {
         }
     }
     pub fn with_mode(mut self, mode: super::AccessMode) -> Self {
+        self.mode = mode;
         self.allow_thin_completed = mode == super::AccessMode::SiwcOAuth;
         self
+    }
+    pub fn substantive_progress(&self) -> u64 {
+        self.substantive_events
+    }
+    fn observe_model_str(&mut self, reported: &str) -> Result<()> {
+        if super::identifier(reported) {
+            self.reported_model = Some(reported.to_owned());
+        }
+        if !super::model_matches_requested(self.mode, &self.model, reported) {
+            return Err(Failure::ReportedModelMismatch.into());
+        }
+        Ok(())
+    }
+    fn observe_model_value(&mut self, value: &Value) -> Result<()> {
+        let Some(reported) = value.as_str() else {
+            return Err(Failure::ReportedModelMismatch.into());
+        };
+        self.observe_model_str(reported)
+    }
+    fn check_response(&mut self, value: &Value, allowed_statuses: &[&str]) -> Result<()> {
+        let reported = string(value, "model")?;
+        self.observe_model_str(reported)?;
+        let status = string(value, "status")?;
+        if !allowed_statuses.contains(&status)
+            || value.get("error").is_some_and(|v| !v.is_null())
+            || value
+                .get("incomplete_details")
+                .is_some_and(|v| !v.is_null())
+        {
+            return Err(protocol("response_status_or_error_conflict"));
+        }
+        Ok(())
+    }
+    fn check_metadata_headers(&mut self, headers: Option<&Value>) -> Result<()> {
+        let Some(headers) = headers.filter(|v| !v.is_null()) else {
+            return Ok(());
+        };
+        let headers = headers
+            .as_object()
+            .ok_or(protocol("metadata_headers_invalid").at_field("headers"))?;
+        for (name, value) in headers {
+            if name.eq_ignore_ascii_case("openai-model")
+                || name.eq_ignore_ascii_case("x-openai-model")
+            {
+                // Public Codex supports string or array-valued headers. Check every
+                // value rather than let a matching first value hide a conflict.
+                match value {
+                    Value::String(s) => self.observe_model_str(s)?,
+                    Value::Array(values) if !values.is_empty() => {
+                        for entry in values {
+                            self.observe_model_value(entry)?;
+                        }
+                    }
+                    _ => return Err(Failure::ReportedModelMismatch.into()),
+                }
+            }
+        }
+        Ok(())
     }
     pub fn with_decision_carrier(mut self, enabled: bool) -> Self {
         self.decision_carrier = enabled;
@@ -512,34 +577,56 @@ impl Collector {
     }
     // Called only immediately before a sticky remote failure.
     fn observe_remote_error(&mut self, error_type: Option<&Value>, code: Option<&Value>) {
-        self.remote_error_type = safe_remote_error_label(
-            error_type,
-            &[
-                "server_error",
-                "invalid_request_error",
-                "rate_limit_error",
-                "insufficient_quota",
-                "service_unavailable_error",
-                "overloaded_error",
-                "api_error",
-            ],
-        );
-        self.remote_error_code = safe_remote_error_label(
-            code,
-            &[
-                "server_error",
-                "rate_limit_exceeded",
-                "insufficient_quota",
-                "context_length_exceeded",
-                "invalid_encrypted_content",
-                "invalid_value",
-                "model_not_found",
-                "slow_down",
-                "server_is_overloaded",
-            ],
-        );
+        self.remote_error_type = match error_type {
+            Some(Value::String(s)) if s == "unavailable_error" => Some("service_unavailable_error"),
+            other => safe_remote_error_label(
+                other,
+                &[
+                    "server_error",
+                    "invalid_request_error",
+                    "rate_limit_error",
+                    "insufficient_quota",
+                    "service_unavailable_error",
+                    "overloaded_error",
+                    "api_error",
+                ],
+            ),
+        };
         self.remote_error_type_sha256 = unknown_error_digest(error_type, self.remote_error_type);
-        self.remote_error_code_sha256 = unknown_error_digest(code, self.remote_error_code);
+
+        if let Some(num) = code.and_then(Value::as_u64) {
+            let (mapped_type, mapped_code) = match num {
+                402 => (Some("insufficient_quota"), Some("insufficient_quota")),
+                429 => (Some("rate_limit_error"), Some("rate_limit_exceeded")),
+                400 | 422 => (Some("invalid_request_error"), Some("invalid_value")),
+                404 => (Some("invalid_request_error"), Some("model_not_found")),
+                502 | 503 => (Some("service_unavailable_error"), Some("server_error")),
+                500 | 504 => (Some("server_error"), Some("server_error")),
+                _ => (None, Some("unrecognized")),
+            };
+            if self.remote_error_type.is_none() {
+                self.remote_error_type = mapped_type;
+            }
+            self.remote_error_code = mapped_code;
+            self.remote_error_code_sha256 = (mapped_code == Some("unrecognized"))
+                .then(|| super::digest(num.to_string().as_bytes()));
+        } else {
+            self.remote_error_code = safe_remote_error_label(
+                code,
+                &[
+                    "server_error",
+                    "rate_limit_exceeded",
+                    "insufficient_quota",
+                    "context_length_exceeded",
+                    "invalid_encrypted_content",
+                    "invalid_value",
+                    "model_not_found",
+                    "slow_down",
+                    "server_is_overloaded",
+                ],
+            );
+            self.remote_error_code_sha256 = unknown_error_digest(code, self.remote_error_code);
+        }
     }
     fn receipt_response_id(&self) -> Option<&str> {
         // A later rejected created snapshot cannot replace an established ID.
@@ -611,7 +698,7 @@ impl Collector {
                     self.data.extend_from_slice(value.as_bytes());
                     self.saw_data = true;
                 }
-                "event" if self.event_name.is_none() => {
+                "event" => {
                     self.event_label(value);
                     self.event_name = Some(value.into());
                 }
@@ -647,8 +734,8 @@ impl Collector {
         if self.saw_done_sentinel {
             return Err(protocol("event_after_completion"));
         }
-        if bytes == b"[DONE]" {
-            if !self.completed || self.event_name.is_some() {
+        if std::str::from_utf8(bytes).ok().map(str::trim) == Some("[DONE]") {
+            if !self.completed {
                 return Err(protocol("event_json_invalid"));
             }
             self.saw_done_sentinel = true;
@@ -681,7 +768,7 @@ impl Collector {
         if self.event_name.as_deref().is_some_and(|name| name != kind) {
             return Err(protocol("event_name_mismatch"));
         }
-        if let Some(sequence) = event.get("sequence_number") {
+        if let Some(sequence) = event.get("sequence_number").filter(|v| !v.is_null()) {
             let sequence = sequence.as_u64().ok_or(protocol("sequence_invalid"))?;
             if self.last_sequence.is_some_and(|old| sequence <= old) {
                 return Err(protocol("sequence_not_increasing"));
@@ -693,10 +780,8 @@ impl Collector {
         } else {
             self.thin_lifecycle = false;
         }
-        if let Some(model) = event.get("model") {
-            if model.as_str() != Some(self.model.as_str()) {
-                return Err(Failure::ReportedModelMismatch.into());
-            }
+        if let Some(model) = event.get("model").filter(|v| !v.is_null()) {
+            self.observe_model_value(model)?;
         }
         if kind == "keepalive" {
             // The live OAuth route can emit heartbeats while reasoning. They
@@ -709,7 +794,7 @@ impl Collector {
             }) {
                 return Err(protocol("keepalive_fields_invalid"));
             }
-            if let Some(id) = event.get("response_id") {
+            if let Some(id) = event.get("response_id").filter(|v| !v.is_null()) {
                 if id.as_str().is_none() || id.as_str() != self.response_id.as_deref() {
                     return Err(protocol("keepalive_response_id_mismatch"));
                 }
@@ -737,25 +822,27 @@ impl Collector {
             let response = event
                 .get("response")
                 .ok_or(protocol("created_response_missing"))?;
-            check_response(response, &self.model, "in_progress")?;
+            self.check_response(response, &["in_progress", "queued"])?;
             if !array(response, "output")?.is_empty() {
                 return Err(protocol("created_output_not_empty"));
             }
             self.response_id = Some(wire_id(response, "id")?.into());
-            if let Some(id) = event.get("response_id") {
+            if let Some(id) = event.get("response_id").filter(|v| !v.is_null()) {
                 if id.as_str() != self.response_id.as_deref() {
                     return Err(protocol("created_response_id_mismatch"));
                 }
             }
+            self.substantive_events = self.substantive_events.saturating_add(1);
             return Ok(());
         }
         if matches!(kind, "error" | "response.error") {
             // A provider can reject a request before creating a response.
             // Preserve its sanitized error labels without inventing response
             // identity, usage, completion or authority to adopt any output.
-            if let (Some(expected), Some(id)) =
-                (self.response_id.as_deref(), event.get("response_id"))
-            {
+            if let (Some(expected), Some(id)) = (
+                self.response_id.as_deref(),
+                event.get("response_id").filter(|v| !v.is_null()),
+            ) {
                 if id.as_str() != Some(expected) {
                     return Err(protocol("event_response_id_mismatch"));
                 }
@@ -772,40 +859,43 @@ impl Collector {
                 field: None,
             });
         }
-        let response_id = self
-            .response_id
-            .as_deref()
-            .ok_or(protocol("event_before_created"))?;
-        if let Some(id) = event.get("response_id") {
-            if id.as_str() != Some(response_id) {
+        if self.response_id.is_none() {
+            return Err(protocol("event_before_created"));
+        }
+        if let Some(id) = event.get("response_id").filter(|v| !v.is_null()) {
+            if id.as_str() != self.response_id.as_deref() {
                 return Err(protocol("event_response_id_mismatch"));
             }
         }
+        let relax_openrouter = self.mode == super::AccessMode::OpenRouterApiKey;
         match kind {
             "response.metadata" => {
                 // The Codex Responses protocol emits auxiliary metadata between
                 // lifecycle events. It supplies no output, usage, or completion
                 // authority; only identity observations affect this collector.
                 for observation in [&event, event.get("response").unwrap_or(&Value::Null)] {
-                    if let Some(model) = observation.get("model") {
-                        if model.as_str() != Some(self.model.as_str()) {
-                            return Err(Failure::ReportedModelMismatch.into());
-                        }
+                    if let Some(model) = observation.get("model").filter(|v| !v.is_null()) {
+                        self.observe_model_value(model)?;
                     }
-                    check_metadata_headers(observation.get("headers"), &self.model)?;
+                    self.check_metadata_headers(observation.get("headers"))?;
                 }
-                if let Some(id) = event.get("response").and_then(|r| r.get("id")) {
-                    if id.as_str() != Some(response_id) {
+                if let Some(id) = event
+                    .get("response")
+                    .and_then(|r| r.get("id"))
+                    .filter(|v| !v.is_null())
+                {
+                    if id.as_str() != self.response_id.as_deref() {
                         return Err(protocol("metadata_response_id_mismatch"));
                     }
                 }
+                return Ok(());
             }
             "response.queued" => {
                 let response = event
                     .get("response")
                     .ok_or(protocol("queued_response_missing"))?;
-                check_response(response, &self.model, "queued")?;
-                if wire_id(response, "id")? != response_id {
+                self.check_response(response, &["queued"])?;
+                if Some(wire_id(response, "id")?) != self.response_id.as_deref() {
                     return Err(protocol("queued_response_id_mismatch"));
                 }
                 if !array(response, "output")?.is_empty() {
@@ -819,8 +909,8 @@ impl Collector {
                 let response = event
                     .get("response")
                     .ok_or(protocol("progress_response_missing"))?;
-                check_response(response, &self.model, "in_progress")?;
-                if wire_id(response, "id")? != response_id {
+                self.check_response(response, &["in_progress"])?;
+                if Some(wire_id(response, "id")?) != self.response_id.as_deref() {
                     return Err(protocol("progress_response_id_mismatch"));
                 }
                 // Match response.created: snapshots may not introduce output.
@@ -833,12 +923,12 @@ impl Collector {
                 let response = event
                     .get("response")
                     .ok_or(protocol("completed_response_missing"))?;
-                check_response(response, &self.model, "completed")?;
-                if wire_id(response, "id")? != response_id {
+                self.check_response(response, &["completed"])?;
+                if Some(wire_id(response, "id")?) != self.response_id.as_deref() {
                     return Err(protocol("completed_response_id_mismatch"));
                 }
                 self.reported_terminal_status = Some(ReportedTerminalStatus::Completed);
-                self.usage = usage(response.get("usage"))?;
+                self.usage = usage(response.get("usage"), relax_openrouter)?;
                 self.reported_search_requests = response["tool_usage"]["web_search"]["num_requests"].as_u64();
                 if self.items.values().any(|item| item.incomplete) {
                     return Err(protocol("completed_after_incomplete_item"));
@@ -848,6 +938,7 @@ impl Collector {
                     self.response = Some(self.thin_completion_text()?);
                     self.retain_output_items(response, output);
                     self.completed = true;
+                    self.substantive_events = self.substantive_events.saturating_add(1);
                     return Ok(());
                 }
                 let mut ids = BTreeSet::new();
@@ -921,12 +1012,11 @@ impl Collector {
                 let response = event
                     .get("response")
                     .ok_or(protocol("failed_response_missing"))?;
-                if wire_id(response, "id")? != response_id {
+                if Some(wire_id(response, "id")?) != self.response_id.as_deref() {
                     return Err(protocol("failed_response_id_mismatch"));
                 }
-                if string(response, "model")? != self.model {
-                    return Err(Failure::ReportedModelMismatch.into());
-                }
+                let reported = string(response, "model")?;
+                self.observe_model_str(reported)?;
                 let expected = if kind == "response.failed" {
                     "failed"
                 } else {
@@ -946,14 +1036,19 @@ impl Collector {
                     items.iter().filter(|item| super::web_search::valid_item(item, true))
                         .cloned().collect());
                 if kind == "response.incomplete" {
-                    let reason = response.get("incomplete_details").and_then(|value| value.get("reason"));
+                    let reason = response
+                        .get("incomplete_details")
+                        .filter(|v| !v.is_null())
+                        .and_then(|value| value.get("reason"))
+                        .filter(|v| !v.is_null());
                     self.incomplete_reason = safe_remote_error_label(reason, &["max_output_tokens", "content_filter"]);
                     self.incomplete_reason_sha256 = unknown_error_digest(reason, self.incomplete_reason);
                 }
-                self.usage = usage(response.get("usage"))?;
+                self.usage = usage(response.get("usage"), relax_openrouter)?;
                 self.reported_search_requests = response["tool_usage"]["web_search"]["num_requests"].as_u64();
                 if kind == "response.failed" {
-                    if let Some(error) = response.get("error") {
+                    self.remote_error_event = Some(bytes.to_vec());
+                    if let Some(error) = response.get("error").filter(|v| !v.is_null()) {
                         self.observe_remote_error(error.get("type"), error.get("code"));
                     }
                 }
@@ -1100,6 +1195,7 @@ impl Collector {
                     if item.done {
                         return Err(protocol("reasoning_after_item_done"));
                     }
+                    self.substantive_events = self.substantive_events.saturating_add(1);
                     return Ok(());
                 }
                 if index(&event, "content_index")? != 0 {
@@ -1196,8 +1292,19 @@ impl Collector {
                 // Reasoning is observed by the stream parser and never retained
                 // as carrier text, receipt content, or executable instructions.
             }
+            _ if relax_openrouter
+                && !kind.ends_with(".failed")
+                && !kind.ends_with(".error")
+                && !kind.contains("refusal") =>
+            {
+                // Ignore unknown non-terminal OpenRouter beta events without counting
+                // them as substantive progress or permitting thin completion recovery.
+                self.thin_lifecycle = false;
+                return Ok(());
+            }
             _ => return Err(protocol("unsupported_event_type")),
         }
+        self.substantive_events = self.substantive_events.saturating_add(1);
         Ok(())
     }
     fn observe_public_reply(&mut self) {
@@ -1384,34 +1491,6 @@ fn status_observation(value: Option<&Value>) -> StreamStatusObservation {
         .filter(|_| recognized_value.is_none()).map(|label| super::digest(label.as_bytes()));
     StreamStatusObservation { value_type, recognized_value, value_sha256 }
 }
-fn check_metadata_headers(headers: Option<&Value>, model: &str) -> Result<()> {
-    let Some(headers) = headers.filter(|v| !v.is_null()) else {
-        return Ok(());
-    };
-    let headers = headers
-        .as_object()
-        .ok_or(protocol("metadata_headers_invalid").at_field("headers"))?;
-    for (name, value) in headers {
-        if name.eq_ignore_ascii_case("openai-model") || name.eq_ignore_ascii_case("x-openai-model")
-        {
-            // Public Codex supports string or array-valued headers. Check every
-            // value rather than let a matching first value hide a conflict.
-            fn matches_model(value: &Value, model: &str) -> bool {
-                match value {
-                    Value::String(value) => value == model,
-                    Value::Array(values) => {
-                        !values.is_empty() && values.iter().all(|v| matches_model(v, model))
-                    }
-                    _ => false,
-                }
-            }
-            if !matches_model(value, model) {
-                return Err(Failure::ReportedModelMismatch.into());
-            }
-        }
-    }
-    Ok(())
-}
 fn string<'a>(value: &'a Value, key: &'static str) -> Result<&'a str> {
     value
         .get(key)
@@ -1439,20 +1518,6 @@ fn index(value: &Value, key: &'static str) -> Result<usize> {
             .ok_or(protocol("field_unsigned_index").at_field(key))?,
     )
     .map_err(|_| protocol("index_out_of_range").at_field(key))
-}
-fn check_response(value: &Value, model: &str, status: &str) -> Result<()> {
-    if string(value, "model")? != model {
-        return Err(Failure::ReportedModelMismatch.into());
-    }
-    if string(value, "status")? != status
-        || value.get("error").is_some_and(|v| !v.is_null())
-        || value
-            .get("incomplete_details")
-            .is_some_and(|v| !v.is_null())
-    {
-        return Err(protocol("response_status_or_error_conflict"));
-    }
-    Ok(())
 }
 fn item_kind(value: &Value) -> Result<Kind> {
     match string(value, "type")? {
@@ -1483,7 +1548,9 @@ fn output_text(value: &Value) -> Result<&str> {
     string(value, "text")
 }
 fn annotations(value: &Value) -> Result<&[Value]> {
-    let Some(values) = value.get("annotations") else { return Ok(&[]); };
+    let Some(values) = value.get("annotations").filter(|v| !v.is_null()) else {
+        return Ok(&[]);
+    };
     let values = values.as_array().ok_or(protocol("annotations_not_array"))?;
     for value in values { annotation(value)?; }
     Ok(values)
@@ -1555,7 +1622,7 @@ fn message_content(value: &Value) -> Result<Option<&str>> {
     content.first().map(output_text).transpose()
 }
 fn reasoning_item(value: &Value, terminal: bool, allow_incomplete: bool) -> Result<()> {
-    if let Some(status) = value.get("status") {
+    if let Some(status) = value.get("status").filter(|v| !v.is_null()) {
         let incomplete = terminal && status.as_str() == Some("incomplete");
         if incomplete && !allow_incomplete {
             return Err(StreamFailure {
@@ -1564,12 +1631,16 @@ fn reasoning_item(value: &Value, terminal: bool, allow_incomplete: bool) -> Resu
                 field: None,
             });
         }
-        let expected = if terminal { "completed" } else { "in_progress" };
-        if !incomplete && status.as_str() != Some(expected) {
+        let ok = if terminal {
+            status.as_str() == Some("completed") || incomplete
+        } else {
+            matches!(status.as_str(), Some("in_progress" | "completed"))
+        };
+        if !ok {
             return Err(protocol("reasoning_status"));
         }
     }
-    if let Some(summary) = value.get("summary") {
+    if let Some(summary) = value.get("summary").filter(|v| !v.is_null()) {
         for part in summary
             .as_array()
             .ok_or(protocol("reasoning_summary_shape"))?
@@ -1582,7 +1653,7 @@ fn reasoning_item(value: &Value, terminal: bool, allow_incomplete: bool) -> Resu
     }
     Ok(())
 }
-fn usage(value: Option<&Value>) -> Result<Usage> {
+fn usage(value: Option<&Value>, relax_openrouter: bool) -> Result<Usage> {
     let Some(value) = value.filter(|v| !v.is_null()) else {
         return Ok(Usage::default());
     };
@@ -1594,6 +1665,14 @@ fn usage(value: Option<&Value>) -> Result<Usage> {
             .filter(|v| !v.is_null())
             .map(|v| v.as_u64().ok_or(protocol("usage_counter_invalid")))
             .transpose()
+    }
+    fn parse_usd(value: Option<&Value>) -> Option<f64> {
+        let raw = match value? {
+            Value::Number(n) => n.as_f64()?,
+            Value::String(s) => s.trim().parse::<f64>().ok()?,
+            _ => return None,
+        };
+        (raw.is_finite() && raw >= 0.0).then_some(raw)
     }
     let details = value.get("input_tokens_details").filter(|v| !v.is_null());
     if details.is_some_and(|v| !v.is_object()) {
@@ -1609,15 +1688,29 @@ fn usage(value: Option<&Value>) -> Result<Usage> {
     if output_details.is_some_and(|v| !v.is_object()) {
         return Err(protocol("usage_output_details_invalid"));
     }
-    let actual_cost_microusd = value
-        .get("cost")
-        .and_then(Value::as_f64)
+    let base_cost = parse_usd(value.get("cost"));
+    let byok_upstream = if value.get("is_byok").and_then(Value::as_bool) == Some(true) {
+        value
+            .get("cost_details")
+            .and_then(|d| parse_usd(d.get("upstream_inference_cost")))
+    } else {
+        None
+    };
+    let total_cost_usd = match (base_cost, byok_upstream) {
+        (Some(a), Some(b)) => Some(a + b),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    let actual_cost_microusd = total_cost_usd
         .filter(|c| c.is_finite() && *c >= 0.0)
         .map(|c| (c * 1_000_000.0).round() as u64);
-    let result = Usage {
+    let mut result = Usage {
         input_tokens: counter(value.get("input_tokens"))?,
         cached_input_tokens: counter(details.and_then(|v| v.get("cached_tokens")))?,
         cache_write_input_tokens: counter(details.and_then(|v| v.get("cache_write_tokens")))?,
+        cache_write_5m_input_tokens: None,
+        cache_write_1h_input_tokens: None,
         cache_write_30m_input_tokens: counter(writes.and_then(|v| v.get("ttl_30m_tokens")))?,
         cache_write_12h_input_tokens: counter(writes.and_then(|v| v.get("ttl_12h_tokens")))?,
         output_tokens: counter(value.get("output_tokens"))?,
@@ -1627,16 +1720,22 @@ fn usage(value: Option<&Value>) -> Result<Usage> {
     };
     if let (Some(cached), Some(input)) = (result.cached_input_tokens, result.input_tokens) {
         if cached > input {
-            return Err(protocol("cached_tokens_exceed_input"));
+            if relax_openrouter {
+                result.cached_input_tokens = Some(input);
+            } else {
+                return Err(protocol("cached_tokens_exceed_input"));
+            }
         }
     }
-    if let (Some(input), Some(output), Some(total)) = (
-        result.input_tokens,
-        result.output_tokens,
-        result.total_tokens,
-    ) {
-        if input.checked_add(output) != Some(total) {
-            return Err(protocol("usage_total_mismatch"));
+    if !relax_openrouter {
+        if let (Some(input), Some(output), Some(total)) = (
+            result.input_tokens,
+            result.output_tokens,
+            result.total_tokens,
+        ) {
+            if input.checked_add(output) != Some(total) {
+                return Err(protocol("usage_total_mismatch"));
+            }
         }
     }
     Ok(result)

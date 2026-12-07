@@ -390,7 +390,7 @@ fn build_builtin_community_benchmarks() -> Vec<HardwareBenchmarkProfile> {
             "nvidia-a100-80",
             "NVIDIA A100 (80GB HBM2e)",
             "gpu",
-            &[&["a100", "80"]],
+            &[&["a100", "80gb"], &["a100", "80g"], &["a100", "80"]],
             2039.0,
             0,
             SRC_CUDA,
@@ -1167,7 +1167,7 @@ fn build_builtin_community_benchmarks() -> Vec<HardwareBenchmarkProfile> {
             "apple-m3-ultra",
             "Apple M3 Ultra (800 GB/s Metal)",
             "apple_metal",
-            &[&["m3 ultra"]],
+            &[&["apple", "m3 ultra"]],
             800.0,
             0,
             SRC_APPLE,
@@ -1184,7 +1184,11 @@ fn build_builtin_community_benchmarks() -> Vec<HardwareBenchmarkProfile> {
             "apple-m1-m2-ultra",
             "Apple M1/M2 Ultra (800 GB/s Metal)",
             "apple_metal",
-            &[&["m2 ultra"], &["m1 ultra"], &["apple m", "ultra"]],
+            &[
+                &["apple", "m2 ultra"],
+                &["apple", "m1 ultra"],
+                &["apple", "ultra"],
+            ],
             800.0,
             0,
             SRC_APPLE,
@@ -1201,7 +1205,7 @@ fn build_builtin_community_benchmarks() -> Vec<HardwareBenchmarkProfile> {
             "apple-m4-max",
             "Apple M4 Max (546 GB/s Metal)",
             "apple_metal",
-            &[&["m4 max"]],
+            &[&["apple", "m4 max"]],
             546.0,
             0,
             SRC_APPLE,
@@ -1219,10 +1223,10 @@ fn build_builtin_community_benchmarks() -> Vec<HardwareBenchmarkProfile> {
             "Apple M1/M2/M3 Max (400 GB/s Metal)",
             "apple_metal",
             &[
-                &["m3 max"],
-                &["m2 max"],
-                &["m1 max"],
-                &["apple m", "max"],
+                &["apple", "m3 max"],
+                &["apple", "m2 max"],
+                &["apple", "m1 max"],
+                &["apple", "max"],
             ],
             400.0,
             0,
@@ -1240,7 +1244,7 @@ fn build_builtin_community_benchmarks() -> Vec<HardwareBenchmarkProfile> {
             "apple-m4-pro",
             "Apple M4 Pro (273 GB/s Metal)",
             "apple_metal",
-            &[&["m4 pro"]],
+            &[&["apple", "m4 pro"]],
             273.0,
             0,
             SRC_APPLE,
@@ -1256,7 +1260,7 @@ fn build_builtin_community_benchmarks() -> Vec<HardwareBenchmarkProfile> {
             "apple-m1-m2-pro",
             "Apple M1/M2 Pro (200 GB/s Metal)",
             "apple_metal",
-            &[&["m2 pro"], &["m1 pro"]],
+            &[&["apple", "m2 pro"], &["apple", "m1 pro"]],
             200.0,
             0,
             SRC_APPLE,
@@ -1272,7 +1276,7 @@ fn build_builtin_community_benchmarks() -> Vec<HardwareBenchmarkProfile> {
             "apple-m3-pro",
             "Apple M3 Pro (150 GB/s Metal)",
             "apple_metal",
-            &[&["m3 pro"], &["apple m", "pro"]],
+            &[&["apple", "m3 pro"], &["apple", "pro"]],
             150.0,
             0,
             SRC_APPLE,
@@ -1288,7 +1292,7 @@ fn build_builtin_community_benchmarks() -> Vec<HardwareBenchmarkProfile> {
             "apple-m4-base",
             "Apple M4 Base (120 GB/s Metal)",
             "apple_metal",
-            &[&["m4"]],
+            &[&["apple", "m4"]],
             120.0,
             0,
             SRC_APPLE,
@@ -1303,7 +1307,7 @@ fn build_builtin_community_benchmarks() -> Vec<HardwareBenchmarkProfile> {
             "apple-m2-m3-base",
             "Apple M2/M3 Base (100 GB/s Metal)",
             "apple_metal",
-            &[&["m3"], &["m2"]],
+            &[&["apple", "m3"], &["apple", "m2"]],
             100.0,
             0,
             SRC_APPLE,
@@ -1318,7 +1322,7 @@ fn build_builtin_community_benchmarks() -> Vec<HardwareBenchmarkProfile> {
             "apple-m1-base",
             "Apple M1 Base (68 GB/s Metal)",
             "apple_metal",
-            &[&["m1"], &["apple m"]],
+            &[&["apple", "m1"], &["apple"]],
             68.0,
             0,
             SRC_APPLE,
@@ -1612,6 +1616,15 @@ fn pattern_matches(haystack_lower: &str, patterns: &[Vec<String>]) -> bool {
         .any(|group| !group.is_empty() && group.iter().all(|tok| haystack_lower.contains(tok)))
 }
 
+fn pattern_matches_word_bounded(haystack_lower: &str, patterns: &[Vec<String>]) -> bool {
+    patterns.iter().any(|group| {
+        !group.is_empty()
+            && group.iter().all(|tok| {
+                super::hardware::contains_word(haystack_lower, &tok.to_ascii_lowercase())
+            })
+    })
+}
+
 /// Relative dequantization/GEMM kernel efficiency factors `(decode_factor, prefill_factor)`
 /// normalized to `Q4_K_M = (1.0, 1.0)`.
 ///
@@ -1778,7 +1791,7 @@ fn match_gpu_profile<'a>(
     let target_kind = if is_apple_metal { "apple_metal" } else { "gpu" };
 
     for p in profiles.iter().filter(|p| p.kind == target_kind) {
-        if pattern_matches(&lower, &p.match_patterns) {
+        if pattern_matches_word_bounded(&lower, &p.match_patterns) {
             return Some((p, true));
         }
     }

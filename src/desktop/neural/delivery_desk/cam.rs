@@ -1529,8 +1529,9 @@ impl Window {
 
     fn content(&mut self, ui: &mut Ui, actions: HeaderActions, height: f32) -> bool {
         if self.pending.is_some() {
+            let p = theme::palette(ui);
             ui.horizontal_wrapped(|ui| {
-                ui.spinner();
+                design::inline_calm_spinner(ui, 14.0, p.accent);
                 ui.label(if self.archive.is_some() {
                     "Plotting selected artwork and drills…"
                 } else {

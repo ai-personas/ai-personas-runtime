@@ -18,27 +18,44 @@ impl Store {
                 ));
             }
         }
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut meta = load_meta(&tx)?;
-        if meta.limits != self.limits {
-            return Err(StoreError::LimitsMismatch);
-        }
+        // Split heavy archive reads and decompression out of the writer lock
+        // into a coherent WAL read snapshot, then charge observed bytes against
+        // the latest metadata in a short IMMEDIATE transaction (even on read
+        // failure, preserving observational accounting).
         let mut inspected_bytes = 2 * META_CAPACITY;
-        let result = read_archives(&tx, ids, &mut inspected_bytes);
-        meta.ordinary.consumed.navigation_bytes = meta
-            .ordinary
-            .consumed
-            .navigation_bytes
-            .checked_add(inspected_bytes)
-            .ok_or(StoreError::Overflow("archive navigation accounting"))?;
-        meta.check_dimension(Resource::NavigationBytes, BudgetClass::Ordinary)?;
-        tx.execute(
-            "UPDATE store_meta SET data=?1 WHERE singleton=1",
-            [encode(&meta, META_CAPACITY)?],
-        )?;
-        tx.commit()?;
+        let result = {
+            let tx = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Deferred)?;
+            let meta = load_meta(&tx)?;
+            if meta.limits != self.limits {
+                return Err(StoreError::LimitsMismatch);
+            }
+            let result = read_archives(&tx, ids, &mut inspected_bytes);
+            tx.commit()?;
+            result
+        };
+        {
+            let tx = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut meta = load_meta(&tx)?;
+            if meta.limits != self.limits {
+                return Err(StoreError::LimitsMismatch);
+            }
+            meta.ordinary.consumed.navigation_bytes = meta
+                .ordinary
+                .consumed
+                .navigation_bytes
+                .checked_add(inspected_bytes)
+                .ok_or(StoreError::Overflow("archive navigation accounting"))?;
+            meta.check_dimension(Resource::NavigationBytes, BudgetClass::Ordinary)?;
+            tx.execute(
+                "UPDATE store_meta SET data=?1 WHERE singleton=1",
+                [encode(&meta, META_CAPACITY)?],
+            )?;
+            tx.commit()?;
+        }
         result
     }
 }

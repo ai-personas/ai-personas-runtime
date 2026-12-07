@@ -497,7 +497,13 @@ impl Runtime {
             "inputs":input::observed(&job)?,"state":retained.state,"result":outcome,
             "terminal_evidence":evidence_ref,"automatic_retry":false});
         let observation_id = observation_id(&job.invocation, "host_command_result", &job.operation);
-        if let Some(existing) = state.host_command_jobs[id].observation.as_ref() {
+        let existing_observation = state
+            .host_command_jobs
+            .get(id)
+            .ok_or_else(|| held("host command admission absent after reload"))?
+            .observation
+            .clone();
+        if let Some(existing) = existing_observation.as_ref() {
             require(
                 existing == &observation_id
                     && state
@@ -518,12 +524,22 @@ impl Runtime {
                 qualifications,
                 now,
             )?;
-            let observation = state.observations.get_mut(&observation_id).unwrap();
+            let observation = state
+                .observations
+                .get_mut(&observation_id)
+                .ok_or_else(|| held("host command observation absent after recording"))?;
             observation.qualification_sources = Some(job.qualification_sources.clone());
-            extend_exposure(observation.exposure.as_mut().unwrap(), &job.exposure);
+            let exposure = observation
+                .exposure
+                .as_mut()
+                .ok_or_else(|| held("host command observation exposure absent"))?;
+            extend_exposure(exposure, &job.exposure);
         }
         let result_source = retain_result(&mut state, id, &job, &payload)?;
-        let marker = state.host_command_jobs.get_mut(id).unwrap();
+        let marker = state
+            .host_command_jobs
+            .get_mut(id)
+            .ok_or_else(|| held("host command admission absent after reload"))?;
         marker.state = retained.state;
         marker.observation = Some(observation_id);
         marker.result_source = Some(result_source);

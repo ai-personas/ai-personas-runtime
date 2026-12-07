@@ -1055,28 +1055,6 @@ fn timeline_timestamp(
     }
 }
 
-fn is_display_safe(text: &str) -> bool {
-    text.chars().all(|c| {
-        c.is_ascii()
-            || matches!(
-                c,
-                '“' | '”' | '‘' | '’' | '—' | '–' | '…' | '·' | '×' | '•' | '°'
-                    | 'À'..='Ö' | 'Ø'..='ö' | 'ø'..='ÿ'
-            )
-    })
-}
-
-fn safe_display(text: &str, size: f32, color: Color32) -> RichText {
-    if is_display_safe(text) {
-        design::display(text, size).color(color)
-    } else {
-        RichText::new(text)
-            .size((size * 0.88_f32).max(13.0_f32))
-            .strong()
-            .color(color)
-    }
-}
-
 enum SwimlaneAction {
     FocusEvent(i64),
     ReleaseHold,
@@ -1469,23 +1447,46 @@ impl App {
 
     pub(super) fn show_activity_view(&mut self, ui: &mut Ui) -> bool {
         self.live_board.select_scope(&self.work);
+        let p = theme::palette(ui);
         let available = ui.available_width();
+        let compact_tabs = available < 580.0_f32;
+        let mut tabs: Vec<(View, &str, Option<usize>)> = vec![
+            (View::Live, if compact_tabs { "Live" } else { "Live stream" }, None),
+            (View::Work, if compact_tabs { "Brief" } else { "Brief & files" }, None),
+            (
+                View::Journal,
+                if compact_tabs { "Journal" } else { "Decision journal" },
+                None,
+            ),
+        ];
+        if !self.work.is_empty() {
+            let open = self
+                .home_index
+                .activity(&self.work)
+                .is_some_and(|a| a.phase == "open");
+            let waiting_n = self
+                .records("participation")
+                .iter()
+                .filter(|r| {
+                    open && r["body"]["work"] == self.work
+                        && work_status::current_wait(&r["body"])
+                })
+                .count();
+            tabs.push((
+                View::Status,
+                if compact_tabs { "Status" } else { "Work status" },
+                (waiting_n > 0).then_some(waiting_n),
+            ));
+        }
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
-            ui.selectable_value(&mut self.live_board.view, View::Live, "Live stream");
-            ui.selectable_value(&mut self.live_board.view, View::Work, "Brief & files");
-            ui.selectable_value(&mut self.live_board.view, View::Journal, "Decision journal")
-                .on_hover_text("Follow each persona’s assessment, remaining work and chosen next step.");
-            if !self.work.is_empty() {
-                let open = self.home_index.activity(&self.work).is_some_and(|a| a.phase == "open");
-                let n = self.records("participation").iter().filter(|r| open && r["body"]["work"] == self.work
-                    && work_status::current_wait(&r["body"])).count();
-                let label = if n > 0 && available >= 760.0_f32 {
-                    format!("Work status · {}", counted(n as u64, "waiting", "waiting"))
-                } else { "Work status".into() };
-                ui.selectable_value(&mut self.live_board.view, View::Status, label)
-                    .on_hover_text("See chosen waits, actual wake conditions and unfinished outcomes for this activity.");
-            }
+            design::segmented_tabs(
+                ui,
+                ("activity-view-tabs", &self.work),
+                &mut self.live_board.view,
+                &tabs,
+                Some(p.accent),
+            );
             let mut earlier = |ui: &mut Ui| {
                 if ui
                     .add_enabled(!self.work.is_empty(), egui::Button::new("Earlier work…").small())
@@ -3597,7 +3598,7 @@ impl App {
                                         if self.live_board.hold.is_some_and(|h| h.at == seq) {
                                             theme::badge(ui, &format!("#{seq}"), p.accent);
                                         }
-                                        ui.label(safe_display(&who, 17.5_f32, tint))
+                                        ui.label(design::safe_display(&who, 17.5_f32, tint))
                                             .on_hover_text(actor);
                                         let to = recipient(event);
                                         if broadcast {
@@ -3979,17 +3980,7 @@ impl App {
                     document::message_markdown(ui, text);
                 }
             } else {
-                let key = egui::Id::new((
-                    "timeline-message-preview",
-                    kind,
-                    s(event, "digest"),
-                    limit,
-                ));
-                let preview = ui.ctx().data_mut(|cache| {
-                    cache
-                        .get_temp_mut_or_insert_with(key, || document::excerpt(text, limit))
-                        .clone()
-                });
+                let preview = document::excerpt(text, limit);
                 let preview_size = if voice == TurnVoice::ToolAction {
                     12.5_f32
                 } else {

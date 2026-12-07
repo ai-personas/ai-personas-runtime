@@ -1836,60 +1836,7 @@ fn parse_stance_axis<'a>(raw: &str, contract: &'a FeatureContract) -> Option<&'a
 }
 
 fn is_boilerplate_effect(text: &str) -> bool {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-    let normalized: String = trimmed
-        .to_ascii_lowercase()
-        .trim_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace())
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if matches!(
-        normalized.as_str(),
-        "" | "none"
-            | "n/a"
-            | "na"
-            | "null"
-            | "nil"
-            | "tbd"
-            | "todo"
-            | "ok"
-            | "okay"
-            | "yes"
-            | "no"
-            | "same"
-            | "unchanged"
-            | "default"
-            | "normal"
-            | "standard"
-            | "nothing"
-            | "no effect"
-            | "no change"
-            | "not applicable"
-            | "no discretionary effect"
-            | "none applicable"
-            | "same as before"
-            | "no special effect"
-            | "continue as normal"
-            | "proceed normally"
-            | "business as usual"
-            | "standard behavior"
-    ) {
-        return true;
-    }
-    let alnum_chars = trimmed.chars().filter(|c| c.is_alphanumeric()).count();
-    let has_non_ascii_alpha = trimmed.chars().any(|c| !c.is_ascii() && c.is_alphabetic());
-    if has_non_ascii_alpha {
-        alnum_chars < 6
-    } else {
-        let words = trimmed
-            .split(|c: char| c.is_whitespace() || matches!(c, '—' | '–' | '/' | ';' | ','))
-            .filter(|w| w.chars().any(|c| c.is_alphanumeric()))
-            .count();
-        words < 3 || alnum_chars < 10
-    }
+    !text.chars().any(char::is_alphanumeric)
 }
 
 fn validate_character_stance(
@@ -2084,113 +2031,6 @@ fn validate_character_stance(
                         return Err(failure(format!(
                             "character_stance.leading_drives omits all of your strongest active drives in character_state ({top_list}); include at least one active drive >= +0.65 in leading_drives"
                         )));
-                    }
-                    if let Continuation::Stop { reason } = &decision.continuation {
-                        if decision.operations.is_empty()
-                            && !matches!(decision.work.status, Judgment::SharedSufficient)
-                        {
-                            const FORWARD_THRESHOLDS: [(&str, f64); 3] = [
-                                ("persistence", 0.60),
-                                ("exploration", 0.55),
-                                ("initiative", 0.60),
-                            ];
-                            let mut active_forward: Vec<(&str, f64)> = FORWARD_THRESHOLDS
-                                .iter()
-                                .filter_map(|&(axis, threshold)| {
-                                    values
-                                        .get(axis)
-                                        .copied()
-                                        .filter(|&val| val >= threshold)
-                                        .map(|val| (axis, val))
-                                })
-                                .collect();
-                            active_forward
-                                .sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-                            if !active_forward.is_empty() {
-                                let acknowledged_forward = active_forward
-                                    .iter()
-                                    .any(|(axis, _)| leading.contains(axis));
-                                let reason_too_short = reason.trim().chars().count() < 40;
-                                if !acknowledged_forward || reason_too_short {
-                                    let drive_list = active_forward
-                                        .iter()
-                                        .map(|(axis, val)| format!("{axis} ({val:+.2})"))
-                                        .collect::<Vec<_>>()
-                                        .join(", ");
-                                    return Err(failure(format!(
-                                        "Your active character_state strongly pulls toward continuing/exploring via {drive_list}, yet this decision chooses stop with no operations while work.status is not shared_sufficient. Either continue autonomously with continuation.kind=\"ready\" (or a constructive operation), or—if stopping genuinely fits best—acknowledge at least one of those active forward drives in character_stance.leading_drives and explicitly explain in character_stance.discretionary_effect and continuation.reason (>= 40 characters) why stopping overrides that pull."
-                                    )));
-                                }
-                            }
-                            let core_need_unsolved = snapshot.data["decision_continuity"]
-                                ["core_need_standing"]["original_need_satisfied_delivery_exists"]
-                                .as_bool()
-                                .map(|satisfied| !satisfied)
-                                .unwrap_or_else(|| {
-                                    snapshot.data["decision_continuity"]["room_activity"]
-                                        ["claimed_complete_deliveries_count"]
-                                        .as_u64()
-                                        == Some(0)
-                                });
-                            if snapshot.development_version >= 21
-                                && core_need_unsolved
-                                && snapshot.data["decision_continuity"]["work_choice_on_wait"]
-                                    .is_string()
-                            {
-                                let exploration = values
-                                    .get("exploration")
-                                    .copied()
-                                    .unwrap_or(f64::NEG_INFINITY);
-                                let persistence = values
-                                    .get("persistence")
-                                    .copied()
-                                    .unwrap_or(f64::NEG_INFINITY);
-                                let initiative = values
-                                    .get("initiative")
-                                    .copied()
-                                    .unwrap_or(f64::NEG_INFINITY);
-                                if exploration >= 0.50
-                                    && (persistence >= 0.60 || initiative >= 0.60)
-                                {
-                                    let acknowledges_exploration = leading.contains("exploration");
-                                    let has_concrete_work_choice =
-                                        decision.work_choice.as_ref().is_some_and(|wc| {
-                                            match &wc.independent {
-                                                IndependentWork::NoneIdentified { reason }
-                                                | IndependentWork::Defer { reason, .. } => {
-                                                    reason.trim().chars().count() >= 60
-                                                }
-                                                IndependentWork::Pursue { .. } => false,
-                                            }
-                                        });
-                                    if !acknowledges_exploration || !has_concrete_work_choice {
-                                        let mut forward_parts = Vec::new();
-                                        if persistence >= 0.60 {
-                                            forward_parts
-                                                .push(format!("persistence ({persistence:+.2})"));
-                                        }
-                                        if initiative >= 0.60 {
-                                            forward_parts
-                                                .push(format!("initiative ({initiative:+.2})"));
-                                        }
-                                        let forward_summary = forward_parts.join(" / ");
-                                        let partial_note = if snapshot.data["decision_continuity"]
-                                            ["room_activity"]["partial_deliveries_count"]
-                                            .as_u64()
-                                            .unwrap_or(0)
-                                            > 0
-                                        {
-                                            " (only partial checkpoints)"
-                                        } else {
-                                            ""
-                                        };
-                                        return Err(failure(format!(
-                                            "Your active exploration ({exploration:+.2}) and {forward_summary} remain strong while original_need still has no complete delivery{partial_note}. Either pivot to a genuinely different hypothesis, framework, method, or prototype with continuation.kind=\"ready\", or acknowledge \"exploration\" in character_stance.leading_drives and provide work_choice (open_result, basis, and independent.kind=\"none_identified\" or \"defer\" with reason >= 60 characters) explaining concretely why no distinct exploratory pivot is worthwhile right now."
-                                        )));
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
             }
@@ -2467,6 +2307,8 @@ fn validate_wait_can_end(
             "work.request" => op.input["invitees"]
                 .as_array()
                 .is_some_and(|a| !a.is_empty()),
+            "work.respond" => super::activity_requests::has_open_child_activity(db, &snapshot.work)
+                .unwrap_or(false),
             "peer.invite" => op.input["persona"].as_str().is_some_and(|peer| {
                 if peer == snapshot.actor
                     || store::stopped(db, &snapshot.work, peer)
@@ -2482,57 +2324,22 @@ fn validate_wait_can_end(
                     true
                 }
             }),
-            "peer.message" => op.input["to"].as_str().is_some_and(|to| {
-                if to == "*" {
-                    waiting_peers
-                        .iter()
-                        .any(|(id, cont)| peer_woken_by_event(id, cont, "message", "*"))
-                } else if to != "user" && to != snapshot.actor {
-                    waiting_peers
-                        .iter()
-                        .find(|(id, _)| id.as_str() == to)
-                        .is_some_and(|(id, cont)| peer_woken_by_event(id, cont, "message", to))
-                } else {
-                    false
-                }
+            _ => waiting_peers.iter().any(|(peer_id, cont)| {
+                let Some((kind, target, pub_kind)) =
+                    super::peer_wait::op_event_for_peer(db, op, peer_id)
+                else {
+                    return false;
+                };
+                peer_woken_by_event(peer_id, cont, kind, &target)
+                    || pub_kind.is_some_and(|pk| peer_woken_by_pub(cont, pk))
             }),
-            "work.respond" => super::activity_requests::has_open_child_activity(db, &snapshot.work)
-                .unwrap_or(false),
-            "peer.respond" => waiting_peers
-                .iter()
-                .any(|(id, cont)| peer_woken_by_event(id, cont, "invitation_response", "*")),
-            "work.handoff" => match op.input["kind"].as_str() {
-                Some("offer") => op.input["to"].as_str().is_some_and(|to| {
-                    waiting_peers
-                        .iter()
-                        .find(|(id, _)| id.as_str() == to)
-                        .is_some_and(|(id, cont)| {
-                            peer_woken_by_event(id, cont, "handoff_offered", to)
-                        })
-                }),
-                _ => waiting_peers
-                    .iter()
-                    .any(|(id, cont)| peer_woken_by_event(id, cont, "handoff_resolved", "*")),
-            },
-            "work.propose_agreement" => waiting_peers
-                .iter()
-                .any(|(id, cont)| peer_woken_by_event(id, cont, "agreement_proposed", "*")),
-            "work.agreement_position" => waiting_peers
-                .iter()
-                .any(|(id, cont)| peer_woken_by_event(id, cont, "agreement_response", "*")),
-            "result.review" => waiting_peers.iter().any(|(id, cont)| {
-                peer_woken_by_event(id, cont, "package_review", "*")
-                    || peer_woken_by_pub(cont, "package_review")
-            }),
-            "result.deliver" => waiting_peers.iter().any(|(id, cont)| {
-                peer_woken_by_event(id, cont, "delivery", "*")
-                    || peer_woken_by_pub(cont, "delivery")
-            }),
-            _ => false,
         }
     });
     let settlement_prefix = format!("participation:{}/{}@", snapshot.work, snapshot.actor);
-    let wakes_settled_watcher = !decision.operations.is_empty()
+    let wakes_settled_watcher = decision
+        .operations
+        .iter()
+        .any(super::peer_wait::is_mutating_or_peer_visible_op)
         && waiting_peers.iter().any(|(_, cont)| {
             cont["on_peer_settled"]
                 .as_array()
@@ -2679,7 +2486,7 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
                     }
                 }
             }
-            super::peer_wait::validate_with_ops(snapshot, on_peer_settled, on_peer_publication, &decision.operations)?;
+            super::peer_wait::validate_with_ops(db, snapshot, on_peer_settled, on_peer_publication, &decision.operations)?;
             if on_events.iter().any(|kind|kind.trim().is_empty()) {return Err(failure("Use nonblank event kinds for wait.on_events"));}
             validate_wait_can_end(db, snapshot, decision, *wake_at_unix, on_events)?;
         }

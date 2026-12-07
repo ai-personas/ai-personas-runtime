@@ -144,17 +144,32 @@ fn calm_utc(raw: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    if let Some((date, rest)) = trimmed.split_once('T') {
-        let time = rest
-            .trim_end_matches('Z')
-            .split('.')
-            .next()
-            .unwrap_or(rest);
+    let bytes = trimmed.as_bytes();
+    let is_iso_date_t = bytes.len() > 10
+        && bytes[10] == b'T'
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[0..4].iter().all(u8::is_ascii_digit)
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[8..10].iter().all(u8::is_ascii_digit);
+    if is_iso_date_t {
+        let date = &trimmed[..10];
+        let rest = trimmed[11..].trim();
+        let no_tz = rest
+            .strip_suffix("UTC")
+            .or_else(|| rest.strip_suffix("utc"))
+            .unwrap_or(rest)
+            .trim_end()
+            .trim_end_matches(['Z', 'z']);
+        let time = no_tz.split('.').next().unwrap_or(no_tz);
         let hm = if time.len() >= 5 && time.is_char_boundary(5) {
             &time[..5]
         } else {
             time
         };
+        if hm.is_empty() {
+            return date.to_owned();
+        }
         return format!("{date} {hm} UTC");
     }
     trimmed.to_owned()
@@ -190,7 +205,7 @@ fn notice_plate(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0_f32;
                 if loading {
-                    ui.spinner();
+                    design::inline_calm_spinner(ui, 15.0_f32, tone.unwrap_or(p.accent));
                 }
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 3.0_f32;

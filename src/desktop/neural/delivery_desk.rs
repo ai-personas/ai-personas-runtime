@@ -207,6 +207,7 @@ struct File {
 struct Package {
     body: Value,
     reference: String,
+    digest: Option<String>,
     files: Vec<File>,
     by_reference: BTreeMap<String, usize>,
     paths: Arc<BTreeMap<PathBuf, String>>,
@@ -264,11 +265,18 @@ impl Package {
                 .collect(),
         );
         let group_counts = package_group_counts(&files);
-        let issued = app.indexed_issue(&reference, body)
+        let issue_event = app.indexed_issue(&reference, body);
+        let issued = issue_event
             .and_then(|e| e["created_utc"].as_str())
             .map(str::to_owned);
+        let digest = issue_event
+            .and_then(|e| e["digest"].as_str())
+            .filter(|d| !d.is_empty())
+            .map(str::to_owned)
+            .or_else(|| files.first().and_then(|f| f.digest.clone()));
         Self {
             body: body.clone(),
+            digest,
             requests: requests::using_edition(app, &reference),
             briefs: app.records("work").iter().enumerate()
                 .filter_map(|(i, w)| (w["body"]["from_edition"] == reference).then_some(i)).collect(),
@@ -2231,132 +2239,247 @@ impl App {
                         }
                     });
                     ui.add_space(6.0_f32);
+                    // Consolidated 3-control tactile hero strip: [Export ▾] · [Feedback] · [···]
+                    enum HeroAction {
+                        SaveHandoff,
+                        SaveFilesZip,
+                        SaveMember(String, String, String),
+                        Feedback,
+                        NewBrief,
+                        SelectFile(usize),
+                        FileOrigins,
+                        CompareZips,
+                    }
+                    let mut hero_action: Option<HeroAction> = None;
+                    let single = match p.files.as_slice() {
+                        [file] => Some(file),
+                        _ => None,
+                    };
+                    let export_target = single.or_else(|| p.files.get(self.delivery_desk.selected));
+                    let has_md = p.files.iter().any(|f| f.format.markdown());
+                    let has_zip = p.files.iter().any(|f| f.format.archive());
+
                     ui.horizontal_wrapped(|ui| {
-                        let single = match p.files.as_slice() {
-                            [file] => Some(file),
-                            _ => None,
-                        };
-                        if let Some(file) = single {
-                            let label = if file.format.archive() {
-                                "Save original ZIP…"
-                            } else {
-                                "Save original file…"
-                            };
-                            if ui
-                                .add_enabled(file.digest.is_some(), theme::primary(label))
-                                .on_hover_text(format!("Save {} exactly as issued.", file.path))
-                                .on_disabled_hover_text(
-                                    "This edition’s byte reference is unavailable.",
-                                )
-                                .clicked()
-                            {
-                                if let Some(digest) = &file.digest {
-                                    self.save_package_member(
-                                        &p.reference,
-                                        &file.reference,
-                                        &file.path,
-                                        digest,
-                                        None,
-                                    );
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+
+                        // 1. Primary split-menu [Export ▾]
+                        let export_btn = theme::primary_btn(ui, "Export ▾")
+                            .on_hover_text("Save handoff sheet, files ZIP, or individual issued file");
+                        egui::Popup::from_toggle_button_response(&export_btn)
+                            .id(ui.make_persistent_id(("delivery-hero-export", &p.reference)))
+                            .gap(4.0_f32)
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                            .width(216.0_f32)
+                            .show(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0_f32;
+                                if ui
+                                    .add(
+                                        egui::Button::new("Save handoff…")
+                                            .frame(false)
+                                            .min_size(egui::vec2(ui.available_width(), 24.0_f32)),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(
+                                        "Save the printable delivery sheet and its files together.",
+                                    )
+                                    .clicked()
+                                {
+                                    hero_action = Some(HeroAction::SaveHandoff);
+                                    ui.close();
                                 }
-                            }
-                        }
-                        if ui
-                            .add(if single.is_some() {
-                                egui::Button::new("Save handoff…")
-                            } else {
-                                theme::primary("Save handoff…")
-                            })
-                            .on_hover_text(
-                                "Save the printable delivery sheet and its files together.",
-                            )
-                            .clicked()
-                        {
-                            self.save_delivery_handoff(&p.reference, title, p.files.len());
-                        }
-                        if p.files.len() > 1
-                            && ui
-                                .button("Save files ZIP…")
-                                .on_hover_text("Collect all the issued files into a ZIP.")
-                                .clicked()
-                        {
-                            self.export_package(&p.reference, title);
-                        }
-                        if ui
-                            .button("Send feedback…")
+                                if p.files.len() > 1
+                                    && ui
+                                        .add(
+                                            egui::Button::new("Save files ZIP…")
+                                                .frame(false)
+                                                .min_size(egui::vec2(
+                                                    ui.available_width(),
+                                                    24.0_f32,
+                                                )),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text("Collect all the issued files into a ZIP.")
+                                        .clicked()
+                                {
+                                    hero_action = Some(HeroAction::SaveFilesZip);
+                                    ui.close();
+                                }
+                                if let Some(file) = export_target {
+                                    let file_label = if single.is_some() {
+                                        if file.format.archive() {
+                                            "Save original ZIP…"
+                                        } else {
+                                            "Save file…"
+                                        }
+                                    } else {
+                                        "Save selected file…"
+                                    };
+                                    if ui
+                                        .add_enabled(
+                                            file.digest.is_some(),
+                                            egui::Button::new(file_label)
+                                                .frame(false)
+                                                .min_size(egui::vec2(
+                                                    ui.available_width(),
+                                                    24.0_f32,
+                                                )),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(format!("Save {} exactly as issued.", file.path))
+                                        .on_disabled_hover_text(
+                                            "This edition’s byte reference is unavailable.",
+                                        )
+                                        .clicked()
+                                    {
+                                        if let Some(digest) = &file.digest {
+                                            hero_action = Some(HeroAction::SaveMember(
+                                                file.reference.clone(),
+                                                file.path.clone(),
+                                                digest.clone(),
+                                            ));
+                                        }
+                                        ui.close();
+                                    }
+                                }
+                            });
+
+                        // 2. Secondary tactile [Feedback]
+                        if theme::ghost_btn(ui, "Feedback")
                             .on_hover_text(format!(
                                 "Write to {owner_label} about this delivery revision."
                             ))
                             .clicked()
                         {
+                            hero_action = Some(HeroAction::Feedback);
+                        }
+
+                        // 3. Quiet overflow [···]
+                        let more_btn =
+                            theme::ghost_btn(ui, "···").on_hover_text("More edition actions");
+                        egui::Popup::from_toggle_button_response(&more_btn)
+                            .id(ui.make_persistent_id(("delivery-hero-more", &p.reference)))
+                            .gap(4.0_f32)
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                            .width(230.0_f32)
+                            .show(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0_f32;
+                                if ui
+                                    .add(
+                                        egui::Button::new("New brief from edition…")
+                                            .frame(false)
+                                            .min_size(egui::vec2(ui.available_width(), 24.0_f32)),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(
+                                        "Start a separate activity with this exact edition as its source.",
+                                    )
+                                    .clicked()
+                                {
+                                    hero_action = Some(HeroAction::NewBrief);
+                                    ui.close();
+                                }
+                                if !p.files.is_empty()
+                                    && ui
+                                        .add(
+                                            egui::Button::new("File origins…")
+                                                .frame(false)
+                                                .min_size(egui::vec2(
+                                                    ui.available_width(),
+                                                    24.0_f32,
+                                                )),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(
+                                            "See where the files came from and which earlier deliveries contain the same revisions",
+                                        )
+                                        .clicked()
+                                {
+                                    hero_action = Some(HeroAction::FileOrigins);
+                                    ui.close();
+                                }
+                                if has_zip
+                                    && ui
+                                        .add(
+                                            egui::Button::new("Compare ZIPs…")
+                                                .frame(false)
+                                                .min_size(egui::vec2(
+                                                    ui.available_width(),
+                                                    24.0_f32,
+                                                )),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(
+                                            "Compare the file bytes inside two ZIPs from issued editions",
+                                        )
+                                        .clicked()
+                                {
+                                    hero_action = Some(HeroAction::CompareZips);
+                                    ui.close();
+                                }
+                                if has_md {
+                                    ui.separator();
+                                    ui.label(
+                                        RichText::new("Read document…")
+                                            .small()
+                                            .color(colors.muted),
+                                    );
+                                    egui::ScrollArea::vertical()
+                                        .id_salt(("delivery-hero-read-doc", &p.reference))
+                                        .max_height(210.0_f32)
+                                        .show(ui, |ui| {
+                                            for (i, f) in p
+                                                .files
+                                                .iter()
+                                                .enumerate()
+                                                .filter(|(_, f)| f.format.markdown())
+                                            {
+                                                if ui
+                                                    .add(
+                                                        egui::Button::selectable(false, &f.path)
+                                                            .wrap(),
+                                                    )
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .on_hover_text(&f.reference)
+                                                    .clicked()
+                                                {
+                                                    hero_action = Some(HeroAction::SelectFile(i));
+                                                    ui.close();
+                                                }
+                                            }
+                                        });
+                                }
+                            });
+                    });
+
+                    match hero_action {
+                        Some(HeroAction::SaveHandoff) => {
+                            self.save_delivery_handoff(&p.reference, title, p.files.len());
+                        }
+                        Some(HeroAction::SaveFilesZip) => {
+                            self.export_package(&p.reference, title);
+                        }
+                        Some(HeroAction::SaveMember(ref_id, path, digest)) => {
+                            self.save_package_member(&p.reference, &ref_id, &path, &digest, None);
+                        }
+                        Some(HeroAction::Feedback) => {
                             self.open_delivery_feedback(&p.reference, work, owner, title);
                         }
-                        if ui
-                            .button("New brief from edition…")
-                            .on_hover_text(
-                                "Start a separate activity with this exact edition as its source. Choose who to invite.",
-                            )
-                            .clicked()
-                        {
+                        Some(HeroAction::NewBrief) => {
                             self.dialog = Some(Dialog::from_edition(&p.reference, title, owner));
                         }
-                        let has_md = p.files.iter().any(|f| f.format.markdown());
-                        let has_zip = p.files.iter().any(|f| f.format.archive());
-                        if has_md || !p.files.is_empty() || has_zip {
-                            ui.separator();
+                        Some(HeroAction::SelectFile(i)) => {
+                            self.delivery_desk.selected = i;
+                            self.delivery_desk.focus_preview = true;
+                            self.delivery_desk.document_trail.clear();
                         }
-                        if has_md {
-                            ui.menu_button("Read document…", |ui| {
-                                ui.set_max_width(
-                                    (ui.ctx().content_rect().width() - 40.0_f32)
-                                        .clamp(170.0_f32, 600.0_f32),
-                                );
-                                ui.small("Markdown files in this edition");
-                                egui::ScrollArea::vertical()
-                                    .id_salt("delivery-desk-read-document")
-                                    .max_height(270.0_f32)
-                                    .show(ui, |ui| {
-                                        for (i, f) in p
-                                            .files
-                                            .iter()
-                                            .enumerate()
-                                            .filter(|(_, f)| f.format.markdown())
-                                        {
-                                            if ui
-                                                .add(egui::Button::selectable(false, &f.path).wrap())
-                                                .on_hover_text(&f.reference)
-                                                .clicked()
-                                            {
-                                                self.delivery_desk.selected = i;
-                                                self.delivery_desk.focus_preview = true;
-                                                self.delivery_desk.document_trail.clear();
-                                                ui.close();
-                                            }
-                                        }
-                                    });
-                            });
-                        }
-                        if !p.files.is_empty()
-                            && ui
-                                .link("File origins…")
-                                .on_hover_text(
-                                    "See where the files came from and which earlier deliveries contain the same revisions",
-                                )
-                                .clicked()
-                        {
+                        Some(HeroAction::FileOrigins) => {
                             self.delivery_desk.origins = Some(origins::Window::default());
                         }
-                        if has_zip
-                            && ui
-                                .link("Compare ZIPs…")
-                                .on_hover_text(
-                                    "Compare the file bytes inside two ZIPs from issued editions",
-                                )
-                                .clicked()
-                        {
+                        Some(HeroAction::CompareZips) => {
                             self.delivery_desk.compare = Some(compare::Window::new(self, p));
                         }
-                    });
+                        None => {}
+                    }
                 }
             })
             .response;
@@ -2389,7 +2512,292 @@ impl App {
         if let Some(person) = open_issuer {
             self.show_person(&person);
         }
+        ui.add_space(4.0_f32);
+        if let Some(ribbon_jump) = self.provenance_trail_ribbon(ui, p, compact_pane) {
+            jump = Some(ribbon_jump);
+        }
         jump
+    }
+
+    /// Calm, clickable single-strip Provenance Trail Ribbon directly beneath the Delivery Folio header:
+    /// `[● Persona] ──▶ [Work Rev] ──▶ [✓ Checks / Review] ──▶ [Edition #e · sha256:…]`
+    fn provenance_trail_ribbon(
+        &mut self,
+        ui: &mut Ui,
+        p: &Package,
+        compact_pane: bool,
+    ) -> Option<Jump> {
+        let colors = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
+        let owner = s(&p.body, "owner");
+        let work = s(&p.body, "work");
+        let owner_label = self.label(owner).to_owned();
+        let owner_hue = if owner.starts_with("operator:") {
+            colors.muted
+        } else {
+            persona_color(owner)
+        };
+        let work_title = self.work_name(work);
+        let work_rev = self
+            .records("work")
+            .iter()
+            .find(|w| w["reference"]["id"].as_str() == Some(work))
+            .and_then(|w| w["reference"]["revision"].as_i64());
+        let work_node_label = match work_rev {
+            Some(r) if compact_pane => format!("Work r{r}"),
+            Some(r) => format!("{} · r{r}", widgets::short_text(&work_title, 18)),
+            None => widgets::short_text(&work_title, if compact_pane { 14 } else { 20 }),
+        };
+
+        let check_tally = self.cached_active_check_tally(&p.reference);
+        let operator_accepted =
+            self.snapshot.status["delivery_reviews"][&p.reference]["accepted"].as_bool();
+        let (check_label, check_tone, check_hover) = if check_tally.issues > 0 {
+            let tone = if check_tally.passed > 0 {
+                theme::ACCENT
+            } else {
+                widgets::PEER_CONCERN_COLOR
+            };
+            (
+                format!("! {}/{} checks", check_tally.issues, check_tally.total),
+                tone,
+                "Receiving check recorded an issue · Click to open Checks & reviews".to_owned(),
+            )
+        } else if check_tally.all_passed() && operator_accepted == Some(true) {
+            (
+                if compact_pane {
+                    "✓ Verified".to_owned()
+                } else {
+                    format!("✓ {} checks · Accepted", check_tally.passed)
+                },
+                theme::GREEN,
+                "All receiving checks passed and operator accepted · Click to inspect".to_owned(),
+            )
+        } else if check_tally.all_passed() {
+            (
+                format!("✓ {} passed", check_tally.passed),
+                theme::GREEN,
+                "All recorded receiving checks passed · Click to inspect Checks & reviews"
+                    .to_owned(),
+            )
+        } else if operator_accepted == Some(true) {
+            (
+                "✓ Accepted".to_owned(),
+                theme::BLUE,
+                "Operator accepted this edition · Click to inspect Checks & reviews".to_owned(),
+            )
+        } else if operator_accepted == Some(false) {
+            (
+                "! Changes req.".to_owned(),
+                widgets::PEER_CONCERN_COLOR,
+                "Operator requested changes · Click to inspect Checks & reviews".to_owned(),
+            )
+        } else if check_tally.total > 0 {
+            (
+                counted(check_tally.total as u64, "check", "checks"),
+                TEAL,
+                "Recorded receiving checks · Click to inspect Checks & reviews".to_owned(),
+            )
+        } else {
+            (
+                if compact_pane {
+                    "Review".to_owned()
+                } else {
+                    "Awaiting checks".to_owned()
+                },
+                colors.muted,
+                "No checks recorded yet · Click to open Checks & reviews".to_owned(),
+            )
+        };
+
+        let active_digest = p
+            .files
+            .get(self.delivery_desk.selected)
+            .and_then(|f| f.digest.as_deref())
+            .or(p.digest.as_deref());
+        let ed_rev = revision(&p.reference).unwrap_or("1");
+        let edition_label = match active_digest.filter(|d| !d.is_empty()) {
+            Some(d) => {
+                let short: String = d.chars().take(8).collect();
+                if compact_pane {
+                    format!("#{ed_rev} · {short}")
+                } else {
+                    format!("Edition #{ed_rev} · sha256:{short}")
+                }
+            }
+            None => format!("Edition #{ed_rev}"),
+        };
+        let edition_hover = match active_digest.filter(|d| !d.is_empty()) {
+            Some(d) => format!(
+                "{}\nsha256:{d}\nClick to inspect file origins & provenance",
+                p.reference
+            ),
+            None => format!("{}\nClick to inspect provenance & manifest", p.reference),
+        };
+
+        enum TrailClick {
+            Persona,
+            Work,
+            Checks,
+            Origins,
+        }
+        let mut clicked_node: Option<TrailClick> = None;
+
+        let ribbon_node = |ui: &mut Ui,
+                           label: &str,
+                           tone: Color32,
+                           dot: Option<Color32>,
+                           mono: bool,
+                           hover: &str|
+         -> bool {
+            let fill = colors
+                .panel
+                .lerp_to_gamma(tone, if dark { 0.14_f32 } else { 0.08_f32 });
+            let ink = colors.ink_on(tone, fill);
+            let border = colors
+                .hairline
+                .lerp_to_gamma(ink, if dark { 0.32_f32 } else { 0.24_f32 });
+            let rich = if mono {
+                RichText::new(label).monospace().size(10.0_f32).color(ink)
+            } else {
+                RichText::new(label).size(10.5_f32).strong().color(ink)
+            };
+            let galley = egui::WidgetText::from(rich).into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::TextStyle::Small,
+            );
+            let pad_l = if dot.is_some() { 14.0_f32 } else { 6.5_f32 };
+            let pad_r = 6.5_f32;
+            let sz = egui::vec2(
+                (galley.size().x + pad_l + pad_r).ceil(),
+                (galley.size().y + 5.0_f32).ceil().max(19.0_f32),
+            );
+            let (rect, resp) = ui.allocate_exact_size(sz, egui::Sense::click());
+            let hovered = resp.hovered();
+            let bg = if hovered {
+                fill.lerp_to_gamma(colors.hover, if dark { 0.35_f32 } else { 0.40_f32 })
+            } else {
+                fill
+            };
+            let st = Stroke::new(
+                if hovered { 1.0_f32 } else { 0.75_f32 },
+                if hovered { ink } else { border },
+            );
+            let painter = ui.painter();
+            painter.rect(rect, 5, bg, st, egui::StrokeKind::Inside);
+            if let Some(dc) = dot {
+                let d_ink = colors.ink_on(dc, bg);
+                let c = egui::pos2(rect.left() + 7.5_f32, rect.center().y);
+                painter.circle_filled(c, 3.6_f32, d_ink.gamma_multiply(0.22_f32));
+                painter.circle_filled(c, 2.2_f32, d_ink);
+            }
+            let gh = galley.size().y;
+            painter.galley(
+                egui::pos2(rect.left() + pad_l, rect.center().y - gh * 0.5_f32),
+                galley,
+                ink,
+            );
+            resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(hover)
+                .clicked()
+        };
+
+        let paint_arrow = |ui: &mut Ui| {
+            let (r, _) = ui.allocate_exact_size(egui::vec2(12.0_f32, 16.0_f32), egui::Sense::hover());
+            let col = colors.muted.gamma_multiply(if dark { 0.62_f32 } else { 0.58_f32 });
+            let cy = r.center().y;
+            let x0 = r.left() + 1.0_f32;
+            let x1 = r.right() - 2.0_f32;
+            let p = ui.painter();
+            p.line_segment([egui::pos2(x0, cy), egui::pos2(x1, cy)], Stroke::new(1.0_f32, col));
+            p.line_segment(
+                [egui::pos2(x1 - 3.0_f32, cy - 2.6_f32), egui::pos2(x1, cy)],
+                Stroke::new(1.0_f32, col),
+            );
+            p.line_segment(
+                [egui::pos2(x1 - 3.0_f32, cy + 2.6_f32), egui::pos2(x1, cy)],
+                Stroke::new(1.0_f32, col),
+            );
+        };
+
+        egui::Frame::new()
+            .fill(colors.field)
+            .stroke(Stroke::new(0.8_f32, colors.hairline))
+            .corner_radius(7)
+            .inner_margin(egui::Margin::symmetric(7, 4))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(2.5_f32, 4.0_f32);
+                    let persona_disp = widgets::short_text(
+                        &owner_label,
+                        if compact_pane { 13 } else { 20 },
+                    );
+                    if ribbon_node(
+                        ui,
+                        &persona_disp,
+                        owner_hue,
+                        Some(owner_hue),
+                        false,
+                        &format!("Open {owner_label}'s profile ({owner})"),
+                    ) {
+                        clicked_node = Some(TrailClick::Persona);
+                    }
+                    paint_arrow(ui);
+                    if ribbon_node(
+                        ui,
+                        &work_node_label,
+                        colors.muted,
+                        None,
+                        true,
+                        &format!("Open activity: {work_title}\n{work}"),
+                    ) {
+                        clicked_node = Some(TrailClick::Work);
+                    }
+                    paint_arrow(ui);
+                    if ribbon_node(ui, &check_label, check_tone, None, true, &check_hover) {
+                        clicked_node = Some(TrailClick::Checks);
+                    }
+                    paint_arrow(ui);
+                    if ribbon_node(
+                        ui,
+                        &edition_label,
+                        TEAL,
+                        None,
+                        true,
+                        &edition_hover,
+                    ) {
+                        clicked_node = Some(TrailClick::Origins);
+                    }
+                });
+            });
+
+        match clicked_node {
+            Some(TrailClick::Persona) => {
+                if !owner.is_empty() {
+                    self.show_person(owner);
+                }
+                None
+            }
+            Some(TrailClick::Work) => {
+                if !work.is_empty() {
+                    self.open_home_activity(work);
+                }
+                None
+            }
+            Some(TrailClick::Checks) => Some(Jump::Updates),
+            Some(TrailClick::Origins) => {
+                if !p.files.is_empty() {
+                    self.delivery_desk.origins = Some(origins::Window::default());
+                    None
+                } else {
+                    Some(Jump::Files)
+                }
+            }
+            None => None,
+        }
     }
 
     fn detail_ledger(&mut self, ui: &mut Ui, p: &Package, compact_tabs: bool) {
@@ -2632,7 +3040,8 @@ impl App {
             ui.add_space(6.0_f32);
             if self.snapshot.status.is_null() {
                 if self.error.is_none() {
-                    ui.spinner();
+                    let p = theme::palette(ui);
+                    design::inline_calm_spinner(ui, 14.0, p.accent);
                 }
                 ui.label(if self.error.is_some() {
                     "Workspace data is unavailable."

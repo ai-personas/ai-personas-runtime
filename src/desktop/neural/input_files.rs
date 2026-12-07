@@ -41,7 +41,7 @@ impl Picker {
     pub(super) fn button(&mut self, ui: &mut Ui, file_count: usize) {
         let p = theme::palette(ui);
         if self.pending.is_some() {
-            ui.add(egui::Spinner::new().size(13.0_f32));
+            design::inline_calm_spinner(ui, 13.0_f32, p.accent);
             ui.small("Adding files…");
             return;
         }

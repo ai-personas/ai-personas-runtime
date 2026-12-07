@@ -801,11 +801,16 @@ impl Reader {
             "code" | "kbd" | "samp" | "tt" => self.code_depth += 1,
             "s" | "del" | "strike" => self.strike_depth += 1,
             "a" => {
-                if let Some(href) = tag
-                    .attr("href")
-                    .map(str::trim)
-                    .filter(|h| !h.is_empty() && !h.starts_with("javascript:"))
-                {
+                if let Some(href) = tag.attr("href").map(str::trim).filter(|h| {
+                    let prefix_http = h
+                        .get(..7)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("http://"));
+                    let prefix_https = h
+                        .get(..8)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+                    (prefix_http || prefix_https)
+                        && !h.bytes().any(|b| b <= 0x20 || b == 0x7F)
+                }) {
                     self.link_stack.push(href.to_owned());
                     self.link_count += 1;
                 }

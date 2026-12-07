@@ -347,7 +347,7 @@ impl App {
                         }
                         None => {
                             ui.horizontal(|ui| {
-                                ui.spinner();
+                                design::inline_calm_spinner(ui, 14.0_f32, p.accent);
                                 ui.weak("Checking the two request editions…");
                             });
                         }

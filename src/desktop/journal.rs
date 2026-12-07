@@ -241,7 +241,7 @@ pub struct Journal {
 impl Journal {
     pub fn open(path: &Path) -> Result<Self> {
         ai_personas::platform::create_private_dir_all(path).map_err(io)?;
-        let root = fs::canonicalize(path).map_err(io)?;
+        let root = ai_personas::platform::canonicalize(path).map_err(io)?;
         #[cfg(unix)]
         let directory = OpenOptions::new()
             .read(true)
@@ -569,7 +569,9 @@ pub fn candidates() -> Vec<PathBuf> {
         paths.push(home.join(".local/state/ai-personas-launcher"));
     }
     let mut seen = BTreeSet::new();
-    paths.retain(|p| seen.insert(fs::canonicalize(p).unwrap_or_else(|_| p.clone())));
+    paths.retain(|p| {
+        seen.insert(ai_personas::platform::canonicalize(p).unwrap_or_else(|_| p.clone()))
+    });
     paths
 }
 
@@ -608,7 +610,7 @@ pub fn discover(current: &Path) -> Vec<SavedWorkspace> {
         if !path.join("progress.json").is_file() {
             continue;
         }
-        let root = fs::canonicalize(&path).unwrap_or(path);
+        let root = ai_personas::platform::canonicalize(&path).unwrap_or(path);
         if !seen.insert(root.clone()) {
             continue;
         }
@@ -693,8 +695,8 @@ pub fn discover(current: &Path) -> Vec<SavedWorkspace> {
 
 pub fn expand(path: &Path) -> PathBuf {
     if let Ok(rest) = path.strip_prefix("~") {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join(rest);
+        if let Some(home) = ai_personas::platform::home_dir() {
+            return home.join(rest);
         }
     }
     if path.is_absolute() {

@@ -3,6 +3,15 @@
 import argparse, hashlib, json, math, os, sys, tempfile, zipfile
 from pathlib import Path
 
+MAX_EXTRACTED_MEMBER_BYTES = 64 * 1024 * 1024
+MAX_TOTAL_EXTRACTED_BYTES = 128 * 1024 * 1024
+MAX_HDF5_DATASET_ELEMENTS = 1_000_000
+MAX_HDF5_DATASET_BYTES = 64 * 1024 * 1024
+MAX_HDF5_TOTAL_ELEMENTS = 4_000_000
+MAX_HDF5_ATTR_ELEMENTS = 4_096
+MAX_HDF5_ATTR_TEXT_BYTES = 65_536
+MAX_HDF5_DATASETS = 4_096
+
 def drawing_declarations(src, doc):
     """Read stored units and layer names, not defaults inserted by the CAD reader."""
     from ezdxf.lldxf.tagger import ascii_tags_loader, binary_tags_loader
@@ -130,13 +139,25 @@ def cad(src,dst):
             infos=sorted((i for i in members if i.filename.lower().endswith((".brp",".brep"))),key=lambda i:i.filename)
             if not infos: raise ValueError("FreeCAD archive has no stored BREP shape members.")
             shapes=[]
+            total_extracted=0
             for info in infos:
+                if info.file_size > MAX_EXTRACTED_MEMBER_BYTES:
+                    raise ValueError("A stored FreeCAD BREP member exceeds the 64 MiB preview extraction limit.")
                 # The parent viewer owns this output directory. Keeping extracted
                 # members here also lets it clean up after converter cancellation.
                 with tempfile.NamedTemporaryFile(suffix=".brep",dir=dst.parent,delete=False) as tmp:
                     tmpname=tmp.name
                     try:
-                        tmp.write(z.read(info))
+                        member_bytes=0
+                        with z.open(info,"r") as member:
+                            while True:
+                                chunk=member.read(65536)
+                                if not chunk: break
+                                member_bytes+=len(chunk)
+                                total_extracted+=len(chunk)
+                                if member_bytes > MAX_EXTRACTED_MEMBER_BYTES or total_extracted > MAX_TOTAL_EXTRACTED_BYTES:
+                                    raise ValueError("FreeCAD BREP members exceed the preview extraction size limit.")
+                                tmp.write(chunk)
                     except Exception:
                         os.unlink(tmpname)
                         raise
@@ -181,14 +202,27 @@ def clean(v):
 def hdf5(src,dst):
     import h5py, numpy as np
     datasets={}; links={}
+    total_elements=0
+    datasets_truncated=False
 
     def attributes(obj):
         # Attributes remain metadata; arrays should not turn into opaque NumPy
         # display strings. No referenced objects or linked files are opened.
-        return {str(key):clean(value.tolist() if isinstance(value,np.ndarray) else value)
-                for key,value in obj.attrs.items()}
+        out={}
+        for key,value in obj.attrs.items():
+            if isinstance(value,np.ndarray) and value.size > MAX_HDF5_ATTR_ELEMENTS:
+                out[str(key)]=(
+                    f"<ndarray shape={list(value.shape)} dtype={value.dtype} "
+                    f"exceeds {MAX_HDF5_ATTR_ELEMENTS}-element attribute preview limit>"
+                )
+            elif isinstance(value,(bytes,str)) and len(value) > MAX_HDF5_ATTR_TEXT_BYTES:
+                out[str(key)]=clean(value[:MAX_HDF5_ATTR_TEXT_BYTES]) + "... [truncated]"
+            else:
+                out[str(key)]=clean(value.tolist() if isinstance(value,np.ndarray) else value)
+        return out
 
     def preview(obj):
+        nonlocal total_elements
         shape=None if obj.shape is None else list(obj.shape)
         entry={"dtype":str(obj.dtype),"shape":shape,
                "dataspace":"null" if shape is None else "scalar" if not shape else "simple"}
@@ -211,7 +245,28 @@ def hdf5(src,dst):
             entry.update(preview_status="unsupported_dtype",
                          preview_error="Variable-length, reference, compound or opaque values are not converted.")
             return entry
+        num_elements=math.prod(shape) if shape else 1
+        raw_bytes=num_elements * int(obj.dtype.itemsize)
+        if num_elements > MAX_HDF5_DATASET_ELEMENTS or raw_bytes > MAX_HDF5_DATASET_BYTES:
+            entry.update(
+                preview_status="size_limit_exceeded",
+                preview_error=(
+                    f"Dataset has {num_elements} elements ({raw_bytes} bytes), exceeding the "
+                    f"preview limit ({MAX_HDF5_DATASET_ELEMENTS} elements / "
+                    f"{MAX_HDF5_DATASET_BYTES // (1024 * 1024)} MiB)."
+                ),
+            )
+            return entry
+        if total_elements + num_elements > MAX_HDF5_TOTAL_ELEMENTS:
+            entry.update(
+                preview_status="size_limit_exceeded",
+                preview_error=(
+                    f"Combined HDF5 preview exceeds the {MAX_HDF5_TOTAL_ELEMENTS}-element total preview limit."
+                ),
+            )
+            return entry
         arr=np.asarray(obj[()])
+        total_elements += num_elements
         # Preserve rank and row/column relationships for the native JSON table
         # viewer. In particular, a matrix must not become one flattened column.
         if obj.dtype.kind == "f" and obj.dtype.itemsize > 8:
@@ -243,6 +298,9 @@ def hdf5(src,dst):
                 obj=group.get(key)
                 if isinstance(obj,h5py.Group): pending.append((obj,name)); continue
                 if not isinstance(obj,h5py.Dataset): continue
+                if len(datasets) >= MAX_HDF5_DATASETS:
+                    datasets_truncated=True
+                    break
                 try:
                     entry=preview(obj)
                 except (OSError,ValueError,TypeError):
@@ -251,16 +309,19 @@ def hdf5(src,dst):
                     entry={"preview_status":"read_error",
                            "preview_error":"Dataset metadata or values could not be decoded."}
                 datasets[name]=entry
+            if datasets_truncated:
+                break
         try:
             attrs=attributes(h); attrs_error=None
         except (OSError,ValueError,TypeError):
             attrs={}; attrs_error="File attributes could not be decoded."
     payload={"format":"HDF5","file_attributes":attrs,"datasets":datasets,"links":links,
-             "coverage":{"dataset_count":len(datasets),"unique_groups":len(visited)}}
+             "coverage":{"dataset_count":len(datasets),"unique_groups":len(visited),
+                         "datasets_truncated":datasets_truncated}}
     if attrs_error is not None: payload["file_attributes_error"]=attrs_error
     dst.write_text(json.dumps(payload,ensure_ascii=False,allow_nan=False),encoding="utf-8")
     return {"kind":"json","dataset_count":len(datasets),
-        "note":"Readable supported datasets retain all values and dimensions, without application size, count or depth caps. Null dataspaces, unavailable linked data and per-dataset errors are explicit. External/soft links and virtual/external-storage sources are not resolved; link targets and hard-group aliases are listed. Nonfinite JSON floats become null, and extended scalar types may be text. Dimension scales and references are not resolved."}
+        "note":"Readable supported datasets are previewed up to safety limits (1M elements / 64 MiB per dataset, 4M elements total). Oversized datasets, null dataspaces, unavailable linked data and per-dataset errors are explicit. External/soft links and virtual/external-storage sources are not resolved; link targets and hard-group aliases are listed. Nonfinite JSON floats become null, and extended scalar types may be text. Dimension scales and references are not resolved."}
 
 def font_specimen(src, dst):
     from PIL import Image, ImageDraw, ImageFont

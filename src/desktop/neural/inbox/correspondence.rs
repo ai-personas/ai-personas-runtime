@@ -488,7 +488,7 @@ impl App {
                 theme::glyph(ui, Icon::Conversation, theme::palette(ui).accent);
                 ui.label(RichText::new("Correspondence").size(20.0_f32).strong());
                 if panel.reader.is_some() {
-                    ui.add(egui::Spinner::new().size(13.0_f32));
+                    design::inline_calm_spinner(ui, 13.0_f32, theme::palette(ui).accent);
                 }
             });
         }
@@ -642,8 +642,13 @@ impl App {
             if human {
                 let (crest, _) =
                     ui.allocate_exact_size(egui::Vec2::splat(20.0_f32), egui::Sense::hover());
-                ui.painter()
-                    .circle_filled(crest.center(), 10.0_f32, p.header);
+                ui.painter().rect(
+                    crest,
+                    5,
+                    p.header,
+                    Stroke::new(0.85_f32, p.border),
+                    egui::StrokeKind::Inside,
+                );
                 theme::paint_icon(
                     ui.painter(),
                     crest.shrink(4.5_f32),

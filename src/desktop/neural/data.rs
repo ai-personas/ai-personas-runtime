@@ -207,10 +207,44 @@ struct CachedActiveSnapMeta {
     prepared_selection: Option<Option<Value>>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct DissolvedProvenanceKey {
+    work_revision: i64,
+    work_digest: String,
+    part_revision: i64,
+    part_digest: String,
+    persona_model: Option<String>,
+    last_evaluation: String,
+}
+
+#[derive(Clone)]
+struct CachedDissolvedProvenance {
+    key: DissolvedProvenanceKey,
+    provenance: Option<Value>,
+    reconsider_at: Option<i64>,
+}
+
+#[derive(Default)]
+struct CachedStatusParts {
+    head_records: HashMap<(String, String, i64, String), store::Record>,
+    delivery_mandates_key: Option<(Vec<(String, i64, String)>, Vec<(String, i64)>)>,
+    delivery_mandates: Value,
+    delivery_reviews_key: Option<(i64, i64)>,
+    delivery_reviews: Value,
+    delivery_package_reviews_key: Option<(Vec<(String, i64, String)>, Vec<(String, i64, String)>)>,
+    delivery_package_reviews: Value,
+    human_requests_key: Option<(Vec<(String, i64, String)>, i64, i64)>,
+    human_requests: Value,
+    unavailable_human_requests: Option<Value>,
+    question_apps_key: Option<(i64, Vec<(String, i64, String)>, i64)>,
+    question_applications: Value,
+}
+
 #[derive(Default)]
 struct SnapshotCache {
     characters: BTreeMap<(String, String), CachedCharacterEntry>,
     evaluations: BTreeMap<String, Evaluation>,
+    dissolved_provenance: BTreeMap<(String, String), CachedDissolvedProvenance>,
     assets: BTreeMap<(String, i64), CachedAssetMeta>,
     asset_heads: BTreeMap<(String, i64, String), Value>,
     asset_heads_complete: bool,
@@ -218,8 +252,10 @@ struct SnapshotCache {
     cached_assets: SharedVec<Value>,
     assets_version: u64,
     assets_signature: Option<AssetsSignature>,
+    candidates: BTreeMap<(String, i64, String), Value>,
     assessments: BTreeMap<(String, i64, String), Value>,
     active_snap_meta: HashMap<(String, String), CachedActiveSnapMeta>,
+    status_parts: CachedStatusParts,
 }
 
 struct ReadTxGuard<'a> {
@@ -1381,6 +1417,34 @@ fn extract_effect_target(tool: &str, input: &Value) -> Option<String> {
     }
 }
 
+fn format_utc_timestamp(unix_secs: i64) -> Option<String> {
+    // Match SQLite `strftime('%Y-%m-%d %H:%M:%S UTC', ?1, 'unixepoch')` for years 0000..=9999.
+    if !(-62_167_219_200..=253_402_300_799).contains(&unix_secs) {
+        return None;
+    }
+    let days = unix_secs.div_euclid(86_400);
+    let secs_of_day = unix_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    // Howard Hinnant's civil_from_days algorithm (proleptic Gregorian calendar).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+
+    Some(format!(
+        "{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}:{second:02} UTC"
+    ))
+}
+
 fn row_bytes<'a>(r: &'a rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Option<&'a [u8]>> {
     match r.get_ref(idx)? {
         rusqlite::types::ValueRef::Null => Ok(None),
@@ -1718,7 +1782,8 @@ impl Monitor {
             let db = Connection::open_with_flags(root.join("neural.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             db.busy_timeout(std::time::Duration::from_secs(5))?;
             let _ = db.execute_batch(
-                "PRAGMA query_only = ON;
+                "PRAGMA trusted_schema = OFF;
+                 PRAGMA query_only = ON;
                  PRAGMA temp_store = MEMORY;
                  PRAGMA cache_size = -65536;
                  PRAGMA mmap_size = 2147418112;",
@@ -2155,7 +2220,8 @@ pub(crate) fn open(root: &Path) -> neural::Result<Connection> {
     )?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
     let _ = db.execute_batch(
-        "PRAGMA query_only = ON;
+        "PRAGMA trusted_schema = OFF;
+         PRAGMA query_only = ON;
          PRAGMA temp_store = MEMORY;
          PRAGMA cache_size = -16384;
          PRAGMA mmap_size = 2147418112;",
@@ -2703,40 +2769,51 @@ fn load_events_before(
 }
 
 fn load_event_seeds(db: &Connection) -> neural::Result<EventSeeds> {
-    let mut work_agg = BTreeMap::new();
+    let mut work_agg: BTreeMap<String, (usize, i64, i64)> = BTreeMap::new();
+    let mut actor_agg: BTreeMap<String, (usize, i64, i64)> = BTreeMap::new();
     {
-        let mut q =
-            db.prepare("SELECT work,COUNT(*),MAX(seq),created FROM events GROUP BY work")?;
-        let mut rows = q.query([])?;
-        while let Some(r) = rows.next()? {
-            let work: String = r.get(0)?;
-            let count: i64 = r.get(1)?;
-            let max_seq: i64 = r.get(2)?;
-            let max_created: i64 = r.get(3)?;
-            work_agg.insert(work, (count.max(0) as usize, max_seq, max_created));
-        }
-    }
-    let mut actor_agg = BTreeMap::new();
-    {
+        // Single pass over `events` computing both per-work and per-actor aggregates
+        // (merging what previously required two full table scans).
         let mut q = db.prepare(
-            "SELECT actor,COUNT(*),MAX(seq),created FROM events
-             WHERE invocation IS NOT NULL AND kind!='appraisal_selected'
-             GROUP BY actor",
+            "SELECT work,actor,seq,created,invocation IS NOT NULL AND kind!='appraisal_selected'
+             FROM events",
         )?;
         let mut rows = q.query([])?;
         while let Some(r) = rows.next()? {
-            let actor: String = r.get(0)?;
-            let count: i64 = r.get(1)?;
-            let max_seq: i64 = r.get(2)?;
-            let max_created: i64 = r.get(3)?;
-            actor_agg.insert(actor, (count.max(0) as usize, max_seq, max_created));
+            let work_str = r.get_ref(0)?.as_str()?;
+            let actor_str = r.get_ref(1)?.as_str()?;
+            let seq: i64 = r.get(2)?;
+            let created: i64 = r.get(3)?;
+            let count_actor: bool = r.get(4)?;
+
+            if let Some((count, max_seq, max_created)) = work_agg.get_mut(work_str) {
+                *count += 1;
+                if seq >= *max_seq {
+                    *max_seq = seq;
+                    *max_created = created;
+                }
+            } else {
+                work_agg.insert(work_str.to_owned(), (1, seq, created));
+            }
+
+            if count_actor {
+                if let Some((count, max_seq, max_created)) = actor_agg.get_mut(actor_str) {
+                    *count += 1;
+                    if seq >= *max_seq {
+                        *max_seq = seq;
+                        *max_created = created;
+                    }
+                } else {
+                    actor_agg.insert(actor_str.to_owned(), (1, seq, created));
+                }
+            }
         }
     }
     let mut delivery_events = Vec::new();
     {
+        // Uses the `events_kind_seq(kind, seq)` index to avoid scanning all events.
         let mut q = db.prepare(
             "SELECT e.seq,e.work,e.actor,e.target,e.kind,e.digest,e.created,
-                    strftime('%Y-%m-%d %H:%M:%S UTC',e.created,'unixepoch'),
                     e.invocation,o.bytes
              FROM events e LEFT JOIN objects o ON o.digest=e.digest
              WHERE e.kind IN ('delivery','delivery_check')
@@ -2751,9 +2828,9 @@ fn load_event_seeds(db: &Connection) -> neural::Result<EventSeeds> {
             let kind: String = r.get(4)?;
             let digest: String = r.get(5)?;
             let created: i64 = r.get(6)?;
-            let created_utc: Option<String> = r.get(7)?;
-            let invocation: Option<String> = r.get(8)?;
-            let bytes: Option<Vec<u8>> = r.get(9)?;
+            let created_utc = format_utc_timestamp(created);
+            let invocation: Option<String> = r.get(7)?;
+            let bytes: Option<Vec<u8>> = r.get(8)?;
             let body = decode_verified_json(&digest, bytes)?;
             delivery_events.push(json!({
                 "event": seq,
@@ -3602,8 +3679,39 @@ fn load_evaluations(
     open_works_only: bool,
 ) -> neural::Result<(BTreeMap<String, Evaluation>, BTreeMap<(String, String), Value>)> {
     let open_works = open_works_only.then(|| open_work_ids(status));
+    let dissolved_works: HashMap<&str, (i64, &str)> = if open_works_only {
+        HashMap::new()
+    } else {
+        status["work"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|w| w["body"]["phase"] == "dissolved")
+            .filter_map(|w| {
+                let id = w["body"]["id"].as_str()?;
+                let rev = w["reference"]["revision"].as_i64()?;
+                let digest = w["reference"]["digest"].as_str()?;
+                Some((id, (rev, digest)))
+            })
+            .collect()
+    };
+    let persona_models: HashMap<&str, Option<&str>> = if dissolved_works.is_empty() {
+        HashMap::new()
+    } else {
+        status["personas"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| {
+                let id = p["body"]["id"].as_str()?;
+                Some((id, p["body"]["model"].as_str()))
+            })
+            .collect()
+    };
+    let now = neural::now();
     let mut evaluations = BTreeMap::new();
     let mut appraisal_provenance = BTreeMap::new();
+    let mut active_dissolved_keys = BTreeSet::new();
     for p in status["participation"].as_array().into_iter().flatten() {
         if let Some(open) = open_works.as_ref() {
             if !p["body"]["work"]
@@ -3624,6 +3732,38 @@ fn load_evaluations(
                         .insert(reference.to_owned(), loaded.clone());
                     loaded
                 };
+                let work_id = p["body"]["work"].as_str().unwrap_or("");
+                let persona_id = p["body"]["persona"].as_str().unwrap_or("");
+                let dissolved_key = dissolved_works.get(work_id).and_then(|&(w_rev, w_dig)| {
+                    let p_rev = p["reference"]["revision"].as_i64()?;
+                    let p_dig = p["reference"]["digest"].as_str()?;
+                    let model = persona_models
+                        .get(persona_id)
+                        .copied()
+                        .flatten()
+                        .map(str::to_owned);
+                    Some(DissolvedProvenanceKey {
+                        work_revision: w_rev,
+                        work_digest: w_dig.to_owned(),
+                        part_revision: p_rev,
+                        part_digest: p_dig.to_owned(),
+                        persona_model: model,
+                        last_evaluation: reference.to_owned(),
+                    })
+                });
+                if let Some(ref dkey) = dissolved_key {
+                    let pair = (work_id.to_owned(), persona_id.to_owned());
+                    active_dissolved_keys.insert(pair.clone());
+                    if let Some(cached) = cache.dissolved_provenance.get(&pair) {
+                        if &cached.key == dkey && cached.reconsider_at.is_none_or(|at| now < at) {
+                            if let Some(prov) = cached.provenance.as_ref() {
+                                appraisal_provenance.insert(pair, prov.clone());
+                            }
+                            evaluations.insert(reference.into(), evaluation);
+                            continue;
+                        }
+                    }
+                }
                 let participation: neural::protocol::Participation =
                     serde_json::from_value(p["body"].clone())?;
                 let observed = neural::context::appraisal_context(db, &participation)?;
@@ -3639,6 +3779,8 @@ fn load_evaluations(
                         participation.turn,
                     )?
                 };
+                let mut computed_prov = None;
+                let mut reconsider_at = None;
                 if let Some(mut provenance) = origin {
                     provenance["basis"] = observed["basis"].clone();
                     provenance["correspondence"] = selected["correspondence"].clone();
@@ -3657,19 +3799,28 @@ fn load_evaluations(
                     };
                     if let Some((key, mut review)) = review {
                         if let Some(deadline) = review["at_unix"].as_i64() {
-                            let utc: Option<String> = db.query_row(
-                                "SELECT strftime('%Y-%m-%d %H:%M:%S UTC',?1,'unixepoch')",
-                                [deadline],
-                                |r| r.get(0),
-                            )?;
-                            if let Some(utc) = utc {
+                            if key == "reconsideration" {
+                                reconsider_at = Some(deadline);
+                            }
+                            if let Some(utc) = format_utc_timestamp(deadline) {
                                 review["at_utc"] = json!(utc);
                             }
                         }
                         provenance[key] = review;
                     }
+                    computed_prov = Some(provenance.clone());
                     appraisal_provenance
-                        .insert((participation.work, participation.persona), provenance);
+                        .insert((participation.work.clone(), participation.persona.clone()), provenance);
+                }
+                if let Some(dkey) = dissolved_key {
+                    cache.dissolved_provenance.insert(
+                        (participation.work, participation.persona),
+                        CachedDissolvedProvenance {
+                            key: dkey,
+                            provenance: computed_prov,
+                            reconsider_at,
+                        },
+                    );
                 }
                 evaluations.insert(reference.into(), evaluation);
             }
@@ -3679,6 +3830,9 @@ fn load_evaluations(
         cache
             .evaluations
             .retain(|reference, _| evaluations.contains_key(reference));
+        cache
+            .dissolved_provenance
+            .retain(|pair, _| active_dissolved_keys.contains(pair));
     }
     Ok((evaluations, appraisal_provenance))
 }
@@ -3687,10 +3841,39 @@ fn load_candidates_and_assessments(
     db: &Connection,
     cache: &mut SnapshotCache,
 ) -> neural::Result<(Vec<Value>, Vec<Value>)> {
-    let candidates = store::list(db, "candidate")?
-        .into_iter()
-        .map(|r| json!({"reference":r.reference.handle(),"body":r.body}))
-        .collect();
+    let mut candidates = Vec::new();
+    let mut active_candidate_keys = BTreeSet::new();
+    {
+        let mut candidate_heads = db.prepare(
+            "SELECT id,revision,digest FROM heads WHERE kind='candidate' ORDER BY id",
+        )?;
+        for row in candidate_heads.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })? {
+            let (id, revision, digest) = row?;
+            let key = (id.clone(), revision, digest.clone());
+            let entry = if let Some(cached) = cache.candidates.get(&key) {
+                cached.clone()
+            } else {
+                let body = read_verified_json(db, &digest)?;
+                let built = json!({
+                    "reference": format!("candidate:{id}@{revision}"),
+                    "body": body,
+                });
+                cache.candidates.insert(key.clone(), built.clone());
+                built
+            };
+            active_candidate_keys.insert(key);
+            candidates.push(entry);
+        }
+    }
+    cache
+        .candidates
+        .retain(|key, _| active_candidate_keys.contains(key));
     let mut assessments = Vec::new();
     let mut active_assessment_keys = BTreeSet::new();
     {
@@ -4412,6 +4595,457 @@ struct Phase1Outcome {
     backfill_before_seq: i64,
 }
 
+fn harvest_status_records(
+    status: &Value,
+    head_records: &mut HashMap<(String, String, i64, String), store::Record>,
+) {
+    for key in [
+        "personas",
+        "work",
+        "participation",
+        "human_task_roles",
+        "installations",
+        "development",
+        "acceptances",
+        "agreements",
+        "agreement_positions",
+        "outcomes",
+        "deliveries",
+    ] {
+        for item in status[key].as_array().into_iter().flatten() {
+            if let Ok(record) = serde_json::from_value::<store::Record>(item.clone()) {
+                let k = (
+                    record.reference.kind.clone(),
+                    record.reference.id.clone(),
+                    record.reference.revision,
+                    record.reference.digest.clone(),
+                );
+                head_records.insert(k, record);
+            }
+        }
+    }
+}
+
+/// Steady-state status loader that caches verified head records by `(kind, id, revision, digest)`
+/// and memoizes expensive `delivery_mandates`, `delivery_reviews`, `delivery_package_reviews`,
+/// `human_requests`, and `question_applications` projections across rapid commits.
+fn load_status_cached(
+    db: &Connection,
+    cache: &mut SnapshotCache,
+) -> neural::Result<(Value, PathBuf)> {
+    let mut all_heads: Vec<(String, String, i64, String)> = Vec::new();
+    let mut delivery_sig: Vec<(String, i64, String)> = Vec::new();
+    let mut work_rev_sig: Vec<(String, i64)> = Vec::new();
+    let mut package_review_sig: Vec<(String, i64, String)> = Vec::new();
+    let mut hr_heads_sig: Vec<(String, i64, String)> = Vec::new();
+    let mut dev_heads_sig: Vec<(String, i64, String)> = Vec::new();
+    {
+        let mut q = db.prepare(
+            "SELECT kind,id,revision,digest FROM heads
+             WHERE kind IN (
+                 'persona','work','participation','human_task_role','installation',
+                 'development','acceptance','agreement','agreement_position',
+                 'outcome','delivery','handoff','job','control','human_request',
+                 'package_review','config'
+             )
+             ORDER BY kind,id",
+        )?;
+        let mut rows = q.query([])?;
+        while let Some(r) = rows.next()? {
+            let kind: String = r.get(0)?;
+            let id: String = r.get(1)?;
+            let revision: i64 = r.get(2)?;
+            let digest: String = r.get(3)?;
+            match kind.as_str() {
+                "delivery" => delivery_sig.push((id.clone(), revision, digest.clone())),
+                "work" => work_rev_sig.push((id.clone(), revision)),
+                "package_review" => package_review_sig.push((id.clone(), revision, digest.clone())),
+                "human_request" => hr_heads_sig.push((id.clone(), revision, digest.clone())),
+                "development" => dev_heads_sig.push((id.clone(), revision, digest.clone())),
+                _ => {}
+            }
+            all_heads.push((kind, id, revision, digest));
+        }
+    }
+
+    let hr_versions_max_rowid: i64 = db.query_row(
+        "SELECT COALESCE(MAX(rowid),0) FROM versions WHERE kind='human_request'",
+        [],
+        |r| r.get(0),
+    )?;
+    // Five O(log N) covering-index MAX lookups on `events_kind_seq(kind, seq)`.
+    let hr_events_max_seq: i64 = db.query_row(
+        "SELECT MAX(s) FROM (
+             SELECT COALESCE(MAX(seq),0) AS s FROM events WHERE kind='human_request'
+             UNION ALL SELECT COALESCE(MAX(seq),0) FROM events WHERE kind='human_request_packet'
+             UNION ALL SELECT COALESCE(MAX(seq),0) FROM events WHERE kind='human_request_withdrawn'
+             UNION ALL SELECT COALESCE(MAX(seq),0) FROM events WHERE kind='human_request_progress'
+             UNION ALL SELECT COALESCE(MAX(seq),0) FROM events WHERE kind='user_message'
+         )",
+        [],
+        |r| r.get(0),
+    )?;
+    let qu_max_rowid: i64 = db.query_row(
+        "SELECT COALESCE(MAX(rowid),0) FROM versions WHERE kind='question_use'",
+        [],
+        |r| r.get(0),
+    )?;
+    let cursor: i64 = if qu_max_rowid == 0 {
+        0
+    } else {
+        db.query_row("SELECT COALESCE(MAX(seq),0) FROM events", [], |r| r.get(0))?
+    };
+    let acceptance_sig: (i64, i64) = db.query_row(
+        "SELECT COUNT(*),COALESCE(MAX(rowid),0) FROM versions WHERE kind='acceptance'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+
+    let hr_key = (hr_heads_sig, hr_versions_max_rowid, hr_events_max_seq);
+    let qa_key = (qu_max_rowid, dev_heads_sig, cursor);
+    let hr_hit = cache.status_parts.human_requests_key.as_ref() == Some(&hr_key);
+    let qa_hit = qu_max_rowid == 0 || cache.status_parts.question_apps_key.as_ref() == Some(&qa_key);
+
+    if !hr_hit || !qa_hit {
+        let status = store::status(db)?;
+        let sp = &mut cache.status_parts;
+        sp.human_requests = status["human_requests"].clone();
+        sp.unavailable_human_requests = status.get("unavailable_human_requests").cloned();
+        sp.human_requests_key = Some(hr_key);
+        sp.question_applications = status["question_applications"].clone();
+        sp.question_apps_key = Some(qa_key);
+        sp.delivery_mandates = status["delivery_mandates"].clone();
+        sp.delivery_mandates_key = Some((delivery_sig.clone(), work_rev_sig));
+        sp.delivery_reviews = status["delivery_reviews"].clone();
+        sp.delivery_reviews_key = Some(acceptance_sig);
+        sp.delivery_package_reviews = status["delivery_package_reviews"].clone();
+        sp.delivery_package_reviews_key = Some((package_review_sig, delivery_sig));
+        harvest_status_records(&status, &mut sp.head_records);
+        let directory = if let Some(cfg) = store::head(db, "config", "runtime")? {
+            let dir = cfg.body["working_directory"]
+                .as_str()
+                .map(PathBuf::from)
+                .unwrap_or_default();
+            let k = (
+                cfg.reference.kind.clone(),
+                cfg.reference.id.clone(),
+                cfg.reference.revision,
+                cfg.reference.digest.clone(),
+            );
+            sp.head_records.insert(k, cfg);
+            dir
+        } else {
+            PathBuf::new()
+        };
+        return Ok((status, directory));
+    }
+
+    let mut personas: Vec<store::Record> = Vec::new();
+    let mut work: Vec<store::Record> = Vec::new();
+    let mut participation: Vec<store::Record> = Vec::new();
+    let mut human_task_roles: Vec<store::Record> = Vec::new();
+    let mut installations: Vec<store::Record> = Vec::new();
+    let mut development: Vec<store::Record> = Vec::new();
+    let mut acceptances: Vec<store::Record> = Vec::new();
+    let mut agreements: Vec<store::Record> = Vec::new();
+    let mut agreement_positions: Vec<store::Record> = Vec::new();
+    let mut outcomes: Vec<store::Record> = Vec::new();
+    let mut deliveries: Vec<store::Record> = Vec::new();
+    let mut handoffs_raw: Vec<store::Record> = Vec::new();
+    let mut jobs_raw: Vec<store::Record> = Vec::new();
+    let mut control_heads: BTreeMap<String, store::Record> = BTreeMap::new();
+    let mut directory = PathBuf::new();
+    let mut active_head_keys: HashSet<(String, String, i64, String)> =
+        HashSet::with_capacity(all_heads.len());
+
+    for (kind, id, revision, digest) in all_heads {
+        if kind == "human_request" || kind == "package_review" {
+            continue;
+        }
+        if kind == "config" && id != "runtime" {
+            continue;
+        }
+        let key = (kind.clone(), id.clone(), revision, digest.clone());
+        let record = if let Some(cached) = cache.status_parts.head_records.get(&key) {
+            cached.clone()
+        } else {
+            let body = read_verified_json(db, &digest)?;
+            let built = store::Record {
+                reference: store::Reference {
+                    kind: kind.clone(),
+                    id: id.clone(),
+                    revision,
+                    digest,
+                },
+                body,
+            };
+            cache.status_parts.head_records.insert(key.clone(), built.clone());
+            built
+        };
+        active_head_keys.insert(key);
+        match kind.as_str() {
+            "config" => {
+                if let Some(dir) = record.body["working_directory"].as_str() {
+                    directory = PathBuf::from(dir);
+                }
+            }
+            "persona" => personas.push(record),
+            "work" => work.push(record),
+            "participation" => participation.push(record),
+            "human_task_role" => human_task_roles.push(record),
+            "installation" => installations.push(record),
+            "development" => development.push(record),
+            "acceptance" => acceptances.push(record),
+            "agreement" => agreements.push(record),
+            "agreement_position" => agreement_positions.push(record),
+            "outcome" => outcomes.push(record),
+            "delivery" => deliveries.push(record),
+            "handoff" => handoffs_raw.push(record),
+            "job" => jobs_raw.push(record),
+            "control" => {
+                control_heads.insert(id, record);
+            }
+            _ => {}
+        }
+    }
+    cache
+        .status_parts
+        .head_records
+        .retain(|k, _| active_head_keys.contains(k));
+
+    let mut controls = Vec::new();
+    {
+        let mut q = db.prepare(
+            "SELECT scope,state,revision,reason,updated FROM controls ORDER BY scope",
+        )?;
+        let mut rows = q.query([])?;
+        while let Some(r) = rows.next()? {
+            let scope: String = r.get(0)?;
+            let state: String = r.get(1)?;
+            let revision: i64 = r.get(2)?;
+            let reason: String = r.get(3)?;
+            let updated: i64 = r.get(4)?;
+            let mut value = json!({
+                "scope": scope,
+                "state": state,
+                "revision": revision,
+                "reason": reason,
+                "updated": updated,
+                "record": Value::Null,
+                "origin": Value::Null,
+            });
+            if let Some(record) = control_heads.get(value["scope"].as_str().unwrap_or("")) {
+                if ["scope", "state", "revision", "reason", "updated"]
+                    .iter()
+                    .all(|field| record.body[*field] == value[*field])
+                {
+                    value["record"] = json!(record.reference.handle());
+                    value["origin"] = record.body["origin"].clone();
+                }
+            }
+            controls.push(value);
+        }
+    }
+
+    let counts = {
+        let mut q = db.prepare("SELECT state,COUNT(*) FROM invocations GROUP BY state")?;
+        let map = q
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+        map
+    };
+    let effect_counts = {
+        let mut q = db.prepare("SELECT state,COUNT(*) FROM outbox GROUP BY state")?;
+        let map = q
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+        map
+    };
+
+    let parts_by_id: HashMap<&str, &store::Record> = participation
+        .iter()
+        .map(|r| (r.reference.id.as_str(), r))
+        .collect();
+    let mut outcome_ownership = BTreeMap::new();
+    for o in &outcomes {
+        let b = &o.body;
+        if b["owner"].is_null()
+            && (b["released_by_departure"].is_string()
+                || b["released_by_dissolution"].is_string())
+        {
+            outcome_ownership.insert(
+                o.reference.handle(),
+                json!({
+                    "state": "unowned",
+                    "follow_through_gap": false,
+                    "responsible": null,
+                    "original_author": b["original_author"],
+                    "departure": b["released_by_departure"],
+                    "dissolution": b["released_by_dissolution"],
+                    "accepted_handoff": null,
+                    "accepted_responsibility": null,
+                }),
+            );
+            continue;
+        }
+        let (Some(w), Some(owner)) = (b["work"].as_str(), b["owner"].as_str()) else {
+            return Err(neural::failure("Incomplete outcome ownership"));
+        };
+        let part_key = format!("{w}/{owner}");
+        let member = parts_by_id.get(part_key.as_str()).copied();
+        let continuation = member.and_then(|r| r.body["continuation"]["kind"].as_str());
+        let pending_resume = member.is_some_and(|r| !r.body["pending_resume"].is_null());
+        let unfinished = b["state"] != "withdrawn"
+            && (b["state"] != "claimed_complete"
+                || b["remaining"]
+                    .as_array()
+                    .is_some_and(|items| !items.is_empty()));
+        let state = if b["state"] == "withdrawn" {
+            "withdrawn"
+        } else if !unfinished {
+            "claimed_complete"
+        } else if member.is_none_or(|r| {
+            r.body["accepted"] != true
+                || r.body["declined"] == true
+                || r.body["departure"].is_string()
+                || r.body["closed_by_activity"].is_string()
+        }) || (continuation == Some("stop") && !pending_resume)
+        {
+            "follow_through_gap"
+        } else if continuation == Some("ready")
+            || (pending_resume && matches!(continuation, Some("wait" | "stop")))
+        {
+            "ready_owner"
+        } else if continuation == Some("wait") {
+            "waiting_owner"
+        } else {
+            "follow_through_gap"
+        };
+        outcome_ownership.insert(
+            o.reference.handle(),
+            json!({
+                "state": state,
+                "follow_through_gap": state == "follow_through_gap",
+                "responsible": owner,
+                "continuation": continuation,
+                "original_author": b.get("original_author").unwrap_or(&b["owner"]),
+                "accepted_handoff": b["accepted_handoff"],
+                "accepted_responsibility": b["accepted_responsibility"],
+                "departure": b["released_by_departure"],
+                "dissolution": b["released_by_dissolution"],
+            }),
+        );
+    }
+
+    let outcomes_by_id: HashMap<&str, &store::Record> = outcomes
+        .iter()
+        .map(|r| (r.reference.id.as_str(), r))
+        .collect();
+    let works_by_id: HashMap<&str, &store::Record> =
+        work.iter().map(|r| (r.reference.id.as_str(), r)).collect();
+    let mut handoffs = Vec::with_capacity(handoffs_raw.len());
+    for record in handoffs_raw {
+        let mut body = record.body;
+        if body["state"] == "offered" {
+            let outcome_id = body["outcome_id"]
+                .as_str()
+                .ok_or_else(|| neural::failure("Missing offered outcome"))?;
+            let work_id = body["work"]
+                .as_str()
+                .ok_or_else(|| neural::failure("Missing handoff activity"))?;
+            let head = outcomes_by_id
+                .get(outcome_id)
+                .ok_or_else(|| neural::failure(format!("missing outcome:{outcome_id}")))?;
+            let brief = works_by_id
+                .get(work_id)
+                .ok_or_else(|| neural::failure(format!("missing work:{work_id}")))?;
+            body["basis_current"] = json!(
+                head.reference.handle() == body["outcome"]
+                    && head.body["owner"] == body["from"]
+                    && brief.reference.handle() == body["brief"]
+            );
+        }
+        body["reference"] = json!(record.reference.handle());
+        handoffs.push(body);
+    }
+
+    let jobs: Vec<Value> = jobs_raw
+        .into_iter()
+        .map(|record| {
+            let mut body = record.body;
+            body["reference"] = json!(record.reference.handle());
+            body
+        })
+        .collect();
+
+    let mandates_key = (delivery_sig.clone(), work_rev_sig);
+    let delivery_mandates = if cache.status_parts.delivery_mandates_key.as_ref() == Some(&mandates_key) {
+        cache.status_parts.delivery_mandates.clone()
+    } else {
+        let fresh = json!(store::delivery_mandates(db, None)?);
+        cache.status_parts.delivery_mandates = fresh.clone();
+        cache.status_parts.delivery_mandates_key = Some(mandates_key);
+        fresh
+    };
+
+    let delivery_reviews = if cache.status_parts.delivery_reviews_key == Some(acceptance_sig) {
+        cache.status_parts.delivery_reviews.clone()
+    } else {
+        let fresh = json!(store::delivery_reviews(db)?);
+        cache.status_parts.delivery_reviews = fresh.clone();
+        cache.status_parts.delivery_reviews_key = Some(acceptance_sig);
+        fresh
+    };
+
+    let pkg_reviews_key = (package_review_sig, delivery_sig);
+    let delivery_package_reviews =
+        if cache.status_parts.delivery_package_reviews_key.as_ref() == Some(&pkg_reviews_key) {
+            cache.status_parts.delivery_package_reviews.clone()
+        } else {
+            let fresh = json!(store::delivery_package_reviews(db)?);
+            cache.status_parts.delivery_package_reviews = fresh.clone();
+            cache.status_parts.delivery_package_reviews_key = Some(pkg_reviews_key);
+            fresh
+        };
+
+    let question_applications = if qu_max_rowid == 0 {
+        json!([])
+    } else {
+        cache.status_parts.question_applications.clone()
+    };
+
+    let mut status = json!({
+        "format": "neural-runtime-v2",
+        "personas": personas,
+        "work": work,
+        "participation": participation,
+        "human_task_roles": human_task_roles,
+        "installations": installations,
+        "development": development,
+        "question_applications": question_applications,
+        "acceptances": acceptances,
+        "delivery_reviews": delivery_reviews,
+        "delivery_package_reviews": delivery_package_reviews,
+        "delivery_mandates": delivery_mandates,
+        "agreements": agreements,
+        "agreement_positions": agreement_positions,
+        "outcomes": outcomes,
+        "outcome_ownership": outcome_ownership,
+        "handoffs": handoffs,
+        "deliveries": deliveries,
+        "human_requests": cache.status_parts.human_requests.clone(),
+        "jobs": jobs,
+        "invocations": counts,
+        "operations": effect_counts,
+        "controls": controls,
+        "meaning": "Stored activity, authored judgments and retained deliveries; not an independent quality verdict.",
+    });
+    if let Some(unavailable) = cache.status_parts.unavailable_human_requests.as_ref() {
+        status["unavailable_human_requests"] = unavailable.clone();
+    }
+    Ok((status, directory))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn phase1_heavy_metadata(
     db: &Connection,
@@ -4427,7 +5061,7 @@ fn phase1_heavy_metadata(
     cache: &mut SnapshotCache,
 ) -> neural::Result<Phase1Outcome> {
     let tx = ReadTxGuard::begin(db)?;
-    let mut status = store::status(db)?;
+    let (mut status, directory) = load_status_cached(db, cache)?;
     enrich_status(db, &mut status)?;
     let events = load_events_after(db, after)?;
     let cursor: i64 = db.query_row("SELECT COALESCE(MAX(seq),0) FROM events", [], |r| r.get(0))?;
@@ -4452,9 +5086,6 @@ fn phase1_heavy_metadata(
     };
     let (active, uncertain_calls) = load_active_calls(db, cache)?;
     let active_effects = load_active_effects(db, &status)?;
-    let directory = store::head(db, "config", "runtime")?
-        .and_then(|r| r.body["working_directory"].as_str().map(PathBuf::from))
-        .unwrap_or_default();
     tx.commit()?;
 
     let loaded_events = prior_loaded_events + events.len();
@@ -4664,11 +5295,22 @@ fn steady_state_snapshot(
     also_backfill: bool,
 ) -> neural::Result<SteadyOutcome> {
     let tx = ReadTxGuard::begin(db)?;
-    let mut status = store::status(db)?;
+    let (mut status, directory) = load_status_cached(db, cache)?;
     enrich_status(db, &mut status)?;
     // Each new tool result is verified once, then reduced to outcome metadata.
     // Keep commands, log bodies and provider payloads out of the activity feed.
     let events = load_events_after(db, after)?;
+    if !events.is_empty() && !cache.dissolved_provenance.is_empty() {
+        let touched: HashSet<&str> = events
+            .iter()
+            .filter_map(|e| e["work"].as_str())
+            .collect();
+        if !touched.is_empty() {
+            cache
+                .dissolved_provenance
+                .retain(|(work, _), _| !touched.contains(work.as_str()));
+        }
+    }
     let cursor: i64 = db.query_row("SELECT COALESCE(MAX(seq),0) FROM events", [], |r| r.get(0))?;
     let (assets, assets_version, assets_replaced) = load_assets_full(db, &status, cache)?;
     let (characters, inference_recovery, _) =
@@ -4763,9 +5405,6 @@ fn steady_state_snapshot(
 
     let (active, uncertain_calls) = load_active_calls(db, cache)?;
     let active_effects = load_active_effects(db, &status)?;
-    let directory = store::head(db, "config", "runtime")?
-        .and_then(|r| r.body["working_directory"].as_str().map(PathBuf::from))
-        .unwrap_or_default();
     tx.commit()?;
 
     hydration.loaded_events = loaded_events;

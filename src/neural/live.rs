@@ -146,32 +146,33 @@ impl Publisher {
         #[cfg(not(unix))]
         {
             let has_draft = progress.reply_draft.is_some();
-            let lock_file = if has_draft {
-                if self.owner.is_none() {
-                    let Ok(f) = std::fs::OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .create(true)
-                        .truncate(false)
-                        .open(lock_address(&self.path))
-                    else {
-                        return;
-                    };
-                    if !crate::platform::try_lock_exclusive(&f).unwrap_or(false) {
-                        return;
-                    }
-                    Some(f)
-                } else {
-                    self.owner.take()
+            let mut acquired_lock = None;
+            if has_draft && self.owner.is_none() {
+                let Ok(f) = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(lock_address(&self.path))
+                else {
+                    return;
+                };
+                if !crate::platform::try_lock_exclusive(&f).unwrap_or(false) {
+                    return;
                 }
-            } else {
-                None
-            };
+                acquired_lock = Some(f);
+            }
             if let Ok(mut file) = tempfile::NamedTempFile::new_in(self.path.parent().unwrap()) {
                 if serde_json::to_writer(&mut file, &progress).is_ok()
                     && file.persist(&self.path).is_ok()
                 {
-                    self.owner = lock_file;
+                    if has_draft {
+                        if let Some(f) = acquired_lock {
+                            self.owner = Some(f);
+                        }
+                    } else {
+                        self.owner = None;
+                    }
                     self.published = progress;
                     self.revision = revision;
                 }

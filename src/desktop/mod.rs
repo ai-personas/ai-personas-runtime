@@ -37,7 +37,7 @@ fn parse_operator(value: &str) -> Result<String, String> {
 #[command(
     name = "personas-desktop",
     version,
-    about = "Personas desktop workspace for Linux and macOS"
+    about = "Personas desktop workspace for Linux, macOS, and Windows"
 )]
 struct Options {
     /// Open this workspace (or legacy saved-progress) folder instead of the library.

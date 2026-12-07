@@ -2,12 +2,13 @@
 //! Workspace, and Global across all saved studios) with full Account,
 //! Purpose, Date/Time, and Flow-Ribbon attribution.
 use super::pricing::{
-    compute_token_cost, infer_billing_mode, now_unix, resolve_market_rate, utc_billing_month,
-    AccountPlanStore, BillingMode, CloudUsageSummary, CreditBurnAllocation, CreditKind,
-    DeployedInstanceUsage, EconomicsConfig, PricingCatalogCache, RateCard, RateSource,
-    ResolvedRate,
+    compute_token_cost, infer_billing_mode_for_call, now_unix, resolve_market_rate, state_base,
+    utc_billing_month, AccountPlanStore, BillingMode, CloudUsageSummary, CreditBurnAllocation,
+    CreditKind, DeployedInstanceUsage, EconomicsConfig, PricingCatalogCache, RateCard, RateSource,
+    ResolvedRate, TokenCostBreakdown,
 };
 use crate::desktop::providers::{transport_label, OpenRouterKeyQuota};
+use ai_personas::neural::accounting::normalize_receipt_usage;
 use ai_personas::provider::RateLimitDiagnostic;
 use rusqlite::{params_from_iter, types::Value as SqlValue, Connection, OpenFlags};
 use serde_json::Value;
@@ -144,7 +145,11 @@ fn file_meta_stamp(path: &Path) -> (u64, u64) {
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
+        .map(|d| {
+            d.as_secs()
+                .wrapping_mul(1_000_000_000)
+                .wrapping_add(u64::from(d.subsec_nanos()))
+        })
         .unwrap_or(0);
     (len, mtime)
 }
@@ -255,7 +260,7 @@ pub struct WorkspaceTelemetry {
     #[allow(dead_code)]
     pub stamp: FileStamp,
     pub works: BTreeMap<String, WorkMeta>,
-    pub calls: Vec<CallRecord>,
+    pub calls: Vec<Arc<CallRecord>>,
     pub openrouter_key_file: Option<PathBuf>,
     pub codex_route: Option<(PathBuf, PathBuf, PathBuf)>,
     pub is_local_llm_configured: bool,
@@ -265,6 +270,8 @@ struct CachedWorkspace {
     stamp: FileStamp,
     version: u64,
     telemetry: Arc<WorkspaceTelemetry>,
+    actor_labels: HashMap<String, String>,
+    actor_accounts: HashMap<String, String>,
     last_invocation_rowid: i64,
     last_max_updated: i64,
     in_flight_ids: Vec<String>,
@@ -322,7 +329,11 @@ impl TelemetryCache {
         force_emit: bool,
     ) -> Option<Arc<WorkspaceTelemetry>> {
         let canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-        let stamp = workspace_stamp(&canon)?;
+        let Some(stamp) = workspace_stamp(&canon) else {
+            self.entries.remove(&canon);
+            self.last_single_versions.remove(&canon);
+            return None;
+        };
         self.refresh_entry(&canon, stamp);
         let entry = self.entries.get(&canon)?;
         let changed = force_emit
@@ -365,6 +376,11 @@ impl TelemetryCache {
             }
         }
 
+        // Prune deleted/removed workspaces from the cache so memory does not grow unboundedly.
+        self.entries.retain(|k, _| valid_dirs.contains(k));
+        self.last_single_versions
+            .retain(|k, _| valid_dirs.contains(k));
+
         let mut any_changed = force_emit || valid_dirs != self.last_all_dirs;
         if !any_changed {
             for canon in &valid_dirs {
@@ -401,24 +417,41 @@ impl TelemetryCache {
 }
 
 pub fn discover_workspace_dirs() -> Vec<PathBuf> {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
-        .map(|b| b.join("ai-personas/editable-workspaces"));
-    let Some(base) = base else {
-        return Vec::new();
-    };
-    let Ok(entries) = fs::read_dir(&base) else {
+    let Some(base) = state_base() else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for entry in entries.filter_map(|e| e.ok()) {
-        let p = entry.path();
+    let mut seen = BTreeSet::new();
+    let mut push_dir = |p: PathBuf| {
         if p.is_dir() && p.join("neural.sqlite").is_file() {
-            out.push(p);
+            let canon = fs::canonicalize(&p).unwrap_or(p);
+            if seen.insert(canon.clone()) {
+                out.push(canon);
+            }
+        }
+    };
+
+    let editable = base.join("ai-personas/editable-workspaces");
+    if let Ok(entries) = fs::read_dir(&editable) {
+        for entry in entries.flatten() {
+            push_dir(entry.path());
         }
     }
+
+    let recent = base.join("ai-personas/recent-workspaces");
+    if let Ok(entries) = fs::read_dir(&recent) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("json") {
+                if let Ok(bytes) = fs::read(&p) {
+                    if let Ok(ws_dir) = serde_json::from_slice::<PathBuf>(&bytes) {
+                        push_dir(ws_dir);
+                    }
+                }
+            }
+        }
+    }
+
     out
 }
 
@@ -662,43 +695,21 @@ fn parse_invocation_row(
         .unwrap_or("default")
         .to_owned();
 
-    let usage = &rec["usage"];
-    let raw_input = usage["input_tokens"].as_u64().unwrap_or(0);
-    let raw_cached = usage["cached_input_tokens"].as_u64().unwrap_or(0);
-    let raw_write = usage["cache_write_input_tokens"].as_u64();
-    let ttl_30m = usage["cache_write_30m_input_tokens"].as_u64().unwrap_or(0);
-    let ttl_12h = usage["cache_write_12h_input_tokens"].as_u64().unwrap_or(0);
-    let ttl_sum = ttl_30m.saturating_add(ttl_12h);
-    let cache_write_tokens = raw_write.map(|w| w.max(ttl_sum)).unwrap_or(ttl_sum);
-    let is_legacy_anthropic =
-        transport_profile == "anthropic_messages_v1" && usage["total_tokens"].is_null();
-    let input_tokens = if is_legacy_anthropic {
-        raw_input
-            .saturating_add(raw_cached)
-            .saturating_add(cache_write_tokens)
-    } else {
-        raw_input
-    };
-    let cached_input_tokens = raw_cached.min(input_tokens);
-    let output_tokens = usage["output_tokens"].as_u64().unwrap_or(0);
-    let reasoning_tokens = usage["reasoning_tokens"]
-        .as_u64()
-        .unwrap_or(0)
-        .min(output_tokens);
-    let total_tokens = usage["total_tokens"]
-        .as_u64()
+    let norm = normalize_receipt_usage(&transport_profile, &rec["usage"]);
+    let input_tokens = norm.input_tokens.unwrap_or(0);
+    let cached_input_tokens = norm.cached_input_tokens.unwrap_or(0).min(input_tokens);
+    let cache_write_tokens = norm.effective_cache_write_tokens();
+    let output_tokens = norm.output_tokens.unwrap_or(0);
+    let reasoning_tokens = norm.reasoning_tokens.unwrap_or(0).min(output_tokens);
+    let total_tokens = norm
+        .total_tokens
         .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
-    let tokens_reported = usage["input_tokens"].is_u64()
-        || usage["output_tokens"].is_u64()
-        || usage["total_tokens"].is_u64()
-        || (is_legacy_anthropic
-            && (usage["cached_input_tokens"].is_u64()
-                || usage["cache_write_input_tokens"].is_u64()));
-    let cache_reported = usage["cached_input_tokens"].is_u64();
+    let tokens_reported = norm.tokens_reported();
+    let cache_reported = norm.cache_reported();
     let measured_decode_tok_s = rec["stream_progress"]["measured_decode_tok_s"]
         .as_f64()
         .filter(|v| v.is_finite() && *v > 0.0);
-    let actual_cost_microusd = usage["actual_cost_microusd"].as_u64();
+    let actual_cost_microusd = norm.actual_cost_microusd;
 
     let http_status = rec["http_status"].as_u64().map(|v| v as u16);
     let http_diag = &rec["http_diagnostic"];
@@ -801,6 +812,8 @@ fn parse_invocation_row(
     }
 }
 
+const ALL_INVOCATION_STATES_SQL: &str = "'prepared','dispatched','responded','accepted','rejected','provider_failed','probe_prepared','probe_dispatched','probe_complete','probe_invalid','probe_canceled','canceled_response','unverified_response','interrupted','abandoned_preparation','uncertain','completed','failed'";
+
 fn scan_workspace_incremental(
     dir: &Path,
     stamp: FileStamp,
@@ -812,8 +825,29 @@ fn scan_workspace_incremental(
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|e| format!("open {}: {e}", db_path.display()))?;
-    let _ = conn.busy_timeout(std::time::Duration::from_millis(250));
+    conn.busy_timeout(std::time::Duration::from_secs(3))
+        .map_err(|e| format!("busy_timeout {}: {e}", db_path.display()))?;
+    conn.execute_batch(
+        "PRAGMA trusted_schema = OFF;
+         PRAGMA query_only = ON;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -8192;",
+    )
+    .map_err(|e| format!("pragmas {}: {e}", db_path.display()))?;
+    conn.execute_batch("BEGIN DEFERRED;")
+        .map_err(|e| format!("begin {}: {e}", db_path.display()))?;
 
+    let outcome = scan_workspace_in_tx(&conn, dir, stamp, prev);
+    let _ = conn.execute_batch("COMMIT;");
+    outcome
+}
+
+fn scan_workspace_in_tx(
+    conn: &Connection,
+    dir: &Path,
+    stamp: FileStamp,
+    prev: Option<&CachedWorkspace>,
+) -> Result<ScanOutcome, String> {
     let ws_name = dir
         .file_name()
         .and_then(|s| s.to_str())
@@ -834,121 +868,125 @@ fn scan_workspace_incremental(
     let mut openrouter_key_file: Option<PathBuf> = None;
     let mut codex_route: Option<(PathBuf, PathBuf, PathBuf)> = None;
 
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT h.kind, h.id, o.bytes
-         FROM heads h
-         JOIN objects o ON o.digest = h.digest
-         WHERE h.kind IN ('work', 'persona', 'config')",
-    ) {
-        if let Ok(rows) = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Vec<u8>>(2)?,
-            ))
-        }) {
-            for row in rows.flatten() {
-                let (kind, id, bytes) = row;
-                let Ok(body) = serde_json::from_slice::<Value>(&bytes) else {
-                    continue;
-                };
-                match kind.as_str() {
-                    "work" => {
-                        let title = friendly_work_title(&body, &id);
-                        let open = body["phase"].as_str() != Some("dissolved");
-                        works.insert(id, WorkMeta { title, open });
-                    }
-                    "persona" => {
-                        if let Some(label) = body["label"].as_str().filter(|s| !s.is_empty()) {
-                            actor_labels.insert(id.clone(), label.to_owned());
-                        }
-                        if let Some(m) = body["provider"]["model"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                        {
-                            actor_models.insert(id.clone(), m.to_owned());
-                        }
-                        if let Some(tp) = body["provider"]["evidence"]["transport_profile"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                        {
-                            actor_profiles.insert(id.clone(), tp.to_owned());
-                        }
-                        if let Some(acct) = body["provider"]["evidence"]["account_sha256"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                        {
-                            actor_accounts.insert(id.clone(), acct.to_owned());
-                        }
-                        if let Some(ep) = body["provider"]["endpoint_url"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                        {
-                            actor_endpoints.insert(id.clone(), ep.to_owned());
-                        }
-                    }
-                    "config" => {
-                        if let Some(m) = body["provider"]["model"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                        {
-                            default_model = Some(m.to_owned());
-                        }
-                        if let Some(tp) = body["provider"]["evidence"]["transport_profile"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                        {
-                            default_profile = Some(tp.to_owned());
-                        }
-                        if let Some(acct) = body["provider"]["evidence"]["account_sha256"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                        {
-                            default_account = Some(acct.to_owned());
-                        }
-                        if let Some(ep) = body["local_llm"]["endpoint_base"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                        {
-                            default_local_endpoint = Some(ep.to_owned());
-                            default_endpoint = Some(ep.to_owned());
-                        }
-                        if let Some(ep) = body["provider"]["endpoint_url"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                        {
-                            default_endpoint = Some(ep.to_owned());
-                        }
-                        if let Some(or_file) = body["openrouter_key_file"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                        {
-                            openrouter_key_file = Some(PathBuf::from(or_file));
-                        }
-                        if let Some(ar) = body.get("auth_route").and_then(Value::as_object) {
-                            let exe = ar
-                                .get("codex_executable")
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty());
-                            let host = ar
-                                .get("host_home")
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty());
-                            let chome = ar
-                                .get("codex_home")
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty());
-                            if let (Some(exe), Some(host), Some(chome)) = (exe, host, chome) {
-                                codex_route = Some((
-                                    PathBuf::from(exe),
-                                    PathBuf::from(host),
-                                    PathBuf::from(chome),
-                                ));
-                            }
-                        }
-                    }
-                    _ => {}
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT h.kind, h.id, o.bytes
+                 FROM heads h
+                 JOIN objects o ON o.digest = h.digest
+                 WHERE h.kind IN ('work', 'persona', 'config')",
+            )
+            .map_err(|e| format!("prepare heads: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            })
+            .map_err(|e| format!("query heads: {e}"))?;
+        for row in rows {
+            let (kind, id, bytes) = row.map_err(|e| format!("read head row: {e}"))?;
+            let Ok(body) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            match kind.as_str() {
+                "work" => {
+                    let title = friendly_work_title(&body, &id);
+                    let open = body["phase"].as_str() != Some("dissolved");
+                    works.insert(id, WorkMeta { title, open });
                 }
+                "persona" => {
+                    if let Some(label) = body["label"].as_str().filter(|s| !s.is_empty()) {
+                        actor_labels.insert(id.clone(), label.to_owned());
+                    }
+                    if let Some(m) = body["provider"]["model"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                    {
+                        actor_models.insert(id.clone(), m.to_owned());
+                    }
+                    if let Some(tp) = body["provider"]["evidence"]["transport_profile"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                    {
+                        actor_profiles.insert(id.clone(), tp.to_owned());
+                    }
+                    if let Some(acct) = body["provider"]["evidence"]["account_sha256"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                    {
+                        actor_accounts.insert(id.clone(), acct.to_owned());
+                    }
+                    if let Some(ep) = body["provider"]["endpoint_url"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                    {
+                        actor_endpoints.insert(id.clone(), ep.to_owned());
+                    }
+                }
+                "config" => {
+                    if let Some(m) = body["provider"]["model"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                    {
+                        default_model = Some(m.to_owned());
+                    }
+                    if let Some(tp) = body["provider"]["evidence"]["transport_profile"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                    {
+                        default_profile = Some(tp.to_owned());
+                    }
+                    if let Some(acct) = body["provider"]["evidence"]["account_sha256"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                    {
+                        default_account = Some(acct.to_owned());
+                    }
+                    if let Some(ep) = body["local_llm"]["endpoint_base"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                    {
+                        default_local_endpoint = Some(ep.to_owned());
+                        default_endpoint = Some(ep.to_owned());
+                    }
+                    if let Some(ep) = body["provider"]["endpoint_url"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                    {
+                        default_endpoint = Some(ep.to_owned());
+                    }
+                    if let Some(or_file) = body["openrouter_key_file"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                    {
+                        openrouter_key_file = Some(PathBuf::from(or_file));
+                    }
+                    if let Some(ar) = body.get("auth_route").and_then(Value::as_object) {
+                        let exe = ar
+                            .get("codex_executable")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty());
+                        let host = ar
+                            .get("host_home")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty());
+                        let chome = ar
+                            .get("codex_home")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty());
+                        if let (Some(exe), Some(host), Some(chome)) = (exe, host, chome) {
+                            codex_route = Some((
+                                PathBuf::from(exe),
+                                PathBuf::from(host),
+                                PathBuf::from(chome),
+                            ));
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -976,24 +1014,31 @@ fn scan_workspace_incremental(
         is_local_llm_configured,
     };
 
-    // Attempt incremental WAL scan when the cached workspace has monotonic mtime/length/rowid.
+    // Attempt incremental WAL scan when cached workspace has monotonic mtime/length/rowid
+    // and actor account bindings did not change.
     let mut incremental_expected_rows: Option<usize> = None;
     if let Some(prev) = prev {
         let stamp_monotonic = stamp.sqlite_mtime >= prev.stamp.sqlite_mtime
             && stamp.sqlite_len >= prev.stamp.sqlite_len;
         let works_monotonic = heads.works.len() >= prev.telemetry.works.len();
-        if stamp_monotonic && works_monotonic && prev.in_flight_ids.len() <= 500 {
-            if let Ok((row_count, max_rowid)) = conn.query_row(
-                "SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM invocations",
-                [],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
-            ) {
-                if row_count >= 0
-                    && (row_count as usize) >= prev.telemetry.calls.len()
-                    && max_rowid >= prev.last_invocation_rowid
-                {
-                    incremental_expected_rows = Some(row_count as usize);
-                }
+        let actor_accounts_unchanged = heads.actor_accounts == prev.actor_accounts;
+        if stamp_monotonic
+            && works_monotonic
+            && actor_accounts_unchanged
+            && prev.in_flight_ids.len() <= 500
+        {
+            let (row_count, max_rowid) = conn
+                .query_row(
+                    "SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM invocations",
+                    [],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+                )
+                .map_err(|e| format!("count invocations: {e}"))?;
+            if row_count >= 0
+                && (row_count as usize) >= prev.telemetry.calls.len()
+                && max_rowid >= prev.last_invocation_rowid
+            {
+                incremental_expected_rows = Some(row_count as usize);
             }
         }
     }
@@ -1003,14 +1048,19 @@ fn scan_workspace_incremental(
         params.push(SqlValue::Integer(prev.last_invocation_rowid));
         params.push(SqlValue::Integer(prev.last_max_updated));
         let sql = if prev.in_flight_ids.is_empty() {
-            "SELECT i.rowid, i.id, i.work, i.actor, i.state, i.created, i.updated, o.bytes
-             FROM invocations i
-             LEFT JOIN objects o ON o.digest = i.receipt
-             WHERE i.rowid > ?1
-                OR i.updated > ?2
-                OR (i.state = 'probe_invalid' AND i.updated >= ?2)
-             ORDER BY i.rowid ASC"
-                .to_owned()
+            format!(
+                "WITH changed(rid) AS (
+                     SELECT rowid FROM invocations WHERE rowid > ?1
+                     UNION
+                     SELECT rowid FROM invocations
+                     WHERE state IN ({ALL_INVOCATION_STATES_SQL}) AND updated >= ?2
+                 )
+                 SELECT i.rowid, i.id, i.work, i.actor, i.state, i.created, i.updated, o.bytes
+                 FROM changed c
+                 JOIN invocations i ON i.rowid = c.rid
+                 LEFT JOIN objects o ON o.digest = i.receipt
+                 ORDER BY i.rowid ASC"
+            )
         } else {
             let mut placeholders = String::new();
             for (idx, id) in prev.in_flight_ids.iter().enumerate() {
@@ -1022,13 +1072,18 @@ fn scan_workspace_incremental(
                 params.push(SqlValue::Text(id.clone()));
             }
             format!(
-                "SELECT i.rowid, i.id, i.work, i.actor, i.state, i.created, i.updated, o.bytes
-                 FROM invocations i
+                "WITH changed(rid) AS (
+                     SELECT rowid FROM invocations WHERE rowid > ?1
+                     UNION
+                     SELECT rowid FROM invocations
+                     WHERE state IN ({ALL_INVOCATION_STATES_SQL}) AND updated >= ?2
+                     UNION
+                     SELECT rowid FROM invocations WHERE id IN ({placeholders})
+                 )
+                 SELECT i.rowid, i.id, i.work, i.actor, i.state, i.created, i.updated, o.bytes
+                 FROM changed c
+                 JOIN invocations i ON i.rowid = c.rid
                  LEFT JOIN objects o ON o.digest = i.receipt
-                 WHERE i.rowid > ?1
-                    OR i.updated > ?2
-                    OR (i.state = 'probe_invalid' AND i.updated >= ?2)
-                    OR i.id IN ({placeholders})
                  ORDER BY i.rowid ASC"
             )
         };
@@ -1052,8 +1107,9 @@ fn scan_workspace_incremental(
             .map_err(|e| format!("query incremental invocations: {e}"))?;
 
         let mut delta: Vec<(i64, i64, CallRecord)> = Vec::new();
-        for row in rows.flatten() {
-            let (rowid, inv_id, work_id, actor, state, created, updated, receipt_bytes) = row;
+        for row in rows {
+            let (rowid, inv_id, work_id, actor, state, created, updated, receipt_bytes) =
+                row.map_err(|e| format!("read incremental invocation row: {e}"))?;
             let rec = parse_invocation_row(
                 dir,
                 &ws_name,
@@ -1069,13 +1125,17 @@ fn scan_workspace_incremental(
             delta.push((rowid, updated, rec));
         }
 
+        let actor_labels_changed = heads.actor_labels != prev.actor_labels;
+        let actor_accounts_changed = heads.actor_accounts != prev.actor_accounts;
         let meta_changed = heads.works != prev.telemetry.works
+            || actor_labels_changed
+            || actor_accounts_changed
             || heads.openrouter_key_file != prev.telemetry.openrouter_key_file
             || heads.codex_route != prev.telemetry.codex_route
             || heads.is_local_llm_configured != prev.telemetry.is_local_llm_configured;
         let calls_changed = delta.iter().any(|(_, _, rec)| {
             match prev.call_index.get(&rec.invocation_id) {
-                Some(&idx) => prev.telemetry.calls.get(idx) != Some(rec),
+                Some(&idx) => prev.telemetry.calls.get(idx).map(|a| a.as_ref()) != Some(rec),
                 None => true,
             }
         });
@@ -1092,20 +1152,37 @@ fn scan_workspace_incremental(
             last_invocation_rowid = last_invocation_rowid.max(rowid);
             last_max_updated = last_max_updated.max(updated);
             if let Some(&idx) = call_index.get(&rec.invocation_id) {
-                calls[idx] = rec;
+                calls[idx] = Arc::new(rec);
             } else {
                 let idx = calls.len();
                 call_index.insert(rec.invocation_id.clone(), idx);
-                calls.push(rec);
+                calls.push(Arc::new(rec));
             }
         }
 
         if calls.len() == expected_rows {
             if meta_changed {
                 for c in &mut calls {
-                    if let Some(w) = heads.works.get(&c.work_id) {
-                        if c.work_title != w.title {
-                            c.work_title = w.title.clone();
+                    let needs_work_title = heads
+                        .works
+                        .get(&c.work_id)
+                        .is_some_and(|w| c.work_title != w.title);
+                    let needs_actor_label = actor_labels_changed
+                        && heads
+                            .actor_labels
+                            .get(&c.actor)
+                            .is_some_and(|lbl| &c.actor_label != lbl);
+                    if needs_work_title || needs_actor_label {
+                        let cm = Arc::make_mut(c);
+                        if let Some(w) = heads.works.get(&cm.work_id) {
+                            if cm.work_title != w.title {
+                                cm.work_title = w.title.clone();
+                            }
+                        }
+                        if let Some(lbl) = heads.actor_labels.get(&cm.actor) {
+                            if &cm.actor_label != lbl {
+                                cm.actor_label = lbl.clone();
+                            }
                         }
                     }
                 }
@@ -1129,6 +1206,8 @@ fn scan_workspace_incremental(
                 stamp,
                 version: 0,
                 telemetry,
+                actor_labels: heads.actor_labels,
+                actor_accounts: heads.actor_accounts,
                 last_invocation_rowid,
                 last_max_updated,
                 in_flight_ids,
@@ -1137,7 +1216,7 @@ fn scan_workspace_incremental(
         }
     }
 
-    // Full scan (first load or fallback after DB compaction/reset/schema regression).
+    // Full scan (first load or fallback after DB compaction/reset/schema or account change).
     let mut calls = Vec::new();
     let mut call_index = HashMap::new();
     let mut in_flight_ids = Vec::new();
@@ -1168,8 +1247,9 @@ fn scan_workspace_incremental(
         })
         .map_err(|e| format!("query invocations: {e}"))?;
 
-    for row in rows.flatten() {
-        let (rowid, inv_id, work_id, actor, state, created, updated, receipt_bytes) = row;
+    for row in rows {
+        let (rowid, inv_id, work_id, actor, state, created, updated, receipt_bytes) =
+            row.map_err(|e| format!("read invocation row: {e}"))?;
         last_invocation_rowid = last_invocation_rowid.max(rowid);
         last_max_updated = last_max_updated.max(updated);
         let rec = parse_invocation_row(
@@ -1189,7 +1269,7 @@ fn scan_workspace_incremental(
         }
         let idx = calls.len();
         call_index.insert(rec.invocation_id.clone(), idx);
-        calls.push(rec);
+        calls.push(Arc::new(rec));
     }
 
     let telemetry = Arc::new(WorkspaceTelemetry {
@@ -1206,6 +1286,8 @@ fn scan_workspace_incremental(
         stamp,
         version: 0,
         telemetry,
+        actor_labels: heads.actor_labels,
+        actor_accounts: heads.actor_accounts,
         last_invocation_rowid,
         last_max_updated,
         in_flight_ids,
@@ -1270,10 +1352,20 @@ pub struct MetricBucket {
     pub output_tokens: u64,
     pub reasoning_tokens: u64,
     pub total_tokens: u64,
+    /// Provider-reported measured API charges (`actual_cost_microusd`).
+    pub measured_billed_usd: f64,
+    /// Estimated pay-per-token API charges where the provider did not report `actual_cost_microusd`.
+    pub estimated_billed_usd: f64,
+    /// Total API spend (`measured_billed_usd + estimated_billed_usd`).
     pub actual_billed_usd: f64,
     pub market_equiv_usd: f64,
     pub uncached_equiv_usd: f64,
-    pub cache_savings_usd: f64,
+    /// Signed net cache savings: always satisfies `uncached_equiv_usd - market_equiv_usd == net_cache_savings_usd`.
+    pub net_cache_savings_usd: f64,
+    /// Gross dollar savings from cached prompt reads.
+    pub gross_cache_read_savings_usd: f64,
+    /// Dollar surcharge from cache writes above base input rate.
+    pub cache_write_surcharge_usd: f64,
     pub wasted_rejected_tokens: u64,
     pub wasted_rejected_market_usd: f64,
     pub elapsed_ms_total: u64,
@@ -1300,6 +1392,24 @@ impl MetricBucket {
         (self.market_equiv_usd - self.actual_billed_usd).max(0.0)
     }
 
+    pub fn has_measured_spend(&self) -> bool {
+        self.measured_billed_usd > 1e-9
+    }
+
+    pub fn has_estimated_spend(&self) -> bool {
+        self.estimated_billed_usd > 1e-9
+    }
+
+    pub fn billed_provenance_label(&self) -> &'static str {
+        if self.has_measured_spend() && self.has_estimated_spend() {
+            "Measured + Est. API"
+        } else if self.has_estimated_spend() {
+            "Est. API billed"
+        } else {
+            "Measured API billed"
+        }
+    }
+
     pub fn avg_latency_ms(&self) -> Option<u64> {
         let done = self.calls.saturating_sub(self.in_flight);
         (done > 0).then_some(self.elapsed_ms_total / done)
@@ -1308,12 +1418,9 @@ impl MetricBucket {
     fn accumulate(
         &mut self,
         c: &CallRecord,
-        billing: BillingMode,
-        actual_usd: f64,
-        has_actual: bool,
-        market_usd: f64,
-        uncached_usd: f64,
-        cache_saved_usd: f64,
+        measured_usd: f64,
+        estimated_usd: f64,
+        breakdown: TokenCostBreakdown,
     ) {
         self.calls += 1;
         let mut is_in_flight = false;
@@ -1324,7 +1431,7 @@ impl MetricBucket {
                 self.rejected += 1;
                 self.wasted_rejected_tokens =
                     self.wasted_rejected_tokens.saturating_add(c.total_tokens);
-                self.wasted_rejected_market_usd += market_usd;
+                self.wasted_rejected_market_usd += breakdown.market_equiv_usd;
             }
             "provider_failed" => self.provider_failed += 1,
             "dispatched" | "prepared" | "probe_dispatched" | "probe_prepared" => {
@@ -1353,14 +1460,15 @@ impl MetricBucket {
         self.output_tokens = self.output_tokens.saturating_add(c.output_tokens);
         self.reasoning_tokens = self.reasoning_tokens.saturating_add(c.reasoning_tokens);
         self.total_tokens = self.total_tokens.saturating_add(c.total_tokens);
-        if has_actual {
-            self.actual_billed_usd += actual_usd;
-        } else if matches!(billing, BillingMode::PayPerToken) && c.tokens_reported {
-            self.actual_billed_usd += market_usd;
-        }
-        self.market_equiv_usd += market_usd;
-        self.uncached_equiv_usd += uncached_usd;
-        self.cache_savings_usd += cache_saved_usd;
+        self.measured_billed_usd += measured_usd;
+        self.estimated_billed_usd += estimated_usd;
+        self.actual_billed_usd += measured_usd + estimated_usd;
+        self.market_equiv_usd += breakdown.market_equiv_usd;
+        self.uncached_equiv_usd += breakdown.uncached_equiv_usd;
+        self.gross_cache_read_savings_usd += breakdown.gross_cache_read_savings_usd;
+        self.cache_write_surcharge_usd += breakdown.cache_write_surcharge_usd;
+        // Maintain exact aggregate identity: uncached_equiv_usd - market_equiv_usd == net_cache_savings_usd.
+        self.net_cache_savings_usd = self.uncached_equiv_usd - self.market_equiv_usd;
         if !is_in_flight {
             self.elapsed_ms_total = self.elapsed_ms_total.saturating_add(c.elapsed_ms);
         }
@@ -1383,6 +1491,7 @@ pub struct AccountPurposeRow {
 #[derive(Clone, Debug)]
 pub struct AccountRow {
     pub account_key: String,
+    pub account_sha256: String,
     pub display_name: String,
     pub short_hash: String,
     pub safe_key_label: Option<String>,
@@ -1500,9 +1609,11 @@ pub struct TaskRow {
 #[derive(Clone, Debug)]
 pub struct PersonaRow {
     pub workspace_name: String,
+    pub actor: String,
     pub actor_label: String,
     pub primary_model: String,
     pub account_display: String,
+    pub account_key: String,
     pub first_unix: u64,
     pub last_unix: u64,
     pub metrics: MetricBucket,
@@ -1529,11 +1640,29 @@ pub struct SeriesPoint {
     pub input_cached: u64,
     pub output_tokens: u64,
     pub cache_ratio: f32,
+    pub actual_usd: f64,
     pub market_usd: f64,
     pub calls: u64,
     pub rate_limited: u64,
     pub accounts_summary: String,
     pub purposes_summary: String,
+}
+
+/// Precomputed call latency & decode throughput distributions for the Observatory histogram instrument.
+#[derive(Clone, Debug, Default)]
+pub struct LatencyHistogram {
+    pub sample_count: usize,
+    pub p50_ms: u64,
+    pub p90_ms: u64,
+    pub p99_ms: u64,
+    pub max_ms: u64,
+    /// `(lo_ms, hi_ms, count, is_outlier_above_p90)`
+    pub bins: Vec<(u64, u64, u32, bool)>,
+    pub decode_sample_count: usize,
+    pub decode_p50_tok_s: Option<f64>,
+    pub decode_p90_tok_s: Option<f64>,
+    /// `(lo_tok_s, hi_tok_s, count)`
+    pub decode_bins: Vec<(f64, f64, u32)>,
 }
 
 #[derive(Clone, Debug)]
@@ -1601,7 +1730,7 @@ pub struct LocalUsageSummary {
     pub billed_hours: f64,
     pub actual_power_usd: f64,
     pub hypothetical_api_usd: f64,
-    pub cache_savings_usd: f64,
+    pub net_cache_savings_usd: f64,
     pub savings_vs_api_usd: f64,
     pub effective_usd_per_m_tokens: Option<f64>,
     pub models: Vec<LocalModelUsage>,
@@ -1655,12 +1784,15 @@ pub(crate) fn topbar_local_hint(
 
 #[derive(Clone, Debug)]
 pub struct EnrichedCall {
-    pub raw: CallRecord,
+    pub raw: Arc<CallRecord>,
     pub account_display: String,
     pub billing_mode: BillingMode,
     pub actual_usd: f64,
+    pub actual_is_measured: bool,
     pub market_equiv_usd: f64,
-    pub cache_savings_usd: f64,
+    pub net_cache_savings_usd: f64,
+    pub gross_cache_read_savings_usd: f64,
+    pub cache_write_surcharge_usd: f64,
     pub rate_source: RateSource,
 }
 
@@ -1670,6 +1802,7 @@ pub struct OpenRouterFreeQuotaStatus {
     pub daily_cap: u64,
     pub daily_limit_hit_today: bool,
     pub key_quota: Option<OpenRouterKeyQuota>,
+    pub all_key_quotas: Vec<OpenRouterKeyQuota>,
 }
 
 #[derive(Clone, Debug)]
@@ -1688,6 +1821,7 @@ pub struct TrackerRollup {
     pub personas: Vec<PersonaRow>,
     pub workspaces: Vec<WorkspaceRow>,
     pub series: Vec<SeriesPoint>,
+    pub latency_hist: LatencyHistogram,
     pub quota_alerts: Vec<QuotaAlert>,
     pub openrouter_free: Option<OpenRouterFreeQuotaStatus>,
     pub subscription_roi: Vec<SubscriptionRoiRow>,
@@ -1708,27 +1842,35 @@ fn provider_kind_for_call(c: &CallRecord) -> Option<&'static str> {
     }
 }
 
+fn match_openrouter_quota<'a>(
+    account_sha256: &str,
+    quotas: &'a [OpenRouterKeyQuota],
+) -> Option<&'a OpenRouterKeyQuota> {
+    if account_sha256.is_empty() {
+        return None;
+    }
+    quotas
+        .iter()
+        .find(|q| q.matched_account_hashes.iter().any(|h| h == account_sha256))
+}
+
 fn resolve_account_display(
     c: &CallRecord,
     config: &EconomicsConfig,
     plan_store: &AccountPlanStore,
-    openrouter_quota: Option<&OpenRouterKeyQuota>,
+    openrouter_quotas: &[OpenRouterKeyQuota],
 ) -> (String, Option<String>) {
-    let matched_or_label = openrouter_quota
-        .filter(|q| {
-            c.transport_profile.contains("openrouter")
-                && q.matched_account_hashes.iter().any(|h| h == &c.account_sha256)
-        })
-        .and_then(|q| q.label.clone())
-        .or_else(|| {
-            (provider_kind_for_call(c) == Some("openrouter"))
-                .then(|| {
+    let matched_or_label = (provider_kind_for_call(c) == Some("openrouter"))
+        .then(|| {
+            match_openrouter_quota(&c.account_sha256, openrouter_quotas)
+                .and_then(|q| q.label.clone())
+                .or_else(|| {
                     plan_store
                         .latest_for_account(&c.account_sha256, "openrouter")
                         .and_then(|s| s.account_identity.clone())
                 })
-                .flatten()
-        });
+        })
+        .flatten();
 
     let matched_chatgpt_email = (provider_kind_for_call(c) == Some("chatgpt_oauth"))
         .then(|| {
@@ -1829,15 +1971,14 @@ fn estimate_active_hours(calls: &[&CallRecord]) -> f64 {
 }
 
 struct PrecomputedCall<'a> {
-    call: &'a CallRecord,
+    call: &'a Arc<CallRecord>,
     billing: BillingMode,
     rate_idx: usize,
-    market_equiv_usd: f64,
-    uncached_equiv_usd: f64,
-    cache_savings_usd: f64,
-    actual_usd: f64,
-    has_actual: bool,
+    breakdown: TokenCostBreakdown,
+    measured_usd: f64,
+    estimated_usd: f64,
     effective_actual: f64,
+    actual_is_measured: bool,
     acct_idx: usize,
 }
 
@@ -1851,33 +1992,36 @@ pub fn compute_rollup(
     catalog: &PricingCatalogCache,
     config: &EconomicsConfig,
     plan_store: &AccountPlanStore,
-    openrouter_quota: Option<&OpenRouterKeyQuota>,
+    openrouter_quotas: &[OpenRouterKeyQuota],
 ) -> TrackerRollup {
     let now = now_unix();
     let cutoff = window.cutoff_unix(now);
     let today_utc_start = now - (now % 86_400);
 
-    let mut billing_cache: HashMap<(&str, &str, &str), BillingMode> = HashMap::new();
+    let mut billing_cache: HashMap<(&str, &str, &str, bool), BillingMode> = HashMap::new();
 
     // Count global OpenRouter free-tier requests today UTC regardless of scope.
     let mut or_free_today: u64 = 0;
     let mut or_daily_hit_today = false;
-    let mut saw_openrouter = openrouter_quota.is_some();
+    let mut saw_openrouter = !openrouter_quotas.is_empty();
     for ws in all_workspaces {
         for c in &ws.calls {
             if c.transport_profile.contains("openrouter") {
                 saw_openrouter = true;
+                let has_pos_cost = c.actual_cost_microusd.is_some_and(|m| m > 0);
                 let billing = *billing_cache
                     .entry((
                         c.transport_profile.as_str(),
                         c.provider_label.as_str(),
                         c.model.as_str(),
+                        has_pos_cost,
                     ))
                     .or_insert_with(|| {
-                        infer_billing_mode(
+                        infer_billing_mode_for_call(
                             &c.transport_profile,
                             &c.provider_label,
                             &c.model,
+                            c.actual_cost_microusd,
                             catalog,
                             config,
                         )
@@ -1893,20 +2037,9 @@ pub fn compute_rollup(
         }
     }
 
-    let openrouter_free = saw_openrouter.then(|| {
-        let cap = openrouter_quota
-            .and_then(|q| q.free_daily_cap)
-            .unwrap_or(50);
-        OpenRouterFreeQuotaStatus {
-            requests_today_utc: or_free_today,
-            daily_cap: cap,
-            daily_limit_hit_today: or_daily_hit_today,
-            key_quota: openrouter_quota.cloned(),
-        }
-    });
-
     // Collect scope-matched calls (before day filter so the daily strip stays visible for selection).
-    let mut scope_calls: Vec<&CallRecord> = Vec::new();
+    let mut scope_calls: Vec<&Arc<CallRecord>> = Vec::new();
+    let mut scope_or_hashes: BTreeSet<String> = BTreeSet::new();
     let mut work_open_map: HashMap<(PathBuf, String), bool> = HashMap::new();
     for ws in all_workspaces {
         let ws_matches = match scope {
@@ -1934,10 +2067,32 @@ pub fn compute_rollup(
                     continue;
                 }
             }
+            if provider_kind_for_call(c) == Some("openrouter") && !c.account_sha256.is_empty() {
+                scope_or_hashes.insert(c.account_sha256.clone());
+            }
             scope_calls.push(c);
         }
     }
     scope_calls.sort_by_key(|c| (c.created_unix, c.updated_unix));
+
+    let matched_or_quota: Option<&OpenRouterKeyQuota> = scope_or_hashes
+        .iter()
+        .find_map(|h| match_openrouter_quota(h, openrouter_quotas))
+        .or_else(|| openrouter_quotas.iter().find(|q| q.is_free_tier))
+        .or_else(|| openrouter_quotas.first());
+
+    let openrouter_free = saw_openrouter.then(|| {
+        let cap = matched_or_quota
+            .and_then(|q| q.free_daily_cap)
+            .unwrap_or(50);
+        OpenRouterFreeQuotaStatus {
+            requests_today_utc: or_free_today,
+            daily_cap: cap,
+            daily_limit_hit_today: or_daily_hit_today,
+            key_quota: matched_or_quota.cloned(),
+            all_key_quotas: openrouter_quotas.to_vec(),
+        }
+    });
 
     // Resolve billing mode, market rate, token cost, and account display ONCE per call
     // (with per-model and per-account memoization) and share between daily buckets & rollup.
@@ -1949,17 +2104,20 @@ pub fn compute_rollup(
     let mut precomputed: Vec<PrecomputedCall<'_>> = Vec::with_capacity(scope_calls.len());
 
     for &c in &scope_calls {
+        let has_pos_cost = c.actual_cost_microusd.is_some_and(|m| m > 0);
         let billing = *billing_cache
             .entry((
                 c.transport_profile.as_str(),
                 c.provider_label.as_str(),
                 c.model.as_str(),
+                has_pos_cost,
             ))
             .or_insert_with(|| {
-                infer_billing_mode(
+                infer_billing_mode_for_call(
                     &c.transport_profile,
                     &c.provider_label,
                     &c.model,
+                    c.actual_cost_microusd,
                     catalog,
                     config,
                 )
@@ -1976,23 +2134,18 @@ pub fn compute_rollup(
             c.output_tokens,
             &rate_list[rate_idx].rate,
         );
-        let (actual_usd, has_actual) = match billing {
+        let (measured_usd, estimated_usd, actual_is_measured) = match billing {
             BillingMode::FreeApi
             | BillingMode::SubscriptionOAuth
             | BillingMode::LocalSelfHosted
-            | BillingMode::CloudSelfHosted => (0.0, true),
+            | BillingMode::CloudSelfHosted => (0.0, 0.0, true),
             BillingMode::PayPerToken => match c.actual_cost_microusd {
-                Some(micro) => (micro as f64 / 1_000_000.0, true),
-                None => (0.0, false),
+                Some(micro) => (micro as f64 / 1_000_000.0, 0.0, true),
+                None if c.tokens_reported => (0.0, breakdown.market_equiv_usd, false),
+                None => (0.0, 0.0, true),
             },
         };
-        let effective_actual = if has_actual {
-            actual_usd
-        } else if billing == BillingMode::PayPerToken && c.tokens_reported {
-            breakdown.market_equiv_usd
-        } else {
-            0.0
-        };
+        let effective_actual = measured_usd + estimated_usd;
         let acct_idx = *acct_map
             .entry((
                 c.account_key.as_str(),
@@ -2008,7 +2161,7 @@ pub fn compute_rollup(
                     c,
                     config,
                     plan_store,
-                    openrouter_quota,
+                    openrouter_quotas,
                 ));
                 idx
             });
@@ -2016,12 +2169,11 @@ pub fn compute_rollup(
             call: c,
             billing,
             rate_idx,
-            market_equiv_usd: breakdown.market_equiv_usd,
-            uncached_equiv_usd: breakdown.uncached_equiv_usd,
-            cache_savings_usd: breakdown.cache_savings_usd,
-            actual_usd,
-            has_actual,
+            breakdown,
+            measured_usd,
+            estimated_usd,
             effective_actual,
+            actual_is_measured,
             acct_idx,
         });
     }
@@ -2041,8 +2193,9 @@ pub fn compute_rollup(
         None => precomputed,
     };
 
-    let matched_refs: Vec<&CallRecord> = matched.iter().map(|pc| pc.call).collect();
+    let matched_refs: Vec<&CallRecord> = matched.iter().map(|pc| pc.call.as_ref()).collect();
     let active_runtime_hours = estimate_active_hours(&matched_refs);
+    let latency_hist = build_latency_histogram(&matched_refs);
     let first_call_unix = matched.first().map(|pc| pc.call.created_unix).unwrap_or(0);
     let last_call_unix = matched
         .iter()
@@ -2101,31 +2254,16 @@ pub fn compute_rollup(
     }
 
     for pc in &matched {
-        let c = pc.call;
+        let c: &CallRecord = pc.call.as_ref();
         let billing = pc.billing;
         let resolved = &rate_list[pc.rate_idx];
-        let actual_usd = pc.actual_usd;
-        let has_actual = pc.has_actual;
         let (acct_display, safe_key_lbl) = &acct_list[pc.acct_idx];
 
-        total.accumulate(
-            c,
-            billing,
-            actual_usd,
-            has_actual,
-            pc.market_equiv_usd,
-            pc.uncached_equiv_usd,
-            pc.cache_savings_usd,
-        );
-        by_billing.entry(billing).or_default().accumulate(
-            c,
-            billing,
-            actual_usd,
-            has_actual,
-            pc.market_equiv_usd,
-            pc.uncached_equiv_usd,
-            pc.cache_savings_usd,
-        );
+        total.accumulate(c, pc.measured_usd, pc.estimated_usd, pc.breakdown);
+        by_billing
+            .entry(billing)
+            .or_default()
+            .accumulate(c, pc.measured_usd, pc.estimated_usd, pc.breakdown);
 
         // Account accumulator
         let acct_entry = account_map
@@ -2134,6 +2272,7 @@ pub fn compute_rollup(
                 account_sha256: c.account_sha256.clone(),
                 row: AccountRow {
                     account_key: c.account_key.clone(),
+                    account_sha256: c.account_sha256.clone(),
                     display_name: acct_display.clone(),
                     short_hash: c.account_short.clone(),
                     safe_key_label: safe_key_lbl.clone(),
@@ -2156,15 +2295,10 @@ pub fn compute_rollup(
                 models: BTreeSet::new(),
                 purposes: BTreeMap::new(),
             });
-        acct_entry.row.metrics.accumulate(
-            c,
-            billing,
-            actual_usd,
-            has_actual,
-            pc.market_equiv_usd,
-            pc.uncached_equiv_usd,
-            pc.cache_savings_usd,
-        );
+        acct_entry
+            .row
+            .metrics
+            .accumulate(c, pc.measured_usd, pc.estimated_usd, pc.breakdown);
         acct_entry.models.insert(c.model.clone());
         if c.created_unix > 0 && c.created_unix < acct_entry.row.first_used_unix {
             acct_entry.row.first_used_unix = c.created_unix;
@@ -2195,15 +2329,8 @@ pub fn compute_rollup(
             });
         ap.first_unix = ap.first_unix.min(c.created_unix);
         ap.last_unix = ap.last_unix.max(c_end);
-        ap.metrics.accumulate(
-            c,
-            billing,
-            actual_usd,
-            has_actual,
-            pc.market_equiv_usd,
-            pc.uncached_equiv_usd,
-            pc.cache_savings_usd,
-        );
+        ap.metrics
+            .accumulate(c, pc.measured_usd, pc.estimated_usd, pc.breakdown);
 
         // Flow links
         let mkey = (c.model.clone(), c.provider_label.clone());
@@ -2239,15 +2366,8 @@ pub fn compute_rollup(
                 quota_blocked_now: false,
                 last_call_unix: 0,
             });
-        prow.metrics.accumulate(
-            c,
-            billing,
-            actual_usd,
-            has_actual,
-            pc.market_equiv_usd,
-            pc.uncached_equiv_usd,
-            pc.cache_savings_usd,
-        );
+        prow.metrics
+            .accumulate(c, pc.measured_usd, pc.estimated_usd, pc.breakdown);
         if c_end >= prow.last_call_unix {
             prow.last_call_unix = c_end;
             prow.billing_mode = billing;
@@ -2279,15 +2399,8 @@ pub fn compute_rollup(
             });
         mrow.first_unix = mrow.first_unix.min(c.created_unix);
         mrow.last_unix = mrow.last_unix.max(c_end);
-        mrow.metrics.accumulate(
-            c,
-            billing,
-            actual_usd,
-            has_actual,
-            pc.market_equiv_usd,
-            pc.uncached_equiv_usd,
-            pc.cache_savings_usd,
-        );
+        mrow.metrics
+            .accumulate(c, pc.measured_usd, pc.estimated_usd, pc.breakdown);
 
         // Task row
         let tkey = (c.workspace_dir.clone(), c.work_id.clone());
@@ -2309,15 +2422,8 @@ pub fn compute_rollup(
             quota_blocked_now: false,
         });
         trow.first_call_unix = trow.first_call_unix.min(c.created_unix);
-        trow.metrics.accumulate(
-            c,
-            billing,
-            actual_usd,
-            has_actual,
-            pc.market_equiv_usd,
-            pc.uncached_equiv_usd,
-            pc.cache_savings_usd,
-        );
+        trow.metrics
+            .accumulate(c, pc.measured_usd, pc.estimated_usd, pc.breakdown);
         if c_end >= trow.last_call_unix {
             trow.last_call_unix = c_end;
             if c.state == "provider_failed" {
@@ -2331,26 +2437,22 @@ pub fn compute_rollup(
         let pkey = (c.workspace_name.clone(), c.actor.clone());
         let arow = persona_map.entry(pkey).or_insert_with(|| PersonaRow {
             workspace_name: c.workspace_name.clone(),
+            actor: c.actor.clone(),
             actor_label: c.actor_label.clone(),
             primary_model: c.model.clone(),
             account_display: acct_display.clone(),
+            account_key: c.account_key.clone(),
             first_unix: c.created_unix,
             last_unix: c_end,
             metrics: MetricBucket::default(),
         });
         arow.primary_model = c.model.clone();
         arow.account_display = acct_display.clone();
+        arow.account_key = c.account_key.clone();
         arow.first_unix = arow.first_unix.min(c.created_unix);
         arow.last_unix = arow.last_unix.max(c_end);
-        arow.metrics.accumulate(
-            c,
-            billing,
-            actual_usd,
-            has_actual,
-            pc.market_equiv_usd,
-            pc.uncached_equiv_usd,
-            pc.cache_savings_usd,
-        );
+        arow.metrics
+            .accumulate(c, pc.measured_usd, pc.estimated_usd, pc.breakdown);
 
         // Workspace row
         ws_acct_sets
@@ -2376,15 +2478,8 @@ pub fn compute_rollup(
         if wrow.first_call_unix == 0 || c.created_unix < wrow.first_call_unix {
             wrow.first_call_unix = c.created_unix;
         }
-        wrow.metrics.accumulate(
-            c,
-            billing,
-            actual_usd,
-            has_actual,
-            pc.market_equiv_usd,
-            pc.uncached_equiv_usd,
-            pc.cache_savings_usd,
-        );
+        wrow.metrics
+            .accumulate(c, pc.measured_usd, pc.estimated_usd, pc.breakdown);
         if c_end >= wrow.last_call_unix {
             wrow.last_call_unix = c_end;
             if c.state == "provider_failed" {
@@ -2408,12 +2503,15 @@ pub fn compute_rollup(
         }
 
         enriched_calls.push(EnrichedCall {
-            raw: c.clone(),
+            raw: Arc::clone(pc.call),
             account_display: acct_display.clone(),
             billing_mode: billing,
             actual_usd: pc.effective_actual,
-            market_equiv_usd: pc.market_equiv_usd,
-            cache_savings_usd: pc.cache_savings_usd,
+            actual_is_measured: pc.actual_is_measured,
+            market_equiv_usd: pc.breakdown.market_equiv_usd,
+            net_cache_savings_usd: pc.breakdown.net_cache_savings_usd,
+            gross_cache_read_savings_usd: pc.breakdown.gross_cache_read_savings_usd,
+            cache_write_surcharge_usd: pc.breakdown.cache_write_surcharge_usd,
             rate_source: resolved.source,
         });
     }
@@ -2648,6 +2746,7 @@ pub fn compute_rollup(
         personas,
         workspaces,
         series,
+        latency_hist,
         quota_alerts,
         openrouter_free,
         subscription_roi,
@@ -2701,6 +2800,8 @@ fn compute_actual_cloud_usage(
         let mut total_tok = 0_u64;
         let mut inp_tok = 0_u64;
         let mut cac_tok = 0_u64;
+        let mut cac_rep_inp = 0_u64;
+        let mut cac_rep_calls = 0_u64;
         let mut out_tok = 0_u64;
         let mut api_usd = 0.0_f64;
         let mut mods = BTreeSet::new();
@@ -2715,11 +2816,15 @@ fn compute_actual_cloud_usage(
                     || ec.raw.provider_label.to_ascii_lowercase().contains(&needle)
             };
             if matches {
-                matched_raw.push(&ec.raw);
+                matched_raw.push(ec.raw.as_ref());
                 calls += 1;
                 total_tok = total_tok.saturating_add(ec.raw.total_tokens);
                 inp_tok = inp_tok.saturating_add(ec.raw.input_tokens);
                 cac_tok = cac_tok.saturating_add(ec.raw.cached_input_tokens);
+                if ec.raw.cache_reported {
+                    cac_rep_calls += 1;
+                    cac_rep_inp = cac_rep_inp.saturating_add(ec.raw.input_tokens);
+                }
                 out_tok = out_tok.saturating_add(ec.raw.output_tokens);
                 api_usd += ec.market_equiv_usd;
                 mods.insert(ec.raw.model.clone());
@@ -2772,6 +2877,8 @@ fn compute_actual_cloud_usage(
             total_tokens: total_tok,
             input_tokens: inp_tok,
             cached_tokens: cac_tok,
+            cache_reported_input_tokens: cac_rep_inp,
+            cache_reported_calls: cac_rep_calls,
             output_tokens: out_tok,
             hypothetical_api_usd: api_usd,
             effective_usd_per_m_tokens: eff_per_m,
@@ -2853,14 +2960,14 @@ fn compute_actual_local_usage(
     let mut eff_output_tokens = 0_u64;
     let mut eff_elapsed_ms = 0_u64;
     let mut hypothetical_api_usd = 0.0_f64;
-    let mut cache_savings_usd = 0.0_f64;
+    let mut net_cache_savings_usd = 0.0_f64;
     let mut by_model: BTreeMap<String, LocalModelAcc> = BTreeMap::new();
 
     for ec in enriched_calls {
         if ec.billing_mode != BillingMode::LocalSelfHosted {
             continue;
         }
-        let c = &ec.raw;
+        let c = ec.raw.as_ref();
         raw_refs.push(c);
         calls += 1;
         total_tokens = total_tokens.saturating_add(c.total_tokens);
@@ -2884,7 +2991,7 @@ fn compute_actual_local_usage(
             measured_tok_s_count += 1;
         }
         hypothetical_api_usd += ec.market_equiv_usd;
-        cache_savings_usd += ec.cache_savings_usd;
+        net_cache_savings_usd += ec.net_cache_savings_usd;
 
         let entry = by_model
             .entry(c.model.clone())
@@ -2967,7 +3074,7 @@ fn compute_actual_local_usage(
         billed_hours,
         actual_power_usd,
         hypothetical_api_usd,
-        cache_savings_usd,
+        net_cache_savings_usd,
         savings_vs_api_usd: hypothetical_api_usd - actual_power_usd,
         effective_usd_per_m_tokens,
         models,
@@ -3019,7 +3126,7 @@ fn build_daily_buckets(
         acc.tokens = acc.tokens.saturating_add(c.total_tokens);
         acc.cached = acc.cached.saturating_add(c.cached_input_tokens);
         acc.actual_usd += pc.effective_actual;
-        acc.market_usd += pc.market_equiv_usd;
+        acc.market_usd += pc.breakdown.market_equiv_usd;
         if c.is_rate_limit || c.is_quota_error {
             acc.rl += 1;
         }
@@ -3250,6 +3357,7 @@ fn build_series(calls: &[EnrichedCall]) -> Vec<SeriesPoint> {
         let mut inp_cache_reported = 0_u64;
         let mut inp_cached = 0_u64;
         let mut out_tok = 0_u64;
+        let mut actual_usd = 0.0_f64;
         let mut usd = 0.0_f64;
         let mut rl = 0_u64;
         let mut accts = BTreeSet::new();
@@ -3261,6 +3369,7 @@ fn build_series(calls: &[EnrichedCall]) -> Vec<SeriesPoint> {
             }
             inp_cached = inp_cached.saturating_add(item.raw.cached_input_tokens);
             out_tok = out_tok.saturating_add(item.raw.output_tokens);
+            actual_usd += item.actual_usd;
             usd += item.market_equiv_usd;
             if item.raw.is_rate_limit || item.raw.is_quota_error {
                 rl += 1;
@@ -3302,6 +3411,7 @@ fn build_series(calls: &[EnrichedCall]) -> Vec<SeriesPoint> {
             input_cached: inp_cached,
             output_tokens: out_tok,
             cache_ratio,
+            actual_usd,
             market_usd: usd,
             calls: slice.len() as u64,
             rate_limited: rl,
@@ -3310,4 +3420,115 @@ fn build_series(calls: &[EnrichedCall]) -> Vec<SeriesPoint> {
         });
     }
     out
+}
+
+fn build_latency_histogram(calls: &[&CallRecord]) -> LatencyHistogram {
+    let mut latencies: Vec<u64> = calls
+        .iter()
+        .filter(|c| !c.is_in_flight() && c.elapsed_ms > 0)
+        .map(|c| c.elapsed_ms)
+        .collect();
+    latencies.sort_unstable();
+
+    let mut decode_speeds: Vec<f64> = calls
+        .iter()
+        .filter_map(|c| c.measured_decode_tok_s.or_else(|| c.effective_output_tok_s()))
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .collect();
+    decode_speeds.sort_by(|a, b| a.total_cmp(b));
+
+    let sample_count = latencies.len();
+    let (p50_ms, p90_ms, p99_ms, max_ms, bins) = if sample_count == 0 {
+        (0, 0, 0, 0, Vec::new())
+    } else {
+        let pct = |p: usize| -> u64 {
+            let idx = ((sample_count - 1) * p) / 100;
+            latencies[idx]
+        };
+        let p50 = pct(50);
+        let p90 = pct(90);
+        let p99 = pct(99);
+        let max_v = latencies[sample_count - 1];
+
+        // Clean log-spaced latency buckets: <1s, 1–3s, 3–10s, 10–30s, 30–90s, 90s+
+        // so extreme multi-minute outliers never compress typical call latencies.
+        const BUCKET_BOUNDS: [(u64, u64); 6] = [
+            (0, 1_000),
+            (1_000, 3_000),
+            (3_000, 10_000),
+            (10_000, 30_000),
+            (30_000, 90_000),
+            (90_000, u64::MAX),
+        ];
+        let mut counts = [0_u32; 6];
+        for &v in &latencies {
+            let idx = if v < 1_000 {
+                0
+            } else if v < 3_000 {
+                1
+            } else if v < 10_000 {
+                2
+            } else if v < 30_000 {
+                3
+            } else if v < 90_000 {
+                4
+            } else {
+                5
+            };
+            counts[idx] += 1;
+        }
+        let out_bins: Vec<(u64, u64, u32, bool)> = BUCKET_BOUNDS
+            .iter()
+            .enumerate()
+            .map(|(i, &(lo, hi))| {
+                let hi_eff = if i == 5 { max_v.max(90_001) } else { hi };
+                let cnt = counts[i];
+                let is_outlier = p90 > 0 && (lo >= p90 || (i == 5 && cnt > 0 && max_v > p90));
+                (lo, hi_eff, cnt, is_outlier)
+            })
+            .collect();
+        (p50, p90, p99, max_v, out_bins)
+    };
+
+    let decode_sample_count = decode_speeds.len();
+    let (decode_p50_tok_s, decode_p90_tok_s, decode_bins) = if decode_sample_count == 0 {
+        (None, None, Vec::new())
+    } else {
+        let p50 = decode_speeds[((decode_sample_count - 1) * 50) / 100];
+        let p90 = decode_speeds[((decode_sample_count - 1) * 90) / 100];
+        let min_d = decode_speeds[0];
+        let max_d = decode_speeds[decode_sample_count - 1];
+        let d_bins = if (max_d - min_d).abs() < 1e-6 {
+            vec![(min_d, max_d + 1.0, decode_sample_count as u32)]
+        } else {
+            let n = 12usize;
+            let mut cnts = vec![0_u32; n];
+            let span = (max_d - min_d).max(1e-6);
+            for &s in &decode_speeds {
+                let idx = (((s - min_d) / span) * n as f64).floor() as usize;
+                cnts[idx.min(n - 1)] += 1;
+            }
+            (0..n)
+                .map(|b| {
+                    let lo = min_d + span * (b as f64 / n as f64);
+                    let hi = min_d + span * ((b + 1) as f64 / n as f64);
+                    (lo, hi, cnts[b])
+                })
+                .collect()
+        };
+        (Some(p50), Some(p90), d_bins)
+    };
+
+    LatencyHistogram {
+        sample_count,
+        p50_ms,
+        p90_ms,
+        p99_ms,
+        max_ms,
+        bins,
+        decode_sample_count,
+        decode_p50_tok_s,
+        decode_p90_tok_s,
+        decode_bins,
+    }
 }

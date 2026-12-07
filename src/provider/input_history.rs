@@ -25,6 +25,7 @@ impl fmt::Debug for InputHistory {
 }
 
 impl InputHistory {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_completed(
         previous: Option<&Self>,
         invocation: &str,
@@ -32,6 +33,33 @@ impl InputHistory {
         transport_profile: &str,
         prompt: &str,
         reusable_prefix_bytes: Option<usize>,
+        images: &[ImageInput],
+        retained: &Value,
+        include_current_input: bool,
+    ) -> Result<Self, Failure> {
+        Self::from_completed_with_split(
+            previous,
+            invocation,
+            model,
+            transport_profile,
+            prompt,
+            reusable_prefix_bytes,
+            None,
+            images,
+            retained,
+            include_current_input,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_completed_with_split(
+        previous: Option<&Self>,
+        invocation: &str,
+        model: &str,
+        transport_profile: &str,
+        prompt: &str,
+        reusable_prefix_bytes: Option<usize>,
+        stable_user_prefix_bytes: Option<usize>,
         images: &[ImageInput],
         retained: &Value,
         include_current_input: bool,
@@ -101,8 +129,10 @@ impl InputHistory {
             super::chat_completions::append_turn(
                 &mut items,
                 &profile,
+                model,
                 prompt,
                 reusable_prefix_bytes,
+                stable_user_prefix_bytes,
                 images,
             )?;
             items.extend(output.iter().cloned());

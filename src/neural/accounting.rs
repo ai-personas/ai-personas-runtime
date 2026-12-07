@@ -19,6 +19,146 @@ const USAGE: &[&str] = &[
     "actual_cost_microusd",
 ];
 
+/// Canonical normalized token and charge counters extracted from a provider receipt's
+/// `usage` JSON object, unifying legacy `anthropic_messages_v1` handling across CLI,
+/// forensic usage inspection, and the Live LLM API Tracker.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NormalizedReceiptUsage {
+    pub input_tokens: Option<u64>,
+    pub cached_input_tokens: Option<u64>,
+    pub cache_write_input_tokens: Option<u64>,
+    pub cache_write_30m_input_tokens: Option<u64>,
+    pub cache_write_12h_input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+    pub actual_cost_microusd: Option<u64>,
+    pub is_legacy_anthropic: bool,
+}
+
+impl NormalizedReceiptUsage {
+    /// Effective cache-write token count: max of explicit `cache_write_input_tokens`
+    /// and the sum of tiered 30m + 12h cache-write fields.
+    pub fn effective_cache_write_tokens(&self) -> u64 {
+        let ttl_sum = self
+            .cache_write_30m_input_tokens
+            .unwrap_or(0)
+            .saturating_add(self.cache_write_12h_input_tokens.unwrap_or(0));
+        self.cache_write_input_tokens
+            .map(|w| w.max(ttl_sum))
+            .unwrap_or(ttl_sum)
+    }
+
+    pub fn tokens_reported(&self) -> bool {
+        self.input_tokens.is_some()
+            || self.output_tokens.is_some()
+            || self.total_tokens.is_some()
+            || (self.is_legacy_anthropic
+                && (self.cached_input_tokens.is_some()
+                    || self.cache_write_input_tokens.is_some()))
+    }
+
+    pub fn cache_reported(&self) -> bool {
+        self.cached_input_tokens.is_some()
+            || self.cache_write_input_tokens.is_some()
+            || self.cache_write_30m_input_tokens.is_some()
+            || self.cache_write_12h_input_tokens.is_some()
+    }
+}
+
+/// Normalize a receipt `usage` JSON object under canonical transport rules.
+///
+/// Legacy `anthropic_messages_v1` additive input-token expansion is gated on
+/// `total_tokens.is_null() && output_tokens.is_u64()` so partial streams and
+/// already-normalized receipts are never double-counted.
+pub fn normalize_receipt_usage(
+    transport_profile: &str,
+    usage: &Value,
+) -> NormalizedReceiptUsage {
+    if !usage.is_object() {
+        return NormalizedReceiptUsage::default();
+    }
+    let raw_input = usage["input_tokens"].as_u64();
+    let raw_cached = usage["cached_input_tokens"].as_u64();
+    let raw_write = usage["cache_write_input_tokens"].as_u64();
+    let write_30m = usage["cache_write_30m_input_tokens"].as_u64();
+    let write_12h = usage["cache_write_12h_input_tokens"].as_u64();
+    let output_tokens = usage["output_tokens"].as_u64();
+    let raw_reasoning = usage["reasoning_tokens"].as_u64();
+    let raw_total = usage["total_tokens"].as_u64();
+    let actual_cost_microusd = usage["actual_cost_microusd"].as_u64();
+
+    let ttl_sum = write_30m
+        .unwrap_or(0)
+        .saturating_add(write_12h.unwrap_or(0));
+    let effective_write = raw_write.map(|w| w.max(ttl_sum)).unwrap_or(ttl_sum);
+
+    let is_legacy_anthropic = transport_profile == "anthropic_messages_v1"
+        && usage["total_tokens"].is_null()
+        && usage["output_tokens"].is_u64();
+
+    let (input_tokens, total_tokens) = if is_legacy_anthropic {
+        let cached = raw_cached.unwrap_or(0);
+        let total_in = match raw_input {
+            Some(inp) => Some(inp.saturating_add(cached).saturating_add(effective_write)),
+            None if cached > 0 || effective_write > 0 => {
+                Some(cached.saturating_add(effective_write))
+            }
+            None => None,
+        };
+        let total = match (total_in, output_tokens) {
+            (Some(inp), Some(out)) => Some(inp.saturating_add(out)),
+            _ => raw_total,
+        };
+        (total_in, total)
+    } else {
+        (raw_input, raw_total)
+    };
+
+    let cached_input_tokens = match (raw_cached, input_tokens) {
+        (Some(c), Some(inp)) => Some(c.min(inp)),
+        (c, _) => c,
+    };
+    let reasoning_tokens = match (raw_reasoning, output_tokens) {
+        (Some(r), Some(out)) => Some(r.min(out)),
+        (r, _) => r,
+    };
+
+    NormalizedReceiptUsage {
+        input_tokens,
+        cached_input_tokens,
+        cache_write_input_tokens: raw_write,
+        cache_write_30m_input_tokens: write_30m,
+        cache_write_12h_input_tokens: write_12h,
+        output_tokens,
+        reasoning_tokens,
+        total_tokens,
+        actual_cost_microusd,
+        is_legacy_anthropic,
+    }
+}
+
+fn normalize_receipt_usage_value(transport_profile: &str, usage: &Value) -> Value {
+    let Some(map) = usage.as_object() else {
+        return usage.clone();
+    };
+    let norm = normalize_receipt_usage(transport_profile, usage);
+    let mut out = map.clone();
+    if let Some(v) = norm.input_tokens {
+        out.insert("input_tokens".to_owned(), json!(v));
+    }
+    if let Some(v) = norm.cached_input_tokens {
+        out.insert("cached_input_tokens".to_owned(), json!(v));
+    }
+    if let Some(v) = norm.reasoning_tokens {
+        out.insert("reasoning_tokens".to_owned(), json!(v));
+    }
+    if let Some(v) = norm.total_tokens {
+        out.insert("total_tokens".to_owned(), json!(v));
+    }
+    Value::Object(out)
+}
+
 #[derive(Default)]
 struct Measure {
     sum: u64,
@@ -371,7 +511,11 @@ pub(super) fn workspace_calls(db: &Connection) -> Result<Vec<Value>> {
     Ok(Call::list(db, None)?
         .into_iter()
         .map(|call| {
-            let (mut row, _, _) = call.measure(db);
+            let (mut row, attempt, _) = call.measure(db);
+            let tp = attempt["audit"]["transport_profile"].as_str().unwrap_or("");
+            if row["usage"].is_object() {
+                row["usage"] = normalize_receipt_usage_value(tp, &row["usage"]);
+            }
             row["work"] = json!(call.work);
             row
         })
@@ -484,6 +628,10 @@ pub fn activity(db: &Connection, work: &str) -> Result<Value> {
         *actors.entry(call.actor.clone()).or_default() += 1;
         let (mut row, attempt, prechecked_mode) = call.measure(db);
         let audit = &attempt["audit"];
+        let transport_profile = audit["transport_profile"].as_str().unwrap_or("");
+        if row["usage"].is_object() {
+            row["usage"] = normalize_receipt_usage_value(transport_profile, &row["usage"]);
+        }
         // Failed-connect attempts (e.g., outage retries that never received an
         // HTTP status or stream byte) stay in `calls`, but do not inflate
         // aggregate prompt/request/schema byte totals.

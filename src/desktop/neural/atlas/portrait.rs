@@ -2,10 +2,21 @@ use super::*;
 use ai_personas::persona_model::ModelPackage;
 use model::{Entry, Epoch, Profile, Reading};
 
-const REVERSAL_GOLD: Color32 = Color32::from_rgb(238, 178, 88);
 const VAD_ROSE: Color32 = Color32::from_rgb(219, 134, 158);
 /// Neutral `0.0` ring radius fraction matching `0.14 + 0.86 * 0.5`.
 const RADAR_ZERO_RATIO: f32 = 0.57_f32;
+
+/// Extract strictly real, finite `[valence, arousal, dominance]` from contextual probe inputs.
+fn probe_vad(inputs: &Values) -> Option<[f32; 3]> {
+    let read = |key: &str| {
+        inputs
+            .get(key)
+            .copied()
+            .filter(|v| v.is_finite())
+            .map(|v| (v as f32).clamp(-1.0_f32, 1.0_f32))
+    };
+    Some([read("valence")?, read("arousal")?, read("dominance")?])
+}
 
 #[derive(Clone)]
 pub(super) struct ArchSummary {
@@ -117,6 +128,7 @@ pub(super) fn show(
     hue: Color32,
     contract: &FeatureContract,
     arch_by_package: &BTreeMap<String, ArchSummary>,
+    probe_inputs: &Values,
     focus: &mut usize,
     mut pinned: Option<u64>,
     source: Option<&model::Recorded>,
@@ -206,6 +218,10 @@ pub(super) fn show(
                 let (mark_rect, mark_resp) =
                     ui.allocate_exact_size(egui::vec2(34.0_f32, 34.0_f32), egui::Sense::click());
                 let mut spec = design::PersonaSigilSpec::seeded(&entry.owner);
+                spec.vad = probe_vad(probe_inputs);
+                if !probe_inputs.is_empty() {
+                    spec.contextual = true;
+                }
                 if let Some(chosen) = chosen_opt {
                     spec.inclinations = sigil_axes(&chosen.inclinations);
                     spec.epoch = chosen.epoch;
@@ -392,13 +408,17 @@ pub(super) fn show(
         ui.add_space(3.0_f32);
 
         if let Some(axis) = contract.outputs.get(*focus) {
-            let v_first = first.inclinations.get(&axis.id).copied().unwrap_or(0.0_f64);
-            let v_chosen = chosen
+            let v_first_opt = first
                 .inclinations
                 .get(&axis.id)
                 .copied()
-                .unwrap_or(0.0_f64);
-            let delta = v_chosen - v_first;
+                .filter(|v| v.is_finite());
+            let v_chosen_opt = chosen
+                .inclinations
+                .get(&axis.id)
+                .copied()
+                .filter(|v| v.is_finite());
+            let delta_opt = v_first_opt.zip(v_chosen_opt).map(|(a, b)| b - a);
             let status_note = model_status_note(first, chosen);
 
             let render_focus_readout = |ui: &mut Ui| {
@@ -413,46 +433,59 @@ pub(super) fn show(
                     )
                     .on_hover_text(format!("{}\n{status_note}", axis.meaning));
                     if show_e1_baseline {
+                        let first_str = v_first_opt
+                            .map(|v| format!("{v:+.3}"))
+                            .unwrap_or_else(|| "—".to_owned());
+                        let chosen_str = v_chosen_opt
+                            .map(|v| format!("{v:+.3}"))
+                            .unwrap_or_else(|| "—".to_owned());
                         ui.label(
-                            RichText::new(format!("{v_first:+.3} → {v_chosen:+.3}"))
+                            RichText::new(format!("{first_str} → {chosen_str}"))
                                 .monospace()
                                 .size(11.5_f32)
                                 .color(p.muted),
                         )
                         .on_hover_text(status_note);
-                        if delta.is_finite() && delta.abs() >= 1e-4_f64 {
-                            if v_first * v_chosen < 0.0_f64 {
-                                arch_pill(
-                                    ui,
-                                    &format!("{delta:+.2} ↔"),
-                                    REVERSAL_GOLD,
-                                    true,
-                                    format!(
-                                        "Polarity reversal · E{}: {v_first:+.3} → E{}: {v_chosen:+.3}",
-                                        first.epoch, chosen.epoch
-                                    ),
-                                );
-                            } else {
-                                let tone = if delta >= 0.0_f64 {
-                                    TEAL
+                        if let (Some(v_first), Some(v_chosen), Some(delta)) =
+                            (v_first_opt, v_chosen_opt, delta_opt)
+                        {
+                            if delta.is_finite() && delta.abs() >= 1e-4_f64 {
+                                if v_first * v_chosen < 0.0_f64 {
+                                    arch_pill(
+                                        ui,
+                                        &format!("{delta:+.2} ↔"),
+                                        p.amber,
+                                        true,
+                                        format!(
+                                            "Polarity reversal · E{}: {v_first:+.3} → E{}: {v_chosen:+.3}",
+                                            first.epoch, chosen.epoch
+                                        ),
+                                    );
                                 } else {
-                                    theme::ACCENT
-                                };
-                                arch_pill(
-                                    ui,
-                                    &format!("{delta:+.2}"),
-                                    tone,
-                                    false,
-                                    format!(
-                                        "E{}: {v_first:+.3} → E{}: {v_chosen:+.3}",
-                                        first.epoch, chosen.epoch
-                                    ),
-                                );
+                                    let tone = if delta >= 0.0_f64 {
+                                        TEAL
+                                    } else {
+                                        theme::ACCENT
+                                    };
+                                    arch_pill(
+                                        ui,
+                                        &format!("{delta:+.2}"),
+                                        tone,
+                                        false,
+                                        format!(
+                                            "E{}: {v_first:+.3} → E{}: {v_chosen:+.3}",
+                                            first.epoch, chosen.epoch
+                                        ),
+                                    );
+                                }
                             }
                         }
                     } else {
+                        let chosen_str = v_chosen_opt
+                            .map(|v| format!("{v:+.3}"))
+                            .unwrap_or_else(|| "—".to_owned());
                         ui.label(
-                            RichText::new(format!("{v_chosen:+.3}"))
+                            RichText::new(chosen_str)
                                 .monospace()
                                 .size(11.5_f32)
                                 .strong()
@@ -585,7 +618,7 @@ pub(super) fn show(
                                         .monospace()
                                         .small()
                                         .strong()
-                                        .color(p.ink(REVERSAL_GOLD)),
+                                        .color(p.ink(p.amber)),
                                 )
                                 .on_hover_text(format!(
                                     "Polarity reversal: {v_first:+.6} → {v_chosen:+.6}"
@@ -673,7 +706,7 @@ fn paint_inclination_micro_bar(
     if let Some(v) = value {
         let reversed = baseline.is_some_and(|b| b * v < 0.0_f64 && (v - b).abs() >= 1e-4_f64);
         let tone = if reversed {
-            REVERSAL_GOLD
+            p.amber
         } else if v >= 0.0_f64 {
             TEAL
         } else {
@@ -696,7 +729,7 @@ fn paint_inclination_micro_bar(
                     Stroke::new(
                         1.0_f32,
                         if reversed {
-                            p.ink(REVERSAL_GOLD)
+                            p.ink(p.amber)
                         } else {
                             p.muted.gamma_multiply(0.70_f32)
                         },
@@ -1121,105 +1154,122 @@ fn paint_specimen_radar_emblem(
     );
     widgets::paint_dashed_circle(painter, center, radius * RADAR_ZERO_RATIO, zero_stroke, 24);
 
-    let e1_vals: Vec<f64> = contract
+    // Strict finite extraction — never substitute synthetic 0.0 for missing/non-finite axes.
+    let e1_vals: Vec<Option<f64>> = contract
         .outputs
         .iter()
-        .map(|a| first.inclinations.get(&a.id).copied().unwrap_or(0.0_f64))
+        .map(|a| first.inclinations.get(&a.id).copied().filter(|v| v.is_finite()))
         .collect();
-    let cur_vals: Vec<f64> = contract
+    let cur_vals: Vec<Option<f64>> = contract
         .outputs
         .iter()
-        .map(|a| chosen.inclinations.get(&a.id).copied().unwrap_or(0.0_f64))
+        .map(|a| chosen.inclinations.get(&a.id).copied().filter(|v| v.is_finite()))
         .collect();
-    let e1_pts: Vec<egui::Pos2> = e1_vals
+    let e1_pts: Vec<Option<egui::Pos2>> = e1_vals
         .iter()
         .enumerate()
-        .map(|(i, &v)| point_for(i, v))
+        .map(|(i, v)| v.map(|val| point_for(i, val)))
         .collect();
-    let cur_pts: Vec<egui::Pos2> = cur_vals
+    let cur_pts: Vec<Option<egui::Pos2>> = cur_vals
         .iter()
         .enumerate()
-        .map(|(i, &v)| point_for(i, v))
+        .map(|(i, v)| v.map(|val| point_for(i, val)))
         .collect();
 
     // E1 Ghost layer (ONLY when chosen.epoch > first.epoch && first.package != chosen.package)
-    if show_e1 && e1_pts.len() >= 3 {
-        let mut closed_e1 = e1_pts.clone();
-        closed_e1.push(e1_pts[0]);
-        painter.extend(egui::Shape::dashed_line(
-            &closed_e1,
-            Stroke::new(
-                1.1_f32,
-                ink.gamma_multiply(if dark { 0.50_f32 } else { 0.46_f32 }),
-            ),
-            3.2_f32,
-            2.2_f32,
-        ));
-        for &pt in &e1_pts {
-            painter.circle_filled(pt, 1.5_f32, disc_fill);
+    if show_e1 && e1_pts.iter().filter(|p| p.is_some()).count() >= 2 {
+        let e1_stroke = Stroke::new(
+            1.1_f32,
+            ink.gamma_multiply(if dark { 0.50_f32 } else { 0.46_f32 }),
+        );
+        for i in 0..n {
+            let next = (i + 1) % n;
+            if let (Some(pa), Some(pb)) = (e1_pts[i], e1_pts[next]) {
+                painter.extend(egui::Shape::dashed_line(&[pa, pb], e1_stroke, 3.2_f32, 2.2_f32));
+            }
+        }
+        for pt in e1_pts.iter().flatten() {
+            painter.circle_filled(*pt, 1.5_f32, disc_fill);
             painter.circle_stroke(
-                pt,
+                *pt,
                 1.5_f32,
                 Stroke::new(0.95_f32, ink.gamma_multiply(0.58_f32)),
             );
         }
     }
 
-    // Current layer: 13-vertex GPU Mesh radial-gradient facet + 1.7px contour + 2.0px glowing beads
-    if cur_pts.len() >= 3 {
+    // Current layer: GPU Mesh wedges strictly over adjacent finite axes + honest dashed bridges across gaps
+    let valid_cur_indices: Vec<usize> = cur_pts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, pt)| pt.map(|_| i))
+        .collect();
+    if valid_cur_indices.len() >= 2 {
         let mut mesh = egui::Mesh::default();
         let center_col = ink.gamma_multiply(0.04_f32);
         let rim_col = ink.gamma_multiply(if dark { 0.24_f32 } else { 0.20_f32 });
         mesh.colored_vertex(center, center_col);
-        for &pt in &cur_pts {
-            mesh.colored_vertex(pt, rim_col);
+        let mut vmap = vec![0u32; n];
+        for &idx in &valid_cur_indices {
+            if let Some(pt) = cur_pts[idx] {
+                vmap[idx] = mesh.vertices.len() as u32;
+                mesh.colored_vertex(pt, rim_col);
+            }
         }
-        for i in 0..cur_pts.len() {
-            let a = (i + 1) as u32;
-            let b = ((i + 1) % cur_pts.len() + 1) as u32;
-            mesh.add_triangle(0, a, b);
+        for i in 0..n {
+            let next = (i + 1) % n;
+            if cur_pts[i].is_some() && cur_pts[next].is_some() {
+                mesh.add_triangle(0, vmap[i], vmap[next]);
+            }
         }
-        painter.add(mesh);
-        painter.add(egui::Shape::closed_line(
-            cur_pts.clone(),
-            Stroke::new(1.7_f32, ink),
-        ));
-        for &pt in &cur_pts {
-            painter.circle_filled(pt, 3.1_f32, ink.gamma_multiply(0.22_f32));
-            painter.circle_filled(pt, 2.0_f32, ink);
+        if !mesh.indices.is_empty() {
+            painter.add(mesh);
+        }
+        let gap_stroke = Stroke::new(0.9_f32, ink.gamma_multiply(0.32_f32));
+        for k in 0..valid_cur_indices.len() {
+            let i0 = valid_cur_indices[k];
+            let i1 = valid_cur_indices[(k + 1) % valid_cur_indices.len()];
+            let (Some(p0), Some(p1)) = (cur_pts[i0], cur_pts[i1]) else {
+                continue;
+            };
+            if (i0 + 1) % n == i1 {
+                painter.line_segment([p0, p1], Stroke::new(1.7_f32, ink));
+            } else {
+                painter.extend(egui::Shape::dashed_line(&[p0, p1], gap_stroke, 2.4_f32, 3.0_f32));
+            }
+        }
+        for pt in cur_pts.iter().flatten() {
+            painter.circle_filled(*pt, 3.1_f32, ink.gamma_multiply(0.22_f32));
+            painter.circle_filled(*pt, 2.0_f32, ink);
         }
     }
 
     // Polarity-Reversal Arrows crossing the 0.0 equilibrium ring on sign-reversed axes
-    let rev_ink = p.ink(REVERSAL_GOLD);
+    let rev_ink = p.ink(p.amber);
     if show_e1 {
         for i in 0..n {
-            let v1 = e1_vals[i];
-            let vn = cur_vals[i];
-            if v1.is_finite()
-                && vn.is_finite()
-                && v1 * vn < 0.0_f64
-                && (vn - v1).abs() >= 1e-4_f64
+            if let (Some(v1), Some(vn), Some(from), Some(to)) =
+                (e1_vals[i], cur_vals[i], e1_pts[i], cur_pts[i])
             {
-                let from = e1_pts[i];
-                let to = cur_pts[i];
-                let delta_vec = to - from;
-                let len = delta_vec.length();
-                if len >= 4.5_f32 {
-                    let dir = delta_vec / len;
-                    let perp = egui::vec2(-dir.y, dir.x);
-                    let start = from + dir * 1.8_f32;
-                    let tip = to - dir * 2.1_f32;
-                    let shaft_stroke = Stroke::new(1.25_f32, rev_ink);
-                    painter.line_segment([start, tip], shaft_stroke);
-                    let head_len = 4.0_f32.min(len * 0.42_f32);
-                    let head_w = 2.2_f32;
-                    let wing_l = tip - dir * head_len + perp * head_w;
-                    let wing_r = tip - dir * head_len - perp * head_w;
-                    painter.line_segment([tip, wing_l], shaft_stroke);
-                    painter.line_segment([tip, wing_r], shaft_stroke);
+                if v1 * vn < 0.0_f64 && (vn - v1).abs() >= 1e-4_f64 {
+                    let delta_vec = to - from;
+                    let len = delta_vec.length();
+                    if len >= 4.5_f32 {
+                        let dir = delta_vec / len;
+                        let perp = egui::vec2(-dir.y, dir.x);
+                        let start = from + dir * 1.8_f32;
+                        let tip = to - dir * 2.1_f32;
+                        let shaft_stroke = Stroke::new(1.25_f32, rev_ink);
+                        painter.line_segment([start, tip], shaft_stroke);
+                        let head_len = 4.0_f32.min(len * 0.42_f32);
+                        let head_w = 2.2_f32;
+                        let wing_l = tip - dir * head_len + perp * head_w;
+                        let wing_r = tip - dir * head_len - perp * head_w;
+                        painter.line_segment([tip, wing_l], shaft_stroke);
+                        painter.line_segment([tip, wing_r], shaft_stroke);
+                    }
+                    painter.circle_stroke(to, 3.2_f32, Stroke::new(1.0_f32, rev_ink));
                 }
-                painter.circle_stroke(to, 3.2_f32, Stroke::new(1.0_f32, rev_ink));
             }
         }
     }
@@ -1243,7 +1293,9 @@ fn paint_specimen_radar_emblem(
         Stroke::new(1.4_f32, accent_ink.gamma_multiply(0.76_f32)),
     );
     painter.circle_stroke(focus_tip, 2.5_f32, Stroke::new(1.2_f32, accent_ink));
-    painter.circle_stroke(cur_pts[focus_idx], 4.2_f32, Stroke::new(1.4_f32, accent_ink));
+    if let Some(focus_pt) = cur_pts[focus_idx] {
+        painter.circle_stroke(focus_pt, 4.2_f32, Stroke::new(1.4_f32, accent_ink));
+    }
 
     // 4 cardinal micro-ticks: Expl / Coll / Intg / Warm with clean clearance inside 130×130
     if n >= 4 {
@@ -1278,40 +1330,99 @@ fn paint_specimen_radar_emblem(
         }
     }
 
+    // Interactive inline spoke hover callout HUD inside medallion bounds
+    if let Some(h_idx) = hover_axis {
+        if let Some(axis) = contract.outputs.get(h_idx) {
+            let short = widgets::short_axis_label(&axis.id);
+            let callout_text = match (show_e1, e1_vals[h_idx], cur_vals[h_idx]) {
+                (true, Some(v1), Some(vn)) if (vn - v1).abs() >= 0.01_f64 => {
+                    format!("{short} {v1:+.1}→{vn:+.1}")
+                }
+                (_, _, Some(vn)) => format!("{short} {vn:+.2}"),
+                (_, _, None) => format!("{short} —"),
+            };
+            let callout_col = match (show_e1, e1_vals[h_idx], cur_vals[h_idx]) {
+                (true, Some(v1), Some(vn)) if v1 * vn < 0.0_f64 && (vn - v1).abs() >= 1e-4_f64 => {
+                    rev_ink
+                }
+                _ => accent_ink,
+            };
+            let galley = painter.layout_no_wrap(callout_text, FontId::monospace(9.5_f32), callout_col);
+            let gsz = galley.size();
+            let cw = (gsz.x + 10.0_f32).min(rect.width() - 4.0_f32);
+            let ch = (gsz.y + 4.0_f32).max(14.0_f32);
+            // Dock at opposite vertical edge from hovered spoke so it never occludes the spoke tip
+            let hover_dir = dir_for(h_idx);
+            let cy = if hover_dir.y > 0.0_f32 {
+                rect.top() + ch * 0.5_f32 + 1.0_f32
+            } else {
+                rect.bottom() - ch * 0.5_f32 - 1.0_f32
+            };
+            let crect = egui::Rect::from_center_size(egui::pos2(rect.center().x, cy), egui::vec2(cw, ch));
+            painter.rect(
+                crect,
+                4.0_f32,
+                p.panel,
+                Stroke::new(1.0_f32, callout_col.gamma_multiply(0.75_f32)),
+                egui::StrokeKind::Inside,
+            );
+            painter.galley(
+                egui::pos2(crect.center().x - gsz.x * 0.5_f32, crect.center().y - gsz.y * 0.5_f32),
+                galley,
+                callout_col,
+            );
+        }
+    }
+
     // Hover tooltip showing E1 → E{n} values (or single-epoch value when no distinct E1 baseline)
     let inspect_idx = hover_axis.unwrap_or(focus_idx);
     if let Some(axis) = contract.outputs.get(inspect_idx) {
-        let v1 = e1_vals[inspect_idx];
-        let vn = cur_vals[inspect_idx];
-        let delta = vn - v1;
+        let v1_opt = e1_vals[inspect_idx];
+        let vn_opt = cur_vals[inspect_idx];
+        let fmt_v = |opt: Option<f64>| opt.map(|v| format!("{v:+.3}")).unwrap_or_else(|| "—".to_owned());
         let tip_text = if show_e1 {
-            if v1.is_finite() && vn.is_finite() && v1 * vn < 0.0_f64 && delta.abs() >= 1e-4_f64 {
-                format!(
-                    "{}\nPolarity reversal · E{}: {v1:+.3} → E{}: {vn:+.3} (Δ {delta:+.3})\nClick spoke to spotlight across portraits",
+            match (v1_opt, vn_opt) {
+                (Some(v1), Some(vn)) if v1 * vn < 0.0_f64 && (vn - v1).abs() >= 1e-4_f64 => {
+                    let delta = vn - v1;
+                    format!(
+                        "{}\nPolarity reversal · E{}: {v1:+.3} → E{}: {vn:+.3} (Δ {delta:+.3})\nClick spoke to spotlight across portraits",
+                        title(&axis.id),
+                        first.epoch,
+                        chosen.epoch
+                    )
+                }
+                (Some(v1), Some(vn)) => {
+                    let delta = vn - v1;
+                    format!(
+                        "{}\nE{}: {v1:+.3} → E{}: {vn:+.3} (Δ {delta:+.3})\nClick spoke to spotlight across portraits",
+                        title(&axis.id),
+                        first.epoch,
+                        chosen.epoch
+                    )
+                }
+                _ => format!(
+                    "{}\nE{}: {} → E{}: {}\nClick spoke to spotlight across portraits",
                     title(&axis.id),
                     first.epoch,
-                    chosen.epoch
-                )
-            } else {
-                format!(
-                    "{}\nE{}: {v1:+.3} → E{}: {vn:+.3} (Δ {delta:+.3})\nClick spoke to spotlight across portraits",
-                    title(&axis.id),
-                    first.epoch,
-                    chosen.epoch
-                )
+                    fmt_v(v1_opt),
+                    chosen.epoch,
+                    fmt_v(vn_opt)
+                ),
             }
         } else if chosen.epoch > first.epoch {
             format!(
-                "{}\nE{}: {vn:+.3} (same package as E{})\nClick spoke to spotlight across portraits",
+                "{}\nE{}: {} (same package as E{})\nClick spoke to spotlight across portraits",
                 title(&axis.id),
                 chosen.epoch,
+                fmt_v(vn_opt),
                 first.epoch
             )
         } else {
             format!(
-                "{}\nE{}: {vn:+.3}\nClick spoke to spotlight across portraits",
+                "{}\nE{}: {}\nClick spoke to spotlight across portraits",
                 title(&axis.id),
-                chosen.epoch
+                chosen.epoch,
+                fmt_v(vn_opt)
             )
         };
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1629,6 +1740,64 @@ fn evolution_delta_strip(
                     .wrap_mode(egui::TextWrapMode::Extend)
                     .selectable(false),
                 );
+                if !all_shifts.is_empty() {
+                    let peak_abs = all_shifts
+                        .iter()
+                        .map(|s| s.delta.abs())
+                        .fold(0.0_f64, f64::max);
+                    let spark_hue = if total_reversals > 0 {
+                        p.ink_on(p.amber, strip_fill)
+                    } else {
+                        strip_teal_ink
+                    };
+                    let (arc_rect, arc_resp) =
+                        ui.allocate_exact_size(egui::vec2(52.0_f32, 14.0_f32), egui::Sense::hover());
+                    let ap = ui.painter();
+                    let p0 = egui::pos2(arc_rect.left() + 4.0_f32, arc_rect.bottom() - 3.0_f32);
+                    let p3 = egui::pos2(arc_rect.right() - 4.0_f32, arc_rect.bottom() - 3.0_f32);
+                    let lift = (3.0_f32 + (peak_abs as f32).clamp(0.0_f32, 1.5_f32) * 6.5_f32)
+                        .min(arc_rect.height() - 3.0_f32);
+                    let c1 = egui::pos2(egui::lerp(p0.x..=p3.x, 0.30_f32), p0.y - lift);
+                    let c2 = egui::pos2(egui::lerp(p0.x..=p3.x, 0.70_f32), p3.y - lift);
+                    ap.line_segment(
+                        [p0, p3],
+                        Stroke::new(0.75_f32, p.hairline),
+                    );
+                    let steps = 12usize;
+                    let mut pts = Vec::with_capacity(steps + 1);
+                    for s_i in 0..=steps {
+                        let t = s_i as f32 / steps as f32;
+                        let u = 1.0_f32 - t;
+                        let x = u * u * u * p0.x
+                            + 3.0_f32 * u * u * t * c1.x
+                            + 3.0_f32 * u * t * t * c2.x
+                            + t * t * t * p3.x;
+                        let y = u * u * u * p0.y
+                            + 3.0_f32 * u * u * t * c1.y
+                            + 3.0_f32 * u * t * t * c2.y
+                            + t * t * t * p3.y;
+                        pts.push(egui::pos2(x, y));
+                    }
+                    ap.add(egui::Shape::line(pts, Stroke::new(1.5_f32, spark_hue)));
+                    if total_reversals > 0 {
+                        let mx = arc_rect.center().x;
+                        ap.line_segment(
+                            [egui::pos2(mx, arc_rect.top() + 1.0_f32), egui::pos2(mx, arc_rect.bottom() - 1.0_f32)],
+                            Stroke::new(0.9_f32, spark_hue.gamma_multiply(0.70_f32)),
+                        );
+                    }
+                    ap.circle_filled(p0, 2.2_f32, strip_fill);
+                    ap.circle_stroke(p0, 2.2_f32, Stroke::new(1.0_f32, spark_hue));
+                    ap.circle_filled(p3, 2.5_f32, spark_hue);
+                    arc_resp.on_hover_text(format!(
+                        "Epoch trajectory E{} → E{}\n{} shifted · {} · peak |Δ| {:.2}",
+                        first.epoch,
+                        chosen.epoch,
+                        counted(all_shifts.len() as u64, "axis", "axes"),
+                        counted(total_reversals as u64, "polarity reversal", "polarity reversals"),
+                        peak_abs
+                    ));
+                }
                 if total_reversals > 0 {
                     arch_pill(
                         ui,
@@ -1636,7 +1805,7 @@ fn evolution_delta_strip(
                             "↔ {}",
                             counted(total_reversals as u64, "reversal", "reversals")
                         ),
-                        REVERSAL_GOLD,
+                        p.amber,
                         true,
                         format!(
                             "{} reversed sign between E{} and E{} (E{} × E{} < 0)",
@@ -1674,7 +1843,7 @@ fn evolution_delta_strip(
                 for shift in &shifts {
                     let selected = *focus == shift.idx;
                     let badge_hue = if shift.reversed {
-                        REVERSAL_GOLD
+                        p.amber
                     } else if shift.delta >= 0.0_f64 {
                         TEAL
                     } else {
@@ -2209,7 +2378,7 @@ fn chart(
     focus: &mut usize,
 ) {
     let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), 48.0_f32),
+        egui::vec2(ui.available_width(), 54.0_f32),
         egui::Sense::click(),
     );
     let p = theme::palette(ui);
@@ -2228,12 +2397,13 @@ fn chart(
         return;
     }
 
-    let left = rect.left() + 26.0_f32;
-    let right = (rect.right() - 10.0_f32).max(left + 1.0_f32);
-    let top = rect.top() + 7.0_f32;
-    let bottom = rect.bottom() - 7.0_f32;
+    let label_right = rect.left() + 22.0_f32;
+    let plot_left = rect.left() + 32.0_f32;
+    let right = (rect.right() - 10.0_f32).max(plot_left + 1.0_f32);
+    let top = rect.top() + 10.0_f32;
+    let bottom = rect.bottom() - 10.0_f32;
     let denom = count.saturating_sub(1).max(1) as f32;
-    let x = |i: usize| egui::lerp(left..=right, i as f32 / denom);
+    let x = |i: usize| egui::lerp(plot_left..=right, i as f32 / denom);
     let y = |v: f64| {
         let clamped = (v as f32).clamp(-1.0_f32, 1.0_f32);
         egui::lerp(bottom..=top, (clamped + 1.0_f32) * 0.5_f32)
@@ -2241,7 +2411,8 @@ fn chart(
     let y_zero = y(0.0_f64);
 
     let nearest = |pos: egui::Pos2| {
-        (((pos.x - left) / (right - left)).clamp(0.0_f32, 1.0_f32) * denom).round() as usize
+        (((pos.x - plot_left) / (right - plot_left)).clamp(0.0_f32, 1.0_f32) * denom).round()
+            as usize
     };
     if let Some(pos) = response
         .interact_pointer_pos()
@@ -2255,7 +2426,7 @@ fn chart(
     for (value, sign) in [(-1.0_f64, "−1"), (0.0_f64, "0"), (1.0_f64, "+1")] {
         let gy = y(value);
         painter.text(
-            egui::pos2(left - 5.0_f32, gy),
+            egui::pos2(label_right, gy),
             egui::Align2::RIGHT_CENTER,
             sign,
             FontId::monospace(10.0_f32),
@@ -2263,7 +2434,10 @@ fn chart(
         );
         if value == 0.0_f64 {
             painter.extend(egui::Shape::dashed_line(
-                &[egui::pos2(left - 2.0_f32, gy), egui::pos2(right + 2.0_f32, gy)],
+                &[
+                    egui::pos2(plot_left - 2.0_f32, gy),
+                    egui::pos2(right + 2.0_f32, gy),
+                ],
                 Stroke::new(
                     0.95_f32,
                     p.muted.gamma_multiply(if dark { 0.50_f32 } else { 0.62_f32 }),
@@ -2273,7 +2447,10 @@ fn chart(
             ));
         } else {
             painter.line_segment(
-                [egui::pos2(left - 2.0_f32, gy), egui::pos2(right + 2.0_f32, gy)],
+                [
+                    egui::pos2(plot_left - 2.0_f32, gy),
+                    egui::pos2(right + 2.0_f32, gy),
+                ],
                 Stroke::new(0.75_f32, p.hairline),
             );
         }
@@ -2303,7 +2480,7 @@ fn chart(
         );
     }
     let accent_ink = p.ink(theme::ACCENT);
-    let rev_ink = p.ink(REVERSAL_GOLD);
+    let rev_ink = p.ink(p.amber);
     painter.line_segment(
         [
             egui::pos2(x(focus_idx), rect.top() + 3.0_f32),

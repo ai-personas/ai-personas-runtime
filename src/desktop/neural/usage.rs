@@ -1,11 +1,16 @@
 use super::*;
+use ai_personas::neural::accounting::normalize_receipt_usage;
 use rusqlite::{types::ValueRef, Connection, OptionalExtension, Row};
 use serde_json::json;
 use std::{
     collections::HashMap,
     fs, io,
     path::Path,
-    sync::mpsc::{Receiver, Sender, TryRecvError},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, Sender, TryRecvError},
+        Mutex, OnceLock,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -114,6 +119,18 @@ struct ActivityStats {
     max_tokens: u64,
     any_chartable_all: bool,
     any_chartable_gaps: bool,
+    all_local_non_caching: bool,
+}
+
+fn is_local_non_caching_transport(transport_profile: Option<&str>) -> bool {
+    let Some(tp) = transport_profile else {
+        return false;
+    };
+    let lower = tp.to_ascii_lowercase();
+    lower.contains("local")
+        || lower.contains("ollama")
+        || lower.contains("llama")
+        || lower.contains("vllm")
 }
 
 fn call_kind_from_data(c: &CallData) -> CallKind {
@@ -132,12 +149,13 @@ fn call_kind_from_data(c: &CallData) -> CallKind {
 fn reporting_gap_from_data(c: &CallData) -> bool {
     let evidence_gap =
         c.input_evidence != "verified_completed_input" && c.input_evidence != "pending_verification";
+    let local_no_cache = is_local_non_caching_transport(c.transport_profile.as_deref());
     let usage_gap = match &c.usage {
         Some(u) => {
             u.total_tokens.is_none()
                 || u.input_tokens.is_none()
                 || u.output_tokens.is_none()
-                || u.cached_input_tokens.is_none()
+                || (!local_no_cache && u.cached_input_tokens.is_none())
         }
         None => true,
     };
@@ -158,8 +176,12 @@ impl ActivityStats {
         let mut max_tokens = 1_u64;
         let mut any_chartable_all = false;
         let mut any_chartable_gaps = false;
+        let mut all_local_non_caching = !calls.is_empty();
 
         for (idx, c) in calls.iter().enumerate() {
+            if !is_local_non_caching_transport(c.transport_profile.as_deref()) {
+                all_local_non_caching = false;
+            }
             let entry = if let Some(existing) = by_actor.get_mut(c.actor.as_str()) {
                 existing
             } else {
@@ -258,6 +280,7 @@ impl ActivityStats {
             max_tokens,
             any_chartable_all,
             any_chartable_gaps,
+            all_local_non_caching,
         }
     }
 }
@@ -487,12 +510,32 @@ fn query_private_provider_output(db: &Connection) -> Result<Value, String> {
     }))
 }
 
-fn mark_role(masks: &mut HashMap<String, u8>, digest: &str, bit: u8) {
-    if let Some(existing) = masks.get_mut(digest) {
-        *existing |= bit;
-    } else {
-        masks.insert(digest.to_owned(), bit);
-    }
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StorageBreakdownStamp {
+    data_version: i64,
+    page_count: i64,
+    free_pages: i64,
+    sqlite_len: u64,
+    sqlite_mtime: u64,
+    wal_len: u64,
+    wal_mtime: u64,
+}
+
+#[derive(Clone)]
+struct CachedStorageBreakdown {
+    stamp: StorageBreakdownStamp,
+    distinct_object_payload: Value,
+    overlapping_payload_roles: Value,
+}
+
+static STORAGE_BREAKDOWN_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedStorageBreakdown>>> =
+    OnceLock::new();
+
+fn query_storage_role_sql(db: &Connection, sql: &str) -> Result<(u64, u64), String> {
+    let (objs, bytes): (i64, i64) = db
+        .query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(|e| e.to_string())?;
+    Ok((objs.max(0) as u64, bytes.max(0) as u64))
 }
 
 fn load_storage_2phase(
@@ -500,7 +543,11 @@ fn load_storage_2phase(
     root: &Path,
     sender: &Sender<UsageProgress>,
     ctx: &egui::Context,
+    cancel: &AtomicBool,
 ) -> Result<(), String> {
+    if cancel.load(Ordering::Acquire) {
+        return Ok(());
+    }
     // Phase 1 (< 10 ms): disk file stats + private_provider_output + SQLite header pragmas
     let (files, known_bytes, unknown_files) = collect_workspace_files(root)?;
     let private_output = query_private_provider_output(db)?;
@@ -509,6 +556,20 @@ fn load_storage_2phase(
     let free_pages: i64 = db
         .query_row("PRAGMA freelist_count", [], |r| r.get(0))
         .unwrap_or(0);
+    let data_version: i64 = db
+        .query_row("PRAGMA data_version", [], |r| r.get(0))
+        .unwrap_or(0);
+    let (sqlite_len, sqlite_mtime) = file_len_mtime(&root.join("neural.sqlite"));
+    let (wal_len, wal_mtime) = file_len_mtime(&root.join("neural.sqlite-wal"));
+    let breakdown_stamp = StorageBreakdownStamp {
+        data_version,
+        page_count,
+        free_pages,
+        sqlite_len,
+        sqlite_mtime,
+        wal_len,
+        wal_mtime,
+    };
     let observed_at = now_unix_secs();
 
     let mut report = json!({
@@ -533,6 +594,26 @@ fn load_storage_2phase(
         ]
     });
 
+    // Fast path: reuse SQLite-aggregated storage breakdown when `data_version` & file stamps match.
+    let cache = STORAGE_BREAKDOWN_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(root).filter(|c| c.stamp == breakdown_stamp) {
+            report["distinct_object_payload"] = hit.distinct_object_payload.clone();
+            report["overlapping_payload_roles"] = hit.overlapping_payload_roles.clone();
+            if !cancel.load(Ordering::Acquire)
+                && sender
+                    .send(UsageProgress::Complete(Arc::new(report), None))
+                    .is_ok()
+            {
+                ctx.request_repaint();
+            }
+            return Ok(());
+        }
+    }
+
+    if cancel.load(Ordering::Acquire) {
+        return Ok(());
+    }
     if sender
         .send(UsageProgress::Phase1(Arc::new(report.clone()), None))
         .is_err()
@@ -541,138 +622,125 @@ fn load_storage_2phase(
     }
     ctx.request_repaint();
 
-    // Phase 2: ZERO dbstat, SINGLE pass over `objects` using a 7-role bitmask.
-    const ROLE_HEAD_ASSET: u8 = 1 << 0;
-    const ROLE_ALL_ASSET: u8 = 1 << 1;
-    const ROLE_ASSET_META: u8 = 1 << 2;
-    const ROLE_SNAPSHOTS: u8 = 1 << 3;
-    const ROLE_RESPONSES: u8 = 1 << 4;
-    const ROLE_RECEIPTS: u8 = 1 << 5;
-    const ROLE_EVENTS: u8 = 1 << 6;
-
-    let mut role_masks: HashMap<String, u8> = HashMap::new();
-
-    {
-        let mut stmt = db
-            .prepare(
-                "SELECT CASE WHEN json_valid(CAST(o.bytes AS TEXT)) \
-                 THEN json_extract(CAST(o.bytes AS TEXT), '$.blob') END \
-                 FROM heads h JOIN objects o ON o.digest = h.digest WHERE h.kind = 'asset'",
-            )
-            .map_err(|e| e.to_string())?;
-        let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
-        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-            if let Some(blob) = text_col(row, 0) {
-                mark_role(&mut role_masks, blob, ROLE_HEAD_ASSET);
-            }
-        }
+    // Phase 2: Aggregate distinct objects & 7 role payload totals natively inside SQLite
+    // (zero Rust HashMap<String, u8> allocations across large object tables).
+    let (all_objects, all_bytes) =
+        query_storage_role_sql(db, "SELECT COUNT(*), COALESCE(SUM(length(bytes)), 0) FROM objects")?;
+    if cancel.load(Ordering::Acquire) {
+        return Ok(());
     }
 
-    {
-        let mut stmt = db
-            .prepare(
-                "SELECT v.digest, CASE WHEN json_valid(CAST(o.bytes AS TEXT)) \
-                 THEN json_extract(CAST(o.bytes AS TEXT), '$.blob') END \
-                 FROM versions v JOIN objects o ON o.digest = v.digest WHERE v.kind = 'asset'",
-            )
-            .map_err(|e| e.to_string())?;
-        let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
-        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-            if let Some(meta_digest) = text_col(row, 0) {
-                mark_role(&mut role_masks, meta_digest, ROLE_ASSET_META);
-            }
-            if let Some(blob) = text_col(row, 1) {
-                mark_role(&mut role_masks, blob, ROLE_ALL_ASSET);
-            }
-        }
-    }
-
-    {
-        let mut stmt = db
-            .prepare("SELECT snapshot, response, receipt FROM invocations")
-            .map_err(|e| e.to_string())?;
-        let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
-        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-            if let Some(snap) = text_col(row, 0) {
-                mark_role(&mut role_masks, snap, ROLE_SNAPSHOTS);
-            }
-            if let Some(resp) = text_col(row, 1) {
-                mark_role(&mut role_masks, resp, ROLE_RESPONSES);
-            }
-            if let Some(rcpt) = text_col(row, 2) {
-                mark_role(&mut role_masks, rcpt, ROLE_RECEIPTS);
-            }
-        }
-    }
-
-    {
-        let mut stmt = db
-            .prepare("SELECT digest FROM events WHERE digest IS NOT NULL")
-            .map_err(|e| e.to_string())?;
-        let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
-        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-            if let Some(digest) = text_col(row, 0) {
-                mark_role(&mut role_masks, digest, ROLE_EVENTS);
-            }
-        }
-    }
-
-    let mut all_objects = 0_u64;
-    let mut all_bytes = 0_u64;
-    let mut role_counts = [0_u64; 7];
-    let mut role_bytes = [0_u64; 7];
-    {
-        let mut stmt = db
-            .prepare("SELECT digest, length(bytes) FROM objects")
-            .map_err(|e| e.to_string())?;
-        let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
-        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-            let len = row.get::<_, i64>(1).map_err(|e| e.to_string())?.max(0) as u64;
-            all_objects += 1;
-            all_bytes = all_bytes.saturating_add(len);
-            if let Some(digest) = text_col(row, 0) {
-                if let Some(&mask) = role_masks.get(digest) {
-                    let mut m = mask;
-                    while m != 0 {
-                        let bit = m.trailing_zeros() as usize;
-                        role_counts[bit] += 1;
-                        role_bytes[bit] = role_bytes[bit].saturating_add(len);
-                        m &= m - 1;
-                    }
-                }
-            }
-        }
-    }
-
-    let role_names = [
-        "head_asset_content",
-        "all_retained_asset_content",
-        "asset_revision_metadata",
-        "request_snapshots",
-        "provider_responses",
-        "provider_receipts",
-        "event_records",
+    const ROLE_QUERIES: [(&str, &str); 7] = [
+        (
+            "head_asset_content",
+            "SELECT COUNT(*), COALESCE(SUM(len), 0) FROM ( \
+                SELECT DISTINCT o2.digest, length(o2.bytes) AS len \
+                FROM heads h \
+                JOIN objects meta ON meta.digest = h.digest \
+                JOIN objects o2 ON o2.digest = CASE WHEN json_valid(CAST(meta.bytes AS TEXT)) \
+                    THEN json_extract(CAST(meta.bytes AS TEXT), '$.blob') END \
+                WHERE h.kind = 'asset' \
+             )",
+        ),
+        (
+            "all_retained_asset_content",
+            "SELECT COUNT(*), COALESCE(SUM(len), 0) FROM ( \
+                SELECT DISTINCT o2.digest, length(o2.bytes) AS len \
+                FROM versions v \
+                JOIN objects meta ON meta.digest = v.digest \
+                JOIN objects o2 ON o2.digest = CASE WHEN json_valid(CAST(meta.bytes AS TEXT)) \
+                    THEN json_extract(CAST(meta.bytes AS TEXT), '$.blob') END \
+                WHERE v.kind = 'asset' \
+             )",
+        ),
+        (
+            "asset_revision_metadata",
+            "SELECT COUNT(*), COALESCE(SUM(len), 0) FROM ( \
+                SELECT DISTINCT o.digest, length(o.bytes) AS len \
+                FROM versions v \
+                JOIN objects o ON o.digest = v.digest \
+                WHERE v.kind = 'asset' \
+             )",
+        ),
+        (
+            "request_snapshots",
+            "SELECT COUNT(*), COALESCE(SUM(len), 0) FROM ( \
+                SELECT DISTINCT o.digest, length(o.bytes) AS len \
+                FROM invocations i \
+                JOIN objects o ON o.digest = i.snapshot \
+             )",
+        ),
+        (
+            "provider_responses",
+            "SELECT COUNT(*), COALESCE(SUM(len), 0) FROM ( \
+                SELECT DISTINCT o.digest, length(o.bytes) AS len \
+                FROM invocations i \
+                JOIN objects o ON o.digest = i.response \
+                WHERE i.response IS NOT NULL \
+             )",
+        ),
+        (
+            "provider_receipts",
+            "SELECT COUNT(*), COALESCE(SUM(len), 0) FROM ( \
+                SELECT DISTINCT o.digest, length(o.bytes) AS len \
+                FROM invocations i \
+                JOIN objects o ON o.digest = i.receipt \
+                WHERE i.receipt IS NOT NULL \
+             )",
+        ),
+        (
+            "event_records",
+            "SELECT COUNT(*), COALESCE(SUM(len), 0) FROM ( \
+                SELECT DISTINCT o.digest, length(o.bytes) AS len \
+                FROM events e \
+                JOIN objects o ON o.digest = e.digest \
+                WHERE e.digest IS NOT NULL \
+             )",
+        ),
     ];
+
     let mut roles = serde_json::Map::new();
-    for (idx, name) in role_names.iter().enumerate() {
+    for (name, sql) in ROLE_QUERIES {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let (objs, bytes) = query_storage_role_sql(db, sql)?;
         roles.insert(
-            (*name).to_owned(),
+            name.to_owned(),
             json!({
-                "distinct_objects": role_counts[idx],
-                "payload_bytes": role_bytes[idx]
+                "distinct_objects": objs,
+                "payload_bytes": bytes
             }),
         );
     }
 
-    report["distinct_object_payload"] = json!({
+    let distinct_payload = json!({
         "distinct_objects": all_objects,
         "payload_bytes": all_bytes
     });
-    report["overlapping_payload_roles"] = Value::Object(roles);
+    let roles_val = Value::Object(roles);
 
-    if sender
-        .send(UsageProgress::Complete(Arc::new(report), None))
-        .is_ok()
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 16 && !guard.contains_key(root) {
+            guard.clear();
+        }
+        guard.insert(
+            root.to_path_buf(),
+            CachedStorageBreakdown {
+                stamp: breakdown_stamp,
+                distinct_object_payload: distinct_payload.clone(),
+                overlapping_payload_roles: roles_val.clone(),
+            },
+        );
+    }
+
+    report["distinct_object_payload"] = distinct_payload;
+    report["overlapping_payload_roles"] = roles_val;
+
+    if !cancel.load(Ordering::Acquire)
+        && sender
+            .send(UsageProgress::Complete(Arc::new(report), None))
+            .is_ok()
     {
         ctx.request_repaint();
     }
@@ -833,32 +901,11 @@ struct CompactUsage {
 
 impl CompactUsage {
     fn normalize_for_transport(mut self, transport_profile: Option<&str>) -> Self {
-        if transport_profile == Some("anthropic_messages_v1") && self.total_tokens.is_none() {
-            let raw_cached = self.cached_input_tokens.unwrap_or(0);
-            let ttl_sum = self
-                .cache_write_30m_input_tokens
-                .unwrap_or(0)
-                .saturating_add(self.cache_write_12h_input_tokens.unwrap_or(0));
-            let raw_write = self
-                .cache_write_input_tokens
-                .map(|w| w.max(ttl_sum))
-                .unwrap_or(ttl_sum);
-            if let Some(raw_input) = self.input_tokens {
-                let total_input = raw_input
-                    .saturating_add(raw_cached)
-                    .saturating_add(raw_write);
-                self.input_tokens = Some(total_input);
-                if let Some(out) = self.output_tokens {
-                    self.total_tokens = Some(total_input.saturating_add(out));
-                }
-            } else if raw_cached > 0 || raw_write > 0 {
-                let total_input = raw_cached.saturating_add(raw_write);
-                self.input_tokens = Some(total_input);
-                if let Some(out) = self.output_tokens {
-                    self.total_tokens = Some(total_input.saturating_add(out));
-                }
-            }
-        }
+        let norm = normalize_receipt_usage(transport_profile.unwrap_or(""), &self.to_json());
+        self.input_tokens = norm.input_tokens;
+        self.cached_input_tokens = norm.cached_input_tokens;
+        self.reasoning_tokens = norm.reasoning_tokens;
+        self.total_tokens = norm.total_tokens;
         self
     }
 
@@ -1531,7 +1578,11 @@ fn load_activity_2phase(
     work: &str,
     sender: &Sender<UsageProgress>,
     ctx: &egui::Context,
+    cancel: &AtomicBool,
 ) -> Result<(), String> {
+    if cancel.load(Ordering::Acquire) {
+        return Ok(());
+    }
     // Phase 1 (< 120 ms even in debug): exact total count + newest 250 invocations + worker-side ActivityStats.
     let work_rev: i64 = db
         .query_row(
@@ -1631,6 +1682,9 @@ fn load_activity_2phase(
         "calls": phase1_calls,
     }));
 
+    if cancel.load(Ordering::Acquire) {
+        return Ok(());
+    }
     if sender
         .send(UsageProgress::Phase1(phase1_report, Some(phase1_stats)))
         .is_err()
@@ -1640,6 +1694,9 @@ fn load_activity_2phase(
     ctx.request_repaint();
 
     // Phase 2: Load remaining older invocations (reusing Phase 1's newest <=250) + full verification + worker-side ActivityStats.
+    if cancel.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let mut calls = if (recent_calls.len() as u64) >= total_call_count {
         recent_calls
     } else if let Some((oldest_created, oldest_rowid)) = oldest_recent {
@@ -1657,7 +1714,12 @@ fn load_activity_2phase(
         let mut rows = stmt
             .query(rusqlite::params![work, oldest_created])
             .map_err(|e| e.to_string())?;
+        let mut row_iter = 0usize;
         while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            row_iter += 1;
+            if row_iter & 0xFF == 0 && cancel.load(Ordering::Acquire) {
+                return Ok(());
+            }
             let created: i64 = row.get(6).map_err(|e| e.to_string())?;
             let rowid: i64 = row.get(9).map_err(|e| e.to_string())?;
             if created > oldest_created || (created == oldest_created && rowid >= oldest_rowid) {
@@ -1671,6 +1733,9 @@ fn load_activity_2phase(
     } else {
         recent_calls
     };
+    if cancel.load(Ordering::Acquire) {
+        return Ok(());
+    }
 
     let mut states: BTreeMap<String, usize> = BTreeMap::new();
     let mut actors: BTreeMap<String, usize> = BTreeMap::new();
@@ -1855,6 +1920,9 @@ fn load_activity_2phase(
     }
 
     // 2c. Lightweight `character_use` scan for active-decision identification + image byte lengths.
+    if cancel.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let mut has_char_use = vec![false; calls.len()];
     let mut first_char_use_idx: HashMap<String, usize> = HashMap::new();
     let mut pending_images: Vec<(usize, Vec<(String, String)>)> = Vec::new();
@@ -2036,6 +2104,9 @@ fn load_activity_2phase(
     }
 
     // 2e. Fast `tool_results` + text source coverage from tool_result events.
+    if cancel.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let mut tool_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut find_scans = Measure::default();
     let mut search_revisions = Measure::default();
@@ -2372,6 +2443,9 @@ fn load_activity_2phase(
         "calls": final_calls,
     }));
 
+    if cancel.load(Ordering::Acquire) {
+        return Ok(());
+    }
     if sender
         .send(UsageProgress::Complete(complete_report, Some(final_stats)))
         .is_ok()
@@ -2397,6 +2471,7 @@ pub(super) struct Panel {
     selected_call: Option<String>,
     scope: Option<String>,
     active_key: Option<CacheKey>,
+    active_cancel: Option<Arc<AtomicBool>>,
     pending: Option<Receiver<UsageProgress>>,
     verifying: bool,
     report: Option<Arc<Value>>,
@@ -2414,6 +2489,14 @@ pub(super) struct Panel {
     filter_cache: CallFilterCache,
 }
 
+impl Drop for Panel {
+    fn drop(&mut self) {
+        if let Some(flag) = self.active_cancel.take() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+}
+
 impl Default for Panel {
     fn default() -> Self {
         Self {
@@ -2422,6 +2505,7 @@ impl Default for Panel {
             selected_call: None,
             scope: None,
             active_key: None,
+            active_cancel: None,
             pending: None,
             verifying: false,
             report: None,
@@ -2579,7 +2663,16 @@ impl Panel {
         }
     }
 
+    fn cancel_active_scan(&mut self) {
+        if let Some(flag) = self.active_cancel.take() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
     fn load(&mut self, ctx: &egui::Context, root: &Path, work: &str, preserve_report: bool) {
+        self.cancel_active_scan();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.active_cancel = Some(Arc::clone(&cancel));
         let root = root.to_owned();
         let work = work.to_owned();
         let storage = self.storage;
@@ -2598,15 +2691,17 @@ impl Panel {
                 Ok(db) => {
                     tune_read_connection(&db);
                     if storage {
-                        load_storage_2phase(&db, &root, &sender, &ctx)
+                        load_storage_2phase(&db, &root, &sender, &ctx, &cancel)
                     } else {
-                        load_activity_2phase(&db, &work, &sender, &ctx)
+                        load_activity_2phase(&db, &work, &sender, &ctx, &cancel)
                     }
                 }
                 Err(e) => Err(e.to_string()),
             };
             if let Err(reason) = outcome {
-                if sender.send(UsageProgress::Error(reason)).is_ok() {
+                if !cancel.load(Ordering::Acquire)
+                    && sender.send(UsageProgress::Error(reason)).is_ok()
+                {
                     ctx.request_repaint();
                 }
             }
@@ -2743,6 +2838,7 @@ impl Panel {
         ui.add_space(6.0_f32);
         design::divider_h(ui);
         if !self.storage && work.is_empty() {
+            self.cancel_active_scan();
             self.scope = None;
             self.active_key = None;
             self.pending = None;
@@ -2845,6 +2941,7 @@ impl Panel {
                 None
             };
             if let Some((report, stats)) = cached {
+                self.cancel_active_scan();
                 self.pending = None;
                 self.verifying = false;
                 self.error = None;
@@ -4062,6 +4159,7 @@ fn activity_view(
                 ("output_tokens", "Output"),
             ]
             .into_iter()
+            .filter(|(key, _)| !(*key == "cached_input_tokens" && stats.all_local_non_caching))
             .filter(|(key, _)| totals[*key]["reported"] != totals["total_tokens"]["reported"])
             .map(|(key, label)| {
                 format!(
@@ -4125,7 +4223,7 @@ fn activity_view(
             let draw_details = |ui: &mut Ui, show_header: bool| {
                 ui.spacing_mut().item_spacing.y = 4.0_f32;
                 if show_header {
-                    let narrow_row = ui.available_width() < 460.0_f32;
+                    let narrow_row = ui.available_width() < 580.0_f32;
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("PROMPT CACHE & TOKEN EFFICIENCY")
@@ -4645,26 +4743,20 @@ fn activity_view(
         };
         let split_avail_w = ui.available_width();
         if split_avail_w >= 680.0_f32 {
-            let split_h_id = ui.id().with(("usage-split-h", work));
-            let width_bucket = split_avail_w.round() as i32;
+            let width_bucket = (split_avail_w / 4.0_f32).round() as i32;
+            let split_h_id = ui.id().with(("usage-split-h", work, width_bucket));
             let prev_h = ui
                 .ctx()
-                .data(|d| d.get_temp::<(i32, f32)>(split_h_id))
-                .filter(|&(w, _)| (w - width_bucket).abs() <= 2)
-                .map(|(_, h)| h);
+                .data(|d| d.get_temp::<f32>(split_h_id))
+                .filter(|h| h.is_finite() && *h > 0.0_f32);
             let (mut left_h, mut right_h) = (0.0_f32, 0.0_f32);
             ui.columns(2, |cols| {
                 left_h = draw_personas(&mut cols[0], prev_h);
                 right_h = draw_kinds(&mut cols[1], prev_h.or(Some(left_h)));
             });
             let max_h = left_h.max(right_h);
-            if max_h.is_finite()
-                && max_h > 0.0_f32
-                && prev_h.is_none_or(|prev| (prev - max_h).abs() > 0.5_f32)
-            {
-                ui.ctx()
-                    .data_mut(|d| d.insert_temp(split_h_id, (width_bucket, max_h)));
-                ui.ctx().request_repaint();
+            if max_h.is_finite() && max_h > 0.0_f32 {
+                let _ = design::update_layout_height_bounded(ui.ctx(), split_h_id, max_h);
             }
         } else {
             draw_personas(ui, None);
@@ -5015,9 +5107,14 @@ fn quiet_chip(ui: &mut Ui, label: &str, hover: &str) -> bool {
 
 fn call_state_tone(state: &str, muted: Color32) -> Color32 {
     match state {
-        "completed" | "accepted" | "recorded" | "probe_completed" => theme::GREEN,
-        "failed" | "rejected" | "error" | "probe_failed" => theme::CORAL,
-        "dispatched" | "pending" | "running" | "prepared" => theme::ACCENT,
+        "completed" | "accepted" | "recorded" | "probe_complete" | "probe_completed" => {
+            theme::GREEN
+        }
+        "provider_failed" | "probe_invalid" | "failed" | "rejected" | "error" | "probe_failed" => {
+            theme::CORAL
+        }
+        "probe_dispatched" | "probe_prepared" | "running" | "dispatched" | "pending"
+        | "prepared" | "responded" => theme::ACCENT,
         _ => muted,
     }
 }
@@ -5205,7 +5302,7 @@ fn call_list(
             };
             let persona_w = (inner_w * 0.22_f32).clamp(116.0_f32, 172.0_f32);
             let total_w = 72.0_f32;
-            let status_w = 96.0_f32;
+            let status_w = 124.0_f32;
             let actions_w = 114.0_f32;
             let bar_w = (inner_w - num_w - persona_w - total_w - status_w - actions_w - col_gap * 5.0_f32 - 8.0_f32)
                 .max(80.0_f32);
@@ -5648,10 +5745,31 @@ fn call_list(
                                         reasoning_note(&call["usage"]["reasoning_tokens"])
                                             .map(|n| format!(" ({n})"))
                                             .unwrap_or_default();
+                                    let ttl_write_sum = call["usage"]["cache_write_30m_input_tokens"]
+                                        .as_u64()
+                                        .unwrap_or(0)
+                                        .saturating_add(
+                                            call["usage"]["cache_write_12h_input_tokens"]
+                                                .as_u64()
+                                                .unwrap_or(0),
+                                        );
+                                    let cache_write_part = call["usage"]["cache_write_input_tokens"]
+                                        .as_u64()
+                                        .map(|w| w.max(ttl_write_sum))
+                                        .or_else(|| (ttl_write_sum > 0).then_some(ttl_write_sum))
+                                        .map(|w| format!("  ·  {} cache write", number(w)))
+                                        .unwrap_or_default();
+                                    let cost_part = call["usage"]["actual_cost_microusd"]
+                                        .as_u64()
+                                        .map(|micro| {
+                                            let usd = micro as f64 / 1_000_000.0_f64;
+                                            format!("  ·  ${usd:.6} USD")
+                                        })
+                                        .unwrap_or_default();
                                     ui.add_space(2.0_f32);
                                     ui.label(
                                         RichText::new(format!(
-                                            "{} input  ·  {} cached  ·  {}{reasoning}",
+                                            "{} input  ·  {} cached{cache_write_part}  ·  {}{reasoning}{cost_part}",
                                             value(&call["usage"]["input_tokens"]),
                                             value(&call["usage"]["cached_input_tokens"]),
                                             counted_value(
@@ -5828,33 +5946,9 @@ fn paint_token_bar_aligned(
     let painter = ui.painter();
     painter.rect_filled(track, radius, p.field);
     if is_chartable {
-        if let (Some(raw_input), Some(output)) = (
-            usage["input_tokens"].as_u64(),
-            usage["output_tokens"].as_u64(),
-        ) {
-            let raw_cached = usage["cached_input_tokens"].as_u64().unwrap_or(0);
-            let ttl_sum = usage["cache_write_30m_input_tokens"]
-                .as_u64()
-                .unwrap_or(0)
-                .saturating_add(
-                    usage["cache_write_12h_input_tokens"]
-                        .as_u64()
-                        .unwrap_or(0),
-                );
-            let raw_write = usage["cache_write_input_tokens"]
-                .as_u64()
-                .map(|w| w.max(ttl_sum))
-                .unwrap_or(ttl_sum);
-            let is_legacy_anthropic = transport_profile == Some("anthropic_messages_v1")
-                && usage["total_tokens"].is_null();
-            let input = if is_legacy_anthropic {
-                raw_input
-                    .saturating_add(raw_cached)
-                    .saturating_add(raw_write)
-            } else {
-                raw_input
-            };
-            let cached = raw_cached.min(input);
+        let norm = normalize_receipt_usage(transport_profile.unwrap_or(""), usage);
+        if let (Some(input), Some(output)) = (norm.input_tokens, norm.output_tokens) {
+            let cached = norm.cached_input_tokens.unwrap_or(0).min(input);
             let fresh = input.saturating_sub(cached);
             let segments: Vec<(u64, Color32)> = [(fresh, TEAL), (cached, CACHED), (output, PURPLE)]
                 .into_iter()

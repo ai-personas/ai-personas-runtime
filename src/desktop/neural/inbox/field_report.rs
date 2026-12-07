@@ -218,27 +218,42 @@ impl Reader {
             }
         } else if self.pending.is_some() {
             ui.horizontal(|ui| {
-                ui.spinner();
+                design::inline_calm_spinner(ui, 14.0_f32, p.accent);
                 ui.label("Reading field report…");
             });
         } else if self.choosing {
             ui.label("Enter the path to the saved field report file (.json)");
-            ui.horizontal_wrapped(|ui| {
-                let field = ui.add(
-                    egui::TextEdit::singleline(&mut self.path)
-                        .desired_width((ui.available_width() - 140.0_f32).max(120.0_f32))
-                        .hint_text("Local field report path (.json)"),
-                );
-                let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if !self.path.trim().is_empty()
-                    && (ui.small_button("Read report").clicked() || enter)
-                {
-                    self.open(ui.ctx(), root, reference, Some(PathBuf::from(&self.path)));
-                }
-                if ui.small_button("Cancel").clicked() {
-                    self.choosing = false;
-                }
+            let mut submit_path = false;
+            let mut cancel_choose = false;
+            let can_read = !self.path.trim().is_empty();
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                    if theme::ghost_btn(ui, "Cancel").clicked() {
+                        cancel_choose = true;
+                    }
+                    if ui
+                        .add_enabled_ui(can_read, |ui| theme::tinted_btn(ui, "Read report", TEAL))
+                        .inner
+                        .clicked()
+                    {
+                        submit_path = true;
+                    }
+                    let field = ui.add(
+                        egui::TextEdit::singleline(&mut self.path)
+                            .desired_width(ui.available_width().max(80.0_f32))
+                            .hint_text("Local field report path (.json)"),
+                    );
+                    if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && can_read {
+                        submit_path = true;
+                    }
+                });
             });
+            if submit_path {
+                self.open(ui.ctx(), root, reference, Some(PathBuf::from(&self.path)));
+            } else if cancel_choose {
+                self.choosing = false;
+            }
         } else {
             ui.menu_button("Import field report…", |ui| {
                 if ui.button("Choose report…").clicked() {

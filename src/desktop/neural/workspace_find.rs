@@ -38,6 +38,12 @@ fn text_edit_focused(ctx: &egui::Context) -> bool {
         .is_some_and(|id| egui::text_edit::TextEditState::load(ctx, id).is_some())
 }
 
+enum FindOutcome {
+    None,
+    SwitchToCommands,
+    Open(Kind, String, String),
+}
+
 impl App {
     pub(super) fn find_shortcut(&mut self, ctx: &egui::Context) {
         // egui keeps a modal's focus boundary until the end of its last frame.
@@ -55,7 +61,12 @@ impl App {
                 }
             }
         }
-        let open_f = !text_edit_focused(ctx)
+        // Let embedded document viewers (Files / Delivery Desk) handle Ctrl+F for in-document find.
+        let canvas_viewer_active = matches!(self.tool, Some(Tool::Artifacts | Tool::Delivery))
+            && self.dialog.is_none()
+            && !self.workspace_find.open;
+        let open_f = !canvas_viewer_active
+            && !text_edit_focused(ctx)
             && ctx.input_mut(|input| input.consume_shortcut(&FIND_SHORTCUT));
         if open_f {
             self.open_workspace_find(ctx);
@@ -81,10 +92,17 @@ impl App {
             return;
         }
         let mut finder = std::mem::take(&mut self.workspace_find);
-        let chosen = finder.show(ctx, self);
+        let outcome = finder.show(ctx, self);
         self.workspace_find = finder;
-        let Some((kind, reference, work)) = chosen else {
-            return;
+        let (kind, reference, work) = match outcome {
+            FindOutcome::None => return,
+            FindOutcome::SwitchToCommands => {
+                self.stage.palette.toggle();
+                self.stage.palette.open = true;
+                ctx.request_repaint();
+                return;
+            }
+            FindOutcome::Open(kind, reference, work) => (kind, reference, work),
         };
         match kind {
             Kind::Person => {
@@ -122,22 +140,32 @@ impl Finder {
         self.previous_focus = None;
     }
 
-    fn show(&mut self, ctx: &egui::Context, app: &App) -> Option<(Kind, String, String)> {
+    fn show(&mut self, ctx: &egui::Context, app: &App) -> FindOutcome {
         let field_id = egui::Id::new(QUERY);
         let opening = std::mem::take(&mut self.focus_input);
-        let (up, down, page_up, page_down, enter) = if ctx.memory(|m| m.has_focus(field_id)) {
-            ctx.input_mut(|input| {
-                (
-                    input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
-                    input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
-                    input.consume_key(egui::Modifiers::NONE, egui::Key::PageUp),
-                    input.consume_key(egui::Modifiers::NONE, egui::Key::PageDown),
-                    input.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
-                )
-            })
-        } else {
-            (false, false, false, false, false)
-        };
+        let (up, down, page_up, page_down, enter, tab_next, tab_prev, switch_cmd_shortcut) =
+            if !egui::Popup::is_any_open(ctx) {
+                ctx.input_mut(|input| {
+                    let shift_tab =
+                        input.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab);
+                    let plain_tab =
+                        !shift_tab && input.consume_key(egui::Modifiers::NONE, egui::Key::Tab);
+                    let cmd_k = input.consume_shortcut(&stage::palette::SHORTCUT);
+                    (
+                        input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                        input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                        input.consume_key(egui::Modifiers::NONE, egui::Key::PageUp),
+                        input.consume_key(egui::Modifiers::NONE, egui::Key::PageDown),
+                        input.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                        plain_tab,
+                        shift_tab,
+                        cmd_k,
+                    )
+                })
+            } else {
+                (false, false, false, false, false, false, false, false)
+            };
+        let mut switch_to_commands = switch_cmd_shortcut;
         let size = ctx.content_rect().size();
         let tight = size.x < 340.0_f32 || size.y < 310.0_f32;
         let margin = if tight { 6 } else { 14 };
@@ -196,7 +224,7 @@ impl Finder {
                     if tight {
                         ui.label(RichText::new("Find").strong().size(15.0_f32).color(p.text));
                     } else {
-                        ui.label(design::display("Find in workspace", 23.0_f32).color(p.text));
+                        ui.label(design::safe_display("Find in workspace", 23.0_f32, p.text));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0_f32;
@@ -217,6 +245,32 @@ impl Finder {
                             .clicked()
                         {
                             ui.close();
+                        }
+                        if !tight {
+                            let cmd_key = if cfg!(target_os = "macos") {
+                                "⌘K"
+                            } else {
+                                "Ctrl+K"
+                            };
+                            let cmd_btn = egui::Button::new(
+                                RichText::new(format!("{cmd_key} Commands"))
+                                    .size(11.0_f32)
+                                    .color(p.muted),
+                            )
+                            .fill(p.field)
+                            .stroke(Stroke::new(0.75_f32, p.hairline))
+                            .corner_radius(4)
+                            .small();
+                            if ui
+                                .add(cmd_btn)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(format!(
+                                    "Switch to Command & Jump Palette ({cmd_key})"
+                                ))
+                                .clicked()
+                            {
+                                switch_to_commands = true;
+                            }
                         }
                     });
                 });
@@ -296,9 +350,16 @@ impl Finder {
                         self.hits.clear();
                         self.cursor = 0;
                     }
-                    if self.kind_filters(ui) {
-                        field.request_focus();
-                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0_f32;
+                        design::pill_tag(ui, "DIRECT TIMELINE JUMP", p.accent, true, true);
+                        ui.label(
+                            RichText::new("Press Enter to jump directly to this recorded event.")
+                                .size(11.5_f32)
+                                .color(p.muted),
+                        );
+                    });
+                    ui.add_space(2.0_f32);
                     chosen = address.result(ui, app, enter);
                     return;
                 }
@@ -325,7 +386,27 @@ impl Finder {
                         .unwrap_or(0);
                 }
 
-                let changed_kind = self.kind_filters(ui);
+                let mut cycled_kind = false;
+                if tab_next || tab_prev {
+                    let len = Kind::FILTERS.len() + 1;
+                    let pos = self
+                        .kind
+                        .and_then(Kind::filter_index)
+                        .map_or(0, |idx| idx + 1);
+                    let next = if tab_next {
+                        (pos + 1) % len
+                    } else {
+                        (pos + len - 1) % len
+                    };
+                    self.kind = if next == 0 {
+                        None
+                    } else {
+                        Some(Kind::FILTERS[next - 1])
+                    };
+                    cycled_kind = true;
+                }
+
+                let changed_kind = self.kind_filters(ui) || cycled_kind;
                 if changed_kind {
                     field.request_focus();
                     self.hits = self.index.search(&self.query, self.kind);
@@ -375,7 +456,7 @@ impl Finder {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 if app.snapshot.status.is_null() && app.error.is_none() {
-                                    ui.spinner();
+                                    design::inline_calm_spinner(ui, 16.0_f32, p.accent);
                                 } else {
                                     let (ic_r, _) = ui.allocate_exact_size(
                                         egui::Vec2::splat(24.0_f32),
@@ -605,6 +686,9 @@ impl Finder {
                                 ui.spacing_mut().item_spacing.x = 6.0_f32;
                                 keycap_hint(ui, "Esc", "Close");
                                 keycap_hint(ui, "Enter", "Open");
+                                if ui.available_width() >= 220.0_f32 {
+                                    keycap_hint(ui, "Tab", "Filter");
+                                }
                                 keycap_hint(ui, "↑ ↓", "Select");
                             },
                         );
@@ -639,6 +723,13 @@ impl Finder {
             p,
             dark,
         );
+        if switch_to_commands {
+            self.open = false;
+            self.previous_focus = None;
+            ctx.memory_mut(|m| m.surrender_focus(field_id));
+            ctx.request_repaint();
+            return FindOutcome::SwitchToCommands;
+        }
         if chosen.is_some() || response.should_close() {
             self.open = false;
             ctx.memory_mut(|m| m.surrender_focus(field_id));
@@ -647,7 +738,10 @@ impl Finder {
             }
             ctx.request_repaint();
         }
-        chosen
+        match chosen {
+            Some((kind, reference, work)) => FindOutcome::Open(kind, reference, work),
+            None => FindOutcome::None,
+        }
     }
 
     fn selected_key(&self) -> Option<(Kind, String)> {
@@ -1041,9 +1135,11 @@ fn render_result_row(
     let left_inset = if narrow { 10.0_f32 } else { 50.0_f32 };
     let text_max_w = (width - left_inset - right_reserve).max(40.0_f32);
 
-    let match_bg = p
-        .accent
-        .gamma_multiply(if dark { 0.25_f32 } else { 0.20_f32 });
+    let match_bg = if dark {
+        p.accent.gamma_multiply(0.25_f32)
+    } else {
+        Color32::from_rgb(245, 206, 118)
+    };
     let title_base = p.ink_on(p.text, row_bg);
     let sub_base = p.ink_on(p.muted, row_bg);
     let match_fg = p.ink_on(
@@ -1054,9 +1150,15 @@ fn render_result_row(
         },
         row_bg.blend(match_bg),
     );
+    let (display_heading, owned_detail) = if kind == Kind::File {
+        file_row_display(heading, detail)
+    } else {
+        (heading, None)
+    };
+    let display_detail = owned_detail.as_deref().unwrap_or(detail);
     let title = highlighted_galley(
         ui,
-        heading,
+        display_heading,
         tokens,
         14.5_f32,
         title_base,
@@ -1067,7 +1169,7 @@ fn render_result_row(
     );
     let subtitle = highlighted_galley(
         ui,
-        detail,
+        display_detail,
         tokens,
         12.0_f32,
         sub_base,
@@ -1236,7 +1338,7 @@ fn render_result_row(
             egui::WidgetType::SelectableLabel,
             ui.is_enabled(),
             selected,
-            format!("{heading} · {detail}"),
+            format!("{display_heading} · {display_detail}"),
         )
     });
     response.context_menu(|ui| {
@@ -1273,15 +1375,42 @@ fn render_result_row(
                     .show_tooltip_when_elided(false),
             );
             ui.add(
-                egui::Label::new(preview(detail, 12.5_f32, ui.visuals().weak_text_color(), 2))
-                    .wrap()
-                    .show_tooltip_when_elided(false),
+                egui::Label::new(preview(
+                    display_detail,
+                    12.5_f32,
+                    ui.visuals().weak_text_color(),
+                    2,
+                ))
+                .wrap()
+                .show_tooltip_when_elided(false),
             );
             ui.weak("Open result for full details");
         })
     } else {
         response
     }
+}
+
+fn file_row_display<'a>(path: &'a str, detail: &str) -> (&'a str, Option<String>) {
+    let Some((raw_dir, basename)) = path.rsplit_once(['/', '\\']) else {
+        return (path, None);
+    };
+    let dir = raw_dir
+        .trim_start_matches("./")
+        .trim_end_matches(['/', '\\']);
+    if dir.is_empty() || dir == "." || basename.is_empty() {
+        return (path, None);
+    }
+    let rest = detail
+        .strip_prefix("File  ·  ")
+        .or_else(|| detail.strip_prefix("File · "))
+        .unwrap_or(detail);
+    let subtitle = if rest.is_empty() {
+        format!("{dir}/")
+    } else {
+        format!("{dir}/  ·  {rest}")
+    };
+    (basename, Some(subtitle))
 }
 
 fn file_format_badge(path: &str) -> (String, Color32, &'static str) {
@@ -1434,38 +1563,11 @@ fn highlighted_galley(
     ui.painter().layout_job(job)
 }
 
-fn paint_keycap(ui: &mut Ui, key: &str, p: theme::Palette) {
-    let galley = ui
-        .painter()
-        .layout_no_wrap(key.to_owned(), FontId::monospace(10.5_f32), p.text);
-    let pad = egui::vec2(5.0_f32, 2.0_f32);
-    let size = egui::vec2(
-        (galley.size().x + pad.x * 2.0_f32).max(18.0_f32),
-        (galley.size().y + pad.y * 2.0_f32).max(16.0_f32),
-    );
-    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-    ui.painter().rect(
-        rect,
-        4,
-        p.field,
-        Stroke::new(0.75_f32, p.border),
-        egui::StrokeKind::Inside,
-    );
-    ui.painter().galley(
-        egui::pos2(
-            rect.center().x - galley.size().x * 0.5_f32,
-            rect.center().y - galley.size().y * 0.5_f32,
-        ),
-        galley,
-        p.text,
-    );
-}
-
 fn keycap_hint(ui: &mut Ui, key: &str, action: &str) {
     let p = theme::palette(ui);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0_f32;
-        paint_keycap(ui, key, p);
+        design::paint_keycap(ui, key, p);
         ui.label(RichText::new(action).size(11.0_f32).color(p.muted));
     });
 }

@@ -160,6 +160,8 @@ pub(super) fn header(title: &str, kind: &'static str) -> String {
         html.push_str(r#"<meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; script-src 'sha256-"#);
         html.push_str(&hash);
         html.push_str(r#"'">"#);
+    } else {
+        html.push_str(r#"<meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; script-src 'none'">"#);
     }
     html.push_str("<style>");
     html.push_str(include_str!("sheet.css"));

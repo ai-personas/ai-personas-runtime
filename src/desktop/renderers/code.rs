@@ -1520,6 +1520,9 @@ impl MarkdownDocView {
                                     document::markdown(ui, &self.text);
                                 }
                             } else {
+                                let layer_id = ui.painter().layer_id();
+                                let start_idx = (!self.query.is_empty())
+                                    .then(|| ui.painter().add(egui::Shape::Noop));
                                 let report = document::markdown_document(
                                     ui,
                                     &self.text,
@@ -1531,6 +1534,18 @@ impl MarkdownDocView {
                                         scroll_to_heading: scroll_heading,
                                     },
                                 );
+                                if let Some(start_idx) = start_idx {
+                                    let end_idx = ui.painter().add(egui::Shape::Noop);
+                                    upgrade_markdown_find_highlights(
+                                        ui,
+                                        layer_id,
+                                        start_idx,
+                                        end_idx,
+                                        &self.query,
+                                        p,
+                                        dark,
+                                    );
+                                }
                                 self.match_count = report.match_count;
                                 if self.match_count == 0 {
                                     self.active_match = 0;
@@ -1904,24 +1919,6 @@ impl RenderedView for MarkdownDocView {
                 self.render_toc_overlay_card(ui, plate_rect, pill_rect, p, dark);
             }
         }
-
-        if !self.query.is_empty() {
-            let (prev, next) = render_floating_match_pill(
-                ui,
-                &self.id_salt,
-                plate_rect,
-                self.active_match,
-                self.match_count,
-                false,
-                p,
-                dark,
-            );
-            if prev {
-                self.prev_match();
-            } else if next {
-                self.next_match();
-            }
-        }
     }
 }
 
@@ -2044,6 +2041,9 @@ fn is_specialized_text_format(ext: &str, format_id: &str) -> bool {
             | "unified-diff"
             | "json"
             | "jsonl"
+            | "yaml"
+            | "yml"
+            | "toml"
             | "csv"
             | "tsv"
             | "svg"
@@ -2056,6 +2056,14 @@ fn is_specialized_text_format(ext: &str, format_id: &str) -> bool {
             | "plantuml"
             | "kicad_pcb"
             | "kicad_sch"
+            | "kicad_mod"
+            | "kicad_sym"
+            | "kicad_pro"
+            | "kicad_wks"
+            | "spice"
+            | "cir"
+            | "sp"
+            | "ckt"
             | "gerber"
             | "excellon"
     ) || matches!(
@@ -2071,6 +2079,9 @@ fn is_specialized_text_format(ext: &str, format_id: &str) -> bool {
             | "jsonl"
             | "ndjson"
             | "geojson"
+            | "yaml"
+            | "yml"
+            | "toml"
             | "svg"
             | "xml"
             | "html"
@@ -2091,6 +2102,10 @@ fn is_specialized_text_format(ext: &str, format_id: &str) -> bool {
             | "kicad_mod"
             | "kicad_sym"
             | "kicad_wks"
+            | "spice"
+            | "cir"
+            | "sp"
+            | "ckt"
             | "gbr"
             | "ger"
             | "gerber"
@@ -2543,6 +2558,303 @@ fn extract_single_line_spans(
     spans
 }
 
+/// Calibrated warm highlight backgrounds & WCAG-AA inks matching Workspace Find's
+/// Dark & Paper Light contrast for both `CodeView` and `MarkdownDocView`.
+fn find_highlight_colors(p: theme::Palette, dark: bool, is_active: bool) -> (Color32, Color32) {
+    let bg = if dark {
+        if is_active {
+            Color32::from_rgb(236, 182, 86)
+        } else {
+            Color32::from_rgb(112, 84, 42)
+        }
+    } else if is_active {
+        Color32::from_rgb(245, 194, 78)
+    } else {
+        Color32::from_rgb(248, 224, 152)
+    };
+    let fg = if is_active {
+        p.ink_on(Color32::from_rgb(20, 19, 16), bg)
+    } else if dark {
+        p.ink_on(Color32::from_rgb(255, 249, 238), bg)
+    } else {
+        p.ink_on(p.text, bg)
+    };
+    (bg, fg)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recolor_markdown_find_job(
+    job: &egui::text::LayoutJob,
+    query: &str,
+    doc_active_bg: Color32,
+    doc_inactive_bg: Color32,
+    active_bg: Color32,
+    active_fg: Color32,
+    inactive_bg: Color32,
+    inactive_fg: Color32,
+) -> Option<(egui::text::LayoutJob, Vec<Range<usize>>)> {
+    if job.text.is_empty() || query.is_empty() {
+        return None;
+    }
+    let mut has_doc_marks = false;
+    let mut active_ranges: Vec<Range<usize>> = Vec::new();
+    for sec in &job.sections {
+        if sec.format.background == doc_active_bg {
+            has_doc_marks = true;
+            if sec.byte_range.start < sec.byte_range.end {
+                active_ranges.push(sec.byte_range.clone());
+            }
+        } else if sec.format.background == doc_inactive_bg {
+            has_doc_marks = true;
+        }
+    }
+
+    // Only run full-galley text scan on prose/headings/lists/tables/code blocks
+    // (skip single-line chrome labels such as `Copy`, `Wrap`, or gutter line numbers).
+    let eligible_for_text_scan = has_doc_marks
+        || job.wrap.max_width.is_finite()
+        || job.sections.len() > 1
+        || job.text.contains('\n');
+    if !eligible_for_text_scan {
+        return None;
+    }
+
+    let matches = find_matches_ci(&job.text, query);
+    if !has_doc_marks && matches.is_empty() {
+        return None;
+    }
+
+    let text_len = job.text.len();
+    let mut new_sections: Vec<egui::text::LayoutSection> =
+        Vec::with_capacity(job.sections.len() + matches.len() * 2);
+    for sec in &job.sections {
+        let s0 = sec.byte_range.start.min(text_len);
+        let s1 = sec.byte_range.end.min(text_len);
+        if s0 >= s1 {
+            new_sections.push(sec.clone());
+            continue;
+        }
+        if sec.format.background == doc_active_bg {
+            let mut updated = sec.clone();
+            updated.format.background = active_bg;
+            updated.format.color = active_fg;
+            updated.format.expand_bg = updated.format.expand_bg.max(2.0_f32);
+            new_sections.push(updated);
+            continue;
+        }
+        if sec.format.background == doc_inactive_bg {
+            let mut updated = sec.clone();
+            updated.format.background = inactive_bg;
+            updated.format.color = inactive_fg;
+            updated.format.expand_bg = updated.format.expand_bg.max(1.75_f32);
+            new_sections.push(updated);
+            continue;
+        }
+
+        let mut cur = s0;
+        let mut first_piece = true;
+        for &(m0, m1) in &matches {
+            if m1 <= cur {
+                continue;
+            }
+            if m0 >= s1 {
+                break;
+            }
+            let ov0 = m0.max(cur);
+            let ov1 = m1.min(s1);
+            if ov0 > cur {
+                new_sections.push(egui::text::LayoutSection {
+                    leading_space: if first_piece { sec.leading_space } else { 0.0_f32 },
+                    byte_range: cur..ov0,
+                    format: sec.format.clone(),
+                });
+                first_piece = false;
+            }
+            if ov1 > ov0 {
+                let is_active = active_ranges.iter().any(|ar| ov0 < ar.end && ov1 > ar.start);
+                let mut hl_fmt = sec.format.clone();
+                hl_fmt.background = if is_active { active_bg } else { inactive_bg };
+                hl_fmt.color = if is_active { active_fg } else { inactive_fg };
+                hl_fmt.expand_bg = hl_fmt
+                    .expand_bg
+                    .max(if is_active { 2.0_f32 } else { 1.75_f32 });
+                new_sections.push(egui::text::LayoutSection {
+                    leading_space: if first_piece { sec.leading_space } else { 0.0_f32 },
+                    byte_range: ov0..ov1,
+                    format: hl_fmt,
+                });
+                first_piece = false;
+            }
+            cur = ov1;
+        }
+        if cur < s1 {
+            new_sections.push(egui::text::LayoutSection {
+                leading_space: if first_piece { sec.leading_space } else { 0.0_f32 },
+                byte_range: cur..s1,
+                format: sec.format.clone(),
+            });
+        }
+    }
+
+    let mut new_job = job.clone();
+    new_job.sections = new_sections;
+    Some((new_job, active_ranges))
+}
+
+fn galley_byte_range_rects(
+    galley: &egui::Galley,
+    galley_pos: egui::Pos2,
+    byte_range: Range<usize>,
+) -> Vec<Rect> {
+    let text = galley.job.text.as_str();
+    if byte_range.start >= byte_range.end
+        || byte_range.end > text.len()
+        || !text.is_char_boundary(byte_range.start)
+        || !text.is_char_boundary(byte_range.end)
+    {
+        return Vec::new();
+    }
+    let char_start = text[..byte_range.start].chars().count();
+    let char_end = char_start + text[byte_range.start..byte_range.end].chars().count();
+    let mut rects = Vec::new();
+    let mut cur_char = 0_usize;
+    for placed in &galley.rows {
+        let row_len = placed.glyphs.len();
+        let row_start = cur_char;
+        let row_end = cur_char + row_len;
+        let ov0 = char_start.max(row_start);
+        let ov1 = char_end.min(row_end);
+        if ov0 < ov1 {
+            let offset = galley_pos.to_vec2() + placed.pos.to_vec2();
+            let mut r = Rect::NOTHING;
+            for g in &placed.glyphs[(ov0 - row_start)..(ov1 - row_start)] {
+                r = r.union(g.logical_rect().translate(offset));
+            }
+            if r.is_positive() {
+                rects.push(r.expand(2.0_f32));
+            }
+        }
+        cur_char = row_end + usize::from(placed.ends_with_newline);
+        if cur_char >= char_end {
+            break;
+        }
+    }
+    rects
+}
+
+pub(crate) fn upgrade_markdown_find_highlights(
+    ui: &Ui,
+    layer_id: egui::LayerId,
+    start_idx: egui::layers::ShapeIdx,
+    end_idx: egui::layers::ShapeIdx,
+    query: &str,
+    p: theme::Palette,
+    dark: bool,
+) {
+    if query.is_empty() || end_idx.0 <= start_idx.0 + 1 {
+        return;
+    }
+    let doc_active_bg = p.amber;
+    let doc_inactive_bg = p
+        .amber
+        .gamma_multiply(if dark { 0.30_f32 } else { 0.34_f32 });
+    let (active_bg, active_fg) = find_highlight_colors(p, dark, true);
+    let (inactive_bg, inactive_fg) = find_highlight_colors(p, dark, false);
+
+    struct PendingGalley {
+        shape_idx: egui::layers::ShapeIdx,
+        pos: egui::Pos2,
+        clip_rect: Rect,
+        job: egui::text::LayoutJob,
+        active_ranges: Vec<Range<usize>>,
+    }
+
+    // Pass 1 (read-only graphics lock): collect visible rendered Markdown text galleys
+    // containing matches and upgrade their highlight backgrounds & contrast.
+    let pending: Vec<PendingGalley> = ui.ctx().graphics(|g| {
+        let Some(list) = g.get(layer_id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let first = start_idx.0 + 1;
+        let count = end_idx.0.saturating_sub(first);
+        for (shape_i, clipped) in list.all_entries().enumerate().skip(first).take(count) {
+            let egui::Shape::Text(ts) = &clipped.shape else {
+                continue;
+            };
+            if let Some((new_job, active_ranges)) = recolor_markdown_find_job(
+                ts.galley.job.as_ref(),
+                query,
+                doc_active_bg,
+                doc_inactive_bg,
+                active_bg,
+                active_fg,
+                inactive_bg,
+                inactive_fg,
+            ) {
+                out.push(PendingGalley {
+                    shape_idx: egui::layers::ShapeIdx(shape_i),
+                    pos: ts.pos,
+                    clip_rect: clipped.clip_rect,
+                    job: new_job,
+                    active_ranges,
+                });
+            }
+        }
+        out
+    });
+
+    if pending.is_empty() {
+        return;
+    }
+
+    // Pass 2 (fonts lock only): re-shape matching visible galleys with identical wrap/layout metrics.
+    let mut shaped: Vec<(egui::layers::ShapeIdx, Arc<egui::Galley>)> =
+        Vec::with_capacity(pending.len());
+    let mut active_rings: Vec<(Rect, Rect)> = Vec::new();
+    ui.fonts_mut(|fonts| {
+        for item in pending {
+            let new_galley = fonts.layout_job(item.job);
+            for range in item.active_ranges {
+                for rect in galley_byte_range_rects(&new_galley, item.pos, range) {
+                    active_rings.push((item.clip_rect, rect));
+                }
+            }
+            shaped.push((item.shape_idx, new_galley));
+        }
+    });
+
+    // Pass 3 (write graphics lock): install upgraded galleys in-place without layout shift.
+    ui.ctx().graphics_mut(|g| {
+        if let Some(list) = g.get_mut(layer_id) {
+            for (shape_idx, new_galley) in shaped {
+                list.mutate_shape(shape_idx, |clipped| {
+                    if let egui::Shape::Text(ts) = &mut clipped.shape {
+                        ts.galley = new_galley;
+                    }
+                });
+            }
+        }
+    });
+
+    // Paint a subtle crisp warm outline around the active match (`1/N`) for instant visual focus.
+    if !active_rings.is_empty() {
+        let ring_col = if dark {
+            Color32::from_rgb(255, 224, 148)
+        } else {
+            Color32::from_rgb(176, 108, 16)
+        };
+        for (clip_rect, ring_rect) in active_rings {
+            ui.painter().with_clip_rect(clip_rect).rect_stroke(
+                ring_rect,
+                egui::CornerRadius::same(3),
+                Stroke::new(1.25_f32, ring_col),
+                egui::StrokeKind::Outside,
+            );
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_segment_with_matches(
     job: &mut egui::text::LayoutJob,
@@ -2586,17 +2898,7 @@ fn append_segment_with_matches(
         }
         let global_idx = first_match_global_idx + local_i;
         let is_active = global_idx == active_match;
-        let bg = if is_active {
-            p.amber
-        } else {
-            p.amber
-                .gamma_multiply(if dark { 0.30_f32 } else { 0.34_f32 })
-        };
-        let fg = if is_active {
-            p.ink_on(Color32::from_rgb(18, 18, 16), bg)
-        } else {
-            p.ink_on(p.text, bg)
-        };
+        let (bg, fg) = find_highlight_colors(p, dark, is_active);
         job.append(
             &line[ov_start..ov_end],
             0.0_f32,
@@ -2605,7 +2907,7 @@ fn append_segment_with_matches(
                 color: fg,
                 italics,
                 background: bg,
-                expand_bg: 1.0_f32,
+                expand_bg: if is_active { 1.5_f32 } else { 1.25_f32 },
                 ..Default::default()
             },
         );

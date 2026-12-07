@@ -244,7 +244,7 @@ impl Form {
             } else if !stale && self.reviewed != issued {
                 if self.pending_issued.is_some() {
                     ui.horizontal_wrapped(|ui| {
-                        ui.spinner();
+                        design::inline_calm_spinner(ui, 14.0_f32, theme::palette(ui).accent);
                         ui.small(format!("Loading brief {} as issued…", revision(issued)));
                     });
                 } else {

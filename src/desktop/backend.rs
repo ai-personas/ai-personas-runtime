@@ -267,7 +267,7 @@ pub fn start(ctx: egui::Context) -> (mpsc::Sender<Input>, mpsc::Receiver<Event>)
                 }
                 Ok(Input::RunDone(result)) => {
                     if let Some(c) = controller.as_mut() {
-                        c.snapshot_generation += 1;
+                        c.invalidate_snapshot();
                         c.run = None;
                         c.view.running = None;
                         match result {
@@ -704,6 +704,9 @@ impl Controller {
         Ok((current, snapshot))
     }
     fn invalidate_snapshot(&mut self) {
+        if let Some((_, token)) = &self.snapshot_job {
+            token.store(true, Ordering::Release);
+        }
         invalidate_snapshot_binding(
             &mut self.snapshot_generation, &mut self.snapshot_digest,
             &mut self.snapshot_pending, self.snapshot_job.is_some(),

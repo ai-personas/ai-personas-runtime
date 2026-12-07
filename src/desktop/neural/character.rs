@@ -14,7 +14,6 @@ fn fast_contract() -> &'static FeatureContract {
     CONTRACT.get_or_init(FeatureContract::standard)
 }
 
-const AMBER: Color32 = Color32::from_rgb(226, 174, 88);
 const GHOST_BRONZE: Color32 = Color32::from_rgb(196, 152, 108);
 const VAD_VALENCE_NEG: Color32 = Color32::from_rgb(122, 134, 214);
 const VAD_VALENCE_POS: Color32 = Color32::from_rgb(232, 178, 86);
@@ -142,18 +141,27 @@ fn paint_bezier_arrowhead(
     ));
 }
 
-fn paint_bezier_curve(
-    painter: &egui::Painter,
-    ctrl: [egui::Pos2; 4],
-    stroke: Stroke,
-    segments: usize,
-) {
-    let steps = segments.max(6);
-    let mut pts = Vec::with_capacity(steps + 1);
-    for i in 0..=steps {
-        pts.push(cubic_bezier_point(ctrl, i as f32 / steps as f32));
+fn bezier_bounds(ctrl: [egui::Pos2; 4]) -> [f32; 4] {
+    let mut min_x = ctrl[0].x;
+    let mut max_x = ctrl[0].x;
+    let mut min_y = ctrl[0].y;
+    let mut max_y = ctrl[0].y;
+    for pt in &ctrl[1..] {
+        min_x = min_x.min(pt.x);
+        max_x = max_x.max(pt.x);
+        min_y = min_y.min(pt.y);
+        max_y = max_y.max(pt.y);
     }
-    painter.add(egui::Shape::line(pts, stroke));
+    [min_x, max_x, min_y, max_y]
+}
+
+fn sample_bezier_into(ctrl: [egui::Pos2; 4], segments: usize, out: &mut Vec<egui::Pos2>) {
+    out.clear();
+    let steps = segments.max(6);
+    out.reserve(steps + 1);
+    for i in 0..=steps {
+        out.push(cubic_bezier_point(ctrl, i as f32 / steps as f32));
+    }
 }
 
 const COMPASS_MIN_RATIO: f32 = 0.14_f32;
@@ -231,7 +239,7 @@ fn paint_hero_compass(
     let dark = p.dark;
     let active_ink = p.ink(hue);
     let ghost_ink = p.ink(GHOST_BRONZE);
-    let amber_ink = p.ink(AMBER);
+    let amber_ink = p.ink(p.amber);
 
     let well_w = ui.available_width().max(220.0_f32);
     let radius = ((well_w * 0.5_f32) - 48.0_f32).clamp(56.0_f32, 86.0_f32);
@@ -246,11 +254,11 @@ fn paint_hero_compass(
         meaning: &'a str,
         cos_a: f32,
         sin_a: f32,
-        active_val: f64,
-        base_val: f64,
+        active_val: Option<f64>,
+        base_val: Option<f64>,
         e1_val: Option<f64>,
-        pt_active: egui::Pos2,
-        pt_base: egui::Pos2,
+        pt_active: Option<egui::Pos2>,
+        pt_base: Option<egui::Pos2>,
         pt_e1: Option<egui::Pos2>,
     }
 
@@ -263,14 +271,12 @@ fn paint_hero_compass(
             .outputs
             .get(&axis.id)
             .map(|o| o.value)
-            .filter(|v| v.is_finite())
-            .unwrap_or(0.0_f64);
+            .filter(|v| v.is_finite());
         let base_val = baseline
             .outputs
             .get(&axis.id)
             .map(|o| o.value)
-            .filter(|v| v.is_finite())
-            .unwrap_or(0.0_f64);
+            .filter(|v| v.is_finite());
         let e1_val = e1_overlay
             .and_then(|(ev, _)| ev.outputs.get(&axis.id))
             .map(|o| o.value)
@@ -283,8 +289,8 @@ fn paint_hero_compass(
             active_val,
             base_val,
             e1_val,
-            pt_active: center + dir * compass_val_radius(radius, active_val),
-            pt_base: center + dir * compass_val_radius(radius, base_val),
+            pt_active: active_val.map(|v| center + dir * compass_val_radius(radius, v)),
+            pt_base: base_val.map(|v| center + dir * compass_val_radius(radius, v)),
             pt_e1: e1_val.map(|v| center + dir * compass_val_radius(radius, v)),
         });
     }
@@ -299,11 +305,8 @@ fn paint_hero_compass(
             return spokes
                 .iter()
                 .enumerate()
-                .min_by(|(_, a), (_, b)| {
-                    a.pt_active
-                        .distance_sq(ptr)
-                        .total_cmp(&b.pt_active.distance_sq(ptr))
-                })
+                .filter_map(|(idx, s)| s.pt_active.map(|pt| (idx, pt.distance_sq(ptr))))
+                .min_by(|(_, a), (_, b)| a.total_cmp(b))
                 .map(|(idx, _)| idx);
         }
         let mut a = delta.y.atan2(delta.x) + std::f32::consts::FRAC_PI_2;
@@ -443,72 +446,100 @@ fn paint_hero_compass(
         p.muted.gamma_multiply(if dark { 0.52_f32 } else { 0.58_f32 }),
     );
 
-    // 5. Unknown-input baseline reference outline when viewing contextual state
+    // 5. Unknown-input baseline reference outline when viewing contextual state (honest gaps if missing)
     if contextual {
-        let mut base_mesh = egui::Mesh::default();
-        let base_fill = p.muted.gamma_multiply(if dark { 0.04_f32 } else { 0.05_f32 });
-        base_mesh.colored_vertex(center, base_fill);
-        let mut base_pts = Vec::with_capacity(n);
-        for sp in &spokes {
-            base_mesh.colored_vertex(sp.pt_base, base_fill);
-            base_pts.push(sp.pt_base);
-        }
-        for i in 0..n {
-            base_mesh.add_triangle(0, (i + 1) as u32, ((i + 1) % n + 1) as u32);
-        }
-        painter.add(base_mesh);
-        painter.add(egui::Shape::closed_line(
-            base_pts,
-            Stroke::new(
+        let valid_base: Vec<usize> = spokes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, sp)| sp.pt_base.map(|_| i))
+            .collect();
+        if valid_base.len() >= 2 {
+            let mut base_mesh = egui::Mesh::default();
+            let base_fill = p.muted.gamma_multiply(if dark { 0.04_f32 } else { 0.05_f32 });
+            base_mesh.colored_vertex(center, base_fill);
+            let mut vmap = vec![0u32; n];
+            for &idx in &valid_base {
+                if let Some(pt) = spokes[idx].pt_base {
+                    vmap[idx] = base_mesh.vertices.len() as u32;
+                    base_mesh.colored_vertex(pt, base_fill);
+                }
+            }
+            for i in 0..n {
+                let next = (i + 1) % n;
+                if spokes[i].pt_base.is_some() && spokes[next].pt_base.is_some() {
+                    base_mesh.add_triangle(0, vmap[i], vmap[next]);
+                }
+            }
+            if !base_mesh.indices.is_empty() {
+                painter.add(base_mesh);
+            }
+            let base_stroke = Stroke::new(
                 1.15_f32,
                 p.muted.gamma_multiply(if dark { 0.56_f32 } else { 0.64_f32 }),
-            ),
-        ));
+            );
+            let base_gap = Stroke::new(0.85_f32, p.muted.gamma_multiply(0.28_f32));
+            for k in 0..valid_base.len() {
+                let i0 = valid_base[k];
+                let i1 = valid_base[(k + 1) % valid_base.len()];
+                if let (Some(p0), Some(p1)) = (spokes[i0].pt_base, spokes[i1].pt_base) {
+                    if (i0 + 1) % n == i1 {
+                        painter.line_segment([p0, p1], base_stroke);
+                    } else {
+                        painter.extend(egui::Shape::dashed_line(&[p0, p1], base_gap, 2.5_f32, 3.0_f32));
+                    }
+                }
+            }
+        }
     }
 
     // 6. Optional Ghost Epoch 1 dashed bronze overlay + radial drift stems
-    if e1_overlay.is_some() && spokes.iter().all(|sp| sp.pt_e1.is_some()) {
+    if e1_overlay.is_some() && spokes.iter().filter(|sp| sp.pt_e1.is_some()).count() >= 2 {
         let mut e1_mesh = egui::Mesh::default();
         e1_mesh.colored_vertex(center, ghost_ink.gamma_multiply(0.02_f32));
         let e1_rim = ghost_ink.gamma_multiply(if dark { 0.10_f32 } else { 0.08_f32 });
-        let mut closed_e1 = Vec::with_capacity(n + 1);
-        for sp in &spokes {
+        let mut vmap = vec![0u32; n];
+        for (i, sp) in spokes.iter().enumerate() {
             if let Some(pt) = sp.pt_e1 {
+                vmap[i] = e1_mesh.vertices.len() as u32;
                 e1_mesh.colored_vertex(pt, e1_rim);
-                closed_e1.push(pt);
             }
         }
         for i in 0..n {
-            e1_mesh.add_triangle(0, (i + 1) as u32, ((i + 1) % n + 1) as u32);
+            let next = (i + 1) % n;
+            if spokes[i].pt_e1.is_some() && spokes[next].pt_e1.is_some() {
+                e1_mesh.add_triangle(0, vmap[i], vmap[next]);
+            }
         }
-        painter.add(e1_mesh);
-        if let Some(&first) = closed_e1.first() {
-            closed_e1.push(first);
-            painter.extend(egui::Shape::dashed_line(
-                &closed_e1,
-                Stroke::new(1.5_f32, ghost_ink),
-                5.0_f32,
-                3.0_f32,
-            ));
+        if !e1_mesh.indices.is_empty() {
+            painter.add(e1_mesh);
+        }
+        let e1_stroke = Stroke::new(1.5_f32, ghost_ink);
+        for i in 0..n {
+            let next = (i + 1) % n;
+            if let (Some(p0), Some(p1)) = (spokes[i].pt_e1, spokes[next].pt_e1) {
+                painter.extend(egui::Shape::dashed_line(&[p0, p1], e1_stroke, 5.0_f32, 3.0_f32));
+            }
         }
 
         // Radial drift stems from E1 -> active along each spoke
         for sp in &spokes {
-            let (Some(e1_val), Some(pt_e1)) = (sp.e1_val, sp.pt_e1) else {
+            let (Some(e1_val), Some(pt_e1), Some(act_val), Some(pt_act)) =
+                (sp.e1_val, sp.pt_e1, sp.active_val, sp.pt_active)
+            else {
                 continue;
             };
-            let drift = sp.active_val - e1_val;
+            let drift = act_val - e1_val;
             if drift.abs() >= 0.03_f64 {
-                let reversed = (e1_val * sp.active_val) < 0.0_f64;
+                let reversed = (e1_val * act_val) < 0.0_f64;
                 if reversed {
                     painter.line_segment(
-                        [pt_e1, sp.pt_active],
+                        [pt_e1, pt_act],
                         Stroke::new(
                             4.2_f32,
                             amber_ink.gamma_multiply(if dark { 0.22_f32 } else { 0.14_f32 }),
                         ),
                     );
-                    painter.line_segment([pt_e1, sp.pt_active], Stroke::new(1.85_f32, amber_ink));
+                    painter.line_segment([pt_e1, pt_act], Stroke::new(1.85_f32, amber_ink));
                     let zero_pt =
                         center + egui::vec2(sp.cos_a, sp.sin_a) * (radius * COMPASS_ZERO_RATIO);
                     painter.circle_filled(zero_pt, 3.1_f32, dial_bg);
@@ -517,7 +548,7 @@ fn paint_hero_compass(
                     let stem_col = ghost_ink
                         .lerp_to_gamma(active_ink, 0.45_f32)
                         .gamma_multiply(if dark { 0.85_f32 } else { 0.80_f32 });
-                    painter.line_segment([pt_e1, sp.pt_active], Stroke::new(1.35_f32, stem_col));
+                    painter.line_segment([pt_e1, pt_act], Stroke::new(1.35_f32, stem_col));
                 }
             }
             painter.circle_filled(pt_e1, 2.5_f32, dial_bg);
@@ -525,48 +556,72 @@ fn paint_hero_compass(
         }
     }
 
-    // 7. 13-vertex GPU egui::Mesh radial-gradient active polygon + outer aura + crisp rim
-    let mut active_mesh = egui::Mesh::default();
-    active_mesh.colored_vertex(
-        center,
-        active_ink.gamma_multiply(if dark { 0.05_f32 } else { 0.04_f32 }),
-    );
-    let mut active_pts = Vec::with_capacity(n);
-    for sp in &spokes {
-        let mag = sp.active_val.abs().clamp(0.0_f64, 1.0_f64) as f32;
-        let rim_alpha = (if dark { 0.20_f32 } else { 0.14_f32 }) + 0.14_f32 * mag;
-        active_mesh.colored_vertex(sp.pt_active, active_ink.gamma_multiply(rim_alpha));
-        active_pts.push(sp.pt_active);
-    }
-    for i in 0..n {
-        active_mesh.add_triangle(0, (i + 1) as u32, ((i + 1) % n + 1) as u32);
-    }
-    painter.add(active_mesh);
-    painter.add(egui::Shape::closed_line(
-        active_pts.clone(),
-        Stroke::new(
+    // 7. GPU egui::Mesh radial-gradient active polygon + honest dashed bridges across missing axes
+    let valid_active: Vec<usize> = spokes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, sp)| sp.pt_active.map(|_| i))
+        .collect();
+    if valid_active.len() >= 2 {
+        let mut active_mesh = egui::Mesh::default();
+        active_mesh.colored_vertex(
+            center,
+            active_ink.gamma_multiply(if dark { 0.05_f32 } else { 0.04_f32 }),
+        );
+        let mut vmap = vec![0u32; n];
+        for &idx in &valid_active {
+            if let (Some(val), Some(pt)) = (spokes[idx].active_val, spokes[idx].pt_active) {
+                let mag = val.abs().clamp(0.0_f64, 1.0_f64) as f32;
+                let rim_alpha = (if dark { 0.20_f32 } else { 0.14_f32 }) + 0.14_f32 * mag;
+                vmap[idx] = active_mesh.vertices.len() as u32;
+                active_mesh.colored_vertex(pt, active_ink.gamma_multiply(rim_alpha));
+            }
+        }
+        for i in 0..n {
+            let next = (i + 1) % n;
+            if spokes[i].pt_active.is_some() && spokes[next].pt_active.is_some() {
+                active_mesh.add_triangle(0, vmap[i], vmap[next]);
+            }
+        }
+        if !active_mesh.indices.is_empty() {
+            painter.add(active_mesh);
+        }
+        let aura_stroke = Stroke::new(
             3.8_f32,
             active_ink.gamma_multiply(if dark { 0.16_f32 } else { 0.09_f32 }),
-        ),
-    ));
-    painter.add(egui::Shape::closed_line(
-        active_pts,
-        Stroke::new(2.0_f32, active_ink),
-    ));
+        );
+        let rim_stroke = Stroke::new(2.0_f32, active_ink);
+        let gap_stroke = Stroke::new(1.0_f32, active_ink.gamma_multiply(0.32_f32));
+        for k in 0..valid_active.len() {
+            let i0 = valid_active[k];
+            let i1 = valid_active[(k + 1) % valid_active.len()];
+            if let (Some(p0), Some(p1)) = (spokes[i0].pt_active, spokes[i1].pt_active) {
+                if (i0 + 1) % n == i1 {
+                    painter.line_segment([p0, p1], aura_stroke);
+                    painter.line_segment([p0, p1], rim_stroke);
+                } else {
+                    painter.extend(egui::Shape::dashed_line(&[p0, p1], gap_stroke, 3.0_f32, 3.2_f32));
+                }
+            }
+        }
+    }
 
-    // 8. Glowing magnitude-scaled vertices
+    // 8. Glowing magnitude-scaled vertices (strictly finite axes only)
     let pinpoint_col = if dark {
         Color32::from_rgb(252, 249, 242)
     } else {
         p.panel
     };
     for (i, sp) in spokes.iter().enumerate() {
-        let mag = sp.active_val.abs().clamp(0.0_f64, 1.0_f64) as f32;
+        let (Some(act_val), Some(pt_act)) = (sp.active_val, sp.pt_active) else {
+            continue;
+        };
+        let mag = act_val.abs().clamp(0.0_f64, 1.0_f64) as f32;
         let is_hi = hovered_spoke == Some(i);
         let core_r = 2.3_f32 + 1.8_f32 * mag + if is_hi { 0.9_f32 } else { 0.0_f32 };
         let halo_r = core_r * if is_hi { 2.25_f32 } else { 1.85_f32 };
         painter.circle_filled(
-            sp.pt_active,
+            pt_act,
             halo_r,
             active_ink.gamma_multiply(if is_hi {
                 0.34_f32
@@ -576,11 +631,11 @@ fn paint_hero_compass(
                 0.14_f32
             }),
         );
-        painter.circle_filled(sp.pt_active, core_r, active_ink);
-        painter.circle_filled(sp.pt_active, (core_r * 0.36_f32).max(0.9_f32), pinpoint_col);
+        painter.circle_filled(pt_act, core_r, active_ink);
+        painter.circle_filled(pt_act, (core_r * 0.36_f32).max(0.9_f32), pinpoint_col);
         if is_hi {
             painter.circle_stroke(
-                sp.pt_active,
+                pt_act,
                 core_r + 2.4_f32,
                 Stroke::new(1.15_f32, active_ink),
             );
@@ -599,7 +654,7 @@ fn paint_hero_compass(
         );
         let label_col = if is_hi {
             active_ink
-        } else if sp.active_val >= 0.40_f64 {
+        } else if sp.active_val.is_some_and(|v| v >= 0.40_f64) {
             p.text
         } else {
             p.muted
@@ -616,7 +671,11 @@ fn paint_hero_compass(
     // 10. Interactive spoke hover tooltip
     if let Some(hi) = hovered_spoke {
         if let Some(sp) = spokes.get(hi) {
-            let mut lines = vec![format!("{}   {:+.3}", title(sp.id), sp.active_val)];
+            let val_hdr = sp
+                .active_val
+                .map(|v| format!("{v:+.3}"))
+                .unwrap_or_else(|| "—".to_owned());
+            let mut lines = vec![format!("{}   {val_hdr}", title(sp.id))];
             lines.push(sp.meaning.to_owned());
             if let Some(out) = evaluation.outputs.get(sp.id) {
                 lines.push(format!(
@@ -625,20 +684,21 @@ fn paint_hero_compass(
                 ));
             }
             if contextual {
-                let d_base = sp.active_val - sp.base_val;
-                let rev = if (sp.base_val * sp.active_val) < 0.0_f64 {
-                    " · ↔ sign reversed"
-                } else {
-                    ""
-                };
-                lines.push(format!(
-                    "Baseline: {:+.3}  (Δ {:+.3}{rev})",
-                    sp.base_val, d_base
-                ));
+                if let (Some(act), Some(base)) = (sp.active_val, sp.base_val) {
+                    let d_base = act - base;
+                    let rev = if (base * act) < 0.0_f64 {
+                        " · ↔ sign reversed"
+                    } else {
+                        ""
+                    };
+                    lines.push(format!("Baseline: {base:+.3}  (Δ {d_base:+.3}{rev})"));
+                }
             }
-            if let (Some(e1_val), Some((_, same_app))) = (sp.e1_val, e1_overlay) {
-                let drift = sp.active_val - e1_val;
-                let rev = if (e1_val * sp.active_val) < 0.0_f64 {
+            if let (Some(act), Some(e1_val), Some((_, same_app))) =
+                (sp.active_val, sp.e1_val, e1_overlay)
+            {
+                let drift = act - e1_val;
+                let rev = if (e1_val * act) < 0.0_f64 {
                     " · ↔ sign reversed from E1"
                 } else {
                     ""
@@ -649,8 +709,7 @@ fn paint_hero_compass(
                     "baseline"
                 };
                 lines.push(format!(
-                    "Epoch 1 ({mode}): {:+.3}  (drift {:+.3}{rev})",
-                    e1_val, drift
+                    "Epoch 1 ({mode}): {e1_val:+.3}  (drift {drift:+.3}{rev})"
                 ));
             }
             well_resp.on_hover_text(lines.join("\n"));
@@ -675,12 +734,19 @@ struct CharacterHistory {
     prior_eval: Option<Evaluation>,
 }
 
+const CHARACTER_HISTORY_CACHE_MAX: usize = 32;
+
 #[derive(Clone)]
 struct CharacterHistorySlot {
     keys: Vec<String>,
     pending: Arc<OnceLock<Option<Arc<CharacterHistory>>>>,
     last: Option<Arc<CharacterHistory>>,
     retry_after: Option<Instant>,
+}
+
+#[derive(Clone, Default)]
+struct CharacterHistoryCache {
+    entries: Vec<((PathBuf, String, String), CharacterHistorySlot)>,
 }
 
 struct ShiftEntry {
@@ -985,7 +1051,12 @@ fn freshness_pill(ui: &mut Ui, age: u64) {
             "{} accepted since this situational appraisal was recorded",
             counted(age, "decision", "decisions")
         );
-        tip_badge(ui, &format!("Reused · {turns}"), AMBER, Some(&tip));
+        tip_badge(
+            ui,
+            &format!("Reused · {turns}"),
+            theme::palette(ui).amber,
+            Some(&tip),
+        );
     }
 }
 
@@ -1083,10 +1154,10 @@ fn show_poles_strip(
                 RichText::new("Restrained")
                     .small()
                     .strong()
-                    .color(p.ink(AMBER)),
+                    .color(p.ink(p.amber)),
             );
             for (axis, val) in &restrained {
-                let tint = if *val <= -0.20 { AMBER } else { p.muted };
+                let tint = if *val <= -0.20 { p.amber } else { p.muted };
                 let tip = match output_meaning(contract, axis) {
                     Some(meaning) => format!("{meaning}\nRestrained pole: {val:+.3}"),
                     None => format!("Restrained pole: {val:+.3}"),
@@ -1135,7 +1206,7 @@ fn show_profile_tensions_card(
         return false;
     }
     let top_ink = p.ink(hue);
-    let bottom_ink = p.ink(AMBER);
+    let bottom_ink = p.ink(p.amber);
     card(ui).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         section(ui, "Profile tensions", "Internal polarity");
@@ -1511,6 +1582,81 @@ struct WhatIfSynthState {
     single_axis_mode: bool,
 }
 
+#[derive(Clone)]
+struct CachedWhatIfEval {
+    numerical: String,
+    model_id: String,
+    has_previous: bool,
+    values: BTreeMap<String, f64>,
+    current: Result<Arc<Evaluation>, String>,
+    comparison: Arc<Evaluation>,
+    cmp_short: &'static str,
+    cmp_full: &'static str,
+}
+
+fn what_if_values_eq(a: &BTreeMap<String, f64>, b: &BTreeMap<String, f64>) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|((k1, v1), (k2, v2))| k1 == k2 && v1.to_bits() == v2.to_bits())
+}
+
+fn resolve_what_if_eval(
+    ui: &Ui,
+    cache_id: egui::Id,
+    character: &data::Character,
+    contract: &FeatureContract,
+    values: &BTreeMap<String, f64>,
+) -> CachedWhatIfEval {
+    let has_previous = character.previous.is_some();
+    if let Some(cached) = ui.data(|d| d.get_temp::<CachedWhatIfEval>(cache_id)) {
+        if cached.numerical == character.numerical
+            && cached.model_id == character.baseline.model
+            && cached.has_previous == has_previous
+            && what_if_values_eq(&cached.values, values)
+        {
+            return cached;
+        }
+    }
+    let appraisal = build_what_if_appraisal(values);
+    let current = character
+        .model
+        .evaluate(contract, &appraisal)
+        .map(Arc::new)
+        .map_err(|e| e.to_string());
+    let (comparison, cmp_short, cmp_full) = match &character.previous {
+        Some(prev_model) => match prev_model.evaluate(contract, &appraisal) {
+            Ok(v) => (
+                Arc::new(v),
+                "○ Prior",
+                "Prior epoch evaluated on the same live inputs",
+            ),
+            Err(_) => (
+                Arc::new(character.baseline.clone()),
+                "○ Base",
+                "All-unknown baseline",
+            ),
+        },
+        None => (
+            Arc::new(character.baseline.clone()),
+            "○ Base",
+            "All-unknown baseline",
+        ),
+    };
+    let entry = CachedWhatIfEval {
+        numerical: character.numerical.clone(),
+        model_id: character.baseline.model.clone(),
+        has_previous,
+        values: values.clone(),
+        current,
+        comparison,
+        cmp_short,
+        cmp_full,
+    };
+    ui.data_mut(|d| d.insert_temp(cache_id, entry.clone()));
+    entry
+}
+
 fn build_what_if_appraisal(values: &BTreeMap<String, f64>) -> Appraisal {
     Appraisal {
         features: values
@@ -1707,13 +1853,14 @@ fn show_mind_stage_vad_meter(
         });
 }
 
-/// Interactive 4-stage Causal Evolution Arc header for Lens 3 (`Evolution & Maturation`).
+/// Interactive 4-stage Causal Evolution Arc — the sole crisp selector for Lens 3
+/// (`Evolution & Maturation`), displaying active rings + live count badges per stage.
 /// Returns an optional sub-tab target (`3`, `4`, `7`, or `10`) when a stage node is clicked.
 #[allow(clippy::too_many_arguments)]
 fn paint_causal_evolution_arc(
     ui: &mut Ui,
     epoch: u64,
-    questions: usize,
+    development_count: usize,
     comparisons: usize,
     revisions: usize,
     active_tab: usize,
@@ -1721,50 +1868,62 @@ fn paint_causal_evolution_arc(
     p: theme::Palette,
 ) -> Option<usize> {
     let dark = p.dark;
-    let stages: [(&str, &str, String, usize, Color32); 4] = [
+    let stages: [(&str, &str, &str, String, Option<usize>, usize, Color32); 4] = [
         (
             "01",
-            "Origin Seed",
-            if epoch > 0 { "E1 baseline".into() } else { "Pending".into() },
+            "Epochs",
+            "Epoch Revisions",
+            if epoch > 0 {
+                format!("E1 → E{epoch} lineage")
+            } else {
+                "Pending origin".into()
+            },
+            (revisions > 0).then_some(revisions),
             3,
             p.muted,
         ),
         (
             "02",
-            "Investigation",
-            counted(questions as u64, "question", "questions"),
+            "Development",
+            "Development",
+            counted(development_count as u64, "choice", "choices"),
+            (development_count > 0).then_some(development_count),
             4,
-            AMBER,
+            p.amber,
         ),
         (
             "03",
+            "Trials",
             "Matched Trials",
             counted(comparisons as u64, "comparison", "comparisons"),
+            (comparisons > 0).then_some(comparisons),
             7,
             PURPLE,
         ),
         (
             "04",
-            if epoch > 1 { "Adopted Epoch" } else { "Active Epoch" },
+            "Overview",
+            "Causal Overview",
             if epoch > 1 {
-                format!("E1 → E{epoch} · {}", counted(revisions as u64, "rev", "revs"))
+                format!("Adopted E{epoch} · active")
             } else if epoch == 1 {
                 "Epoch 1 active".into()
             } else {
                 "Unactivated".into()
             },
+            (epoch > 0).then_some(epoch as usize),
             10,
             if epoch > 1 { TEAL } else { hue },
         ),
     ];
 
     let avail_w = ui.available_width().max(260.0_f32);
-    let grid_2x2 = avail_w < 640.0_f32;
-    let pad_x = 10.0_f32;
+    let grid_2x2 = avail_w < 660.0_f32;
+    let pad_x = 8.0_f32;
     let pad_y = 7.0_f32;
-    let col_gap = if grid_2x2 { 18.0_f32 } else { 22.0_f32 };
+    let col_gap = if grid_2x2 { 16.0_f32 } else { 18.0_f32 };
     let row_gap = 10.0_f32;
-    let node_h = 44.0_f32;
+    let node_h = 46.0_f32;
     let height = if grid_2x2 {
         pad_y * 2.0_f32 + node_h * 2.0_f32 + row_gap
     } else {
@@ -1805,7 +1964,9 @@ fn paint_causal_evolution_arc(
         p.muted.gamma_multiply(0.55_f32)
     };
 
-    for (idx, (step, title_text, detail, tab_target, accent)) in stages.iter().enumerate() {
+    for (idx, (step, title_text, full_title, detail, badge_count, tab_target, accent)) in
+        stages.iter().enumerate()
+    {
         let node_rect = node_rects[idx];
         let resp = ui
             .interact(
@@ -1814,32 +1975,44 @@ fn paint_causal_evolution_arc(
                 egui::Sense::click(),
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(format!("{title_text}: {detail}\nClick to inspect"));
+            .on_hover_text(format!("{full_title}: {detail}\nClick to view"));
         if resp.clicked() {
             clicked_tab = Some(*tab_target);
         }
-        let is_selected = active_tab == *tab_target;
+        let is_selected = active_tab == *tab_target
+            || (*tab_target == 10 && !matches!(active_tab, 3 | 4 | 7));
         let ink = p.ink(*accent);
         let fill = if is_selected {
             p.panel
-                .lerp_to_gamma(ink, if dark { 0.14_f32 } else { 0.10_f32 })
+                .lerp_to_gamma(ink, if dark { 0.16_f32 } else { 0.11_f32 })
         } else if resp.hovered() {
             p.hover
         } else {
             p.panel
         };
         let stroke_col = if is_selected {
-            ink.gamma_multiply(0.75_f32)
+            ink
         } else if resp.hovered() {
-            ink.gamma_multiply(0.45_f32)
+            ink.gamma_multiply(0.55_f32)
         } else {
             p.border
         };
+        if is_selected {
+            painter.rect_stroke(
+                node_rect.expand(1.5_f32),
+                7.5_f32,
+                Stroke::new(
+                    1.6_f32,
+                    ink.gamma_multiply(if dark { 0.34_f32 } else { 0.24_f32 }),
+                ),
+                egui::StrokeKind::Outside,
+            );
+        }
         painter.rect(
             node_rect,
             6,
             fill,
-            Stroke::new(if is_selected { 1.3_f32 } else { 0.9_f32 }, stroke_col),
+            Stroke::new(if is_selected { 1.5_f32 } else { 0.9_f32 }, stroke_col),
             egui::StrokeKind::Inside,
         );
         // Left jewel accent bar
@@ -1851,14 +2024,42 @@ fn paint_causal_evolution_arc(
             2,
             ink,
         );
-        let max_text_w = (node_rect.width() - 16.0_f32).max(24.0_f32);
+        let badge_layout = (*badge_count).map(|cnt| {
+            let badge_txt = if *tab_target == 10 {
+                format!("E{cnt}")
+            } else {
+                cnt.to_string()
+            };
+            let bfill = if is_selected {
+                p.panel
+                    .lerp_to_gamma(ink, if dark { 0.28_f32 } else { 0.18_f32 })
+            } else {
+                p.field
+            };
+            let bink = if is_selected {
+                p.ink_on(*accent, bfill)
+            } else {
+                p.muted
+            };
+            let bg = painter.layout_no_wrap(badge_txt, FontId::monospace(9.5_f32), bink);
+            let bw = (bg.size().x + 8.0_f32).max(18.0_f32);
+            let bh = (bg.size().y + 3.0_f32).max(14.0_f32);
+            (bg, bw, bh, bfill, bink)
+        });
+        let badge_reserve = badge_layout
+            .as_ref()
+            .map_or(0.0_f32, |(_, bw, _, _, _)| *bw + 6.0_f32);
+        let max_title_w = (node_rect.width() - 14.0_f32 - badge_reserve).max(24.0_f32);
+        let max_detail_w = (node_rect.width() - 14.0_f32).max(24.0_f32);
         let title_g = egui::WidgetText::from(
-            RichText::new(format!("{step} · {title_text}")).size(11.5_f32),
+            RichText::new(format!("{step} · {title_text}"))
+                .size(11.5_f32)
+                .strong(),
         )
         .into_galley(
             ui,
             Some(egui::TextWrapMode::Truncate),
-            max_text_w,
+            max_title_w,
             egui::FontSelection::Default,
         );
         let detail_g = egui::WidgetText::from(
@@ -1867,7 +2068,7 @@ fn paint_causal_evolution_arc(
         .into_galley(
             ui,
             Some(egui::TextWrapMode::Truncate),
-            max_text_w,
+            max_detail_w,
             egui::FontSelection::Default,
         );
         let title_col = if is_selected {
@@ -1880,16 +2081,35 @@ fn paint_causal_evolution_arc(
         let detail_h = detail_g.size().y;
         painter.galley(
             egui::pos2(
-                node_rect.left() + 9.0_f32,
-                node_rect.top() + 13.0_f32 - title_h * 0.5_f32,
+                node_rect.left() + 8.5_f32,
+                node_rect.top() + 13.5_f32 - title_h * 0.5_f32,
             ),
             title_g,
             title_col,
         );
+        if let Some((bg, bw, bh, bfill, bink)) = badge_layout {
+            let brect = egui::Rect::from_center_size(
+                egui::pos2(
+                    node_rect.right() - 5.5_f32 - bw * 0.5_f32,
+                    node_rect.top() + 13.5_f32,
+                ),
+                egui::vec2(bw, bh),
+            );
+            painter.rect_filled(brect, 4.0_f32, bfill);
+            let bsz = bg.size();
+            painter.galley(
+                egui::pos2(
+                    brect.center().x - bsz.x * 0.5_f32,
+                    brect.center().y - bsz.y * 0.5_f32,
+                ),
+                bg,
+                bink,
+            );
+        }
         painter.galley(
             egui::pos2(
-                node_rect.left() + 9.0_f32,
-                node_rect.bottom() - 12.0_f32 - detail_h * 0.5_f32,
+                node_rect.left() + 8.5_f32,
+                node_rect.bottom() - 12.5_f32 - detail_h * 0.5_f32,
             ),
             detail_g,
             detail_col,
@@ -1902,8 +2122,8 @@ fn paint_causal_evolution_arc(
             idx < 3
         };
         if draw_horiz {
-            let ax0 = node_rect.right() + 3.0_f32;
-            let ax1 = node_rect.right() + col_gap - 4.0_f32;
+            let ax0 = node_rect.right() + 2.5_f32;
+            let ax1 = node_rect.right() + col_gap - 3.0_f32;
             let cy = node_rect.center().y;
             painter.line_segment(
                 [egui::pos2(ax0, cy), egui::pos2(ax1 - 4.0_f32, cy)],
@@ -1912,8 +2132,8 @@ fn paint_causal_evolution_arc(
             painter.add(egui::Shape::convex_polygon(
                 vec![
                     egui::pos2(ax1, cy),
-                    egui::pos2(ax1 - 5.5_f32, cy - 3.5_f32),
-                    egui::pos2(ax1 - 5.5_f32, cy + 3.5_f32),
+                    egui::pos2(ax1 - 5.0_f32, cy - 3.2_f32),
+                    egui::pos2(ax1 - 5.0_f32, cy + 3.2_f32),
                 ],
                 wire_col,
                 Stroke::NONE,
@@ -2314,7 +2534,7 @@ fn show_shifts_card(
                         Some(&delta_tip),
                     );
                     if shift.reversed {
-                        tip_badge(ui, reversed_label, AMBER, Some(reversed_tip));
+                        tip_badge(ui, reversed_label, p.amber, Some(reversed_tip));
                     }
                 });
                 if !formatted_drivers.is_empty() {
@@ -2345,8 +2565,8 @@ fn show_shifts_card(
                 }
             };
             if shift.reversed {
-                let callout_fill = p.wash(AMBER);
-                let callout_stroke = p.border_for(AMBER);
+                let callout_fill = p.wash(p.amber);
+                let callout_stroke = p.border_for(p.amber);
                 egui::Frame::new()
                     .fill(callout_fill)
                     .stroke(Stroke::new(1.0_f32, callout_stroke))
@@ -2373,7 +2593,7 @@ fn disposition_color(kind: &str, p: theme::Palette) -> Color32 {
         "defer" | "deferred" | "open" | "undecided" | "investigating" | "awaiting_evidence" => {
             theme::BLUE
         }
-        "uncertain" | "inconclusive" => AMBER,
+        "uncertain" | "inconclusive" => p.amber,
         _ => p.muted,
     }
 }
@@ -2430,7 +2650,7 @@ struct LatestStance {
     decision: Value,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum NetworkNode {
     Input(usize),
     Hidden(usize),
@@ -2562,7 +2782,7 @@ fn paint_stance_causal_strip(
     let stance_basis_mismatch = latest_stance.is_some_and(|l| {
         (contextual && l.basis == "baseline") || (!contextual && l.basis == "contextual")
     });
-    let stance_raw_hue = if stance_basis_mismatch { AMBER } else { TEAL };
+    let stance_raw_hue = if stance_basis_mismatch { p.amber } else { TEAL };
     let (stance_tag, stance_primary, stance_tip, stance_clickable) = match latest_stance {
         Some(latest) => {
             let tag = match latest.basis.as_str() {
@@ -2720,8 +2940,8 @@ fn paint_stance_causal_strip(
             eyebrow: "ACTION",
             tag: action_tag,
             primary: action_primary,
-            raw_hue: AMBER,
-            accent: p.ink(AMBER),
+            raw_hue: p.amber,
+            accent: p.ink(p.amber),
             tip: action_tip,
             clickable: action_ref.is_some(),
         },
@@ -2932,44 +3152,6 @@ fn paint_stance_causal_strip(
     }
 }
 
-fn tab_text(
-    ui: &Ui,
-    label: &str,
-    count: usize,
-    selected: bool,
-    p: theme::Palette,
-) -> egui::WidgetText {
-    if count == 0 {
-        return label.into();
-    }
-    let button_font = egui::TextStyle::Button.resolve(ui.style());
-    let primary_color = if selected {
-        ui.visuals().widgets.active.fg_stroke.color
-    } else {
-        p.text
-    };
-    let mut job = egui::text::LayoutJob::default();
-    job.append(
-        label,
-        0.0_f32,
-        egui::TextFormat {
-            font_id: button_font.clone(),
-            color: primary_color,
-            ..Default::default()
-        },
-    );
-    job.append(
-        &format!(" · {count}"),
-        0.0_f32,
-        egui::TextFormat {
-            font_id: button_font,
-            color: p.muted,
-            ..Default::default()
-        },
-    );
-    job.into()
-}
-
 fn clean_stance_axis(raw: &str) -> String {
     raw.trim()
         .trim_start_matches(['↑', '↓'])
@@ -3065,7 +3247,7 @@ fn show_latest_stance_card(
                     tip_badge(
                         ui,
                         "Baseline turn",
-                        AMBER,
+                        p.amber,
                         Some("The latest decision turn ran at unknown-input baseline; the compass and pathway focus below reflect the selected Recorded contextual appraisal."),
                     );
                     if ui
@@ -3124,7 +3306,7 @@ fn show_latest_stance_card(
                             Some(meaning) => format!("Restrained axis · {meaning}"),
                             None => "Restrained axis on latest decision".to_owned(),
                         };
-                        tip_badge(ui, &format!("↓ {}", title(&clean)), AMBER, Some(&tip));
+                        tip_badge(ui, &format!("↓ {}", title(&clean)), p.amber, Some(&tip));
                     }
                 });
                 has_drives = true;
@@ -3679,12 +3861,8 @@ impl App {
         if recent_refs.is_empty() {
             return None;
         }
-        let id = egui::Id::new((
-            "character-lab-history",
-            &self.root,
-            &self.persona,
-            &self.work,
-        ));
+        let cache_id = egui::Id::new("character-lab-history-cache");
+        let slot_key = (self.root.clone(), self.persona.clone(), self.work.clone());
         let owned_refs = || -> (Vec<String>, Vec<(Option<String>, String)>) {
             let keys = recent_refs.iter().map(|(inv, _, _)| inv.clone()).collect();
             let refs = recent_refs
@@ -3697,15 +3875,35 @@ impl App {
         let now = Instant::now();
         let mut repaint_after = None;
         let result = ui.data_mut(|data| {
-            let holder = data.get_temp_mut_or_insert_with(id, || {
-                let (keys, refs) = owned_refs();
-                CharacterHistorySlot {
-                    keys,
-                    pending: spawn_character_history_load(self.root.clone(), refs, ctx.clone()),
-                    last: None,
-                    retry_after: None,
+            let cache = data.get_temp_mut_or_insert_with(cache_id, CharacterHistoryCache::default);
+            let idx = if let Some(pos) = cache.entries.iter().position(|(k, _)| *k == slot_key) {
+                let last_idx = cache.entries.len() - 1;
+                if pos != last_idx {
+                    let item = cache.entries.remove(pos);
+                    cache.entries.push(item);
                 }
-            });
+                cache.entries.len() - 1
+            } else {
+                if cache.entries.len() >= CHARACTER_HISTORY_CACHE_MAX {
+                    cache.entries.remove(0);
+                }
+                let (keys, refs) = owned_refs();
+                cache.entries.push((
+                    slot_key,
+                    CharacterHistorySlot {
+                        keys,
+                        pending: spawn_character_history_load(
+                            self.root.clone(),
+                            refs,
+                            ctx.clone(),
+                        ),
+                        last: None,
+                        retry_after: None,
+                    },
+                ));
+                cache.entries.len() - 1
+            };
+            let holder = &mut cache.entries[idx].1;
             match holder.pending.get() {
                 Some(Some(loaded)) => {
                     if holder
@@ -3781,8 +3979,8 @@ impl App {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
-                    // Persona switcher: compact popup when > 4 personas, inline pills when <= 4
-                    let personas = self.records("personas").to_vec();
+                    // Persona switcher: compact popup when > 4 personas, inline pills when <= 4 (zero JSON clones!)
+                    let personas = self.records("personas");
                     let mut picked_persona: Option<String> = None;
                     if personas.len() > 4 {
                         let sel_rec = personas.iter().find(|r| s(&r["body"], "id") == self.persona);
@@ -3873,7 +4071,7 @@ impl App {
                                     .max_height(320.0_f32)
                                     .show(ui, |ui| {
                                         ui.spacing_mut().item_spacing.y = 3.0_f32;
-                                        for person_rec in &personas {
+                                        for person_rec in personas {
                                             let b = &person_rec["body"];
                                             let id = s(b, "id");
                                             let ep = b["epoch"].as_u64().unwrap_or(0);
@@ -3964,7 +4162,7 @@ impl App {
                                     });
                             });
                     } else {
-                        for person_rec in &personas {
+                        for person_rec in personas {
                             let b = &person_rec["body"];
                             let id = s(b, "id");
                             let ep = b["epoch"].as_u64().unwrap_or(0);
@@ -4166,7 +4364,7 @@ impl App {
 
         ui.add_space(6.0_f32);
 
-        // --- ROW 2: 5 Unified Sculptural Inspection Lenses ---
+        // --- ROW 2: 5 Unified Sculptural Inspection Lenses (Studio segmented_tabs) ---
         let active_lens: usize = match self.character_tab {
             0 => 0,
             1 | 2 | 9 => 1,
@@ -4181,53 +4379,45 @@ impl App {
         } else {
             "Evolution & Maturation".to_owned()
         };
-        let lenses: [(&str, usize, usize, &str); 5] = [
+        let mut selected_lens = active_lens;
+        let lens_items: [(usize, &str, Option<usize>); 5] = [
+            (0, "Stance & Voice", None),
             (
-                "Stance & Voice",
-                0,
-                0,
-                "Behavioral stance pull-quote, active drives/restraints, shifts, and inline pathway decomposition",
-            ),
-            (
-                "Synaptic Cathedral",
                 1,
-                character.model.parameters.len(),
-                "Full 18 → Hidden ReLU → 12 bipolar graph and aligned signed parameter matrix",
+                "Synaptic Cathedral",
+                Some(character.model.parameters.len()),
             ),
             (
+                2,
                 evolution_label.as_str(),
-                if comparison_count > 0 || epoch > 1 { 10 } else { 4 },
-                evolution_badge_count,
-                "Causal arc from E1 origin seed through development questions, matched trials, and adopted epochs",
+                (evolution_badge_count > 0).then_some(evolution_badge_count),
             ),
-            (
-                "What-If Synth",
-                5,
-                0,
-                "Interactive 18-channel situational & VAD synth console live-driving the 12-axis compass",
-            ),
-            (
-                "Life & Bonds",
-                6,
-                0,
-                "Recorded life chronicle and bilateral peer relationships",
-            ),
+            (3, "What-If Synth", None),
+            (4, "Life & Bonds", None),
         ];
-
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
-            for (lens_idx, (label, default_tab, count, tip)) in lenses.iter().enumerate() {
-                let selected = active_lens == lens_idx;
-                let text = tab_text(ui, label, *count, selected, p);
-                let resp = ui
-                    .selectable_label(selected, text)
-                    .on_hover_text(*tip);
-                if resp.clicked() && !selected {
-                    self.character_tab = *default_tab;
+        if design::segmented_tabs(
+            ui,
+            ("character-lab-lenses", &self.persona),
+            &mut selected_lens,
+            &lens_items,
+            Some(self.color(&self.persona)),
+        ) {
+            self.character_tab = match selected_lens {
+                0 => 0,
+                1 => 1,
+                2 => {
+                    if comparison_count > 0 || epoch > 1 {
+                        10
+                    } else {
+                        4
+                    }
                 }
-            }
-        });
-        ui.separator();
+                3 => 5,
+                4 => 6,
+                _ => 0,
+            };
+        }
+        ui.add_space(4.0_f32);
 
         // Lens 2 (Synaptic Cathedral) gets 100% full width so all 18 inputs + VAD + H + 12 outputs
         // and the 2-pane Parameter Matrix + Heatmap shine unclipped above the fold!
@@ -4242,21 +4432,24 @@ impl App {
             return;
         }
 
-        // Compute canonical evaluation + live What-If override for the Persistent Left Mind Stage
+        // Compute canonical evaluation + memoized live What-If override for the Persistent Left Mind Stage
         let contract = fast_contract();
         let synth_id = egui::Id::new(("what-if-synth-state", &self.root, &self.persona));
         let synth_state = ui
             .data(|d| d.get_temp::<WhatIfSynthState>(synth_id))
             .unwrap_or_default();
         let live_what_if = self.character_tab == 5;
+        let what_if_cache_id = egui::Id::new(("what-if-eval-cache", &self.root, &self.persona));
         let what_if_eval: Option<(Evaluation, bool)> = if live_what_if {
-            let appraisal = build_what_if_appraisal(&synth_state.values);
+            let cached = resolve_what_if_eval(
+                ui,
+                what_if_cache_id,
+                &character,
+                contract,
+                &synth_state.values,
+            );
             let is_ctx = !synth_state.values.is_empty();
-            character
-                .model
-                .evaluate(contract, &appraisal)
-                .ok()
-                .map(|ev| (ev, is_ctx))
+            cached.current.ok().map(|ev| ((*ev).clone(), is_ctx))
         } else {
             None
         };
@@ -5256,8 +5449,28 @@ impl App {
             (None, InputView::Baseline) => ("Baseline", theme::ACCENT),
         };
 
-        // Compact single-row Cathedral sub-header (30px)
-        ui.horizontal_wrapped(|ui| {
+        // Single-row Cathedral header with right-aligned compact mode toggle chips (zero 3rd tab bar!)
+        let toggle_chip = |ui: &mut Ui, label: &str, active: bool| -> bool {
+            let fill = if active { p.wash(hue) } else { p.field };
+            let ink = if active { p.ink_on(hue, fill) } else { p.muted };
+            let border = if active { p.border_for(hue) } else { p.hairline };
+            let rt = if active {
+                RichText::new(label).size(11.5_f32).strong().color(ink)
+            } else {
+                RichText::new(label).size(11.5_f32).color(ink)
+            };
+            ui.add(
+                egui::Button::new(rt)
+                    .fill(fill)
+                    .stroke(Stroke::new(1.0_f32, border))
+                    .corner_radius(5)
+                    .small(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0_f32;
             let (av_rect, _) =
                 ui.allocate_exact_size(egui::vec2(22.0_f32, 22.0_f32), egui::Sense::hover());
             self.paint_persona_sigil(ui, av_rect, &self.persona, work_filter_owned.as_deref());
@@ -5284,22 +5497,28 @@ impl App {
                 .size(11.0_f32)
                 .color(p.muted),
             );
-            ui.separator();
-            ui.selectable_value(&mut self.character_tab, 1, "Live Graph");
-            ui.selectable_value(&mut self.character_tab, 9, "Split Graph + Weights");
-            ui.selectable_value(&mut self.character_tab, 2, "Parameter Matrix");
-            if let Some(decision) = latest_char_use_decision {
-                ui.separator();
-                if ui
-                    .small_button("Trace latest decision…")
-                    .on_hover_text(
-                        "Open the 2-pane Decision Paths modal for the latest accepted choice",
-                    )
-                    .clicked()
-                {
-                    self.character_paths.open(ui.ctx(), &self.root, decision);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0_f32;
+                if let Some(decision) = latest_char_use_decision {
+                    if theme::ghost_btn(ui, "Trace decision…")
+                        .on_hover_text(
+                            "Open the 2-pane Decision Paths modal for the latest accepted choice",
+                        )
+                        .clicked()
+                    {
+                        self.character_paths.open(ui.ctx(), &self.root, decision);
+                    }
                 }
-            }
+                if toggle_chip(ui, "Matrix", self.character_tab == 2) {
+                    self.character_tab = 2;
+                }
+                if toggle_chip(ui, "Split", self.character_tab == 9) {
+                    self.character_tab = 9;
+                }
+                if toggle_chip(ui, "Graph", self.character_tab == 1) {
+                    self.character_tab = 1;
+                }
+            });
         });
         ui.add_space(6.0_f32);
 
@@ -5425,10 +5644,11 @@ impl App {
         let p = theme::palette(ui);
         let hue = self.color(&self.persona);
 
+        let _ = dev_questions;
         if let Some(target) = paint_causal_evolution_arc(
             ui,
             epoch,
-            dev_questions,
+            development_count,
             comparison_count,
             revision_count,
             self.character_tab,
@@ -5438,36 +5658,8 @@ impl App {
             self.character_tab = target;
         }
         ui.add_space(6.0_f32);
-
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0_f32;
-            ui.selectable_value(&mut self.character_tab, 10, "Causal Overview");
-            let cmp_text = tab_text(
-                ui,
-                "Behavioral Comparisons",
-                comparison_count,
-                self.character_tab == 7,
-                p,
-            );
-            ui.selectable_value(&mut self.character_tab, 7, cmp_text);
-            let rev_text = tab_text(
-                ui,
-                "Epoch Revisions",
-                revision_count,
-                self.character_tab == 3,
-                p,
-            );
-            ui.selectable_value(&mut self.character_tab, 3, rev_text);
-            let dev_text = tab_text(
-                ui,
-                "Development Choices",
-                development_count,
-                self.character_tab == 4,
-                p,
-            );
-            ui.selectable_value(&mut self.character_tab, 4, dev_text);
-        });
-        ui.separator();
+        design::divider_h(ui);
+        ui.add_space(6.0_f32);
 
         match self.character_tab {
             7 => self.comparisons(ui),
@@ -5907,22 +6099,25 @@ impl App {
 
                 ui.add_space(6.0_f32);
 
-                // Live 12-Axis Forward Response (2-Column × 6-Row Bipolar Grid — ALL 12 unclipped!)
-                let appraisal = build_what_if_appraisal(&synth.values);
-                let current = match character.model.evaluate(contract, &appraisal) {
+                // Live 12-Axis Forward Response (memoized when synth values & model are unchanged!)
+                let what_if_cache_id =
+                    egui::Id::new(("what-if-eval-cache", &self.root, &self.persona));
+                let cached_eval = resolve_what_if_eval(
+                    ui,
+                    what_if_cache_id,
+                    character,
+                    contract,
+                    &synth.values,
+                );
+                let current = match &cached_eval.current {
                     Ok(v) => v,
                     Err(e) => {
                         ui.colored_label(p.ink(theme::ACCENT), e);
                         return;
                     }
                 };
-                let (comparison_eval, cmp_short, cmp_full) = match &character.previous {
-                    Some(prev_model) => match prev_model.evaluate(contract, &appraisal) {
-                        Ok(v) => (v, "○ Prior", "Prior epoch evaluated on the same live inputs"),
-                        Err(_) => (character.baseline.clone(), "○ Base", "All-unknown baseline"),
-                    },
-                    None => (character.baseline.clone(), "○ Base", "All-unknown baseline"),
-                };
+                let comparison_eval = &cached_eval.comparison;
+                let (cmp_short, cmp_full) = (cached_eval.cmp_short, cached_eval.cmp_full);
                 struct WhatIfShift<'a> {
                     axis: &'a ai_personas::persona_model::Axis,
                     old: f64,
@@ -6015,7 +6210,7 @@ impl App {
                                     } else if sh.delta >= 0.0_f64 {
                                         TEAL
                                     } else {
-                                        AMBER
+                                        p.amber
                                     };
                                     let pill = if sh.reversed {
                                         format!(
@@ -6182,14 +6377,53 @@ impl App {
         }
     }
 
-    /// Lens 5: `Life & Bonds` — Unified Life Chronicle + Peer Relationships
+    /// Lens 5: `Life & Bonds` — Unified Life Chronicle + Peer Relationships with compact
+    /// right-aligned header toggle chips (zero 3rd stacked tab row!).
     fn character_life_bonds_lens(&mut self, ui: &mut Ui) {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0_f32;
-            ui.selectable_value(&mut self.character_tab, 6, "Life Chronicle");
-            ui.selectable_value(&mut self.character_tab, 8, "Peer Relationships");
+        let p = theme::palette(ui);
+        let hue = self.color(&self.persona);
+        let on_bonds = self.character_tab == 8;
+        let toggle_chip = |ui: &mut Ui, label: &str, active: bool| -> bool {
+            let fill = if active { p.wash(hue) } else { p.field };
+            let ink = if active { p.ink_on(hue, fill) } else { p.muted };
+            let border = if active { p.border_for(hue) } else { p.hairline };
+            let rt = if active {
+                RichText::new(label).size(11.5_f32).strong().color(ink)
+            } else {
+                RichText::new(label).size(11.5_f32).color(ink)
+            };
+            ui.add(
+                egui::Button::new(rt)
+                    .fill(fill)
+                    .stroke(Stroke::new(1.0_f32, border))
+                    .corner_radius(5)
+                    .small(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        };
+        ui.horizontal(|ui| {
+            eyebrow(
+                ui,
+                if on_bonds {
+                    "Peer Relationships"
+                } else {
+                    "Life Chronicle"
+                },
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0_f32;
+                if toggle_chip(ui, "Peer Relationships", on_bonds) {
+                    self.character_tab = 8;
+                }
+                if toggle_chip(ui, "Life Chronicle", !on_bonds) {
+                    self.character_tab = 6;
+                }
+            });
         });
-        ui.separator();
+        ui.add_space(4.0_f32);
+        design::divider_h(ui);
+        ui.add_space(4.0_f32);
         match self.character_tab {
             8 => self.show_relationships(ui),
             _ => self.life_history(ui),
@@ -7074,18 +7308,20 @@ impl App {
             weight: f64,
             signal: f64,
             ctrl: [egui::Pos2; 4],
+            bounds: [f32; 4],
             midpoint: egui::Pos2,
         }
 
         let contract = fast_contract();
         let palette = theme::palette(ui);
         let dark = palette.dark;
+        let sw_gl = design::is_software_gl();
         let pos_ink = palette.ink(TEAL);
         let neg_ink = palette.ink(theme::ACCENT);
         let hidden_ink = palette.ink(PURPLE);
         let person_ink = palette.ink(self.color(&self.persona));
         let vad_rose_ink = palette.ink(VAD_WARM_ROSE);
-        let amber_ink = palette.ink(AMBER);
+        let amber_ink = palette.ink(palette.amber);
 
         let is_vad_axis = |id: &str| matches!(id, "valence" | "arousal" | "dominance");
         let mut sit_indices = Vec::new();
@@ -7226,6 +7462,7 @@ impl App {
                         weight: param.value,
                         signal,
                         ctrl,
+                        bounds: bezier_bounds(ctrl),
                         midpoint: cubic_bezier_point(ctrl, 0.5_f32),
                     });
                 }
@@ -7249,6 +7486,7 @@ impl App {
                         weight: param.value,
                         signal,
                         ctrl,
+                        bounds: bezier_bounds(ctrl),
                         midpoint: cubic_bezier_point(ctrl, 0.5_f32),
                     });
                 }
@@ -7287,6 +7525,7 @@ impl App {
                         weight: param.value,
                         signal,
                         ctrl,
+                        bounds: bezier_bounds(ctrl),
                         midpoint: cubic_bezier_point(ctrl, 0.5_f32),
                     });
                 }
@@ -7554,7 +7793,16 @@ impl App {
                     && ptr.y < rect.bottom() - 6.0_f32
                 {
                     let mut best_score = f32::INFINITY;
+                    const HIT_PAD: f32 = 10.0_f32;
                     for (idx, e) in edges.iter().enumerate() {
+                        // O(1) AABB pre-culling before cubic Bezier distance sampling
+                        if ptr.x < e.bounds[0] - HIT_PAD
+                            || ptr.x > e.bounds[1] + HIT_PAD
+                            || ptr.y < e.bounds[2] - HIT_PAD
+                            || ptr.y > e.bounds[3] + HIT_PAD
+                        {
+                            continue;
+                        }
                         let d2 = point_to_bezier_dist_sq(ptr, e.ctrl);
                         if d2 <= 81.0_f32 {
                             let live_bonus =
@@ -7669,19 +7917,24 @@ impl App {
                 }
             }
         };
+        // Precompute spotlighted node set ONCE per frame (O(E) total instead of O(N×E) scans).
+        let mut spotlight_nodes: std::collections::HashSet<NetworkNode> =
+            std::collections::HashSet::new();
+        if let Some(h_idx) = hovered_edge {
+            let e = &edges[h_idx];
+            spotlight_nodes.insert(e.src);
+            spotlight_nodes.insert(e.dst);
+        } else if let Some(focus) = active_focus {
+            spotlight_nodes.insert(focus);
+            for (idx, e) in edges.iter().enumerate() {
+                if edge_in_spotlight(idx, e) {
+                    spotlight_nodes.insert(e.src);
+                    spotlight_nodes.insert(e.dst);
+                }
+            }
+        }
         let node_in_spotlight = |node: NetworkNode| -> bool {
-            if let Some(h_idx) = hovered_edge {
-                let e = &edges[h_idx];
-                return e.src == node || e.dst == node;
-            }
-            match active_focus {
-                None => true,
-                Some(focus) if focus == node => true,
-                Some(_) => edges
-                    .iter()
-                    .enumerate()
-                    .any(|(idx, e)| edge_in_spotlight(idx, e) && (e.src == node || e.dst == node)),
-            }
+            !has_spotlight || spotlight_nodes.contains(&node)
         };
 
         // Build live Causal Focus HUD telemetry for the Cathedral toolbar (raw hue for ink_on)
@@ -8022,7 +8275,9 @@ impl App {
         }
 
         // --- PAINTING LAYER 2 & 3: Curved Synaptic Bezier Pathways (dimmed back, spotlighted front) ---
-        let paint_synapse = |idx: usize, e: &SynapseEdge, spotlight: bool| {
+        // Single reusable scratch buffer so each edge samples Bezier geometry once.
+        let mut bezier_scratch: Vec<egui::Pos2> = Vec::with_capacity(28);
+        let mut paint_synapse = |idx: usize, e: &SynapseEdge, spotlight: bool| {
             let base_col = if e.weight >= 0.0_f64 { pos_ink } else { neg_ink };
             let sig_mag = e.signal.abs();
             let is_live = sig_mag >= 1e-4_f64;
@@ -8037,12 +8292,11 @@ impl App {
                 } else {
                     0.068_f32
                 };
-                paint_bezier_curve(
-                    &p,
-                    e.ctrl,
+                sample_bezier_into(e.ctrl, if sw_gl { 14 } else { 20 }, &mut bezier_scratch);
+                p.add(egui::Shape::line(
+                    bezier_scratch.clone(),
                     Stroke::new(0.75_f32, base_col.gamma_multiply(dim_alpha)),
-                    22,
-                );
+                ));
                 return;
             }
 
@@ -8056,13 +8310,17 @@ impl App {
                 if direct_hit {
                     if is_live {
                         0.76_f32 + 0.24_f32 * energy
-                    } else {
+                    } else if dark {
                         0.56_f32
+                    } else {
+                        0.62_f32
                     }
                 } else if is_live {
                     0.52_f32 + 0.30_f32 * energy
-                } else {
+                } else if dark {
                     0.30_f32
+                } else {
+                    0.38_f32
                 }
             } else if is_live {
                 let floor = if e.tensor == Tensor::Direct {
@@ -8072,11 +8330,11 @@ impl App {
                 };
                 floor + (0.94_f32 - floor) * energy
             } else if e.tensor == Tensor::Direct {
-                if dark { 0.13_f32 } else { 0.16_f32 }
+                if dark { 0.13_f32 } else { 0.24_f32 }
             } else if dark {
                 0.24_f32
             } else {
-                0.28_f32
+                0.36_f32
             };
 
             let stroke_w = if direct_hit {
@@ -8087,20 +8345,30 @@ impl App {
                 base_w * 0.85_f32
             };
 
-            if is_live || direct_hit {
+            let curve_steps = if sw_gl && !(has_spotlight && direct_hit) {
+                16
+            } else {
+                26
+            };
+            sample_bezier_into(e.ctrl, curve_steps, &mut bezier_scratch);
+
+            // Skip glow pass on non-spotlight edges when running under software GL
+            let allow_glow = !sw_gl || (has_spotlight && (spotlight || direct_hit));
+            if allow_glow && (is_live || direct_hit) {
                 let glow_alpha = if direct_hit {
                     if dark { 0.24_f32 } else { 0.15_f32 }
                 } else {
                     (if dark { 0.17_f32 } else { 0.10_f32 }) * energy
                 };
-                paint_bezier_curve(
-                    &p,
-                    e.ctrl,
+                p.add(egui::Shape::line(
+                    bezier_scratch.clone(),
                     Stroke::new(stroke_w + 3.2_f32, base_col.gamma_multiply(glow_alpha)),
-                    26,
-                );
+                ));
             }
-            paint_bezier_curve(&p, e.ctrl, Stroke::new(stroke_w, base_col.gamma_multiply(alpha)), 26);
+            p.add(egui::Shape::line(
+                bezier_scratch.clone(),
+                Stroke::new(stroke_w, base_col.gamma_multiply(alpha)),
+            ));
 
             // Directional signal arrowhead & port anchor rings on directly spotlighted causal fibers
             if has_spotlight && direct_hit {
@@ -8660,7 +8928,7 @@ impl App {
                     .unwrap_or_else(|| format!("Output {}", i + 1)),
             };
             let chip_fill = amber_ink.gamma_multiply(if chip_hovered { 0.22_f32 } else { 0.14_f32 });
-            let chip_text_col = palette.ink_on(AMBER, chip_fill);
+            let chip_text_col = palette.ink_on(palette.amber, chip_fill);
             let chip_g = egui::WidgetText::from(
                 RichText::new(format!("× Pinned: {pin_label}"))
                     .monospace()

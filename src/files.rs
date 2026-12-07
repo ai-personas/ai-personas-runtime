@@ -1763,10 +1763,13 @@ pub(crate) fn compile_search_mode<'a>(
             if !matches!(dialect, RegexDialect::RustRegex1) {
                 return Err(FilesError::Unsupported);
             }
+            const MAX_REGEX_SIZE_BYTES: usize = 10 * 1024 * 1024;
+            const MAX_REGEX_DFA_SIZE_BYTES: usize = 10 * 1024 * 1024;
+            const MAX_REGEX_NEST_LIMIT: u32 = 250;
             RegexBuilder::new(pattern)
-                .size_limit(usize::MAX)
-                .dfa_size_limit(usize::MAX)
-                .nest_limit(u32::MAX)
+                .size_limit(MAX_REGEX_SIZE_BYTES)
+                .dfa_size_limit(MAX_REGEX_DFA_SIZE_BYTES)
+                .nest_limit(MAX_REGEX_NEST_LIMIT)
                 .build()
                 .map(Matcher::Regex)
                 .map_err(|_| FilesError::InvalidPattern)
@@ -2103,8 +2106,8 @@ impl<'de> Visitor<'de> for JsonVisitor<'_> {
 }
 
 /// Independent strict parser. Checks duplicate member names after JSON decoding,
-/// recursively, and rejects invalid UTF-8, unpaired surrogates and trailing data
-/// without imposing application byte, nesting, node or string limits.
+/// recursively, and rejects invalid UTF-8, unpaired surrogates, excessive nesting
+/// depth (serde_json's safe default recursion limit), and trailing data.
 /// Only string-valued projections are exposed by file operations; numeric values
 /// are not offered as an exact lexical representation by this module.
 pub fn parse_json_unique(bytes: &[u8]) -> Result<Value, JsonProfileError> {
@@ -2113,7 +2116,6 @@ pub fn parse_json_unique(bytes: &[u8]) -> Result<Value, JsonProfileError> {
     }
     let mut state = JsonState { failure: None };
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-    deserializer.disable_recursion_limit();
     let parsed = JsonSeed {
         state: &mut state,
     }

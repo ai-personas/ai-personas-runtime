@@ -618,18 +618,20 @@ impl Runtime {
             qualifications,
             now,
         )?;
-        state.observations.get_mut(&observation_id).unwrap().qualification_sources = job.qualification_sources.clone();
-        extend_exposure(
-            state
-                .observations
-                .get_mut(&observation_id)
-                .unwrap()
-                .exposure
-                .as_mut()
-                .unwrap(),
-            &job.exposure,
-        );
-        let marker = state.http_fetch_jobs.get_mut(id).unwrap();
+        let observation = state
+            .observations
+            .get_mut(&observation_id)
+            .ok_or_else(|| held("http_fetch observation absent after recording"))?;
+        observation.qualification_sources = job.qualification_sources.clone();
+        let exposure = observation
+            .exposure
+            .as_mut()
+            .ok_or_else(|| held("http_fetch observation exposure absent"))?;
+        extend_exposure(exposure, &job.exposure);
+        let marker = state
+            .http_fetch_jobs
+            .get_mut(id)
+            .ok_or_else(|| held("http_fetch admission absent after reload"))?;
         marker.state = retained.state;
         marker.observation = Some(observation_id);
         marker.result_source = Some(result_source);

@@ -129,7 +129,7 @@ impl App {
                 is_open = true;
                 let Some(res) = result else {
                     ui.horizontal(|ui| {
-                        ui.add(egui::Spinner::new().size(13.0_f32));
+                        design::inline_calm_spinner(ui, 14.0, p.accent);
                         ui.label(RichText::new("Reading issued packages…").size(12.5_f32).color(p.muted));
                     });
                     return;

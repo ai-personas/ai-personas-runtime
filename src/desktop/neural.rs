@@ -105,39 +105,50 @@ enum PollSignal {
     Prioritize(data::BackfillPriority),
     Stop,
 }
-/// Exact-size iterator yielding `older_events` chunks in chronological order
-/// (oldest chunk first, ascending within each chunk) so `Vec::splice(0..0, ..)`
-/// shifts existing events once in place without a temporary buffer.
-struct PrependChunks {
-    chunks: std::iter::Rev<std::vec::IntoIter<Vec<Value>>>,
-    current: std::vec::IntoIter<Value>,
-    remaining: usize,
+/// Deref-transparent wrapper allowing background worker structs to be moved
+/// onto the `ui-drop-reaper` thread during `on_exit`/`Drop` without blocking
+/// the UI thread on `JoinHandle::join()` and without altering sibling call sites.
+pub(super) struct DeferredWorker<T>(Option<T>);
+impl<T> DeferredWorker<T> {
+    fn new(value: T) -> Self {
+        Self(Some(value))
+    }
+    fn take_inner(this: &mut Self) -> Option<T> {
+        this.0.take()
+    }
+    fn is_live(this: &Self) -> bool {
+        this.0.is_some()
+    }
 }
-impl PrependChunks {
-    fn new(chunks: Vec<Vec<Value>>, total: usize) -> Self {
-        Self {
-            chunks: chunks.into_iter().rev(),
-            current: Vec::new().into_iter(),
-            remaining: total,
+impl<T> std::ops::Deref for DeferredWorker<T> {
+    type Target = T;
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("worker accessed after shutdown")
+    }
+}
+impl<T> std::ops::DerefMut for DeferredWorker<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut().expect("worker accessed after shutdown")
+    }
+}
+struct RequestedActivitiesSigilCache {
+    snapshot_generation: u64,
+    work_filter: Option<String>,
+    sigils: BTreeMap<String, design::PersonaSigilSpec>,
+}
+fn write_layout_atomic(root: &std::path::Path, bytes: &[u8]) {
+    use std::io::Write;
+    let path = root.join("desktop-layout.json");
+    if let Ok(mut tmp) = tempfile::Builder::new()
+        .prefix(".desktop-layout-")
+        .suffix(".json")
+        .tempfile_in(root)
+    {
+        if tmp.write_all(bytes).is_ok() && tmp.as_file().sync_all().is_ok() {
+            let _ = tmp.persist(&path);
         }
     }
 }
-impl Iterator for PrependChunks {
-    type Item = Value;
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if let Some(item) = self.current.next() {
-                self.remaining -= 1;
-                return Some(item);
-            }
-            self.current = self.chunks.next()?.into_iter();
-        }
-    }
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.remaining, Some(self.remaining))
-    }
-}
-impl ExactSizeIterator for PrependChunks {}
 #[derive(PartialEq, Eq)]
 enum RunnerSig {
     Unobserved,
@@ -206,13 +217,17 @@ pub struct App {
     operator_desk: operator_desk::Launcher,
     root: PathBuf,
     snapshot: data::Snapshot,
-    pub(super) delta_ledger_worker: super::delta::ledger::LedgerWorker,
+    pub(super) delta_ledger_worker: DeferredWorker<super::delta::ledger::LedgerWorker>,
     pub(super) delta_ledger: Arc<super::delta::FileRevisionLedger>,
-    pub(super) delta_service: super::delta::service::DeltaService,
-    pub(super) flow_worker: crate::desktop::flow::FlowWorker,
+    pub(super) delta_service: DeferredWorker<super::delta::service::DeltaService>,
+    pub(super) flow_worker: DeferredWorker<crate::desktop::flow::FlowWorker>,
     pub(super) flow_ledger: Arc<crate::desktop::flow::FlowLedger>,
     pub(super) flow_details: crate::desktop::flow::FlowDetailCache,
     drop_tx: mpsc::Sender<Box<dyn std::any::Any + Send>>,
+    layout_save_tx: mpsc::Sender<(PathBuf, Vec<u8>)>,
+    snapshot_generation: u64,
+    requested_activities_sigils: Option<RequestedActivitiesSigilCache>,
+    exiting_to_workspace_or_library: bool,
     events: Vec<Value>,
     home_index: Arc<home_index::Index>,
     workspace_find: workspace_find::Finder,
@@ -326,26 +341,6 @@ fn workspace_has_unsettled_work(root: &std::path::Path) -> Result<bool, String> 
     )
     .map_err(|e| e.to_string())
 }
-fn apply_persona_overrides(
-    runtime: &tokio::runtime::Runtime,
-    root: &std::path::Path,
-    operator: &str,
-    overrides: &PendingConnectionOverride,
-) -> Result<(), String> {
-    for persona in &overrides.personas {
-        let cfg = Command::Configure {
-            persona: persona.clone(),
-            model: overrides.model.clone(),
-            effort: overrides.effort.clone(),
-            expected: None,
-            reason: overrides.reason.clone(),
-        };
-        runtime
-            .block_on(cli::execute_with_request(root, operator, cfg, None))
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
-}
 impl App {
     pub fn new(
         ctx: &egui::Context,
@@ -386,6 +381,26 @@ impl App {
                     drop(item);
                 }
             });
+        let (layout_save_tx, layout_save_rx) = mpsc::channel::<(PathBuf, Vec<u8>)>();
+        let _ = std::thread::Builder::new()
+            .name("layout-saver".into())
+            .spawn(move || {
+                let mut pending: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+                while let Ok(first) = layout_save_rx.recv() {
+                    pending.clear();
+                    pending.push(first);
+                    while let Ok((save_root, bytes)) = layout_save_rx.try_recv() {
+                        if let Some(slot) = pending.iter_mut().find(|(r, _)| r == &save_root) {
+                            slot.1 = bytes;
+                        } else {
+                            pending.push((save_root, bytes));
+                        }
+                    }
+                    for (save_root, bytes) in pending.drain(..) {
+                        write_layout_atomic(&save_root, &bytes);
+                    }
+                }
+            });
         Self {
             show_library: false,
             switch_workspace: None,
@@ -393,13 +408,17 @@ impl App {
             operator_desk: Default::default(),
             root: root.clone(),
             snapshot: Default::default(),
-            delta_ledger_worker,
+            delta_ledger_worker: DeferredWorker::new(delta_ledger_worker),
             delta_ledger,
-            delta_service,
-            flow_worker,
+            delta_service: DeferredWorker::new(delta_service),
+            flow_worker: DeferredWorker::new(flow_worker),
             flow_ledger,
             flow_details,
             drop_tx,
+            layout_save_tx,
+            snapshot_generation: 0,
+            requested_activities_sigils: None,
+            exiting_to_workspace_or_library: false,
             events: vec![],
             home_index: Arc::new(Default::default()),
             workspace_find: Default::default(),
@@ -964,49 +983,37 @@ impl App {
                                     .into(),
                             );
                         }
-                        #[cfg(unix)]
-                        {
-                            let probe_model = overrides.model.as_deref().unwrap_or("gpt-5.4");
-                            let probe_effort = overrides.effort.as_deref().unwrap_or("high");
-                            ai_personas::auth::configure_codex(
-                                &route.codex_executable,
-                                &route.host_home,
-                                &route.codex_home,
-                                probe_model,
-                                probe_effort,
-                            )
-                            .map_err(|e| e.to_string())?;
-                        }
-                        apply_persona_overrides(&runtime, &root, &operator, &overrides)?;
-                        let mut value = runtime
-                            .block_on(cli::execute_with_request(
-                                &root,
-                                &operator,
-                                command,
-                                request.as_deref(),
-                            ))
-                            .map_err(|e| e.to_string())?;
-                        value["models_updated"] = serde_json::json!({
-                            "model": overrides.model,
-                            "effort": overrides.effort,
-                        });
-                        Ok(value)
-                    } else {
-                        let mut value = runtime
-                            .block_on(cli::execute_with_request(
-                                &root,
-                                &operator,
-                                command,
-                                request.as_deref(),
-                            ))
-                            .map_err(|e| e.to_string())?;
-                        apply_persona_overrides(&runtime, &root, &operator, &overrides)?;
-                        value["models_updated"] = serde_json::json!({
-                            "model": overrides.model,
-                            "effort": overrides.effort,
-                        });
-                        Ok(value)
+                        let probe_model = overrides.model.as_deref().unwrap_or("gpt-5.4");
+                        let probe_effort = overrides.effort.as_deref().unwrap_or("high");
+                        ai_personas::auth::configure_codex(
+                            &route.codex_executable,
+                            &route.host_home,
+                            &route.codex_home,
+                            probe_model,
+                            probe_effort,
+                        )
+                        .map_err(|e| e.to_string())?;
                     }
+                    let model_override = cli::ConnectionModelOverride {
+                        personas: overrides.personas,
+                        model: overrides.model.clone(),
+                        effort: overrides.effort.clone(),
+                        reason: overrides.reason,
+                    };
+                    let mut value = runtime
+                        .block_on(cli::execute_connection_with_overrides(
+                            &root,
+                            &operator,
+                            command,
+                            request.as_deref(),
+                            Some(&model_override),
+                        ))
+                        .map_err(|e| e.to_string())?;
+                    value["models_updated"] = serde_json::json!({
+                        "model": overrides.model,
+                        "effort": overrides.effort,
+                    });
+                    Ok(value)
                 })()
             } else {
                 operator_call(&root, &operator, command, request.as_deref())
@@ -1071,6 +1078,7 @@ impl App {
             self.defer_drop(snapshot);
         } else {
             let prev = std::mem::replace(&mut self.snapshot, snapshot);
+            self.snapshot_generation = self.snapshot_generation.wrapping_add(1);
             self.defer_drop(prev);
         }
     }
@@ -1089,30 +1097,29 @@ impl App {
             let needed_len = self.events.len() + prepend_len + append_len;
             let target_cap = total_hint.max(needed_len);
             if prepend_len > 0 {
-                let mut chunks = std::mem::take(pending_older_events);
-                if self.events.is_empty() && chunks.len() == 1 {
-                    self.events = chunks.pop().unwrap();
+                let mut older_chunks = std::mem::take(pending_older_events);
+                let mut newer_chunks = std::mem::take(pending_newer_events);
+                if self.events.is_empty() && older_chunks.len() == 1 && newer_chunks.is_empty() {
+                    self.events = older_chunks.pop().unwrap();
                     if target_cap > self.events.capacity() {
                         self.events
                             .reserve(target_cap.saturating_sub(self.events.len()));
-                    }
-                } else if self.events.is_empty() {
-                    if target_cap > self.events.capacity() {
-                        self.events.reserve(target_cap);
-                    }
-                    for mut chunk in chunks.into_iter().rev() {
-                        self.events.append(&mut chunk);
                     }
                 } else {
-                    if target_cap > self.events.capacity() {
-                        self.events
-                            .reserve(target_cap.saturating_sub(self.events.len()));
+                    let mut merged = Vec::with_capacity(target_cap);
+                    for mut chunk in older_chunks.into_iter().rev() {
+                        merged.append(&mut chunk);
                     }
-                    self.events
-                        .splice(0..0, PrependChunks::new(chunks, prepend_len));
+                    merged.append(&mut self.events);
+                    for mut chunk in newer_chunks.drain(..) {
+                        merged.append(&mut chunk);
+                    }
+                    let prev_buf = std::mem::replace(&mut self.events, merged);
+                    if prev_buf.capacity() > 0 {
+                        self.defer_drop(prev_buf);
+                    }
                 }
-            }
-            if append_len > 0 {
+            } else if append_len > 0 {
                 let mut chunks = std::mem::take(pending_newer_events);
                 if self.events.is_empty() && chunks.len() == 1 {
                     self.events = chunks.pop().unwrap();
@@ -1302,6 +1309,7 @@ impl App {
                     ai_personas::neural::live::RunnerObservation::Unavailable {
                         reason: e.clone(),
                     };
+                app.snapshot_generation = app.snapshot_generation.wrapping_add(1);
                 for call in &mut app.snapshot.active {
                     if let Some(fields) = call.as_object_mut() {
                         fields.remove("reply_draft");
@@ -1313,6 +1321,7 @@ impl App {
             } else {
                 if let Some(runner) = pending.runner.take() {
                     app.runner_observation = runner;
+                    app.snapshot_generation = app.snapshot_generation.wrapping_add(1);
                 }
                 if let Some(streams) = pending.streams.take() {
                     for call in &mut app.snapshot.active {
@@ -1575,8 +1584,12 @@ impl App {
             self.align_focus_selection();
         }
         if nudge_workers {
-            self.delta_ledger_worker.nudge();
-            self.flow_worker.nudge();
+            if DeferredWorker::is_live(&self.delta_ledger_worker) {
+                self.delta_ledger_worker.nudge();
+            }
+            if DeferredWorker::is_live(&self.flow_worker) {
+                self.flow_worker.nudge();
+            }
         }
     }
     fn command_finished(&mut self, result: Result<Value, String>) {
@@ -1833,14 +1846,21 @@ impl App {
     }
     fn save_layout(&self) {
         if let Ok(bytes) = serde_json::to_vec_pretty(&self.layout) {
-            let path = self.root.join("desktop-layout.json");
-            let temp = self
-                .root
-                .join(format!(".desktop-layout-{}.json", std::process::id()));
-            if std::fs::write(&temp, bytes).is_ok() {
-                let _ = std::fs::rename(temp, path);
-            }
+            let _ = self.layout_save_tx.send((self.root.clone(), bytes));
         }
+    }
+    fn reap_workers(&mut self) {
+        if let Some(worker) = DeferredWorker::take_inner(&mut self.delta_ledger_worker) {
+            self.defer_drop(worker);
+        }
+        if let Some(service) = DeferredWorker::take_inner(&mut self.delta_service) {
+            self.defer_drop(service);
+        }
+        if let Some(worker) = DeferredWorker::take_inner(&mut self.flow_worker) {
+            self.defer_drop(worker);
+        }
+        let print_worker = std::mem::take(&mut self.print_worker);
+        self.defer_drop(print_worker);
     }
 }
 impl Drop for App {
@@ -1849,6 +1869,7 @@ impl Drop for App {
             form.cancel_local_llm_pull();
         }
         self.stop_monitor();
+        self.reap_workers();
     }
 }
 impl eframe::App for App {
@@ -1856,28 +1877,34 @@ impl eframe::App for App {
         let _timing = super::timings::frame(ctx, frame);
         self.drain(ctx);
         self.poll(ctx);
-        self.delta_service.begin_frame();
-        self.delta_service.poll_results();
-        if let Some(ledger) = self.delta_ledger_worker.poll() {
-            let advanced = ledger.generation != self.delta_ledger.generation;
-            let prev = std::mem::replace(&mut self.delta_ledger, ledger);
-            self.defer_drop(prev);
-            if advanced {
-                for rev in self.delta_ledger.latest_revisions(4).into_iter().rev() {
-                    self.delta_service.request(
-                        rev.delta_key(),
-                        super::delta::service::Priority::Prefetch,
-                    );
+        if DeferredWorker::is_live(&self.delta_service) {
+            self.delta_service.begin_frame();
+            self.delta_service.poll_results();
+        }
+        if DeferredWorker::is_live(&self.delta_ledger_worker) {
+            if let Some(ledger) = self.delta_ledger_worker.poll() {
+                let advanced = ledger.generation != self.delta_ledger.generation;
+                let prev = std::mem::replace(&mut self.delta_ledger, ledger);
+                self.defer_drop(prev);
+                if advanced && DeferredWorker::is_live(&self.delta_service) {
+                    for rev in self.delta_ledger.latest_revisions(4).into_iter().rev() {
+                        self.delta_service.request(
+                            rev.delta_key(),
+                            super::delta::service::Priority::Prefetch,
+                        );
+                    }
                 }
             }
         }
-        let (maybe_flow, details) = self.flow_worker.poll();
-        if let Some(ledger) = maybe_flow {
-            let prev = std::mem::replace(&mut self.flow_ledger, ledger);
-            self.defer_drop(prev);
-        }
-        for (key, detail) in details {
-            self.flow_details.insert(key, detail);
+        if DeferredWorker::is_live(&self.flow_worker) {
+            let (maybe_flow, details) = self.flow_worker.poll();
+            if let Some(ledger) = maybe_flow {
+                let prev = std::mem::replace(&mut self.flow_ledger, ledger);
+                self.defer_drop(prev);
+            }
+            for (key, detail) in details {
+                self.flow_details.insert(key, detail);
+            }
         }
         self.find_shortcut(ctx);
         if let Some(Dialog::Settings(form)) = &mut self.dialog {
@@ -1958,23 +1985,38 @@ impl eframe::App for App {
                 .work_id()
                 .map(str::to_owned)
                 .or_else(|| (!self.work.is_empty()).then(|| self.work.clone()));
-            let sigils: BTreeMap<String, design::PersonaSigilSpec> = self
-                .records("personas")
-                .iter()
-                .filter_map(|p| {
-                    let id = s(&p["body"], "id");
-                    (!id.is_empty())
-                        .then(|| (id.to_owned(), self.persona_sigil_spec(id, wf.as_deref())))
-                })
-                .collect();
-            if let Some(action) = self.requested_activities.show(
-                ctx,
-                &self.root,
-                &self.snapshot.status,
-                &self.snapshot.assets,
-                self.cursor,
-                &sigils,
-            ) {
+            let cache_valid = self.requested_activities_sigils.as_ref().is_some_and(|c| {
+                c.snapshot_generation == self.snapshot_generation && c.work_filter == wf
+            });
+            if !cache_valid {
+                let sigils: BTreeMap<String, design::PersonaSigilSpec> = self
+                    .records("personas")
+                    .iter()
+                    .filter_map(|p| {
+                        let id = s(&p["body"], "id");
+                        (!id.is_empty())
+                            .then(|| (id.to_owned(), self.persona_sigil_spec(id, wf.as_deref())))
+                    })
+                    .collect();
+                self.requested_activities_sigils = Some(RequestedActivitiesSigilCache {
+                    snapshot_generation: self.snapshot_generation,
+                    work_filter: wf,
+                    sigils,
+                });
+            }
+            let action = if let Some(cache) = self.requested_activities_sigils.as_ref() {
+                self.requested_activities.show(
+                    ctx,
+                    &self.root,
+                    &self.snapshot.status,
+                    &self.snapshot.assets,
+                    self.cursor,
+                    &cache.sigils,
+                )
+            } else {
+                None
+            };
+            if let Some(action) = action {
                 match action {
                     requested_activities::Action::Inspect(r) if r.starts_with("delivery:") => {
                         self.open_issued_package(ctx, &r)
@@ -1983,6 +2025,8 @@ impl eframe::App for App {
                     requested_activities::Action::OpenWork(id) => self.open_home_activity(&id),
                 }
             }
+        } else if self.requested_activities_sigils.is_some() {
+            self.requested_activities_sigils = None;
         }
         if let Some(reference)=self.mesh_profile.show(ctx,&self.root,&self.operator){self.open_resource(ctx,reference);}
         if let Some(action)=self.package_reviews.show(ctx,&self.root,&self.operator,&self.snapshot.status) {
@@ -2015,23 +2059,25 @@ impl eframe::App for App {
             self.notice = format!("Starting another desk · {name}");
         }
         self.nudge_monitor_if_requested();
+        self.exiting_to_workspace_or_library =
+            self.show_library || self.switch_workspace.is_some();
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if let Some(Dialog::Settings(form)) = &mut self.dialog {
             form.cancel_local_llm_pull();
         }
         self.stop_monitor();
-        self.delta_ledger_worker.shutdown();
-        self.delta_service.shutdown();
-        self.flow_worker.shutdown();
         self.finish_following();
         self.layout.focus = self.focus.clone();
         self.print_preview = None;
-        self.print_worker.shutdown();
+        self.reap_workers();
         self.save_layout();
         self.viewer.destroy();
         self.files.destroy();
         self.delivery_desk.release();
+        if !self.exiting_to_workspace_or_library {
+            let _ = ai_personas::local_llm::runtime::stop_if_owned_by_pid(std::process::id());
+        }
     }
 }
 fn s<'a>(v: &'a Value, key: &str) -> &'a str {

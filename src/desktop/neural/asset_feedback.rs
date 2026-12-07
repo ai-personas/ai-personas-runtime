@@ -267,7 +267,7 @@ impl Window {
                             next_page = Some(0);
                         }
                         if busy {
-                            ui.spinner();
+                            design::inline_calm_spinner(ui, 14.0_f32, theme::palette(ui).accent);
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             design::segmented_tabs(

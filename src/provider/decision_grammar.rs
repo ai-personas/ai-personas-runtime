@@ -20,17 +20,40 @@ JSON_INTEGER: /-?(0|[1-9][0-9]*)/
 /// Unsupported future schema constructs retain the existing non-strict schema
 /// carrier instead of silently closing an open field or changing its meaning.
 pub(super) fn compile(schema: &Value) -> Option<String> {
-    let definitions = schema.get("$defs")?.as_object()?;
+    let mut def_entries: Vec<(String, String, &Value)> = Vec::new();
+    for (section, prefix) in [("$defs", "#/$defs/"), ("definitions", "#/definitions/")] {
+        if let Some(val) = schema.get(section) {
+            let map = val.as_object()?;
+            for (name, definition) in map {
+                def_entries.push((format!("{prefix}{name}"), name.clone(), definition));
+            }
+        }
+    }
+    let mut names = BTreeMap::new();
+    for (i, (pointer, _, _)) in def_entries.iter().enumerate() {
+        names.insert(pointer.clone(), format!("d{i}"));
+    }
     let mut compiler = Compiler {
-        names: definitions.keys().enumerate().map(|(i, name)| (name.clone(), format!("d{i}"))).collect(),
+        names,
         rules: Vec::new(),
     };
     let root = compiler.node(schema)?;
-    for (name, definition) in definitions {
+    for (pointer, _, definition) in def_entries {
         let body = compiler.node(definition)?;
-        compiler.rules.push(format!("{}: {body}", compiler.names[name]));
+        let rule_name = compiler.names[&pointer].clone();
+        compiler.rules.push(format!("{rule_name}: {body}"));
     }
-    Some(format!("start: {root}\n{}\n{JSON}", compiler.rules.join("\n")))
+    let rules_block = if compiler.rules.is_empty() {
+        String::new()
+    } else {
+        format!("\n{}", compiler.rules.join("\n"))
+    };
+    Some(format!("start: {root}{rules_block}\n{JSON}"))
+}
+
+fn unescape_json_pointer_token(token: &str) -> String {
+    // Per RFC 6901 section 4, replace `~1` before `~0` so `~01` becomes `~1`.
+    token.replace("~1", "/").replace("~0", "~")
 }
 
 struct Compiler {
@@ -49,7 +72,7 @@ impl Compiler {
         if schema == &Value::Bool(true) { return Some("json_value".into()); }
         let object = schema.as_object()?;
         if object.keys().any(|key| !matches!(key.as_str(),
-            "$schema" | "$defs" | "$ref" | "title" | "description" | "$comment" | "default"
+            "$schema" | "$defs" | "definitions" | "$ref" | "title" | "description" | "$comment" | "default"
             | "type" | "properties" | "required" | "additionalProperties" | "items"
             | "oneOf" | "anyOf" | "const" | "enum" | "format" | "minimum" | "maximum"
             | "exclusiveMinimum" | "exclusiveMaximum" | "multipleOf" | "minItems"
@@ -64,8 +87,19 @@ impl Compiler {
         if let Some(selector) = selectors.first() {
             return match *selector {
                 "$ref" => {
-                    let name = object["$ref"].as_str()?.strip_prefix("#/$defs/")?;
-                    self.names.get(name).cloned()
+                    let raw_ref = object["$ref"].as_str()?;
+                    let (prefix, encoded_name) = if let Some(rest) = raw_ref.strip_prefix("#/$defs/") {
+                        ("#/$defs/", rest)
+                    } else if let Some(rest) = raw_ref.strip_prefix("#/definitions/") {
+                        ("#/definitions/", rest)
+                    } else {
+                        return None;
+                    };
+                    if encoded_name.contains('/') {
+                        return None;
+                    }
+                    let unescaped = unescape_json_pointer_token(encoded_name);
+                    self.names.get(&format!("{prefix}{unescaped}")).cloned()
                 }
                 "const" => literal_json(&object["const"]),
                 "enum" => {
@@ -131,9 +165,34 @@ impl Compiler {
             "fragment_maintenance", "asset_maintenance", "next_fragments", "next_assets", "continuation"];
         let mut fields: Vec<_> = properties.iter().collect();
         fields.sort_by_key(|(name, _)| (order.iter().position(|n| n == name).unwrap_or(order.len()), *name));
-        // Use a required member as the first anchor. Optional members then
-        // include their own comma; omission does not require a placeholder.
-        let first = fields.iter().position(|(name, _)| required(name))?;
+        // Use a required member as the first anchor when available. When all
+        // properties are optional, emit an O(k) unambiguous ordered optional cascade.
+        let Some(first) = fields.iter().position(|(name, _)| required(name)) else {
+            let mut kvs = Vec::with_capacity(fields.len());
+            for (name, value) in fields {
+                kvs.push(format!(
+                    "{} \":\" {}",
+                    literal_json(&Value::String(name.clone()))?,
+                    self.node(value)?
+                ));
+            }
+            let k = kvs.len();
+            if k == 1 {
+                return Some(self.rule(format!("\"{{\" [{}] \"}}\"", kvs[0])));
+            }
+            let mut tails = vec![String::new(); k];
+            tails[k - 1] = self.rule(format!("[\",\" {}]", kvs[k - 1]));
+            for i in (1..k - 1).rev() {
+                tails[i] = self.rule(format!("[\",\" {}] {}", kvs[i], tails[i + 1]));
+            }
+            let mut branches = Vec::with_capacity(k);
+            for i in 0..k - 1 {
+                branches.push(format!("{} {}", kvs[i], tails[i + 1]));
+            }
+            branches.push(kvs[k - 1].clone());
+            let any_fields = self.rule(branches.join(" | "));
+            return Some(self.rule(format!("\"{{\" [{any_fields}] \"}}\"")));
+        };
         let (name, value) = fields.remove(first);
         let mut body = format!("\"{{\" {} \":\" {}", literal_json(&Value::String(name.clone()))?, self.node(value)?);
         for (name, value) in fields {

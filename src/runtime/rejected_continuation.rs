@@ -191,6 +191,43 @@ fn interrupted_response_only_attempt(
         && failed_response_only_attempt(invocation, prepared, evidence, true)?)
 }
 
+fn non_retryable_http_diagnostic(diag: &Value) -> bool {
+    if matches!(
+        diag["error_type"].as_str(),
+        Some(
+            "insufficient_quota"
+                | "authentication_error"
+                | "permission_error"
+                | "invalid_request_error"
+                | "billing_error"
+                | "request_too_large"
+                | "not_found_error"
+                | "exceed_context_size_error"
+        )
+    ) || matches!(
+        diag["error_code"].as_str(),
+        Some(
+            "insufficient_quota"
+                | "invalid_api_key"
+                | "model_not_found"
+                | "context_length_exceeded"
+                | "exceed_context_size_error"
+                | "unsupported_parameter"
+                | "unknown_parameter"
+                | "invalid_value"
+                | "invalid_encrypted_content"
+        )
+    ) {
+        return true;
+    }
+    diag["message"].as_str().is_some_and(|msg| {
+        let lower = msg.to_ascii_lowercase();
+        lower.contains("free-models-per-day")
+            || lower.contains("per-day")
+            || lower.contains("insufficient credits")
+    })
+}
+
 /// A complete temporary service-error response ends the local HTTP attempt,
 /// even though it reports no inference outcome or usage. The exact request
 /// contained no provider-executed tools and yielded no local Decision or action intent.
@@ -202,10 +239,20 @@ fn temporary_http_response_only_failure(
 ) -> Result<bool> {
     let receipt = &evidence.body["receipt"];
     let attempt = &receipt["attempt_receipt"];
-    Ok(matches!(attempt["http_status"].as_u64(), Some(500 | 502 | 503 | 504))
+    let status = attempt["http_status"].as_u64();
+    let http_diag = &attempt["http_diagnostic"];
+    let body_ok = if status == Some(429) {
+        http_diag["body_complete"] == true && !non_retryable_http_diagnostic(http_diag)
+    } else {
+        http_diag["body_complete"] != true || !non_retryable_http_diagnostic(http_diag)
+    };
+    Ok(matches!(
+        status,
+        Some(408 | 429 | 500 | 502..=504 | 520..=526 | 529 | 530)
+    )
         && receipt["failure"] == "http_status"
         && receipt["remote_outcome"] == "unknown"
-        && attempt["http_diagnostic"]["body_complete"] == true
+        && body_ok
         && attempt["response_completed"] == false
         && attempt["reported_terminal_status"].is_null()
         && attempt["stream_bytes_observed"] == 0
@@ -224,16 +271,36 @@ fn temporary_stream_response_only_failure(
     let receipt = &evidence.body["receipt"];
     let attempt = &receipt["attempt_receipt"];
     let diagnostic = &attempt["stream_diagnostic"];
+    let transient_error = matches!(
+        diagnostic["remote_error_code"].as_str(),
+        Some("server_error" | "server_is_overloaded" | "rate_limit_exceeded" | "slow_down")
+    ) || matches!(
+        diagnostic["remote_error_type"].as_str(),
+        Some(
+            "service_unavailable_error"
+                | "server_error"
+                | "rate_limit_error"
+                | "overloaded_error"
+                | "api_error"
+        )
+    );
+    let not_quota_or_non_retryable = diagnostic["remote_error_code"].as_str()
+        != Some("insufficient_quota")
+        && diagnostic["remote_error_type"].as_str() != Some("insufficient_quota")
+        && !non_retryable_http_diagnostic(&attempt["stream_error_diagnostic"]);
     Ok(receipt["failure"] == "remote_failure"
         && receipt["remote_outcome"] == "unknown"
         && attempt["http_status"] == 200
         && attempt["response_completed"] == false
         && attempt["reported_terminal_status"].is_null()
         && diagnostic["stage"] == "event"
-        && diagnostic["event_type"] == "error"
-        && diagnostic["rule"] == "remote_or_unsupported_output"
-        && matches!(diagnostic["remote_error_code"].as_str(),
-            Some("server_error" | "server_is_overloaded"))
+        && matches!(diagnostic["event_type"].as_str(), Some("error" | "response.error"))
+        && matches!(
+            diagnostic["rule"].as_str(),
+            Some("provider_error" | "remote_or_unsupported_output")
+        )
+        && transient_error
+        && not_quota_or_non_retryable
         && failed_response_only_attempt(invocation, prepared, evidence, true)?)
 }
 

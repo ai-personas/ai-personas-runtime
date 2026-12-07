@@ -307,6 +307,7 @@ impl Draft {
         operator: &str,
     ) -> Option<Attempt> {
         let p = theme::palette(ui);
+        let recipient_tone = persona_color(&person.id);
         ui.push_id(
             ("message-files", work, &person.id, &destination.delivery),
             |ui| {
@@ -326,34 +327,44 @@ impl Draft {
             self.focus = true;
         }
         if let Some((reference, quote)) = &self.input.reply {
-            let clear = ui
-                .allocate_ui_with_layout(
-                    egui::vec2(ui.available_width(), 22.0_f32),
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        let clear = ui
-                            .small_button("Clear reply")
-                            .on_hover_text("Clear reply target (Esc)")
-                            .clicked();
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(ui.available_width().max(0.0_f32), 22.0_f32),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format!("Reply · {quote}"))
-                                            .small()
-                                            .color(p.accent),
+            let reply_bg = p.wash(recipient_tone);
+            let reply_ink = p.ink_on(recipient_tone, reply_bg);
+            let clear = egui::Frame::new()
+                .fill(reply_bg)
+                .stroke(egui::Stroke::new(0.75_f32, p.border_for(recipient_tone)))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(8, 3))
+                .show(ui, |ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), 20.0_f32),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            let clear = ui
+                                .small_button("Clear reply")
+                                .on_hover_text("Clear reply target (Esc)")
+                                .clicked();
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(ui.available_width().max(0.0_f32), 20.0_f32),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("Reply · {quote}"))
+                                                .small()
+                                                .color(reply_ink),
+                                        )
+                                        .truncate(),
                                     )
-                                    .truncate(),
-                                )
-                                .on_hover_text(format!("{quote}\n{reference}"));
-                            },
-                        );
-                        clear
-                    },
-                )
+                                    .on_hover_text(format!("{quote}\n{reference}"));
+                                },
+                            );
+                            clear
+                        },
+                    )
+                    .inner
+                })
                 .inner;
+            ui.add_space(4.0_f32);
             if clear {
                 self.input.reply = None;
                 self.focus = true;
@@ -362,78 +373,118 @@ impl Draft {
         let focus = std::mem::take(&mut self.focus);
         let shortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Enter);
         let enter = has_focus && ui.input_mut(|input| input.consume_shortcut(&shortcut));
-        let stacked = ui.available_width() < 270.0_f32;
-        let width = if stacked {
-            ui.available_width()
+        let enabled = !operator.is_empty()
+            && self.pending.is_none()
+            && !self.picker.busy()
+            && self.input.can_send();
+        let retry_same = self.failed.iter().any(|(sent, _)| {
+            sent.operator == operator && sent.message.same_content(&self.input)
+        });
+        let shell_stroke = if has_focus {
+            egui::Stroke::new(1.3_f32, p.ink(recipient_tone))
         } else {
-            ui.available_width() - 78.0_f32 - ui.spacing().item_spacing.x
+            egui::Stroke::new(0.85_f32, p.border)
         };
-        let layout = if stacked {
-            egui::Layout::top_down(egui::Align::Min)
-        } else {
-            egui::Layout::left_to_right(egui::Align::Center)
-        };
-        let send = ui
-            .allocate_ui_with_layout(egui::vec2(ui.available_width(), 0.0_f32), layout, |ui| {
-                ui.allocate_ui_with_layout(
-                    egui::vec2(width.max(1.0_f32), 0.0_f32),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt(id)
-                            .max_height(66.0_f32)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                let editor = ui.add(
-                                    egui::TextEdit::multiline(&mut self.input.text)
-                                        .id(id)
-                                        .hint_text(if !self.input.files.is_empty() {
-                                            "Add a note to accompany these files (optional)…".into()
-                                        } else if destination.delivery.is_some() {
-                                            format!("Write package feedback to {}…", person.name)
-                                        } else {
-                                            format!(
-                                                "Steer ensemble, answer a question, or write to {}…",
-                                                person.name
-                                            )
-                                        })
-                                        .margin(egui::Margin::symmetric(9, 6))
-                                        .desired_rows(2)
-                                        .desired_width(f32::INFINITY),
-                                );
-                                if focus {
-                                    editor.request_focus();
-                                    // A menu or Conversation button can still own this click.
-                                    // Apply the request once more after its popup has closed.
-                                    if ui.input(|input| input.pointer.any_click()) {
-                                        self.focus = true;
-                                        ui.ctx().request_repaint();
-                                    }
-                                }
-                            });
-                    },
+        let mut clicked_send = false;
+        let shell_resp = egui::Frame::new()
+            .fill(p.field)
+            .stroke(shell_stroke)
+            .corner_radius(egui::CornerRadius::same(9))
+            .inner_margin(egui::Margin::symmetric(10, 7))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                egui::ScrollArea::vertical()
+                    .id_salt(id)
+                    .max_height(68.0_f32)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        let editor = ui.add(
+                            egui::TextEdit::multiline(&mut self.input.text)
+                                .id(id)
+                                .frame(false)
+                                .hint_text(if !self.input.files.is_empty() {
+                                    "Add a note to accompany these files (optional)…".into()
+                                } else if destination.delivery.is_some() {
+                                    format!("Write package feedback to {}…", person.name)
+                                } else {
+                                    format!(
+                                        "Steer ensemble, answer a question, or write to {}…",
+                                        person.name
+                                    )
+                                })
+                                .desired_rows(2)
+                                .desired_width(f32::INFINITY),
+                        );
+                        if focus {
+                            editor.request_focus();
+                            // A menu or Conversation button can still own this click.
+                            // Apply the request once more after its popup has closed.
+                            if ui.input(|input| input.pointer.any_click()) {
+                                self.focus = true;
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                    });
+
+                ui.add_space(5.0_f32);
+                let (div_r, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 1.0_f32),
+                    egui::Sense::hover(),
                 );
-                let enabled = !operator.is_empty()
-                    && self.pending.is_none()
-                    && !self.picker.busy()
-                    && self.input.can_send();
-                let retry = self.failed.iter().any(|(sent, _)| {
-                    sent.operator == operator && sent.message.same_content(&self.input)
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(div_r.left(), div_r.center().y),
+                        egui::pos2(div_r.right(), div_r.center().y),
+                    ],
+                    egui::Stroke::new(0.7_f32, p.hairline),
+                );
+                ui.add_space(5.0_f32);
+
+                let bar_w = ui.available_width();
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0_f32;
+                    design::paint_keycap(
+                        ui,
+                        if cfg!(target_os = "macos") {
+                            "⌘↵"
+                        } else {
+                            "Ctrl+↵"
+                        },
+                        p,
+                    );
+                    let hint_lbl = if bar_w >= 320.0_f32 {
+                        "to send · Enter for newline"
+                    } else {
+                        "to send"
+                    };
+                    ui.label(RichText::new(hint_lbl).size(10.5_f32).color(p.muted));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let btn_resp = ui
+                            .add_enabled_ui(enabled, |ui| {
+                                theme::primary_btn(ui, if retry_same { "Retry" } else { "Send" })
+                            })
+                            .inner
+                            .on_hover_text(format!(
+                                "Send as {operator} to {} ({})",
+                                person.name,
+                                ui.ctx().format_shortcut(&shortcut)
+                            ));
+                        if btn_resp.clicked() {
+                            clicked_send = true;
+                        }
+                    });
                 });
-                let button = ui
-                    .add_enabled(
-                        enabled,
-                        theme::primary(if retry { "Retry" } else { "Send" })
-                            .min_size(egui::vec2(78.0_f32, 32.0_f32)),
-                    )
-                    .on_hover_text(format!(
-                        "Send as {operator} to {} ({})",
-                        person.name,
-                        ui.ctx().format_shortcut(&shortcut)
-                    ));
-                enabled && (button.clicked() || enter)
             })
-            .inner;
+            .response;
+        if has_focus {
+            ui.painter().rect_stroke(
+                shell_resp.rect.expand(1.5_f32),
+                egui::CornerRadius::same(10),
+                egui::Stroke::new(2.0_f32, p.ink(recipient_tone).gamma_multiply(0.16_f32)),
+                egui::StrokeKind::Outside,
+            );
+        }
+        let send = enabled && (clicked_send || enter);
         if let Some(error) = &self.issue {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
@@ -626,8 +677,9 @@ impl App {
         let frame_resp = egui::Frame::new()
             .fill(p.panel)
             .stroke(egui::Stroke::new(1.0_f32, p.border))
-            .corner_radius(8)
-            .inner_margin(egui::Margin::symmetric(12, 8))
+            .corner_radius(9)
+            .shadow(p.shadow())
+            .inner_margin(egui::Margin::symmetric(12, 9))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 let width = ui.available_width();
@@ -650,7 +702,9 @@ impl App {
                     }
                 }
                 let bound = activity.selected.delivery.is_some();
+                let use_recipient_chips = !bound && members.len() > 1 && members.len() <= 6;
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
                     if width >= 245.0_f32 {
                         theme::glyph(ui, Icon::Conversation, p.accent);
                     }
@@ -669,19 +723,21 @@ impl App {
                     let selected = members
                         .iter()
                         .find(|person| person.id == activity.selected.person);
-                    if let Some(person) = selected {
-                        if let Some(spec) = sigil_specs.get(&person.id) {
-                            let (sig_rect, _) = ui.allocate_exact_size(
-                                egui::Vec2::splat(22.0_f32),
-                                egui::Sense::hover(),
-                            );
-                            design::persona_sigil(
-                                ui,
-                                sig_rect,
-                                &person.name,
-                                persona_color(&person.id),
-                                spec,
-                            );
+                    if !use_recipient_chips {
+                        if let Some(person) = selected {
+                            if let Some(spec) = sigil_specs.get(&person.id) {
+                                let (sig_rect, _) = ui.allocate_exact_size(
+                                    egui::Vec2::splat(22.0_f32),
+                                    egui::Sense::hover(),
+                                );
+                                design::persona_sigil(
+                                    ui,
+                                    sig_rect,
+                                    &person.name,
+                                    persona_color(&person.id),
+                                    spec,
+                                );
+                            }
                         }
                     }
                     if let Some(person) = selected.filter(|_| bound || members.len() == 1) {
@@ -696,6 +752,101 @@ impl App {
                         .on_hover_text(&person.id);
                     } else if bound {
                         ui.weak("Issuer unavailable");
+                    } else if use_recipient_chips {
+                        let mut picked_to: Option<Destination> = None;
+                        for person in &members {
+                            let to = Destination::conversation(&person.id);
+                            let is_sel = activity.selected == to;
+                            let hue = persona_color(&person.id);
+                            let draft_status =
+                                activity.drafts.get(&to).and_then(Draft::status);
+                            let fill = if is_sel { p.wash(hue) } else { p.field };
+                            let ink = if is_sel { p.ink_on(hue, fill) } else { p.muted };
+                            let stroke = if is_sel {
+                                egui::Stroke::new(1.0_f32, p.border_for(hue))
+                            } else {
+                                egui::Stroke::new(0.75_f32, p.hairline)
+                            };
+                            let mut rt =
+                                RichText::new(excerpt(&person.name, 16)).size(11.0_f32).color(ink);
+                            if is_sel {
+                                rt = rt.strong();
+                            }
+                            let g = egui::WidgetText::from(rt).into_galley(
+                                ui,
+                                Some(egui::TextWrapMode::Extend),
+                                f32::INFINITY,
+                                egui::TextStyle::Small,
+                            );
+                            let has_spec = sigil_specs.contains_key(&person.id);
+                            let sig_slot = if has_spec { 19.0_f32 } else { 0.0_f32 };
+                            let dot_slot = if draft_status.is_some() { 9.0_f32 } else { 0.0_f32 };
+                            let chip_w = 14.0_f32 + sig_slot + g.size().x.ceil() + dot_slot;
+                            let (cr, cresp) = ui.allocate_exact_size(
+                                egui::vec2(chip_w, 22.0_f32),
+                                egui::Sense::click(),
+                            );
+                            if ui.is_rect_visible(cr) {
+                                let hovered = cresp.hovered();
+                                let draw_fill = if !is_sel && hovered {
+                                    p.panel.lerp_to_gamma(p.hover, 0.72_f32)
+                                } else {
+                                    fill
+                                };
+                                let draw_stroke = if !is_sel && hovered {
+                                    egui::Stroke::new(0.85_f32, p.border_for(hue))
+                                } else {
+                                    stroke
+                                };
+                                ui.painter().rect(
+                                    cr,
+                                    egui::CornerRadius::same(11),
+                                    draw_fill,
+                                    draw_stroke,
+                                    egui::StrokeKind::Inside,
+                                );
+                                let mut cx = cr.left() + 6.0_f32;
+                                if let Some(spec) = sigil_specs.get(&person.id) {
+                                    let sig_r = egui::Rect::from_center_size(
+                                        egui::pos2(cx + 7.0_f32, cr.center().y),
+                                        egui::Vec2::splat(14.0_f32),
+                                    );
+                                    design::persona_sigil(ui, sig_r, &person.name, hue, spec);
+                                    cx += sig_slot;
+                                }
+                                ui.painter().galley(
+                                    egui::pos2(cx, cr.center().y - g.size().y * 0.5_f32),
+                                    g,
+                                    ink,
+                                );
+                                if let Some(st) = draft_status {
+                                    let dot_col = if st == "send unconfirmed" {
+                                        p.coral
+                                    } else {
+                                        p.amber
+                                    };
+                                    ui.painter().circle_filled(
+                                        egui::pos2(cr.right() - 7.0_f32, cr.center().y),
+                                        2.5_f32,
+                                        p.ink_on(dot_col, draw_fill),
+                                    );
+                                }
+                            }
+                            let tip = match draft_status {
+                                Some(st) => format!("{} ({}) · {st}", person.name, person.id),
+                                None => format!("{} ({})", person.name, person.id),
+                            };
+                            if cresp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(tip)
+                                .clicked()
+                            {
+                                picked_to = Some(to);
+                            }
+                        }
+                        if let Some(to) = picked_to {
+                            activity.select(to);
+                        }
                     } else {
                         let combo_w = (width * 0.30_f32)
                             .clamp(130.0_f32, 220.0_f32)
@@ -762,7 +913,7 @@ impl App {
                     }
                     if let Some(draft) = activity.drafts.get(&activity.selected) {
                         if draft.pending.is_some() {
-                            ui.add(egui::Spinner::new().size(13.0_f32));
+                            design::inline_calm_spinner(ui, 13.0_f32, p.accent);
                             ui.small("Saving…");
                         } else if let Some(event) = draft.saved_event {
                             if ui
@@ -773,23 +924,6 @@ impl App {
                                 receipt = Some(event);
                             }
                         }
-                    }
-                    if !members.is_empty() && ui.available_width() >= 210.0_f32 {
-                        let send_shortcut = egui::KeyboardShortcut::new(
-                            egui::Modifiers::COMMAND,
-                            egui::Key::Enter,
-                        );
-                        let shortcut_hint = format!(
-                            "{} to send · Enter for newline",
-                            ui.ctx().format_shortcut(&send_shortcut)
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(shortcut_hint)
-                                    .size(10.5_f32)
-                                    .color(p.muted),
-                            );
-                        });
                     }
                 });
                 if let Some(state) = members
@@ -828,19 +962,17 @@ impl App {
                         ui.ctx().format_shortcut(&palette_shortcut)
                     ));
                 }
+                ui.add_space(4.0_f32);
                 let draft = activity.drafts.entry(activity.selected.clone()).or_default();
                 draft.editor(ui, work, &activity.selected, person, operator)
             });
         let dock_rect = frame_resp.response.rect;
-        if dock_rect.width() > 24.0_f32 {
-            ui.painter().line_segment(
-                [
-                    egui::pos2(dock_rect.left() + 10.0_f32, dock_rect.top() + 1.0_f32),
-                    egui::pos2(dock_rect.right() - 10.0_f32, dock_rect.top() + 1.0_f32),
-                ],
-                egui::Stroke::new(1.5_f32, p.accent.gamma_multiply(0.45_f32)),
-            );
-        }
+        let selected_tone = members
+            .iter()
+            .find(|pr| pr.id == activity.selected.person)
+            .map(|pr| persona_color(&pr.id))
+            .or(Some(p.accent));
+        design::specimen_card_chrome(ui.painter(), dock_rect, 9.0_f32, selected_tone, p, p.dark);
         let sent = frame_resp.inner;
         if let Some(choice) = review_choice {
             self.review_continuation(choice);

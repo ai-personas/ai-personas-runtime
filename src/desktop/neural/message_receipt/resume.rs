@@ -288,7 +288,7 @@ impl Request {
                 .add_enabled(!loading, egui::Button::new("Refresh receipt").small())
                 .clicked();
             if loading {
-                ui.spinner();
+                design::inline_calm_spinner(ui, 14.0_f32, theme::palette(ui).accent);
             }
         });
         refresh

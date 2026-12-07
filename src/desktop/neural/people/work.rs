@@ -1187,10 +1187,19 @@ impl App {
         };
         let member = activity.members.iter().any(|person| person == id);
         let person = self.label(id);
-        let action_button = |ui: &mut Ui, caption: &str, description: String| {
-            let response = ui
-                .small_button(caption)
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let quiet_action = |ui: &mut Ui, caption: &str, description: String| {
+            let response = theme::ghost_btn(ui, caption);
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    ui.is_enabled(),
+                    &description,
+                )
+            });
+            response.on_hover_text(description).clicked()
+        };
+        let message_action = |ui: &mut Ui, description: String| {
+            let response = theme::tinted_btn(ui, "Message", TEAL);
             response.widget_info(|| {
                 egui::WidgetInfo::labeled(
                     egui::WidgetType::Button,
@@ -1212,19 +1221,17 @@ impl App {
                     },
                     |ui| {
                         ui.spacing_mut().item_spacing.x = 5.0_f32;
-                        if action_button(
+                        if quiet_action(
                             ui,
                             "Earlier work",
                             format!("Files from earlier activities used by {person} in {name}"),
                         ) {
                             *action = Some(Action::EarlierWork(work.into()));
                         }
-                        if member
-                            && action_button(ui, "Message", format!("Message {person} in {name}"))
-                        {
+                        if member && message_action(ui, format!("Message {person} in {name}")) {
                             *action = Some(Action::Message(work.into()));
                         }
-                        if action_button(
+                        if quiet_action(
                             ui,
                             "Timeline",
                             format!("Open {person}’s timeline in {name}"),
@@ -1238,17 +1245,17 @@ impl App {
             ui.add_space(4.0_f32);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0_f32;
-                if action_button(
+                if quiet_action(
                     ui,
                     "Timeline",
                     format!("Open {person}’s timeline in {name}"),
                 ) {
                     *action = Some(Action::Timeline(work.into()));
                 }
-                if member && action_button(ui, "Message", format!("Message {person} in {name}")) {
+                if member && message_action(ui, format!("Message {person} in {name}")) {
                     *action = Some(Action::Message(work.into()));
                 }
-                if action_button(
+                if quiet_action(
                     ui,
                     "Earlier work",
                     format!("Files from earlier activities used by {person} in {name}"),

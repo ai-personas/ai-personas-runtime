@@ -1,10 +1,13 @@
 //! A receiving run belongs to a particular edition or dispatch slip. A command
 //! result and the issuer's supported-use judgment are independently inspectable.
 use super::*;
-use std::sync::OnceLock;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Mutex, OnceLock};
 
 type Linked = Arc<OnceLock<Result<Value, String>>>;
 const CHECKS_PER_PAGE: usize = 4;
+const RECEIPT_CACHE_MAX: usize = 256;
+const LINKED_CACHE_MAX: usize = 128;
 
 #[derive(Clone)]
 struct ReceiptMeta {
@@ -14,6 +17,66 @@ struct ReceiptMeta {
 }
 
 type CachedReceiptMeta = Arc<OnceLock<Option<ReceiptMeta>>>;
+
+/// Workspace-scoped FIFO-bounded cache stored under a single constant `egui::Id` so
+/// `ctx.data` never grows unboundedly across files or workspace switches.
+struct BoundedWorkspaceCache<K, V> {
+    root: PathBuf,
+    order: VecDeque<K>,
+    entries: HashMap<K, V>,
+}
+
+impl<K, V> Default for BoundedWorkspaceCache<K, V> {
+    fn default() -> Self {
+        Self {
+            root: PathBuf::new(),
+            order: VecDeque::new(),
+            entries: HashMap::new(),
+        }
+    }
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedWorkspaceCache<K, V> {
+    fn get_or_insert(
+        &mut self,
+        root: &std::path::Path,
+        key: K,
+        cap: usize,
+        init: impl FnOnce() -> V,
+    ) -> V {
+        if self.root.as_path() != root {
+            self.entries.clear();
+            self.order.clear();
+            self.root = root.to_path_buf();
+        }
+        if let Some(hit) = self.entries.get(&key) {
+            return hit.clone();
+        }
+        while self.entries.len() >= cap.max(1) {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                self.entries.clear();
+                break;
+            }
+        }
+        let val = init();
+        self.order.push_back(key.clone());
+        self.entries.insert(key, val.clone());
+        val
+    }
+
+    fn remove(&mut self, root: &std::path::Path, key: &K) {
+        if self.root.as_path() == root {
+            self.entries.remove(key);
+            self.order.retain(|k| k != key);
+        }
+    }
+}
+
+type ReceiptCacheHandle = Arc<Mutex<BoundedWorkspaceCache<String, CachedReceiptMeta>>>;
+type IssueCheckCacheHandle = Arc<Mutex<BoundedWorkspaceCache<i64, Linked>>>;
+type PriorCheckCacheHandle = Arc<Mutex<BoundedWorkspaceCache<(String, String, usize), Linked>>>;
 
 fn format_elapsed_secs(secs: i64) -> String {
     if secs <= 0 {
@@ -39,9 +102,18 @@ fn cached_receipt_meta(ui: &mut Ui, root: &std::path::Path, receipt: &str) -> Op
     if receipt.is_empty() {
         return None;
     }
-    let id = ui.make_persistent_id(("receiving-receipt-meta", root, receipt));
-    let slot: CachedReceiptMeta = ui.data_mut(|d| {
-        d.get_temp_mut_or_insert_with(id, || {
+    let cache_id = egui::Id::new("receiving-receipt-meta-bounded-cache");
+    let cache: ReceiptCacheHandle = ui.data_mut(|d| {
+        d.get_temp_mut_or_insert_with(cache_id, || {
+            Arc::new(Mutex::new(BoundedWorkspaceCache::default()))
+        })
+        .clone()
+    });
+    let slot = {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.get_or_insert(root, receipt.to_owned(), RECEIPT_CACHE_MAX, || {
             let cell = Arc::new(OnceLock::new());
             let writer = Arc::clone(&cell);
             let root = root.to_path_buf();
@@ -79,10 +151,11 @@ fn cached_receipt_meta(ui: &mut Ui, root: &std::path::Path, receipt: &str) -> Op
                         if args.len() > 2 {
                             compact.push_str(" …");
                         }
-                        let elapsed_secs = match (body["started"].as_i64(), body["finished"].as_i64()) {
-                            (Some(start), Some(end)) if end >= start => Some(end - start),
-                            _ => None,
-                        };
+                        let elapsed_secs =
+                            match (body["started"].as_i64(), body["finished"].as_i64()) {
+                                (Some(start), Some(end)) if end >= start => Some(end - start),
+                                _ => None,
+                            };
                         ReceiptMeta {
                             command: compact,
                             full_command: full,
@@ -94,8 +167,7 @@ fn cached_receipt_meta(ui: &mut Ui, root: &std::path::Path, receipt: &str) -> Op
             });
             cell
         })
-        .clone()
-    });
+    };
     slot.get().and_then(Clone::clone)
 }
 
@@ -205,23 +277,38 @@ fn issue_and_check(ui: &mut Ui, app: &App, package: &Package, seq: i64, checker:
     egui::CollapsingHeader::new("Issue & check")
         .id_salt(("receiving-decisions", &app.root, &reference))
         .show(ui, |ui| {
-            let id = ui.make_persistent_id(("receiving-issue-and-check", &app.root, seq));
-            let result: Linked = ui.data_mut(|d| d.get_temp_mut_or_insert_with(id, || {
-                let slot = Arc::new(OnceLock::new());
-                let reader = Arc::clone(&slot);
-                let root = app.root.clone();
-                let reference = reference.clone();
-                let ctx = ui.ctx().clone();
-                std::thread::spawn(move || {
-                    let read = data::open(&root).and_then(|db|
-                        ai_personas::neural::context::read(&db, &reference, None, None));
-                    let _ = reader.set(read.map_err(|e| e.to_string()));
-                    ctx.request_repaint();
-                });
-                slot
-            }).clone());
+            let cache_id = egui::Id::new("receiving-issue-and-check-bounded-cache");
+            let cache: IssueCheckCacheHandle = ui.data_mut(|d| {
+                d.get_temp_mut_or_insert_with(cache_id, || {
+                    Arc::new(Mutex::new(BoundedWorkspaceCache::default()))
+                })
+                .clone()
+            });
+            let result: Linked = {
+                let mut guard = cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.get_or_insert(&app.root, seq, LINKED_CACHE_MAX, || {
+                    let slot = Arc::new(OnceLock::new());
+                    let reader = Arc::clone(&slot);
+                    let root = app.root.clone();
+                    let reference = reference.clone();
+                    let ctx = ui.ctx().clone();
+                    std::thread::spawn(move || {
+                        let read = data::open(&root).and_then(|db| {
+                            ai_personas::neural::context::read(&db, &reference, None, None)
+                        });
+                        let _ = reader.set(read.map_err(|e| e.to_string()));
+                        ctx.request_repaint();
+                    });
+                    slot
+                })
+            };
             match result.get() {
-                None => { ui.spinner(); }
+                None => {
+                    let p = theme::palette(ui);
+                    design::inline_calm_spinner(ui, 14.0, p.accent);
+                }
                 Some(Ok(r)) if r["issuance_checked"]["delivery"] == package.reference => {
                     let link = &r["issuance_checked"];
                     let issuer = s(link, "issuer");
@@ -333,32 +420,51 @@ fn prior_file_checks(ui: &mut Ui, app: &App, package: &Package) -> Option<String
                 ui.data_mut(|d| { d.insert_temp(subject, file.clone()); d.remove::<usize>(page_id); });
             }
             let mut page = ui.data(|d| d.get_temp::<usize>(page_id)).unwrap_or_default();
-            let id = page_id.with(page);
-            let result: Linked = ui.data_mut(|d| d.get_temp_mut_or_insert_with(id, || {
-                let slot = Arc::new(OnceLock::new());
-                let reader = Arc::clone(&slot);
-                let root = app.root.clone();
-                let query = PriorChecks {
-                    delivery: package.reference.clone(),
-                    file: (!file.is_empty()).then(|| file.clone()),
-                    offset: page * CHECKS_PER_PAGE,
-                    page_size: CHECKS_PER_PAGE,
-                };
-                let ctx = ui.ctx().clone();
-                std::thread::spawn(move || {
-                    let r = data::open(&root).and_then(|db| prior_checks(&db, None, &query));
-                    let _ = reader.set(r.map_err(|e| e.to_string()));
-                    ctx.request_repaint();
-                });
-                slot
-            }).clone());
-            let Some(result) = result.get() else { ui.spinner(); return; };
+            let cache_id = egui::Id::new("receiving-prior-checks-bounded-cache");
+            let cache: PriorCheckCacheHandle = ui.data_mut(|d| {
+                d.get_temp_mut_or_insert_with(cache_id, || {
+                    Arc::new(Mutex::new(BoundedWorkspaceCache::default()))
+                })
+                .clone()
+            });
+            let cache_key = (package.reference.clone(), file.clone(), page);
+            let result: Linked = {
+                let mut guard = cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.get_or_insert(&app.root, cache_key.clone(), LINKED_CACHE_MAX, || {
+                    let slot = Arc::new(OnceLock::new());
+                    let reader = Arc::clone(&slot);
+                    let root = app.root.clone();
+                    let query = PriorChecks {
+                        delivery: package.reference.clone(),
+                        file: (!file.is_empty()).then(|| file.clone()),
+                        offset: page * CHECKS_PER_PAGE,
+                        page_size: CHECKS_PER_PAGE,
+                    };
+                    let ctx = ui.ctx().clone();
+                    std::thread::spawn(move || {
+                        let r = data::open(&root).and_then(|db| prior_checks(&db, None, &query));
+                        let _ = reader.set(r.map_err(|e| e.to_string()));
+                        ctx.request_repaint();
+                    });
+                    slot
+                })
+            };
+            let Some(result) = result.get() else {
+                let p = theme::palette(ui);
+                design::inline_calm_spinner(ui, 14.0, p.accent);
+                return;
+            };
             let report = match result {
                 Ok(r) => r,
                 Err(e) => {
                     ui.weak(e);
                     if ui.small_button("Retry earlier runs").clicked() {
-                        ui.data_mut(|d| d.remove::<Linked>(id));
+                        let mut guard = cache
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.remove(&app.root, &cache_key);
                         ui.ctx().request_repaint();
                     }
                     return;

@@ -1,14 +1,15 @@
 //! Declarative sandboxed external renderer plugins, built-in host tool adapters,
 //! and the universal paged `HexFallbackRenderer`.
 //!
-//! External plugin manifests are discovered from `$PERSONAS_WORKSPACE_RENDERERS_DIR`,
-//! workspace-local `.personas/renderers`, `$PERSONAS_RENDERERS_DIR`,
+//! User plugin manifests are discovered from `$PERSONAS_RENDERERS_DIR`,
 //! `$XDG_CONFIG_HOME/personas-studio/renderers`, and
-//! `~/.config/personas-studio/renderers`. Each plugin executes inside an isolated
-//! temporary directory with a cleared environment (plus allowlisted non-secret
-//! library paths), Linux seccomp-BPF network denial (`AF_INET`/`AF_INET6` blocked,
-//! `AF_UNIX` permitted for local rendering IPC), its own process group, and a hard
-//! timeout kill.
+//! `<home>/.config/personas-studio/renderers`. Workspace plugins from
+//! `$PERSONAS_WORKSPACE_RENDERERS_DIR` or explicit `<workspace_root>/.personas/renderers`
+//! are never auto-executed without explicit user trust (keyed by canonical path +
+//! manifest SHA-256). Each plugin executes inside an isolated temporary directory
+//! with a clean cross-platform environment, Linux seccomp-BPF arch verification +
+//! network denial, its own process group, `O_NOFOLLOW` output reads, and a hard
+//! timeout/cancel kill.
 
 use super::{
     decode_text_bytes,
@@ -21,24 +22,27 @@ use crate::desktop::{data_view, design, document, html_view, page_view, theme};
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Stroke};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::cell::Cell;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, Cursor, Read};
 #[cfg(unix)]
-use std::os::unix::fs::{FileExt, PermissionsExt};
-#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+#[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex, OnceLock, RwLock,
 };
 use std::time::{Duration, Instant, SystemTime};
 
 const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
+const MAX_DEFAULT_PLUGIN_PRIORITY: i16 = 70;
+const MAX_RASTER_DIM: u32 = 16_384;
+const MAX_RASTER_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 const DEFAULT_PLUGIN_MAX_INPUT_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_VIDEO_INPUT_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_VIDEO_STAGED_BYTES: u64 = 256 * 1024 * 1024;
@@ -108,6 +112,37 @@ fn is_allowed_env_passthrough(name: &str) -> bool {
 
 thread_local! {
     static PLUGIN_DELEGATE_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static ACTIVE_PLUGIN_CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn with_active_cancel<T>(cancel: Arc<AtomicBool>, f: impl FnOnce() -> T) -> T {
+    struct CancelGuard(Option<Arc<AtomicBool>>);
+    impl Drop for CancelGuard {
+        fn drop(&mut self) {
+            ACTIVE_PLUGIN_CANCEL.with(|slot| {
+                *slot.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let prev = ACTIVE_PLUGIN_CANCEL.with(|slot| slot.borrow_mut().replace(cancel));
+    let _guard = CancelGuard(prev);
+    f()
+}
+
+fn is_active_plugin_cancelled() -> bool {
+    ACTIVE_PLUGIN_CANCEL.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    })
+}
+
+fn plugin_image_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_RASTER_DIM);
+    limits.max_image_height = Some(MAX_RASTER_DIM);
+    limits.max_alloc = Some(MAX_RASTER_ALLOC_BYTES);
+    limits
 }
 
 struct DelegateDepthGuard;
@@ -272,10 +307,123 @@ impl ExternalPluginManifest {
     }
 }
 
+/// Workspace plugin manifest discovered on disk with its canonical path,
+/// SHA-256 content digest, and explicit user trust status. Untrusted workspace
+/// plugins are surfaced as disabled and never auto-executed.
+#[derive(Clone, Debug)]
+pub struct DiscoveredWorkspacePlugin {
+    pub manifest: ExternalPluginManifest,
+    pub canonical_path: PathBuf,
+    pub sha256: String,
+    pub trusted: bool,
+}
+
+fn trust_allowlist_file_path() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return Some(
+            PathBuf::from(xdg)
+                .join("personas-studio")
+                .join("trusted_workspace_renderers.json"),
+        );
+    }
+    ai_personas::platform::home_dir().map(|home| {
+        home.join(".config")
+            .join("personas-studio")
+            .join("trusted_workspace_renderers.json")
+    })
+}
+
+fn load_trust_allowlist_from_disk() -> BTreeMap<PathBuf, String> {
+    let Some(path) = trust_allowlist_file_path() else {
+        return BTreeMap::new();
+    };
+    let Ok(bytes) = std::fs::read(&path) else {
+        return BTreeMap::new();
+    };
+    let Ok(raw) = serde_json::from_slice::<BTreeMap<String, String>>(&bytes) else {
+        return BTreeMap::new();
+    };
+    let mut out = BTreeMap::new();
+    for (k, v) in raw {
+        let digest = v.trim().to_ascii_lowercase();
+        if digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            out.insert(PathBuf::from(k), digest);
+        }
+    }
+    out
+}
+
+fn workspace_plugin_trust_store() -> &'static RwLock<BTreeMap<PathBuf, String>> {
+    static TRUSTED: OnceLock<RwLock<BTreeMap<PathBuf, String>>> = OnceLock::new();
+    TRUSTED.get_or_init(|| RwLock::new(load_trust_allowlist_from_disk()))
+}
+
+fn persist_trust_allowlist(map: &BTreeMap<PathBuf, String>) -> Result<(), String> {
+    let Some(path) = trust_allowlist_file_path() else {
+        return Err("Could not determine user config directory for plugin trust allowlist.".into());
+    };
+    if let Some(parent) = path.parent() {
+        ai_personas::platform::create_private_dir_all(parent)
+            .map_err(|e| format!("Could not create plugin config directory: {e}"))?;
+    }
+    let serializable: BTreeMap<String, &str> = map
+        .iter()
+        .map(|(k, v)| (k.to_string_lossy().into_owned(), v.as_str()))
+        .collect();
+    let payload = serde_json::to_vec_pretty(&serializable)
+        .map_err(|e| format!("Could not encode plugin trust allowlist: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, payload)
+        .map_err(|e| format!("Could not write plugin trust allowlist: {e}"))?;
+    std::fs::rename(&tmp, &path)
+        .map_err(|e| format!("Could not persist plugin trust allowlist: {e}"))?;
+    Ok(())
+}
+
+/// Returns `true` iff `(canonical_path, sha256)` is explicitly present in the
+/// user's trusted workspace renderer allowlist.
+pub fn is_workspace_plugin_trusted(canonical_path: &Path, sha256: &str) -> bool {
+    let key = ai_personas::platform::canonicalize(canonical_path)
+        .unwrap_or_else(|_| canonical_path.to_path_buf());
+    let guard = workspace_plugin_trust_store()
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    guard
+        .get(&key)
+        .is_some_and(|expected| expected.eq_ignore_ascii_case(sha256))
+}
+
+/// Explicitly trust a workspace plugin manifest keyed by its canonical path and
+/// SHA-256 digest, persisting the decision in the user config allowlist.
+pub fn trust_workspace_plugin(canonical_path: &Path, sha256: &str) -> Result<(), String> {
+    let digest = sha256.trim().to_ascii_lowercase();
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Workspace plugin trust requires a 64-character SHA-256 hex digest.".into());
+    }
+    let key = ai_personas::platform::canonicalize(canonical_path)
+        .map_err(|e| format!("Could not canonicalize plugin manifest path: {e}"))?;
+    let mut guard = workspace_plugin_trust_store()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.insert(key, digest);
+    persist_trust_allowlist(&guard)
+}
+
+/// Revoke explicit trust for a previously trusted workspace plugin manifest.
+pub fn revoke_workspace_plugin_trust(canonical_path: &Path) -> Result<(), String> {
+    let key = ai_personas::platform::canonicalize(canonical_path)
+        .unwrap_or_else(|_| canonical_path.to_path_buf());
+    let mut guard = workspace_plugin_trust_store()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.remove(&key);
+    persist_trust_allowlist(&guard)
+}
+
 /// Register the universal `HexFallbackRenderer`, optional host-tool adapters
 /// (such as `ffmpeg` video contact sheets, resolved lazily on first video probe),
-/// and all discovered external plugins (whose `requires_tool` probes are deferred
-/// until a matching file is scored so startup never blocks on `PATH` scans).
+/// and all trusted discovered external plugins (whose `requires_tool` probes are
+/// deferred until a matching file is scored so startup never blocks on `PATH` scans).
 pub fn register_discovered(reg: &mut RendererRegistry) {
     reg.register(Arc::new(HexFallbackRenderer::new()));
     reg.register(Arc::new(FfmpegVideoContactSheetRenderer::lazy()));
@@ -285,87 +433,100 @@ pub fn register_discovered(reg: &mut RendererRegistry) {
 }
 
 /// Collect plugin manifest directories in precedence order:
-/// 1. `$PERSONAS_WORKSPACE_RENDERERS_DIR`
-/// 2. `<workspace_root>/.personas/renderers` (if `workspace_root` is provided)
-/// 3. `./.personas/renderers` (workspace-local relative to current working directory)
-/// 4. `$PERSONAS_RENDERERS_DIR`
-/// 5. `$XDG_CONFIG_HOME/personas-studio/renderers`
-/// 6. `$HOME/.config/personas-studio/renderers`
+/// 1. `$PERSONAS_WORKSPACE_RENDERERS_DIR` (workspace — trust-gated)
+/// 2. `<workspace_root>/.personas/renderers` (if explicit `workspace_root` is provided — trust-gated)
+/// 3. `$PERSONAS_RENDERERS_DIR` (user config)
+/// 4. `$XDG_CONFIG_HOME/personas-studio/renderers` (user config)
+/// 5. `<home>/.config/personas-studio/renderers` (user config)
+///
+/// Implicit `./.personas/renderers` relative to the process CWD is intentionally
+/// never auto-discovered.
 pub fn discover_plugin_dirs(workspace_root: Option<&Path>) -> Vec<PathBuf> {
-    discover_plugin_dirs_inner(workspace_root, false)
+    discover_plugin_dirs_tagged(workspace_root, false)
+        .into_iter()
+        .map(|(dir, _)| dir)
+        .collect()
 }
 
-fn discover_plugin_dirs_inner(workspace_root: Option<&Path>, skip_missing: bool) -> Vec<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::with_capacity(6);
+fn discover_plugin_dirs_tagged(
+    workspace_root: Option<&Path>,
+    skip_missing: bool,
+) -> Vec<(PathBuf, bool)> {
+    let mut candidates: Vec<(PathBuf, bool)> = Vec::with_capacity(5);
     if let Some(ws_env) = std::env::var_os("PERSONAS_WORKSPACE_RENDERERS_DIR") {
         if !ws_env.is_empty() {
-            candidates.push(PathBuf::from(ws_env));
+            candidates.push((PathBuf::from(ws_env), true));
         }
     }
     if let Some(root) = workspace_root {
-        candidates.push(root.join(".personas").join("renderers"));
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join(".personas").join("renderers"));
-    } else {
-        candidates.push(PathBuf::from(".personas").join("renderers"));
+        candidates.push((root.join(".personas").join("renderers"), true));
     }
     if let Some(env_dir) = std::env::var_os("PERSONAS_RENDERERS_DIR") {
         if !env_dir.is_empty() {
-            candidates.push(PathBuf::from(env_dir));
+            candidates.push((PathBuf::from(env_dir), false));
         }
     }
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
         if !xdg.is_empty() {
-            candidates.push(
+            candidates.push((
                 PathBuf::from(xdg)
                     .join("personas-studio")
                     .join("renderers"),
-            );
+                false,
+            ));
         }
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        if !home.is_empty() {
-            candidates.push(
-                PathBuf::from(home)
-                    .join(".config")
-                    .join("personas-studio")
-                    .join("renderers"),
-            );
-        }
+    if let Some(home) = ai_personas::platform::home_dir() {
+        candidates.push((
+            home.join(".config")
+                .join("personas-studio")
+                .join("renderers"),
+            false,
+        ));
     }
 
     let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut dirs: Vec<PathBuf> = Vec::with_capacity(candidates.len());
-    for dir in candidates {
-        let key = match std::fs::canonicalize(&dir) {
+    let mut dirs: Vec<(PathBuf, bool)> = Vec::with_capacity(candidates.len());
+    for (dir, is_workspace) in candidates {
+        let key = match ai_personas::platform::canonicalize(&dir) {
             Ok(canon) => canon,
             Err(err) if skip_missing && err.kind() == io::ErrorKind::NotFound => continue,
             Err(_) => dir.clone(),
         };
         if seen.insert(key) {
-            dirs.push(dir);
+            dirs.push((dir, is_workspace));
         }
     }
     dirs
 }
 
-/// Discover valid plugin manifests across all default user and workspace directories.
+/// Discover active plugin manifests across trusted user directories and
+/// explicitly trust-allowlisted workspace directories.
 pub fn discover_manifests() -> Vec<ExternalPluginManifest> {
     discover_manifests_for_workspace(None)
 }
 
-/// Discover valid plugin manifests including an explicit `workspace_root`'s
-/// `.personas/renderers` directory.
+/// Discover active plugin manifests including an explicit `workspace_root`'s
+/// `.personas/renderers` directory. Workspace manifests are activated ONLY when
+/// their `(canonical_path, sha256)` appears in the explicit user trust allowlist.
 pub fn discover_manifests_for_workspace(
     workspace_root: Option<&Path>,
 ) -> Vec<ExternalPluginManifest> {
-    let dirs = discover_plugin_dirs_inner(workspace_root, true);
+    let dirs = discover_plugin_dirs_tagged(workspace_root, true);
     let mut seen_ids: BTreeSet<String> = BTreeSet::new();
     let mut manifests: Vec<ExternalPluginManifest> = Vec::new();
 
-    for dir in dirs {
-        for manifest in discover_manifests_in(&dir) {
+    for (dir, is_workspace) in dirs {
+        for (manifest, canon_path, sha256) in discover_manifests_with_digests_in(&dir) {
+            if is_workspace && !is_workspace_plugin_trusted(&canon_path, &sha256) {
+                eprintln!(
+                    "personas-desktop: workspace renderer plugin `{}` ({}) is untrusted/disabled (sha256 {})",
+                    manifest.id,
+                    canon_path.display(),
+                    &sha256[..12]
+                );
+                continue;
+            }
             if seen_ids.insert(manifest.id.clone()) {
                 manifests.push(manifest);
             }
@@ -374,9 +535,42 @@ pub fn discover_manifests_for_workspace(
     manifests
 }
 
+/// Surface workspace plugin manifests (both trusted and untrusted/disabled)
+/// for user inspection and explicit trust opt-in without ever auto-executing them.
+pub fn discover_workspace_plugins(workspace_root: Option<&Path>) -> Vec<DiscoveredWorkspacePlugin> {
+    let dirs = discover_plugin_dirs_tagged(workspace_root, true);
+    let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut out = Vec::new();
+    for (dir, is_workspace) in dirs {
+        if !is_workspace {
+            continue;
+        }
+        for (manifest, canonical_path, sha256) in discover_manifests_with_digests_in(&dir) {
+            if !seen_paths.insert(canonical_path.clone()) {
+                continue;
+            }
+            let trusted = is_workspace_plugin_trusted(&canonical_path, &sha256);
+            out.push(DiscoveredWorkspacePlugin {
+                manifest,
+                canonical_path,
+                sha256,
+                trusted,
+            });
+        }
+    }
+    out
+}
+
 /// Discover valid `*.json` renderer plugin manifests inside a single directory.
 /// Missing directories are silently skipped; malformed files are logged cleanly.
 pub fn discover_manifests_in(dir: &Path) -> Vec<ExternalPluginManifest> {
+    discover_manifests_with_digests_in(dir)
+        .into_iter()
+        .map(|(manifest, _, _)| manifest)
+        .collect()
+}
+
+fn discover_manifests_with_digests_in(dir: &Path) -> Vec<(ExternalPluginManifest, PathBuf, String)> {
     let Ok(read_dir) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -431,7 +625,10 @@ pub fn discover_manifests_in(dir: &Path) -> Vec<ExternalPluginManifest> {
             );
             continue;
         }
-        out.push(manifest);
+        let canonical_path =
+            ai_personas::platform::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        let sha256 = hex::encode(Sha256::digest(&bytes));
+        out.push((manifest, canonical_path, sha256));
     }
     out
 }
@@ -440,10 +637,15 @@ pub struct ExternalPluginRenderer {
     manifest: ExternalPluginManifest,
     descriptor: RendererDescriptor,
     tool_available: OnceLock<bool>,
+    user_promoted: bool,
 }
 
 impl ExternalPluginRenderer {
     pub fn new(manifest: ExternalPluginManifest) -> Self {
+        Self::with_user_promoted(manifest, false)
+    }
+
+    pub fn with_user_promoted(manifest: ExternalPluginManifest, user_promoted: bool) -> Self {
         let description = if manifest.description.trim().is_empty() {
             format!(
                 "External {} plugin ({})",
@@ -463,11 +665,16 @@ impl ExternalPluginRenderer {
         {
             let _ = tool_available.set(true);
         }
+        let effective_priority = if user_promoted {
+            manifest.priority.clamp(1, 100)
+        } else {
+            manifest.priority.clamp(1, MAX_DEFAULT_PLUGIN_PRIORITY)
+        };
         let descriptor = RendererDescriptor {
             id: manifest.id.clone(),
             label: manifest.label.clone(),
             group: manifest.output_kind.renderer_group(),
-            base_priority: manifest.priority,
+            base_priority: effective_priority,
             max_bytes: manifest.max_bytes.or(Some(DEFAULT_PLUGIN_MAX_INPUT_BYTES)),
             supports_inline: manifest.supports_inline,
             description,
@@ -476,11 +683,20 @@ impl ExternalPluginRenderer {
             manifest,
             descriptor,
             tool_available,
+            user_promoted,
         }
     }
 
     pub fn manifest(&self) -> &ExternalPluginManifest {
         &self.manifest
+    }
+
+    fn effective_priority(&self) -> i16 {
+        if self.user_promoted {
+            self.manifest.priority.clamp(1, 100)
+        } else {
+            self.manifest.priority.clamp(1, MAX_DEFAULT_PLUGIN_PRIORITY)
+        }
     }
 
     fn is_tool_available(&self) -> bool {
@@ -554,7 +770,12 @@ impl FileRenderer for ExternalPluginRenderer {
         if !self.matches_probe(probe) {
             return None;
         }
-        self.is_tool_available().then_some(self.manifest.priority)
+        self.is_tool_available()
+            .then_some(self.effective_priority())
+    }
+
+    fn runs_external_process(&self) -> bool {
+        true
     }
 
     fn render(&self, input: &RenderInput) -> Result<Box<dyn RenderedView>, String> {
@@ -616,16 +837,24 @@ impl FileRenderer for ExternalPluginRenderer {
             &self.manifest.env_passthrough,
         )?;
 
-        let output_bytes = if output_path.is_file() {
-            read_file_capped(&output_path, MAX_PLUGIN_OUTPUT_BYTES)?
-        } else if !used_output_placeholder && !stdout_bytes.is_empty() {
-            stdout_bytes
-        } else {
-            return Err(format!(
-                "Plugin `{}` completed without producing `{}`.",
-                self.manifest.label,
-                self.manifest.output_kind.output_filename()
-            ));
+        let output_bytes = match std::fs::symlink_metadata(&output_path) {
+            Ok(meta) => {
+                if ai_personas::platform::is_reparse_or_symlink(&meta) || !meta.is_file() {
+                    return Err(format!(
+                        "Plugin `{}` produced a symlink or non-regular output file; refusing to read.",
+                        self.manifest.label
+                    ));
+                }
+                read_file_capped(&output_path, MAX_PLUGIN_OUTPUT_BYTES)?
+            }
+            Err(_) if !used_output_placeholder && !stdout_bytes.is_empty() => stdout_bytes,
+            Err(_) => {
+                return Err(format!(
+                    "Plugin `{}` completed without producing `{}`.",
+                    self.manifest.label,
+                    self.manifest.output_kind.output_filename()
+                ));
+            }
         };
 
         let output_len = output_bytes.len();
@@ -833,28 +1062,26 @@ fn minimal_safe_path() -> std::ffi::OsString {
 }
 
 fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    ai_personas::platform::is_executable_file(path)
 }
 
 fn resolve_executable(program: &str) -> Result<PathBuf, String> {
     let candidate = Path::new(program);
     if candidate.is_absolute() {
-        return is_executable_file(candidate)
-            .then(|| candidate.to_path_buf())
-            .ok_or_else(|| format!("Plugin executable `{program}` does not exist or is not executable."));
+        if is_executable_file(candidate) {
+            return Ok(ai_personas::platform::canonicalize(candidate)
+                .unwrap_or_else(|_| candidate.to_path_buf()));
+        }
+        if let (Some(parent), Some(name)) = (candidate.parent(), candidate.file_name().and_then(|s| s.to_str())) {
+            for full in ai_personas::platform::executable_candidates(parent, name) {
+                if is_executable_file(&full) {
+                    return Ok(ai_personas::platform::canonicalize(&full).unwrap_or(full));
+                }
+            }
+        }
+        return Err(format!(
+            "Plugin executable `{program}` does not exist or is not executable."
+        ));
     }
     if program.contains('/') || program.contains('\\') {
         return Err(format!(
@@ -889,11 +1116,12 @@ fn resolve_executable(program: &str) -> Result<PathBuf, String> {
         }
     };
     let mut found: Option<PathBuf> = None;
-    for dir in &dirs {
-        let full = dir.join(program);
-        if is_executable_file(&full) {
-            found = Some(std::fs::canonicalize(&full).unwrap_or(full));
-            break;
+    'outer: for dir in &dirs {
+        for full in ai_personas::platform::executable_candidates(dir, program) {
+            if is_executable_file(&full) {
+                found = Some(ai_personas::platform::canonicalize(&full).unwrap_or(full));
+                break 'outer;
+            }
         }
     }
     {
@@ -906,35 +1134,83 @@ fn resolve_executable(program: &str) -> Result<PathBuf, String> {
 }
 
 #[cfg(target_os = "linux")]
+fn expected_audit_arch() -> Option<u32> {
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    return Some(0xC000_003E); // AUDIT_ARCH_X86_64
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    return Some(0xC000_00B7); // AUDIT_ARCH_AARCH64
+    #[cfg(all(target_arch = "x86", target_endian = "little"))]
+    return Some(0x4000_0003); // AUDIT_ARCH_I386
+    #[cfg(all(target_arch = "arm", target_endian = "little"))]
+    return Some(0x4000_0028); // AUDIT_ARCH_ARM
+    #[cfg(all(target_arch = "riscv64", target_endian = "little"))]
+    return Some(0xC000_00F3); // AUDIT_ARCH_RISCV64
+    #[cfg(all(target_arch = "riscv32", target_endian = "little"))]
+    return Some(0x4000_00F3); // AUDIT_ARCH_RISCV32
+    #[cfg(all(target_arch = "powerpc64", target_endian = "little"))]
+    return Some(0xC000_0015); // AUDIT_ARCH_PPC64LE
+    #[cfg(all(target_arch = "powerpc64", target_endian = "big"))]
+    return Some(0x8000_0015); // AUDIT_ARCH_PPC64
+    #[cfg(all(target_arch = "s390x", target_endian = "big"))]
+    return Some(0x8000_0016); // AUDIT_ARCH_S390X
+    #[cfg(all(target_arch = "loongarch64", target_endian = "little"))]
+    return Some(0xC000_0102); // AUDIT_ARCH_LOONGARCH64
+    #[allow(unreachable_code)]
+    None
+}
+
+#[cfg(target_os = "linux")]
 fn deny_network(command: &mut Command) {
     const SECCOMP_DATA_NR_OFFSET: u32 = 0;
+    const SECCOMP_DATA_ARCH_OFFSET: u32 = 4;
     #[cfg(target_endian = "little")]
     const SECCOMP_DATA_ARG0_LO_OFFSET: u32 = 16;
     #[cfg(target_endian = "big")]
     const SECCOMP_DATA_ARG0_LO_OFFSET: u32 = 20;
 
+    let Some(expected_arch) = expected_audit_arch() else {
+        unsafe {
+            command.pre_exec(|| {
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "seccomp audit architecture unavailable for plugin sandbox",
+                ))
+            });
+        }
+        return;
+    };
+
     let ins = |code: u16, jt, jf, k| libc::sock_filter { code, jt, jf, k };
     let ld = (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16;
     let eq = (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16;
     let ret = (libc::BPF_RET | libc::BPF_K) as u16;
-    // Allow AF_UNIX local IPC (required by rendering libraries such as GTK, Cairo,
-    // Qt, and Wayland/X11) while strictly blocking AF_INET, AF_INET6, and all
-    // other non-local socket families. Because no network socket descriptor can be
-    // created, `connect()` can only operate on local AF_UNIX sockets.
+    let eperm = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
+    // Verify seccomp_data.arch to block foreign-ABI syscall number confusion,
+    // deny SYS_socketpair and SYS_sendto outright, and allow SYS_socket only
+    // for local AF_UNIX IPC while blocking AF_INET, AF_INET6, and all other
+    // network socket domains with EPERM.
     let filter = [
-        // [0] Load syscall number from seccomp_data.nr
+        // [0] Load seccomp_data.arch
+        ins(ld, 0, 0, SECCOMP_DATA_ARCH_OFFSET),
+        // [1] If arch == expected_arch -> [3], else -> [2] (EPERM)
+        ins(eq, 1, 0, expected_arch),
+        // [2] Reject foreign-architecture syscalls
+        ins(ret, 0, 0, eperm),
+        // [3] Load syscall number from seccomp_data.nr
         ins(ld, 0, 0, SECCOMP_DATA_NR_OFFSET),
-        // [1] If SYS_socket -> [3], else -> [2]
-        ins(eq, 1, 0, libc::SYS_socket as u32),
-        // [2] If SYS_socketpair -> [3], else -> [6] (ALLOW)
-        ins(eq, 0, 3, libc::SYS_socketpair as u32),
-        // [3] Load args[0] (socket domain)
+        // [4] If SYS_socketpair -> [9] (EPERM), else -> [5]
+        ins(eq, 4, 0, libc::SYS_socketpair as u32),
+        // [5] If SYS_sendto -> [9] (EPERM), else -> [6]
+        ins(eq, 3, 0, libc::SYS_sendto as u32),
+        // [6] If SYS_socket -> [7], else -> [10] (ALLOW)
+        ins(eq, 0, 3, libc::SYS_socket as u32),
+        // [7] Load args[0] (socket domain)
         ins(ld, 0, 0, SECCOMP_DATA_ARG0_LO_OFFSET),
-        // [4] If AF_UNIX -> [6] (ALLOW), else -> [5] (EPERM)
+        // [8] If AF_UNIX -> [10] (ALLOW), else -> [9] (EPERM)
         ins(eq, 1, 0, libc::AF_UNIX as u32),
-        // [5] Reject AF_INET, AF_INET6, and all other non-AF_UNIX domains
-        ins(ret, 0, 0, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32),
-        // [6] Allow syscall
+        // [9] Reject non-AF_UNIX sockets, socketpair, and sendto with EPERM
+        ins(ret, 0, 0, eperm),
+        // [10] Allow syscall
         ins(ret, 0, 0, libc::SECCOMP_RET_ALLOW),
     ];
     // SAFETY: Only prctl and errno inspection run inside the forked child prior
@@ -963,11 +1239,18 @@ fn deny_network(command: &mut Command) {
 
 fn kill_child_group(child: &mut Child) {
     #[cfg(unix)]
-    unsafe {
-        libc::kill(-(child.id() as i32), libc::SIGKILL);
+    {
+        if let Some(pid) = i32::try_from(child.id()).ok().filter(|&p| p > 1) {
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+        let _ = child.kill();
     }
     #[cfg(not(unix))]
-    let _ = child.kill();
+    {
+        ai_personas::platform::kill_process_tree(child);
+    }
     let _ = child.wait();
 }
 
@@ -1040,18 +1323,33 @@ fn drain_tail(mut pipe: impl Read, keep: usize) -> io::Result<Vec<u8>> {
 }
 
 fn read_file_capped(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
-    let mut file = File::open(path).map_err(|e| format!("Could not open plugin output: {e}"))?;
-    let hint = match file.metadata() {
-        Ok(meta) if meta.is_file() => {
-            if meta.len() > max_bytes {
-                return Err(format!(
-                    "Plugin output exceeded maximum allowed size ({max_bytes} bytes)."
-                ));
-            }
-            meta.len() as usize
-        }
-        _ => 0,
-    };
+    let sym_meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("Could not stat plugin output: {e}"))?;
+    if ai_personas::platform::is_reparse_or_symlink(&sym_meta) || !sym_meta.is_file() {
+        return Err("Refusing to read symlink or non-regular plugin output file.".into());
+    }
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = open_opts
+        .open(path)
+        .map_err(|e| format!("Could not open plugin output: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Could not stat opened plugin output: {e}"))?;
+    if !meta.is_file() {
+        return Err("Refusing to read non-regular plugin output file.".into());
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "Plugin output exceeded maximum allowed size ({max_bytes} bytes)."
+        ));
+    }
+    let hint = (meta.len() as usize).min(16 * 1024 * 1024);
     let mut out = Vec::with_capacity(hint);
     file.by_ref()
         .take(max_bytes.saturating_add(1))
@@ -1074,14 +1372,14 @@ fn run_sandboxed_plugin(
     capture_full_stdout: bool,
     env_passthrough: &[String],
 ) -> Result<Vec<u8>, String> {
+    if is_active_plugin_cancelled() {
+        return Err(format!("Plugin `{label}` cancelled."));
+    }
     let mut command = Command::new(executable);
+    command.args(args).current_dir(sandbox_dir);
+    ai_personas::platform::apply_clean_env(&mut command, sandbox_dir, false);
     command
-        .args(args)
-        .current_dir(sandbox_dir)
-        .env_clear()
         .env("PATH", minimal_safe_path())
-        .env("HOME", sandbox_dir)
-        .env("TMPDIR", sandbox_dir)
         .env("XDG_CACHE_HOME", sandbox_dir)
         .env("LANG", "C.UTF-8")
         .env("LC_ALL", "C.UTF-8")
@@ -1101,8 +1399,8 @@ fn run_sandboxed_plugin(
         }
     }
 
-    #[cfg(unix)]
-    command.process_group(0);
+    ai_personas::platform::configure_no_window(&mut command);
+    ai_personas::platform::configure_process_group(&mut command);
 
     #[cfg(target_os = "linux")]
     deny_network(&mut command);
@@ -1133,6 +1431,10 @@ fn run_sandboxed_plugin(
 
         let mut poll_ms = 2u64;
         let status = loop {
+            if is_active_plugin_cancelled() {
+                kill_child_group(&mut child);
+                break Err(format!("Plugin `{label}` cancelled."));
+            }
             match child.try_wait() {
                 Ok(Some(status)) => break Ok(status),
                 Ok(None) => {
@@ -1389,18 +1691,26 @@ impl PluginFallbackView {
                 }
             }
             PluginOutputKind::Png => {
-                let (w, h) =
-                    image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Png)
-                        .into_dimensions()
-                        .map_err(|e| format!("Plugin returned invalid PNG: {e}"))?;
-                if u64::from(w).saturating_mul(u64::from(h)) > MAX_RASTER_PIXELS {
+                let mut dim_reader =
+                    image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Png);
+                dim_reader.limits(plugin_image_limits());
+                let (w, h) = dim_reader
+                    .into_dimensions()
+                    .map_err(|e| format!("Plugin returned invalid PNG: {e}"))?;
+                if w > MAX_RASTER_DIM
+                    || h > MAX_RASTER_DIM
+                    || u64::from(w).saturating_mul(u64::from(h)) > MAX_RASTER_PIXELS
+                {
                     return Err(format!(
                         "Plugin PNG dimensions {w} × {h} exceed preview budget."
                     ));
                 }
-                let decoded =
-                    image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
-                        .map_err(|e| format!("Plugin returned invalid PNG: {e}"))?;
+                let mut dec_reader =
+                    image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Png);
+                dec_reader.limits(plugin_image_limits());
+                let decoded = dec_reader
+                    .decode()
+                    .map_err(|e| format!("Plugin returned invalid PNG: {e}"))?;
                 let rgba = decoded.into_rgba8();
                 let dims = (rgba.width() as usize, rgba.height() as usize);
                 let image =
@@ -1757,13 +2067,18 @@ impl FileRenderer for FfmpegVideoContactSheetRenderer {
         None
     }
 
+    fn runs_external_process(&self) -> bool {
+        true
+    }
+
     fn render(&self, input: &RenderInput) -> Result<Box<dyn RenderedView>, String> {
         let Some(ffmpeg_path) = self.resolved_ffmpeg() else {
             return Err("ffmpeg was not found on PATH.".into());
         };
 
         let (canonical_path, cache_key) = if let Some(path) = &input.path {
-            let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+            let canonical =
+                ai_personas::platform::canonicalize(path).unwrap_or_else(|_| path.clone());
             let key = std::fs::metadata(&canonical).ok().and_then(|m| {
                 Some(VideoCacheKey::File {
                     path: canonical.clone(),
@@ -1885,7 +2200,9 @@ impl FileRenderer for FfmpegVideoContactSheetRenderer {
                 &empty_env,
             )
             .is_ok()
-                && output_path.is_file()
+                && std::fs::symlink_metadata(&output_path).is_ok_and(|m| {
+                    m.is_file() && !ai_personas::platform::is_reparse_or_symlink(&m)
+                })
             {
                 produced = true;
             }
@@ -1921,20 +2238,26 @@ impl FileRenderer for FfmpegVideoContactSheetRenderer {
             )?;
         }
 
-        if !output_path.is_file() {
-            return Err("ffmpeg completed without producing a contact-sheet PNG.".into());
-        }
         let png_bytes = read_file_capped(&output_path, MAX_PLUGIN_OUTPUT_BYTES)?;
-        let (pw, ph) =
-            image::ImageReader::with_format(Cursor::new(&png_bytes), image::ImageFormat::Png)
-                .into_dimensions()
-                .map_err(|e| format!("ffmpeg produced invalid PNG contact sheet: {e}"))?;
-        if u64::from(pw).saturating_mul(u64::from(ph)) > MAX_RASTER_PIXELS {
+        let mut dim_reader =
+            image::ImageReader::with_format(Cursor::new(&png_bytes), image::ImageFormat::Png);
+        dim_reader.limits(plugin_image_limits());
+        let (pw, ph) = dim_reader
+            .into_dimensions()
+            .map_err(|e| format!("ffmpeg produced invalid PNG contact sheet: {e}"))?;
+        if pw > MAX_RASTER_DIM
+            || ph > MAX_RASTER_DIM
+            || u64::from(pw).saturating_mul(u64::from(ph)) > MAX_RASTER_PIXELS
+        {
             return Err(format!(
                 "Contact-sheet dimensions {pw} × {ph} px exceed preview budget."
             ));
         }
-        let decoded = image::load_from_memory_with_format(&png_bytes, image::ImageFormat::Png)
+        let mut dec_reader =
+            image::ImageReader::with_format(Cursor::new(&png_bytes), image::ImageFormat::Png);
+        dec_reader.limits(plugin_image_limits());
+        let decoded = dec_reader
+            .decode()
             .map_err(|e| format!("ffmpeg produced invalid PNG contact sheet: {e}"))?;
         let w = decoded.width().max(1);
         let h = decoded.height().max(1);
@@ -2296,6 +2619,7 @@ struct HexFallbackView {
     wrap_text: bool,
     find_query: String,
     last_error: Option<String>,
+    prev_hud_rect: Option<Rect>,
 }
 
 impl HexFallbackView {
@@ -2323,6 +2647,7 @@ impl HexFallbackView {
             wrap_text: false,
             find_query: String::new(),
             last_error: None,
+            prev_hud_rect: None,
         };
         view.load_page(0)?;
         Ok(view)
@@ -2461,6 +2786,7 @@ impl HexFallbackView {
         self.cached_match_count = 0;
 
         if !query.is_empty() && rows > 0 {
+            // 1. Hex byte-sequence search across the entire current page (crosses 16-byte row boundaries).
             if let Some(needle) = parse_hex_needle(query) {
                 if !needle.is_empty() && self.page_bytes.len() >= needle.len() {
                     for pos in 0..=(self.page_bytes.len() - needle.len()) {
@@ -2479,23 +2805,33 @@ impl HexFallbackView {
                     }
                 }
             }
+            // 2. Case-insensitive ASCII search across the entire current page,
+            // including matches that straddle 16-byte row boundaries.
             let ascii_needle = query.to_ascii_lowercase();
-            if ascii_needle.len() <= 16 {
-                let mut ascii_buf = [0u8; 16];
-                for (row, chunk) in self.page_bytes.chunks(16).enumerate() {
-                    if self.cached_row_hits[row] {
-                        continue;
-                    }
-                    for (dst, &b) in ascii_buf[..chunk.len()].iter_mut().zip(chunk.iter()) {
-                        *dst = if b == b' ' || b.is_ascii_graphic() {
+            let needle_bytes = ascii_needle.as_bytes();
+            if !needle_bytes.is_empty() && self.page_bytes.len() >= needle_bytes.len() {
+                let mapped: Vec<u8> = self
+                    .page_bytes
+                    .iter()
+                    .map(|&b| {
+                        if b == b' ' || b.is_ascii_graphic() {
                             b.to_ascii_lowercase()
                         } else {
-                            b'.'
-                        };
-                    }
-                    if let Ok(ascii) = std::str::from_utf8(&ascii_buf[..chunk.len()]) {
-                        if ascii.contains(&ascii_needle) {
-                            self.cached_row_hits[row] = true;
+                            0
+                        }
+                    })
+                    .collect();
+                for pos in 0..=(mapped.len() - needle_bytes.len()) {
+                    if mapped[pos..pos + needle_bytes.len()] == *needle_bytes {
+                        let start_row = pos / 16;
+                        let end_row = (pos + needle_bytes.len() - 1) / 16;
+                        for hit in self
+                            .cached_row_hits
+                            .iter_mut()
+                            .take(end_row + 1)
+                            .skip(start_row)
+                        {
+                            *hit = true;
                         }
                     }
                 }
@@ -2513,7 +2849,10 @@ impl HexFallbackView {
         if !query.is_empty() {
             let count = self.cached_match_count;
             self.cached_chips.push(MetadataChip::tinted(
-                format!("{count} matching row{}", if count == 1 { "" } else { "s" }),
+                format!(
+                    "{count} matching row{} (this page)",
+                    if count == 1 { "" } else { "s" }
+                ),
                 if count > 0 {
                     theme::GREEN
                 } else {
@@ -2563,6 +2902,16 @@ impl RenderedView for HexFallbackView {
         }
     }
 
+    fn find_status(&self) -> Option<(usize, usize)> {
+        if self.find_query.trim().is_empty() {
+            return None;
+        }
+        Some((
+            usize::from(self.cached_match_count > 0),
+            self.cached_match_count,
+        ))
+    }
+
     fn metadata_chips(&self) -> Vec<MetadataChip> {
         self.cached_chips.clone()
     }
@@ -2571,60 +2920,32 @@ impl RenderedView for HexFallbackView {
         let total = self.total_pages;
         let mut target = self.page_index + 1;
         let p = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
 
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.show_text, false, "Hexadecimal");
-            ui.selectable_value(&mut self.show_text, true, "Text");
-            ui.separator();
-            if ui
-                .add_enabled(target > 1, egui::Button::new("Previous").small())
-                .clicked()
-            {
-                target -= 1;
-            }
-            ui.label(RichText::new("Page").size(theme::SMALL_TEXT).color(p.muted));
-            ui.add(egui::DragValue::new(&mut target).range(1..=total));
-            ui.label(
-                RichText::new(self.page_of_label.as_str())
-                    .size(theme::SMALL_TEXT)
-                    .color(p.muted),
-            );
-            if ui
-                .add_enabled(target < total, egui::Button::new("Next").small())
-                .clicked()
-            {
-                target += 1;
-            }
-            if !self.cached_range_label.is_empty() {
-                ui.separator();
-                ui.label(
-                    RichText::new(self.cached_range_label.as_str())
-                        .monospace()
-                        .size(theme::SMALL_TEXT)
-                        .color(p.muted),
-                );
-            }
-        });
-
-        if target - 1 != self.page_index {
-            if let Err(err) = self.load_page(target - 1) {
-                self.last_error = Some(err);
-            }
-        }
-
-        if let Some(err) = &self.last_error {
-            ui.add_space(4.0);
-            ui.label(RichText::new(err).color(p.ink(theme::ACCENT)));
-        }
-
-        ui.add_space(6.0);
-        egui::Frame::new()
+        let panel_resp = egui::Frame::new()
             .fill(p.panel)
             .stroke(Stroke::new(1.0_f32, p.border))
             .corner_radius(8)
             .inner_margin(12)
             .show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
+                if let Some(err) = &self.last_error {
+                    ui.label(RichText::new(err).color(p.ink(theme::ACCENT)));
+                    ui.add_space(4.0);
+                }
+                if !self.find_query.trim().is_empty() && total > 1 {
+                    ui.label(
+                        RichText::new(format!(
+                            "Page-local search · {} matching row{} on page {} of {total}",
+                            self.cached_match_count,
+                            if self.cached_match_count == 1 { "" } else { "s" },
+                            self.page_index + 1
+                        ))
+                        .size(11.0_f32)
+                        .color(p.muted),
+                    );
+                    ui.add_space(4.0);
+                }
                 egui::ScrollArea::both()
                     .id_salt(("builtin-hex", self.page_index, self.show_text))
                     .show(ui, |ui| {
@@ -2640,6 +2961,7 @@ impl RenderedView for HexFallbackView {
                                 egui::Label::new(rich).wrap_mode(egui::TextWrapMode::Extend)
                             };
                             ui.add(label);
+                            ui.add_space(38.0_f32);
                             return;
                         }
 
@@ -2695,8 +3017,144 @@ impl RenderedView for HexFallbackView {
                                 });
                             }
                         }
+                        ui.add_space(38.0_f32);
                     });
             });
+
+        // Sleek compact floating bottom-center glass strip (replaces legacy inline top bar).
+        let rect = panel_resp.response.rect;
+        if rect.width() >= 180.0_f32 && rect.height() >= 64.0_f32 {
+            let safe = super::shell::hud_safe_zones(ui.ctx());
+            let inset = 10.0_f32;
+            let hud_h = 26.0_f32;
+            let br_reserve = if safe.bottom_right_width > 0.0_f32 {
+                safe.bottom_right_width + 8.0_f32
+            } else {
+                0.0_f32
+            };
+            let right_limit =
+                (rect.right() - inset - br_reserve).max(rect.left() + inset + 120.0_f32);
+            let max_avail_w = (right_limit - (rect.left() + inset)).max(120.0_f32);
+            let prev_w = self.prev_hud_rect.map(|r| r.width());
+            let desired_w = prev_w.unwrap_or(320.0_f32).min(max_avail_w);
+            let ideal_left = rect.center().x - desired_w * 0.5_f32;
+            let left = if ideal_left + desired_w <= right_limit {
+                ideal_left.max(rect.left() + inset)
+            } else {
+                (right_limit - desired_w).max(rect.left() + inset)
+            };
+            let hud_max = Rect::from_min_max(
+                Pos2::new(left, rect.bottom() - inset - hud_h),
+                Pos2::new(right_limit.max(left + 120.0_f32), rect.bottom() - inset),
+            );
+            let hud_bg = Color32::from_rgba_unmultiplied(
+                p.header.r(),
+                p.header.g(),
+                p.header.b(),
+                if dark { 228 } else { 238 },
+            );
+            let show_range = rect.width() >= 480.0_f32 && !self.cached_range_label.is_empty();
+            let hud_resp = ui.scope_builder(
+                egui::UiBuilder::new()
+                    .id_salt("builtin-hex-floating-hud")
+                    .max_rect(hud_max)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                |ui| {
+                    ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+                    egui::Frame::new()
+                        .fill(hud_bg)
+                        .stroke(Stroke::new(0.95_f32, p.border))
+                        .corner_radius(egui::CornerRadius::same(13))
+                        .inner_margin(egui::Margin::symmetric(8, 2))
+                        .show(ui, |ui| {
+                            ui.set_height(22.0_f32);
+                            ui.spacing_mut().item_spacing.x = 4.0_f32;
+                            ui.spacing_mut().button_padding = egui::vec2(5.0_f32, 1.0_f32);
+                            ui.spacing_mut().interact_size.y = 20.0_f32;
+
+                            if ui
+                                .selectable_label(
+                                    !self.show_text,
+                                    RichText::new("Hex").size(11.0_f32),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.show_text = false;
+                            }
+                            if ui
+                                .selectable_label(
+                                    self.show_text,
+                                    RichText::new("Text").size(11.0_f32),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.show_text = true;
+                            }
+                            ui.label(RichText::new("·").size(11.0_f32).color(p.muted));
+                            if ui
+                                .add_enabled(
+                                    target > 1,
+                                    egui::Button::new(RichText::new("‹").size(12.0_f32))
+                                        .small()
+                                        .frame(false),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Previous page")
+                                .clicked()
+                            {
+                                target -= 1;
+                            }
+                            ui.add(egui::DragValue::new(&mut target).range(1..=total));
+                            ui.label(
+                                RichText::new(self.page_of_label.as_str())
+                                    .monospace()
+                                    .size(10.5_f32)
+                                    .color(p.muted),
+                            );
+                            if ui
+                                .add_enabled(
+                                    target < total,
+                                    egui::Button::new(RichText::new("›").size(12.0_f32))
+                                        .small()
+                                        .frame(false),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Next page")
+                                .clicked()
+                            {
+                                target += 1;
+                            }
+                            if show_range {
+                                ui.label(RichText::new("·").size(11.0_f32).color(p.muted));
+                                ui.label(
+                                    RichText::new(self.cached_range_label.as_str())
+                                        .monospace()
+                                        .size(10.5_f32)
+                                        .color(p.muted),
+                                );
+                            }
+                        })
+                        .response
+                        .rect
+                },
+            );
+            let actual = hud_resp.inner;
+            let shifted = prev_w.is_none_or(|w| (w - actual.width()).abs() > 0.5_f32);
+            self.prev_hud_rect = Some(actual);
+            if shifted {
+                ui.ctx().request_repaint();
+            }
+        } else {
+            self.prev_hud_rect = None;
+        }
+
+        if target - 1 != self.page_index {
+            if let Err(err) = self.load_page(target - 1) {
+                self.last_error = Some(err);
+            }
+        }
     }
 }
 

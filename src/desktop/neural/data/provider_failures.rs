@@ -306,7 +306,7 @@ pub(super) fn for_event(
 /// not replace a newer success, an unrelated operator pause, or the control reason.
 pub(super) fn for_holds(db: &Connection, status: &mut Value) -> neural::Result<()> {
     let mut latest = db.prepare(
-        "SELECT id,state,receipt FROM invocations WHERE actor=?1 ORDER BY rowid DESC LIMIT 1",
+        "SELECT id,state,receipt FROM invocations WHERE actor=?1 ORDER BY updated DESC LIMIT 1",
     )?;
     for control in status["controls"].as_array_mut().into_iter().flatten() {
         if control["state"] != "paused" || control["origin"]["kind"] != "runtime" {

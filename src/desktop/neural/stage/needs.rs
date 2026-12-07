@@ -12,7 +12,7 @@ use super::{
 };
 use crate::desktop::theme;
 use eframe::egui::{
-    self, pos2, vec2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke,
+    self, pos2, vec2, Color32, CornerRadius, Pos2, Rect, RichText, Sense, Shape, Stroke,
     StrokeKind, TextStyle, TextWrapMode, WidgetText,
 };
 
@@ -45,6 +45,10 @@ pub(super) fn show(ctx: &egui::Context, view: &View, focus: &mut Focus, actions:
 
         let dark = ctx.style().visuals.dark_mode;
         let p = theme::Palette::new(dark);
+        let allow_tooltips = !view.dialog_open
+            && !view.overlay_open
+            && !egui::Popup::is_any_open(ctx)
+            && ctx.memory(|m| m.top_modal_layer().is_none());
         let bg = p
             .panel
             .lerp_to_gamma(p.amber, if dark { 0.065_f32 } else { 0.055_f32 });
@@ -57,54 +61,190 @@ pub(super) fn show(ctx: &egui::Context, view: &View, focus: &mut Focus, actions:
                     .inner_margin(egui::Margin::symmetric(14, 5)),
             )
             .show(ctx, |ui| {
+                let avail_w = ui.available_width();
+                let compact_needs = avail_w < 680.0_f32;
+                let mut scroll_nudge_right = false;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0_f32;
                     let amber_ink = p.ink_on(p.amber, bg);
                     let (dot_rect, _) =
                         ui.allocate_exact_size(egui::vec2(6.0_f32, 6.0_f32), egui::Sense::hover());
                     ui.painter().circle_filled(dot_rect.center(), 3.0_f32, amber_ink);
+                    let heading_txt = if compact_needs {
+                        format!("NEEDS · {total_urgent}")
+                    } else {
+                        format!("NEEDS YOU · {total_urgent}")
+                    };
                     ui.label(
-                        RichText::new(format!("NEEDS YOU · {total_urgent}"))
+                        RichText::new(heading_txt)
                             .monospace()
                             .size(10.5_f32)
                             .strong()
                             .color(amber_ink)
                             .extra_letter_spacing(0.7_f32),
                     );
-                    let scroll_out = egui::ScrollArea::horizontal()
-                        .id_salt("stage-needs-scroll")
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0_f32;
-                                ui.spacing_mut().button_padding = egui::vec2(8.0_f32, 3.0_f32);
-                                for (idx, need) in visible.iter().enumerate() {
-                                    if idx > 0 {
-                                        separator(ui, p);
-                                    }
-                                    item(ui, view, need, focus, actions, p, bg, dark);
-                                }
-                                let overflow = total_urgent.saturating_sub(MAX_VISIBLE);
-                                if overflow > 0 {
-                                    separator(ui, p);
-                                    let more_ink = p.ink_on(p.muted, bg);
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(format!("+{overflow} more"))
-                                                .size(11.0_f32)
-                                                .color(more_ink),
-                                        )
-                                        .wrap_mode(egui::TextWrapMode::Extend)
-                                        .selectable(false),
-                                    );
-                                }
-                            });
+                    let badge_reserve_id = egui::Id::new("stage-needs-badge-reserve");
+                    let clean_cut_id = egui::Id::new("stage-needs-clean-cut");
+                    let prev_badge_reserve = ctx.data(|d| d.get_temp::<f32>(badge_reserve_id));
+                    let mut scroll_area = egui::ScrollArea::horizontal().id_salt("stage-needs-scroll");
+                    let nudge_id = egui::Id::new("stage-needs-scroll-nudge");
+                    let pending_offset = ctx.data_mut(|d| d.remove_temp::<f32>(nudge_id));
+                    let prev_clean_cut = if pending_offset.is_some() {
+                        ctx.data_mut(|d| {
+                            let _ = d.remove_temp::<f32>(clean_cut_id);
                         });
+                        None
+                    } else {
+                        ctx.data(|d| d.get_temp::<f32>(clean_cut_id))
+                    };
+                    if let Some(off) = pending_offset {
+                        scroll_area = scroll_area.horizontal_scroll_offset(off);
+                    }
+                    let mut offscreen_count = 0usize;
+                    let mut last_clean_right: Option<f32> = None;
+                    let mut has_clipped_chip = false;
+                    let scroll_out = scroll_area.show(ui, |ui| {
+                        let strip_clip = ui.clip_rect();
+                        let vis_right = match prev_badge_reserve {
+                            Some(reserve) if reserve > 0.0_f32 => {
+                                (strip_clip.right() - reserve).max(strip_clip.left())
+                            }
+                            _ => strip_clip.right(),
+                        };
+                        let clip_right = match prev_clean_cut {
+                            Some(cut) if cut > strip_clip.left() && cut < vis_right => cut,
+                            _ => vis_right,
+                        };
+                        if clip_right < strip_clip.right() {
+                            ui.set_clip_rect(Rect::from_min_max(
+                                strip_clip.min,
+                                pos2(clip_right, strip_clip.bottom()),
+                            ));
+                        }
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0_f32;
+                            ui.spacing_mut().button_padding = egui::vec2(8.0_f32, 3.0_f32);
+                            for (idx, need) in visible.iter().enumerate() {
+                                if idx > 0 {
+                                    separator(ui, p);
+                                }
+                                let item_x0 = ui.cursor().min.x;
+                                item(
+                                    ui,
+                                    view,
+                                    need,
+                                    focus,
+                                    actions,
+                                    compact_needs,
+                                    allow_tooltips,
+                                    p,
+                                    bg,
+                                    dark,
+                                );
+                                let item_x1 = ui.cursor().min.x;
+                                if item_x1 <= vis_right - 2.0_f32 {
+                                    if item_x1 > strip_clip.left() {
+                                        last_clean_right = Some(item_x1);
+                                    }
+                                } else {
+                                    has_clipped_chip = true;
+                                    if item_x0 >= vis_right - 4.0_f32
+                                        || item_x1 > vis_right - 2.0_f32
+                                    {
+                                        offscreen_count += 1;
+                                    }
+                                }
+                            }
+                            let overflow = total_urgent.saturating_sub(MAX_VISIBLE);
+                            if overflow > 0 {
+                                separator(ui, p);
+                                let more_ink = p.ink_on(p.muted, bg);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("+{overflow} more"))
+                                            .size(11.0_f32)
+                                            .color(more_ink),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Extend)
+                                    .selectable(false),
+                                );
+                            }
+                        });
+                    });
                     let overflow_right = scroll_out.content_size.x
                         > scroll_out.inner_rect.width() + 2.0_f32
                         && scroll_out.state.offset.x + scroll_out.inner_rect.width()
                             < scroll_out.content_size.x - 2.0_f32;
+                    let mut next_badge_reserve: Option<f32> = None;
+                    let mut next_clean_cut: Option<f32> = None;
                     if overflow_right {
-                        paint_overflow_fade(ui.painter(), scroll_out.inner_rect, bg, amber_ink);
+                        let hidden_total = offscreen_count
+                            .saturating_add(total_urgent.saturating_sub(MAX_VISIBLE))
+                            .max(1);
+                        let clean_cut_x = if scroll_out.state.offset.x < 1.0_f32
+                            && has_clipped_chip
+                        {
+                            last_clean_right.map(|x| x + 2.0_f32)
+                        } else {
+                            None
+                        };
+                        let (clicked, badge_w, applied_cut) = paint_overflow_fade(
+                            ui,
+                            scroll_out.inner_rect,
+                            bg,
+                            amber_ink,
+                            hidden_total,
+                            clean_cut_x,
+                            allow_tooltips,
+                            p,
+                            dark,
+                        );
+                        if badge_w > 0.0_f32 {
+                            next_badge_reserve = Some(badge_w + 10.0_f32);
+                        }
+                        next_clean_cut = applied_cut;
+                        if clicked {
+                            scroll_nudge_right = true;
+                        }
+                    }
+                    let reserve_changed = match (prev_badge_reserve, next_badge_reserve) {
+                        (Some(a), Some(b)) => (a - b).abs() > 0.5_f32,
+                        (None, None) => false,
+                        _ => true,
+                    };
+                    let cut_changed = match (prev_clean_cut, next_clean_cut) {
+                        (Some(a), Some(b)) => (a - b).abs() > 0.5_f32,
+                        (None, None) => false,
+                        _ => true,
+                    };
+                    if reserve_changed {
+                        match next_badge_reserve {
+                            Some(r) => ctx.data_mut(|d| d.insert_temp(badge_reserve_id, r)),
+                            None => {
+                                ctx.data_mut(|d| {
+                                    let _ = d.remove_temp::<f32>(badge_reserve_id);
+                                });
+                            }
+                        }
+                    }
+                    if cut_changed {
+                        match next_clean_cut {
+                            Some(c) => ctx.data_mut(|d| d.insert_temp(clean_cut_id, c)),
+                            None => {
+                                ctx.data_mut(|d| {
+                                    let _ = d.remove_temp::<f32>(clean_cut_id);
+                                });
+                            }
+                        }
+                    }
+                    if reserve_changed || cut_changed {
+                        ctx.request_repaint();
+                    }
+                    if scroll_nudge_right {
+                        let next_off = (scroll_out.state.offset.x + scroll_out.inner_rect.width() * 0.65_f32)
+                            .min((scroll_out.content_size.x - scroll_out.inner_rect.width()).max(0.0_f32));
+                        ctx.data_mut(|d| d.insert_temp(nudge_id, next_off));
+                        ctx.request_repaint();
                     }
                 });
             });
@@ -153,20 +293,8 @@ pub(super) fn show(ctx: &egui::Context, view: &View, focus: &mut Focus, actions:
                 .inner_margin(egui::Margin::symmetric(14, 4)),
         )
         .show(ctx, |ui| {
-            ui.horizontal_centered(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0_f32;
-                let muted_ink = p.ink_on(p.muted, bg);
-                let (dot_rect, _) =
-                    ui.allocate_exact_size(egui::vec2(5.0_f32, 5.0_f32), egui::Sense::hover());
-                ui.painter()
-                    .circle_filled(dot_rect.center(), 2.5_f32, muted_ink.gamma_multiply(0.8_f32));
-                let summary = if partial_count == 1 {
-                    "1 partial delivery available to review".to_owned()
-                } else {
-                    format!("{partial_count} partial deliveries available to review")
-                };
-                ui.label(RichText::new(summary).size(11.5_f32).color(muted_ink));
-
                 let link_ink = p.ink_on(p.accent, bg);
                 let link = ui
                     .add(
@@ -176,7 +304,8 @@ pub(super) fn show(ctx: &egui::Context, view: &View, focus: &mut Focus, actions:
                                 .strong()
                                 .color(link_ink),
                         )
-                        .frame(false),
+                        .frame(false)
+                        .wrap_mode(TextWrapMode::Extend),
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                 if link.clicked() {
@@ -188,6 +317,24 @@ pub(super) fn show(ctx: &egui::Context, view: &View, focus: &mut Focus, actions:
                     }
                     actions.push(Action::FilterDeliveriesReview);
                 }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 7.0_f32;
+                    let muted_ink = p.ink_on(p.muted, bg);
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(5.0_f32, 5.0_f32), egui::Sense::hover());
+                    ui.painter()
+                        .circle_filled(dot_rect.center(), 2.5_f32, muted_ink.gamma_multiply(0.8_f32));
+                    let summary = if partial_count == 1 {
+                        "1 partial delivery available to review".to_owned()
+                    } else {
+                        format!("{partial_count} partial deliveries available to review")
+                    };
+                    ui.add(
+                        egui::Label::new(RichText::new(summary).size(11.5_f32).color(muted_ink))
+                            .truncate()
+                            .selectable(false),
+                    );
+                });
             });
         });
     let r = bar.response.rect;
@@ -206,27 +353,103 @@ fn is_unreviewed_partial(d: &DeliveryNode) -> bool {
         && !matches!(d.scope.as_str(), "complete" | "claimed_complete")
 }
 
-fn paint_overflow_fade(painter: &egui::Painter, rect: Rect, bg: Color32, cue_ink: Color32) {
-    let fade_w = 30.0_f32.min(rect.width() * 0.4_f32);
-    if fade_w < 6.0_f32 {
-        return;
+#[allow(clippy::too_many_arguments)]
+fn paint_overflow_fade(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    bg: Color32,
+    cue_ink: Color32,
+    hidden_count: usize,
+    clean_cut_x: Option<f32>,
+    allow_tooltips: bool,
+    p: theme::Palette,
+    dark: bool,
+) -> (bool, f32, Option<f32>) {
+    let badge_txt = format!("+{hidden_count} more ›");
+    let galley = WidgetText::from(
+        RichText::new(&badge_txt)
+            .monospace()
+            .size(9.5_f32)
+            .strong()
+            .color(cue_ink),
+    )
+    .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+    let badge_w = (galley.size().x + 12.0_f32).ceil();
+    let badge_h = (galley.size().y + 5.0_f32).clamp(16.0_f32, rect.height().max(16.0_f32));
+    if rect.width() < badge_w + 14.0_f32 {
+        return (false, 0.0_f32, None);
     }
-    let fade_rect = Rect::from_min_max(pos2(rect.right() - fade_w, rect.top()), rect.max);
-    let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(fade_rect.left_top(), Color32::TRANSPARENT);
-    mesh.colored_vertex(fade_rect.right_top(), bg);
-    mesh.colored_vertex(fade_rect.right_bottom(), bg);
-    mesh.colored_vertex(fade_rect.left_bottom(), Color32::TRANSPARENT);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
-    painter.add(Shape::mesh(mesh));
-    painter.text(
-        pos2(fade_rect.right() - 5.0_f32, fade_rect.center().y),
-        egui::Align2::CENTER_CENTER,
-        "›",
-        FontId::proportional(13.0_f32),
-        cue_ink.gamma_multiply(0.85_f32),
+    // Paint a solid opaque panel backing across the right overflow zone. When unscrolled and
+    // a chip would otherwise leave a ~25px stub peeking beside `+N more ›`, extend the solid
+    // backing cleanly to the right edge of the last fully fitting chip so zero stub peeks.
+    let solid_bg = Color32::from_rgb(bg.r(), bg.g(), bg.b());
+    let default_solid_left = (rect.right() - badge_w - 10.0_f32).max(rect.left());
+    let applied_cut = clean_cut_x.filter(|&x| x > rect.left() && x < default_solid_left);
+    let solid_left = applied_cut.unwrap_or(default_solid_left);
+    let solid_rect = Rect::from_min_max(
+        pos2(solid_left, rect.top() - 2.0_f32),
+        pos2(rect.right() + 4.0_f32, rect.bottom() + 2.0_f32),
     );
+    let painter = ui.painter().with_clip_rect(ui.clip_rect().union(solid_rect));
+    painter.rect_filled(solid_rect, CornerRadius::ZERO, solid_bg);
+
+    // Smooth gradient fade only while scrolled (or when no chip fits cleanly on its own).
+    if applied_cut.is_none() {
+        let fade_w = 24.0_f32.min((solid_left - rect.left()).max(0.0_f32));
+        if fade_w >= 4.0_f32 {
+            let fade_rect = Rect::from_min_max(
+                pos2(solid_left - fade_w, rect.top() - 1.0_f32),
+                pos2(solid_left, rect.bottom() + 1.0_f32),
+            );
+            let mut mesh = egui::Mesh::default();
+            mesh.colored_vertex(fade_rect.left_top(), Color32::TRANSPARENT);
+            mesh.colored_vertex(fade_rect.right_top(), solid_bg);
+            mesh.colored_vertex(fade_rect.right_bottom(), solid_bg);
+            mesh.colored_vertex(fade_rect.left_bottom(), Color32::TRANSPARENT);
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+            painter.add(Shape::mesh(mesh));
+        }
+    }
+
+    let badge_rect = Rect::from_min_size(
+        pos2(
+            (rect.right() - badge_w - 2.0_f32).max(solid_left + 2.0_f32),
+            rect.center().y - badge_h * 0.5_f32,
+        ),
+        vec2(badge_w.min((rect.width() - 4.0_f32).max(1.0_f32)), badge_h),
+    );
+    let mut resp = ui
+        .interact(badge_rect, ui.id().with("stage-needs-more-badge"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if allow_tooltips {
+        resp = resp.on_hover_text("Scroll to view more items needing your attention");
+    }
+    let badge_fill = bg.lerp_to_gamma(
+        p.amber,
+        if resp.hovered() {
+            if dark { 0.28_f32 } else { 0.18_f32 }
+        } else if dark {
+            0.18_f32
+        } else {
+            0.12_f32
+        },
+    );
+    let ink = p.ink_on(p.amber, badge_fill);
+    painter.rect_filled(badge_rect, CornerRadius::same(9), badge_fill);
+    painter.rect_stroke(
+        badge_rect,
+        CornerRadius::same(9),
+        Stroke::new(0.85_f32, p.border_for(p.amber)),
+        StrokeKind::Inside,
+    );
+    let gsz = galley.size();
+    painter.galley(
+        pos2(badge_rect.center().x - gsz.x * 0.5_f32, badge_rect.center().y - gsz.y * 0.5_f32),
+        galley,
+        ink,
+    );
+    (resp.clicked(), badge_w, applied_cut)
 }
 
 fn separator(ui: &mut egui::Ui, p: theme::Palette) {
@@ -270,6 +493,8 @@ fn item(
     need: &Need,
     focus: &mut Focus,
     actions: &mut Actions,
+    compact: bool,
+    allow_tooltips: bool,
     p: theme::Palette,
     strip_bg: Color32,
     dark: bool,
@@ -304,19 +529,20 @@ fn item(
         .as_deref()
         .filter(|id| view.model.persona(id).is_some())
         .map(|id| view.model.label(id));
+    let title_cap = if compact { 22 } else { 44 };
     let text = match need.kind {
         NeedKind::Paused => paused_label(view, need),
         NeedKind::RejectionLoop { count, .. } => match who {
             Some(who) => format!("{who} · {count} rejected"),
-            None => clip(&need.title, 48),
+            None => clip(&need.title, title_cap),
         },
         NeedKind::Request => match who {
-            Some(who) => format!("{who} asks · {}", clip(&need.title, 44)),
-            None => clip(&need.title, 48),
+            Some(who) => format!("{who} asks · {}", clip(&need.title, title_cap)),
+            None => clip(&need.title, title_cap + 4),
         },
         NeedKind::Review => match who {
-            Some(who) => format!("{who} delivered · {}", clip(&need.title, 40)),
-            None => clip(&need.title, 48),
+            Some(who) => format!("{who} delivered · {}", clip(&need.title, title_cap.saturating_sub(4).max(16))),
+            None => clip(&need.title, title_cap + 4),
         },
     };
     let hover = if !need.detail.is_empty() {
@@ -336,7 +562,18 @@ fn item(
         } else {
             "Focus →"
         };
-        if paint_compound_need_pill(ui, &text, cta, tone, selected, hover, p, strip_bg, dark) {
+        if paint_compound_need_pill(
+            ui,
+            &text,
+            cta,
+            tone,
+            selected,
+            hover,
+            allow_tooltips,
+            p,
+            strip_bg,
+            dark,
+        ) {
             if target != Focus::None {
                 *focus = target;
             }
@@ -354,8 +591,18 @@ fn item(
         } else {
             "Review →"
         };
-        if paint_compound_need_pill(ui, &text, cta, tone, selected, hover, p, strip_bg, dark)
-            && target != Focus::None
+        if paint_compound_need_pill(
+            ui,
+            &text,
+            cta,
+            tone,
+            selected,
+            hover,
+            allow_tooltips,
+            p,
+            strip_bg,
+            dark,
+        ) && target != Focus::None
         {
             *focus = target;
         }
@@ -363,7 +610,11 @@ fn item(
     }
 
     // NeedKind::Paused keeps the focus chip + separate Resume action button (since Resume mutates scheduling).
-    if chip(ui, &text, tone, selected).on_hover_text(hover).clicked() && target != Focus::None {
+    let mut chip_resp = chip(ui, &text, tone, selected);
+    if allow_tooltips {
+        chip_resp = chip_resp.on_hover_text(hover);
+    }
+    if chip_resp.clicked() && target != Focus::None {
         *focus = target;
     }
 
@@ -397,6 +648,7 @@ fn paint_compound_need_pill(
     tone: Color32,
     selected: bool,
     hover: &str,
+    allow_tooltips: bool,
     p: theme::Palette,
     strip_bg: Color32,
     dark: bool,
@@ -470,7 +722,9 @@ fn paint_compound_need_pill(
     let c_sz = cta_galley.size();
     painter.galley(pos2(x, cy - c_sz.y * 0.5_f32), cta_galley, ink);
 
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(hover)
-        .clicked()
+    let mut resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if allow_tooltips {
+        resp = resp.on_hover_text(hover);
+    }
+    resp.clicked()
 }

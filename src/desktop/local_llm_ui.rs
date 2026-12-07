@@ -1,16 +1,17 @@
 //! Shared Persona Studio UI component for Local LLM provider setup:
-//! auto-detected hardware profile (GPU/CPU + unexposed host GPU notices),
-//! Hugging Face GGUF catalog with live Hub search, community-benchmark &
-//! locally measured tok/s provenance, Suggested Best model highlight,
-//! external loopback server support (Ollama/LM Studio/vLLM), and automatic
-//! pull & server startup with progress & cancellation.
+//! asynchronous hardware profiling (GPU/CPU + unexposed host GPU notices),
+//! Studio Hardware Instrument Plate with 2-track VRAM/RAM Readiness Meter,
+//! Hugging Face GGUF gallery with live Hub search, community-benchmark &
+//! locally measured tok/s provenance, Suggested Best 1-click spotlight,
+//! external loopback server support (Ollama/LM Studio/vLLM), 4-stage live
+//! download/startup stepper, and structured error recovery.
 use super::{design, theme};
 use ai_personas::local_llm::{
-    self, ExecutionFit, LocalHardwareProfile, LocalModelSpec, LocalServerStatus,
+    self, AcceleratorKind, ExecutionFit, LocalHardwareProfile, LocalModelSpec, LocalServerStatus,
     ManagedServerState, PullProgress, RankedLocalModel, WorkspaceLocalLlmConfig,
     DEFAULT_LOCAL_LLM_PORT,
 };
-use eframe::egui::{self, Color32, RichText, Stroke, Ui};
+use eframe::egui::{self, Align, Color32, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use std::{
     collections::BTreeSet,
     sync::{
@@ -19,6 +20,8 @@ use std::{
         Arc,
     },
 };
+
+const MAX_EXTRA_MODELS: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SortMode {
@@ -29,8 +32,14 @@ pub(crate) enum SortMode {
 }
 
 enum WorkerMsg {
+    Hydrated {
+        seq: u64,
+        hw: LocalHardwareProfile,
+        status: LocalServerStatus,
+        live_state: Option<ManagedServerState>,
+    },
     HardwareRefreshed(LocalHardwareProfile),
-    Probed(LocalServerStatus, Option<ManagedServerState>),
+    Probed(u64, LocalServerStatus, Option<ManagedServerState>),
     SearchFinished(String, Result<Vec<LocalModelSpec>, String>),
     PullUpdate(PullProgress),
     StartFinished(Result<ManagedServerState, String>),
@@ -39,6 +48,7 @@ enum WorkerMsg {
 
 pub(crate) struct LocalLlmPanel {
     pub hw: LocalHardwareProfile,
+    pub hw_ready: bool,
     pub ranked: Vec<RankedLocalModel>,
     pub extra_models: Vec<LocalModelSpec>,
     pub server_status: Option<LocalServerStatus>,
@@ -52,10 +62,14 @@ pub(crate) struct LocalLlmPanel {
     pub runnable_only: bool,
     pub busy_pulling: bool,
     pub busy_searching: bool,
+    pub busy_stopping: bool,
     pub progress: Option<PullProgress>,
     pub notice: Option<String>,
     pub error: Option<String>,
     busy_refreshing_hw: bool,
+    hydrate_started: bool,
+    workspace_cfg_applied: bool,
+    probe_seq: u64,
     last_search_query: String,
     last_search_ids: BTreeSet<String>,
     probed_once: bool,
@@ -71,69 +85,51 @@ impl Drop for LocalLlmPanel {
     }
 }
 
+fn placeholder_hardware_profile() -> LocalHardwareProfile {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    LocalHardwareProfile {
+        cpu_model: "Detecting CPU…".to_owned(),
+        physical_cores: (cores / 2).max(1),
+        logical_cores: cores,
+        has_avx2: false,
+        has_avx512: false,
+        has_neon: cfg!(target_arch = "aarch64"),
+        ram_total_gb: 0.0,
+        ram_available_gb: 0.0,
+        gpus: Vec::new(),
+        unexposed_host_gpus: Vec::new(),
+        gpu_access_hint: None,
+        total_vram_gb: 0.0,
+        accelerator: AcceleratorKind::Cpu,
+        gpu_bandwidth_gb_s: 0.0,
+        cpu_bandwidth_gb_s: 0.0,
+        estimated_load_watts: 0.0,
+        electricity_usd_per_kwh: 0.15,
+        estimated_hourly_power_usd: 0.0,
+        recommended_rig_label: "Detecting local hardware…".to_owned(),
+        runnable_models_note: "Profiling CPU, RAM, and GPU accelerators in the background…".to_owned(),
+        capability_tier: "probing".to_owned(),
+    }
+}
+
 impl LocalLlmPanel {
+    /// Zero-subprocess constructor: never blocks startup on hardware probes or server checks.
+    /// Hardware & live server state hydrate asynchronously on the first `poll(ctx)` call.
     pub fn new() -> Self {
-        let hw = LocalHardwareProfile::detect_cached();
-        let saved = local_llm::load_live_server_state();
-        let endpoint_base = saved
-            .as_ref()
-            .map(|s| s.endpoint_base.clone())
-            .unwrap_or_else(|| local_llm::default_endpoint_base(DEFAULT_LOCAL_LLM_PORT));
-
-        let mut extra_models = Vec::new();
-        let mut ranked = local_llm::rank_models_for_hardware(
-            &hw,
-            &extra_models,
-            saved.as_ref().map(|s| s.model_id.as_str()),
-        );
-        if let Some(live) = saved.as_ref() {
-            if !live.hf_repo.trim().is_empty()
-                && !live.hf_file.trim().is_empty()
-                && !ranked.iter().any(|m| m.spec.model_id == live.model_id)
-            {
-                extra_models.push(LocalModelSpec::custom_hf(
-                    Some(&live.model_id),
-                    &live.hf_repo,
-                    &live.hf_file,
-                    "Currently running managed local model",
-                ));
-                ranked = local_llm::rank_models_for_hardware(
-                    &hw,
-                    &extra_models,
-                    Some(live.model_id.as_str()),
-                );
-            }
-        }
-
-        let default_pick = saved
-            .as_ref()
-            .and_then(|s| ranked.iter().find(|m| m.spec.model_id == s.model_id))
-            .or_else(|| ranked.iter().find(|m| m.is_suggested_best))
-            .or_else(|| ranked.first());
-        let (selected_model_id, selected_hf_repo, selected_hf_file) = match default_pick {
-            Some(m) => (
-                m.spec.model_id.clone(),
-                Some(m.spec.hf_repo.clone()),
-                Some(m.spec.hf_file.clone()),
-            ),
-            None => match saved.as_ref() {
-                Some(live) => (
-                    live.model_id.clone(),
-                    (!live.hf_repo.trim().is_empty()).then(|| live.hf_repo.clone()),
-                    (!live.hf_file.trim().is_empty()).then(|| live.hf_file.clone()),
-                ),
-                None => (String::new(), None, None),
-            },
-        };
+        let hw = placeholder_hardware_profile();
+        let endpoint_base = local_llm::default_endpoint_base(DEFAULT_LOCAL_LLM_PORT);
         let (tx, rx) = mpsc::channel();
         Self {
             hw,
-            ranked,
-            extra_models,
+            hw_ready: false,
+            ranked: Vec::new(),
+            extra_models: Vec::new(),
             server_status: None,
-            selected_model_id,
-            selected_hf_repo,
-            selected_hf_file,
+            selected_model_id: String::new(),
+            selected_hf_repo: None,
+            selected_hf_file: None,
             endpoint_base,
             user_edited: false,
             search_query: String::new(),
@@ -141,14 +137,18 @@ impl LocalLlmPanel {
             runnable_only: false,
             busy_pulling: false,
             busy_searching: false,
+            busy_stopping: false,
             progress: None,
             notice: None,
             error: None,
             busy_refreshing_hw: false,
+            hydrate_started: false,
+            workspace_cfg_applied: false,
+            probe_seq: 0,
             last_search_query: String::new(),
             last_search_ids: BTreeSet::new(),
             probed_once: false,
-            cached_live_state: saved,
+            cached_live_state: None,
             cancel: Arc::new(AtomicBool::new(false)),
             tx,
             rx,
@@ -160,6 +160,7 @@ impl LocalLlmPanel {
         cfg: &WorkspaceLocalLlmConfig,
         active_model: Option<&str>,
     ) {
+        self.workspace_cfg_applied = true;
         let endpoint = cfg.endpoint_base.trim();
         self.endpoint_base = if endpoint.is_empty() {
             local_llm::default_endpoint_base(DEFAULT_LOCAL_LLM_PORT)
@@ -181,7 +182,6 @@ impl LocalLlmPanel {
 
         match cfg_repo {
             None => {
-                // External/custom loopback endpoint — never keep default HF catalog provenance.
                 self.selected_hf_repo = None;
                 self.selected_hf_file = None;
                 self.selected_model_id = active_trimmed.unwrap_or("").to_owned();
@@ -223,6 +223,7 @@ impl LocalLlmPanel {
         }
         self.server_status = None;
         self.probed_once = false;
+        self.probe_seq = self.probe_seq.wrapping_add(1);
     }
 
     pub fn selected_spec(&self) -> Option<LocalModelSpec> {
@@ -257,11 +258,15 @@ impl LocalLlmPanel {
     }
 
     pub fn rebuild_ranked(&mut self) {
+        if !self.hw_ready {
+            return;
+        }
         let active = self
             .server_status
             .as_ref()
             .filter(|s| s.healthy)
-            .and_then(|s| s.active_model.as_deref());
+            .and_then(|s| s.active_model.as_deref())
+            .or_else(|| self.cached_live_state.as_ref().map(|s| s.model_id.as_str()));
         self.ranked = local_llm::rank_models_for_hardware(&self.hw, &self.extra_models, active);
     }
 
@@ -303,15 +308,18 @@ impl LocalLlmPanel {
         let Ok(parsed) = url::Url::parse(&norm) else {
             return false;
         };
-        let port = parsed.port_or_known_default().unwrap_or(DEFAULT_LOCAL_LLM_PORT);
+        let port = parsed
+            .port_or_known_default()
+            .unwrap_or(DEFAULT_LOCAL_LLM_PORT);
         let path = parsed.path().trim_end_matches('/');
         port != DEFAULT_LOCAL_LLM_PORT || path != "/v1"
     }
 
+    /// Zero-subprocess keystroke handler: never spawns `ps`/`tasklist` while the user types.
     fn on_endpoint_edited(&mut self) {
         self.user_edited = true;
         self.server_status = None;
-        self.cached_live_state = local_llm::load_live_server_state();
+        self.probe_seq = self.probe_seq.wrapping_add(1);
         if self.is_non_managed_endpoint() {
             let had_hf = self.selected_hf_repo.is_some() || self.selected_hf_file.is_some();
             self.selected_hf_repo = None;
@@ -320,6 +328,41 @@ impl LocalLlmPanel {
                 self.selected_model_id.clear();
             }
         }
+    }
+
+    fn start_background_hydration(&mut self, ctx: &egui::Context) {
+        if self.hydrate_started {
+            return;
+        }
+        self.hydrate_started = true;
+        self.probed_once = true;
+        self.probe_seq = self.probe_seq.wrapping_add(1);
+        let seq = self.probe_seq;
+        let requested_endpoint = self.endpoint_base.clone();
+        let keep_endpoint = self.workspace_cfg_applied || self.user_edited;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let hw = LocalHardwareProfile::detect_cached();
+            let live_state = local_llm::load_live_server_state();
+            let probe_target = if keep_endpoint {
+                requested_endpoint
+            } else {
+                live_state
+                    .as_ref()
+                    .map(|s| s.endpoint_base.clone())
+                    .unwrap_or(requested_endpoint)
+            };
+            let status = local_llm::probe_server_blocking(&probe_target);
+            let final_live = status.state.clone().or(live_state);
+            let _ = tx.send(WorkerMsg::Hydrated {
+                seq,
+                hw,
+                status,
+                live_state: final_live,
+            });
+            ctx.request_repaint();
+        });
     }
 
     pub fn trigger_hw_refresh(&mut self, ctx: &egui::Context) {
@@ -338,6 +381,8 @@ impl LocalLlmPanel {
 
     pub fn trigger_probe(&mut self, ctx: &egui::Context) {
         self.probed_once = true;
+        self.probe_seq = self.probe_seq.wrapping_add(1);
+        let seq = self.probe_seq;
         let endpoint = self.endpoint_base.clone();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
@@ -347,7 +392,7 @@ impl LocalLlmPanel {
                 .state
                 .clone()
                 .or_else(local_llm::load_live_server_state);
-            let _ = tx.send(WorkerMsg::Probed(status, live_state));
+            let _ = tx.send(WorkerMsg::Probed(seq, status, live_state));
             ctx.request_repaint();
         });
     }
@@ -383,34 +428,41 @@ impl LocalLlmPanel {
     }
 
     pub fn trigger_pull_and_start(&mut self, ctx: &egui::Context) {
+        let norm_endpoint = match local_llm::normalize_loopback_endpoint_base(&self.endpoint_base) {
+            Ok(norm) => norm,
+            Err(err) => {
+                self.error = Some(err);
+                return;
+            }
+        };
         let Some(spec) = self.selected_spec() else {
             self.error = Some(
-                "Select a Hugging Face GGUF model from the list first (or connect to an external loopback server)."
+                "Select a Hugging Face GGUF model from the gallery first (or connect to an external loopback server)."
                     .into(),
             );
             return;
         };
-        let port = local_llm::normalize_loopback_endpoint_base(&self.endpoint_base)
+        let port = url::Url::parse(&norm_endpoint)
             .ok()
-            .and_then(|norm| url::Url::parse(&norm).ok())
             .and_then(|u| u.port())
             .unwrap_or(DEFAULT_LOCAL_LLM_PORT);
         self.busy_pulling = true;
         self.error = None;
         self.notice = None;
         self.progress = Some(PullProgress {
-            phase: "starting".into(),
-            message: format!("Preparing {}…", spec.display_name),
+            phase: "runtime".into(),
+            message: format!("Preparing runtime & {}…", spec.display_name),
             downloaded_bytes: 0,
             total_bytes: None,
             speed_bytes_per_sec: 0.0,
         });
         self.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.cancel.clone();
-        let hw = self.hw.clone();
+        let hw_opt = self.hw_ready.then(|| self.hw.clone());
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
+            let hw = hw_opt.unwrap_or_else(LocalHardwareProfile::detect_cached);
             let result = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -435,6 +487,10 @@ impl LocalLlmPanel {
     }
 
     pub fn trigger_stop(&mut self, ctx: &egui::Context) {
+        if self.busy_stopping {
+            return;
+        }
+        self.busy_stopping = true;
         self.error = None;
         let tx = self.tx.clone();
         let ctx = ctx.clone();
@@ -464,23 +520,132 @@ impl LocalLlmPanel {
         }
     }
 
+    fn cap_extra_models(&mut self) {
+        if self.extra_models.len() <= MAX_EXTRA_MODELS {
+            return;
+        }
+        let running_id = self
+            .server_status
+            .as_ref()
+            .and_then(|s| s.active_model.clone())
+            .or_else(|| self.cached_live_state.as_ref().map(|s| s.model_id.clone()));
+        let selected_id = self.selected_model_id.clone();
+        let last_ids = self.last_search_ids.clone();
+        let mut idx = 0usize;
+        while self.extra_models.len() > MAX_EXTRA_MODELS && idx < self.extra_models.len() {
+            let id = &self.extra_models[idx].model_id;
+            let pinned = id == &selected_id
+                || running_id.as_deref() == Some(id.as_str())
+                || last_ids.contains(id);
+            if !pinned {
+                self.extra_models.remove(idx);
+            } else {
+                idx += 1;
+            }
+        }
+        if self.extra_models.len() > MAX_EXTRA_MODELS {
+            let excess = self.extra_models.len() - MAX_EXTRA_MODELS;
+            self.extra_models.drain(0..excess);
+        }
+    }
+
     pub fn poll(&mut self, ctx: &egui::Context) -> bool {
-        if !self.probed_once {
+        if !self.hydrate_started {
+            self.start_background_hydration(ctx);
+        } else if !self.probed_once {
             self.trigger_probe(ctx);
         }
         let mut selection_changed = false;
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
+                WorkerMsg::Hydrated {
+                    seq,
+                    hw,
+                    status,
+                    live_state,
+                } => {
+                    self.hw = hw;
+                    self.hw_ready = true;
+                    if let Some(live) = live_state.as_ref() {
+                        if !self.workspace_cfg_applied && !self.user_edited {
+                            self.endpoint_base = live.endpoint_base.clone();
+                        }
+                        if !live.hf_repo.trim().is_empty()
+                            && !live.hf_file.trim().is_empty()
+                            && !self.extra_models.iter().any(|e| e.model_id == live.model_id)
+                        {
+                            self.extra_models.push(LocalModelSpec::custom_hf(
+                                Some(&live.model_id),
+                                &live.hf_repo,
+                                &live.hf_file,
+                                "Currently running managed local model",
+                            ));
+                        }
+                    }
+                    self.cached_live_state = live_state.clone();
+                    if seq == self.probe_seq {
+                        self.server_status = Some(status.clone());
+                    }
+                    self.rebuild_ranked();
+
+                    if !self.user_edited && self.selected_model_id.trim().is_empty() {
+                        if status.healthy && !status.managed {
+                            if let Some(first) = status
+                                .served_models
+                                .first()
+                                .or(status.active_model.as_ref())
+                            {
+                                self.selected_model_id = first.clone();
+                                self.selected_hf_repo = None;
+                                self.selected_hf_file = None;
+                                selection_changed = true;
+                            }
+                        } else if !self.workspace_cfg_applied {
+                            let default_pick = live_state
+                                .as_ref()
+                                .and_then(|s| self.ranked.iter().find(|m| m.spec.model_id == s.model_id))
+                                .or_else(|| self.ranked.iter().find(|m| m.is_suggested_best))
+                                .or_else(|| self.ranked.first())
+                                .map(|m| m.spec.clone());
+                            if let Some(spec) = default_pick {
+                                self.select_model(&spec);
+                                selection_changed = true;
+                            }
+                        }
+                    } else if let (Some(repo), cfg_file) =
+                        (self.selected_hf_repo.clone(), self.selected_hf_file.clone())
+                    {
+                        // Reconcile pre-hydration workspace selection with freshly ranked specs.
+                        if let Some(spec) = self
+                            .ranked
+                            .iter()
+                            .find(|m| {
+                                m.spec.model_id == self.selected_model_id
+                                    || (m.spec.hf_repo.eq_ignore_ascii_case(&repo)
+                                        && cfg_file
+                                            .as_deref()
+                                            .is_none_or(|f| m.spec.hf_file == f))
+                            })
+                            .map(|m| m.spec.clone())
+                        {
+                            self.select_model(&spec);
+                        }
+                    }
+                }
                 WorkerMsg::HardwareRefreshed(hw) => {
                     self.busy_refreshing_hw = false;
                     self.hw = hw;
+                    self.hw_ready = true;
                     self.rebuild_ranked();
                     self.notice = Some(format!(
                         "Hardware profile refreshed ({}).",
                         self.hw.accelerator.short_tag()
                     ));
                 }
-                WorkerMsg::Probed(status, live_state) => {
+                WorkerMsg::Probed(seq, status, live_state) => {
+                    if seq != self.probe_seq {
+                        continue;
+                    }
                     self.cached_live_state = live_state;
                     if status.healthy
                         && !status.managed
@@ -518,6 +683,7 @@ impl LocalLlmPanel {
                                     self.extra_models.push(item);
                                 }
                             }
+                            self.cap_extra_models();
                             self.rebuild_ranked();
                             self.notice = Some(if count == 0 {
                                 "No single-file GGUF models matched that Hugging Face query.".into()
@@ -548,13 +714,28 @@ impl LocalLlmPanel {
                             self.progress = None;
                             self.error = None;
                             self.notice = Some(format!(
-                                "Running {} on {} ({}, {}K ctx)",
+                                "Live: {} on :{} ({}, {}K ctx)",
                                 state.model_id,
-                                state.endpoint_base,
+                                state.port,
                                 state.accelerator,
                                 state.ctx_size / 1024
                             ));
+                            // Optimistic healthy status so `is_selected_running()` is immediately
+                            // true on the completion frame before the follow-up probe finishes.
+                            self.server_status = Some(LocalServerStatus {
+                                healthy: true,
+                                managed: true,
+                                endpoint_base: state.endpoint_base.clone(),
+                                active_model: Some(state.model_id.clone()),
+                                served_models: vec![state.model_id.clone()],
+                                state: Some(state.clone()),
+                                detail: format!(
+                                    "Managed llama-server live on :{}",
+                                    state.port
+                                ),
+                            });
                             self.cached_live_state = Some(state);
+                            self.rebuild_ranked();
                             selection_changed = true;
                             self.trigger_probe(ctx);
                         }
@@ -572,9 +753,11 @@ impl LocalLlmPanel {
                     }
                 }
                 WorkerMsg::StopFinished(res) => {
+                    self.busy_stopping = false;
                     match res {
                         Ok(true) => {
                             self.cached_live_state = None;
+                            self.server_status = None;
                             self.notice = Some("Stopped managed local LLM server.".into());
                         }
                         Ok(false) => {
@@ -591,54 +774,169 @@ impl LocalLlmPanel {
     }
 
     /// Render the Local LLM setup panel. Returns `true` if `selected_model_id` changed.
+    ///
+    /// - `max_list_height`: `Some(h)` wraps the model gallery in a bounded `ScrollArea`
+    ///   (used in Create Workspace); `None` renders inline with no nested `ScrollArea`
+    ///   (used inside the scrollable Settings modal).
+    /// - `standalone_cta`: `true` shows the inline `"Pull & Start Local LLM"` row;
+    ///   `false` delegates the primary action to the modal's unified pinned footer.
     pub fn show(
         &mut self,
         ui: &mut Ui,
         ctx: &egui::Context,
         editable: bool,
-        max_list_height: f32,
+        max_list_height: Option<f32>,
+        standalone_cta: bool,
     ) -> bool {
         let mut changed = self.poll(ctx);
         let p = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
 
-        // 1. Hardware Profile, Community Benchmark Baseline & Live Server Status Banner
-        let baseline_est = self
+        let selected_ranked = self
             .ranked
             .iter()
-            .find(|m| m.is_suggested_best)
-            .or_else(|| self.ranked.iter().find(|m| m.estimate.fit.runnable()))
-            .map(|m| m.estimate.clone());
+            .find(|m| m.spec.model_id == self.selected_model_id)
+            .cloned();
+        let baseline_est = selected_ranked
+            .as_ref()
+            .map(|m| m.estimate.clone())
+            .or_else(|| {
+                self.ranked
+                    .iter()
+                    .find(|m| m.is_suggested_best)
+                    .or_else(|| self.ranked.iter().find(|m| m.estimate.fit.runnable()))
+                    .map(|m| m.estimate.clone())
+            });
 
-        egui::Frame::new()
-            .fill(p.field)
+        // 1. WOW Hardware Instrument Plate + 2-Track VRAM/RAM Readiness Meter + Live Lifecycle Strip
+        let accel_tone = if !self.hw_ready {
+            p.teal
+        } else if self.hw.has_gpu() {
+            p.green
+        } else {
+            p.teal
+        };
+        let mut do_refresh = false;
+        let mut do_stop = false;
+        let plate_resp = egui::Frame::new()
+            .fill(p.panel)
             .stroke(Stroke::new(1.0_f32, p.border))
-            .corner_radius(7)
-            .inner_margin(egui::Margin::symmetric(10, 8))
+            .corner_radius(9)
+            .inner_margin(egui::Margin::symmetric(12, 10))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-                    let accel_tone = if self.hw.has_gpu() {
-                        p.green
-                    } else {
-                        p.teal
-                    };
-                    pill(ui, self.hw.accelerator.short_tag(), accel_tone, dark, p);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(self.hw.summary_line())
-                                .size(11.5)
-                                .strong()
-                                .color(p.text),
-                        )
-                        .wrap(),
-                    );
+
+                // Header row: vector accelerator emblem + rig label + right-pinned [Refresh]/[Stop]
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                        let managed_healthy = self
+                            .server_status
+                            .as_ref()
+                            .is_some_and(|s| s.managed && s.healthy);
+                        if managed_healthy {
+                            let stop_lbl = if self.busy_stopping {
+                                "Stopping…"
+                            } else {
+                                "Stop"
+                            };
+                            if ui
+                                .add_enabled_ui(
+                                    editable && !self.busy_pulling && !self.busy_stopping,
+                                    |ui| theme::tinted_btn(ui, stop_lbl, p.coral),
+                                )
+                                .inner
+                                .on_hover_text("Stop the managed local llama-server process")
+                                .clicked()
+                            {
+                                do_stop = true;
+                            }
+                        }
+                        let refresh_lbl = if self.busy_refreshing_hw {
+                            "Refreshing…"
+                        } else {
+                            "Refresh"
+                        };
+                        if ui
+                            .add_enabled_ui(
+                                editable && !self.busy_pulling && !self.busy_refreshing_hw,
+                                |ui| theme::ghost_btn(ui, refresh_lbl),
+                            )
+                            .inner
+                            .on_hover_text(
+                                "Re-detect local CPU/GPU hardware in the background and re-probe the loopback server.",
+                            )
+                            .clicked()
+                        {
+                            do_refresh = true;
+                        }
+                        if self.busy_refreshing_hw || !self.hw_ready {
+                            design::inline_calm_spinner(ui, 13.0_f32, accel_tone);
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0_f32;
+                            paint_accelerator_emblem(
+                                ui,
+                                self.hw.has_gpu(),
+                                accel_tone,
+                                p,
+                                dark,
+                            );
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0_f32;
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&self.hw.recommended_rig_label)
+                                                .size(13.0_f32)
+                                                .strong()
+                                                .color(p.text),
+                                        )
+                                        .truncate(),
+                                    );
+                                    if self.hw_ready {
+                                        design::pill_tag(
+                                            ui,
+                                            self.hw.accelerator.short_tag(),
+                                            accel_tone,
+                                            true,
+                                            false,
+                                        );
+                                    }
+                                });
+                                let subtitle = if self.hw_ready {
+                                    self.hw.summary_line()
+                                } else {
+                                    "Scanning CPU cores, system memory, and GPU compute backends…"
+                                        .to_owned()
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(subtitle).size(11.0_f32).color(p.muted),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        });
+                    });
                 });
+
+                // 2-Track Painted VRAM & System RAM Readiness Meter
+                if self.hw_ready {
+                    ui.add_space(8.0_f32);
+                    paint_memory_readiness_meter(
+                        ui,
+                        &self.hw,
+                        selected_ranked.as_ref(),
+                        p,
+                        dark,
+                    );
+                }
 
                 if let Some(est) = &baseline_est {
                     if !est.matched_profile.is_empty() {
-                        ui.add_space(3.0);
+                        ui.add_space(4.0_f32);
                         let src_suffix = if est.benchmark_source.is_empty() {
                             String::new()
                         } else {
@@ -650,77 +948,52 @@ impl LocalLlmPanel {
                         );
                         ui.add(
                             egui::Label::new(
-                                RichText::new(baseline_text).size(10.5).color(p.muted),
+                                RichText::new(baseline_text)
+                                    .size(10.5_f32)
+                                    .color(p.muted),
                             )
                             .wrap(),
                         )
                         .on_hover_text(
-                            "Token/s predictions come from published community llama-bench measurements for your detected hardware — no local benchmarking required. Once you run a model, locally measured tok/s replaces the estimate automatically.",
+                            "Token/s predictions come from published community llama-bench measurements for your detected hardware. Once you run a model, locally measured tok/s replaces the estimate automatically.",
                         );
                     }
                 }
 
-                ui.add_space(5.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-                    let (status_label, status_tone, is_external, detail) = match &self.server_status
-                    {
-                        Some(st) if st.healthy => {
-                            ("SERVER RUNNING", p.green, !st.managed, st.detail.as_str())
-                        }
-                        Some(st) => ("SERVER STOPPED", p.amber, false, st.detail.as_str()),
-                        None => ("CHECKING…", p.teal, false, "Probing loopback server…"),
-                    };
-                    pill(ui, status_label, status_tone, dark, p);
-                    if is_external {
-                        pill(ui, "EXTERNAL", p.teal, dark, p);
-                    }
-                    ui.add(
-                        egui::Label::new(RichText::new(detail).size(11.0).color(p.muted)).wrap(),
-                    );
-                    let refresh_lbl = if self.busy_refreshing_hw {
-                        "Refreshing…"
-                    } else {
-                        "Refresh"
-                    };
-                    if ui
-                        .add_enabled(
-                            editable && !self.busy_pulling && !self.busy_refreshing_hw,
-                            egui::Button::new(refresh_lbl)
-                                .wrap_mode(egui::TextWrapMode::Extend),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(
-                            "Re-detect local CPU/GPU hardware in the background and re-probe the loopback server.",
-                        )
-                        .clicked()
-                    {
-                        self.trigger_hw_refresh(ctx);
-                    }
-                    if self
-                        .server_status
-                        .as_ref()
-                        .is_some_and(|s| s.managed && s.healthy)
-                        && ui
-                            .add_enabled(
-                                editable && !self.busy_pulling,
-                                egui::Button::new("Stop server")
-                                    .wrap_mode(egui::TextWrapMode::Extend),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                    {
-                        self.trigger_stop(ctx);
-                    }
-                });
-            });
+                // Bottom Live Server Lifecycle Status Strip
+                ui.add_space(7.0_f32);
+                design::divider_h(ui);
+                ui.add_space(6.0_f32);
+                paint_server_lifecycle_strip(
+                    ui,
+                    self.server_status.as_ref(),
+                    &self.endpoint_base,
+                    p,
+                    dark,
+                );
+            })
+            .response;
+        design::specimen_card_chrome(
+            ui.painter(),
+            plate_resp.rect,
+            9.0_f32,
+            Some(accel_tone),
+            p,
+            dark,
+        );
+        if do_refresh {
+            self.trigger_hw_refresh(ctx);
+        }
+        if do_stop {
+            self.trigger_stop(ctx);
+        }
 
         // 1b. Prominent Unexposed Host GPU / CPU Fallback Notice
-        if self.hw.gpu_access_hint.is_some() || !self.hw.unexposed_host_gpus.is_empty() {
-            ui.add_space(6.0);
-            let banner_fill = p
-                .panel
-                .lerp_to_gamma(p.amber, if dark { 0.16 } else { 0.10 });
+        if self.hw_ready
+            && (self.hw.gpu_access_hint.is_some() || !self.hw.unexposed_host_gpus.is_empty())
+        {
+            ui.add_space(6.0_f32);
+            let banner_fill = p.wash(p.amber);
             egui::Frame::new()
                 .fill(banner_fill)
                 .stroke(Stroke::new(1.0_f32, p.border_for(p.amber)))
@@ -735,7 +1008,7 @@ impl LocalLlmPanel {
                         } else {
                             "CPU FALLBACK"
                         };
-                        pill(ui, tag, p.amber, dark, p);
+                        design::pill_tag(ui, tag, p.amber, true, true);
                         if !self.hw.unexposed_host_gpus.is_empty() {
                             let names = self
                                 .hw
@@ -755,7 +1028,7 @@ impl LocalLlmPanel {
                                     RichText::new(format!(
                                         "Detected on host: {names} — running in CPU mode"
                                     ))
-                                    .size(11.5)
+                                    .size(11.5_f32)
                                     .strong()
                                     .color(p.text),
                                 )
@@ -764,9 +1037,12 @@ impl LocalLlmPanel {
                         }
                     });
                     if let Some(hint) = &self.hw.gpu_access_hint {
-                        ui.add_space(3.0);
+                        ui.add_space(3.0_f32);
                         ui.add(
-                            egui::Label::new(RichText::new(hint).size(11.0).color(p.text)).wrap(),
+                            egui::Label::new(
+                                RichText::new(hint).size(11.0_f32).color(p.text),
+                            )
+                            .wrap(),
                         );
                     }
                 });
@@ -779,10 +1055,8 @@ impl LocalLlmPanel {
             .filter(|st| st.healthy && !st.managed)
             .cloned();
         if let Some(ext) = external_live {
-            ui.add_space(6.0);
-            let ext_fill = p
-                .panel
-                .lerp_to_gamma(p.teal, if dark { 0.11 } else { 0.06 });
+            ui.add_space(6.0_f32);
+            let ext_fill = p.wash(p.teal);
             egui::Frame::new()
                 .fill(ext_fill)
                 .stroke(Stroke::new(1.0_f32, p.border_for(p.teal)))
@@ -792,11 +1066,11 @@ impl LocalLlmPanel {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-                        pill(ui, "EXTERNAL SERVER", p.teal, dark, p);
+                        design::pill_tag(ui, "EXTERNAL SERVER", p.teal, true, true);
                         ui.label(
                             RichText::new(&ext.endpoint_base)
                                 .monospace()
-                                .size(11.5)
+                                .size(11.5_f32)
                                 .strong()
                                 .color(p.text),
                         );
@@ -806,17 +1080,17 @@ impl LocalLlmPanel {
                             } else {
                                 format!("{} served models", ext.served_models.len())
                             };
-                            ui.label(RichText::new(count_lbl).size(11.0).color(p.muted));
+                            ui.label(RichText::new(count_lbl).size(11.0_f32).color(p.muted));
                         }
                     });
                     if !ext.served_models.is_empty() {
-                        ui.add_space(4.0);
+                        ui.add_space(4.0_f32);
                         ui.label(
                             RichText::new("Served models (click to select):")
-                                .size(11.0)
+                                .size(11.0_f32)
                                 .color(p.muted),
                         );
-                        ui.add_space(3.0);
+                        ui.add_space(3.0_f32);
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
                             for served_id in &ext.served_models {
@@ -835,18 +1109,17 @@ impl LocalLlmPanel {
                             }
                         });
                     }
-                    ui.add_space(5.0);
-                    let custom_w = (ui.available_width() - 125.0).clamp(140.0, 280.0);
+                    ui.add_space(5.0_f32);
                     let mut custom_id = if self.selected_hf_repo.is_none() {
                         self.selected_model_id.clone()
                     } else {
                         String::new()
                     };
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0_f32;
                         ui.label(
                             RichText::new("Custom model ID:")
-                                .size(11.0)
+                                .size(11.0_f32)
                                 .color(p.muted),
                         );
                         if ui
@@ -854,7 +1127,7 @@ impl LocalLlmPanel {
                                 editable,
                                 egui::TextEdit::singleline(&mut custom_id)
                                     .hint_text("e.g. qwen3:8b or llama3.2:latest")
-                                    .desired_width(custom_w),
+                                    .desired_width(ui.available_width().max(100.0_f32)),
                             )
                             .changed()
                         {
@@ -865,127 +1138,216 @@ impl LocalLlmPanel {
                 });
         }
 
-        // 2. Suggested Best Model Callout
+        // 2. Suggested Best Model Spotlight with 1-click "Use & Start"
+        let endpoint_ok =
+            local_llm::normalize_loopback_endpoint_base(&self.endpoint_base).is_ok();
         if let Some(best) = self.ranked.iter().find(|m| m.is_suggested_best).cloned() {
-            ui.add_space(6.0);
-            egui::Frame::new()
-                .fill(
-                    p.panel
-                        .lerp_to_gamma(p.green, if dark { 0.12 } else { 0.07 }),
-                )
+            ui.add_space(7.0_f32);
+            let mut use_and_start_best = false;
+            let mut select_best_only = false;
+            let best_running = self
+                .server_status
+                .as_ref()
+                .is_some_and(|st| st.healthy && st.active_model.as_deref() == Some(best.spec.model_id.as_str()));
+            let best_resp = egui::Frame::new()
+                .fill(p.wash(p.green))
                 .stroke(Stroke::new(1.0_f32, p.border_for(p.green)))
-                .corner_radius(7)
-                .inner_margin(egui::Margin::symmetric(10, 8))
+                .corner_radius(8)
+                .inner_margin(egui::Margin::symmetric(11, 9))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-                        pill(ui, "SUGGESTED BEST", p.green, dark, p);
-                        ui.label(
-                            RichText::new(&best.spec.display_name)
-                                .size(12.5)
-                                .strong()
-                                .color(p.text),
-                        );
-                        let (tok_text, tok_tone) = if let Some(m) = best.measured_decode_tok_s {
-                            (format!("{m:.1} tok/s · Measured locally"), p.green)
-                        } else {
-                            (
-                                format!("~{:.1} tok/s", best.estimate.estimated_decode_tok_s),
-                                p.teal,
-                            )
-                        };
-                        let tooltip = benchmark_tooltip(&best);
-                        pill(ui, &tok_text, tok_tone, dark, p).on_hover_text(&tooltip);
-                        if self.selected_model_id != best.spec.model_id
-                            && ui
-                                .add_enabled(
-                                    editable,
-                                    egui::Button::new("Select best")
-                                        .wrap_mode(egui::TextWrapMode::Extend),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                        {
-                            self.select_model_from_user(&best.spec);
-                            changed = true;
-                        }
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0_f32;
+                            if best_running {
+                                design::pill_tag(ui, "LIVE NOW", p.green, true, true);
+                            } else if !self.is_non_managed_endpoint() {
+                                if ui
+                                    .add_enabled_ui(
+                                        editable && !self.busy_pulling && endpoint_ok,
+                                        |ui| theme::tinted_btn(ui, "Use & Start", p.green),
+                                    )
+                                    .inner
+                                    .on_hover_text(
+                                        "Select this recommended model and immediately pull & start llama-server.",
+                                    )
+                                    .clicked()
+                                {
+                                    use_and_start_best = true;
+                                }
+                            } else if self.selected_model_id != best.spec.model_id {
+                                if ui
+                                    .add_enabled_ui(editable, |ui| {
+                                        theme::tinted_btn(ui, "Select best", p.green)
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    select_best_only = true;
+                                }
+                            }
+                            ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                design::pill_tag(ui, "SUGGESTED BEST", p.green, true, false);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&best.spec.display_name)
+                                            .size(13.0_f32)
+                                            .strong()
+                                            .color(p.text),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        });
                     });
-                    ui.add_space(3.0);
+                    ui.add_space(3.0_f32);
+                    let tok_text = if let Some(m) = best.measured_decode_tok_s {
+                        format!("{m:.1} tok/s (measured)")
+                    } else {
+                        format!("~{:.1} tok/s", best.estimate.estimated_decode_tok_s)
+                    };
                     let provenance = provenance_inline(&best);
+                    let mem_unit = match best.estimate.fit {
+                        ExecutionFit::GpuOptimal => "VRAM",
+                        ExecutionFit::GpuPartial => "VRAM+RAM",
+                        ExecutionFit::CpuOptimal | ExecutionFit::CpuTight => "RAM",
+                        ExecutionFit::TooLarge => {
+                            if self.hw.has_gpu() {
+                                "VRAM/RAM"
+                            } else {
+                                "RAM"
+                            }
+                        }
+                    };
                     let meta = format!(
-                        "{:.2} GB · {} · {}K ctx · {provenance}",
+                        "{tok_text} · {:.1} GB weights · {:.1} GB {mem_unit} · {} · {}K ctx · {provenance}",
                         best.spec.size_gb(),
+                        best.estimate.required_memory_gb,
                         best.estimate.fit.label(),
                         best.estimate.recommended_ctx_size / 1024
                     );
                     ui.add(
-                        egui::Label::new(RichText::new(meta).size(11.0).color(p.muted)).wrap(),
+                        egui::Label::new(RichText::new(meta).size(11.0_f32).color(p.muted)).wrap(),
                     )
                     .on_hover_text(benchmark_tooltip(&best));
-                });
+                })
+                .response;
+            design::specimen_card_chrome(
+                ui.painter(),
+                best_resp.rect,
+                8.0_f32,
+                Some(p.green),
+                p,
+                dark,
+            );
+            if use_and_start_best {
+                self.select_model_from_user(&best.spec);
+                changed = true;
+                self.trigger_pull_and_start(ctx);
+            } else if select_best_only {
+                self.select_model_from_user(&best.spec);
+                changed = true;
+            }
         }
 
-        // 3. Hugging Face Search & Sort Controls
-        ui.add_space(6.0);
-        let search_w = (ui.available_width() - 165.0).clamp(140.0, 280.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-            let search_resp = ui.add_enabled(
-                editable && !self.busy_searching,
-                egui::TextEdit::singleline(&mut self.search_query)
-                    .hint_text("Filter or HF query / owner/repo / URL")
-                    .desired_width(search_w),
-            );
-            if search_resp.changed() && self.search_query.trim() != self.last_search_query {
-                self.last_search_ids.clear();
-            }
-            let enter_pressed =
-                search_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let has_query = !self.search_query.trim().is_empty();
-            if (enter_pressed
-                || ui
-                    .add_enabled(
-                        editable && !self.busy_searching && has_query,
-                        egui::Button::new(if self.busy_searching {
-                            "Searching HF…"
-                        } else {
-                            "Search HF Hub"
+        // 3. RTL-Anchored Hugging Face Search Row + Segmented Sort Bar
+        ui.add_space(7.0_f32);
+        let mut do_search = false;
+        let mut do_clear_search = false;
+        let has_query = !self.search_query.trim().is_empty();
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                if has_query
+                    && ui
+                        .add_enabled_ui(editable && !self.busy_searching, |ui| {
+                            theme::ghost_btn(ui, "Clear")
                         })
-                        .wrap_mode(egui::TextWrapMode::Extend),
-                    )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked())
-                && has_query
-            {
-                self.trigger_hf_search(ctx);
-            }
-            if has_query
-                && ui
-                    .add_enabled(
-                        editable && !self.busy_searching,
-                        egui::Button::new("Clear").wrap_mode(egui::TextWrapMode::Extend),
-                    )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .inner
+                        .clicked()
+                {
+                    do_clear_search = true;
+                }
+                if self.busy_searching {
+                    design::inline_calm_spinner(ui, 13.0_f32, p.accent);
+                }
+                let search_lbl = if self.busy_searching {
+                    "Searching…"
+                } else {
+                    "Search HF Hub"
+                };
+                if ui
+                    .add_enabled_ui(editable && !self.busy_searching && has_query, |ui| {
+                        theme::tinted_btn(ui, search_lbl, p.teal)
+                    })
+                    .inner
                     .clicked()
-            {
-                self.search_query.clear();
-                self.last_search_query.clear();
-                self.last_search_ids.clear();
-            }
+                {
+                    do_search = true;
+                }
+                let edit_w = ui.available_width().max(80.0_f32);
+                let search_resp = ui.add_enabled(
+                    editable && !self.busy_searching,
+                    egui::TextEdit::singleline(&mut self.search_query)
+                        .hint_text("Filter gallery or paste HF owner/repo / URL…")
+                        .desired_width(edit_w),
+                );
+                if search_resp.changed() && self.search_query.trim() != self.last_search_query {
+                    self.last_search_ids.clear();
+                }
+                if search_resp.lost_focus()
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    && has_query
+                {
+                    do_search = true;
+                }
+            });
         });
-        ui.add_space(4.0);
+        if do_clear_search {
+            self.search_query.clear();
+            self.last_search_query.clear();
+            self.last_search_ids.clear();
+        } else if do_search {
+            self.trigger_hf_search(ctx);
+        }
+
+        ui.add_space(5.0_f32);
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-            ui.selectable_value(&mut self.sort_mode, SortMode::Recommended, "Recommended");
-            ui.selectable_value(&mut self.sort_mode, SortMode::FastestTokS, "Best tok/s");
-            ui.selectable_value(&mut self.sort_mode, SortMode::HighestQuality, "Quality");
-            ui.selectable_value(&mut self.sort_mode, SortMode::Smallest, "Smallest");
-            ui.checkbox(&mut self.runnable_only, "Runnable only");
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+            design::segmented_tabs(
+                ui,
+                "local-llm-sort-tabs",
+                &mut self.sort_mode,
+                &[
+                    (SortMode::Recommended, "Recommended", None),
+                    (SortMode::FastestTokS, "Fastest", None),
+                    (SortMode::HighestQuality, "Quality", None),
+                    (SortMode::Smallest, "Smallest", None),
+                ],
+                None,
+            );
+            if toggle_chip(
+                ui,
+                if self.runnable_only {
+                    "✓ Runnable only"
+                } else {
+                    "Runnable only"
+                },
+                self.runnable_only,
+                editable,
+                p.green,
+                p,
+            )
+            .on_hover_text("Hide models that exceed your detected VRAM / RAM envelope")
+            .clicked()
+            {
+                self.runnable_only = !self.runnable_only;
+            }
         });
 
-        // 4. Hardware-Ranked Hugging Face Model List
-        ui.add_space(5.0);
+        // 4. Hardware-Ranked Hugging Face Model Specimen Gallery
+        ui.add_space(6.0_f32);
         let tokens = search_tokens(&self.search_query);
         let match_live_search_ids = !self.last_search_ids.is_empty()
             && self.search_query.trim() == self.last_search_query;
@@ -1051,214 +1413,77 @@ impl LocalLlmPanel {
         }
 
         let mut picked_spec: Option<LocalModelSpec> = None;
-        let capped_height = max_list_height.clamp(220.0, 340.0);
+        let hw_mem_cap = if self.hw.has_gpu() && self.hw.total_vram_gb > 0.0 {
+            self.hw.total_vram_gb.max(self.hw.ram_available_gb)
+        } else {
+            self.hw.ram_available_gb.max(self.hw.ram_total_gb).max(8.0)
+        };
+        let render_rows = |ui: &mut Ui, picked: &mut Option<LocalModelSpec>| {
+            if !self.hw_ready {
+                design::state_card(
+                    ui,
+                    design::StateKind::Loading,
+                    "Ranking Hugging Face GGUF models for your hardware…",
+                    "Inspecting CPU, RAM, and GPU memory bandwidth in the background.",
+                    |_| {},
+                );
+                return;
+            }
+            if indices.is_empty() {
+                design::state_card(
+                    ui,
+                    design::StateKind::Empty,
+                    "No matching GGUF models in gallery",
+                    "Click 'Search HF Hub' above to inspect any Hugging Face GGUF repository live.",
+                    |_| {},
+                );
+                return;
+            }
+            for &idx in &indices {
+                let m = &self.ranked[idx];
+                let selected = self.selected_model_id == m.spec.model_id;
+                if paint_model_specimen_row(ui, m, selected, editable, hw_mem_cap, p, dark) {
+                    *picked = Some(m.spec.clone());
+                }
+                ui.add_space(4.0_f32);
+            }
+        };
+
         egui::Frame::new()
             .fill(p.field)
             .stroke(Stroke::new(1.0_f32, p.border))
-            .corner_radius(7)
+            .corner_radius(8)
             .inner_margin(egui::Margin::same(6))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                egui::ScrollArea::vertical()
-                    .id_salt(ui.id().with("local-llm-model-scroll"))
-                    .min_scrolled_height(capped_height)
-                    .max_height(capped_height)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if indices.is_empty() {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(
-                                        "No local models match filter. Click 'Search HF Hub' to query Hugging Face live.",
-                                    )
-                                    .size(11.5)
-                                    .color(p.muted),
-                                )
-                                .wrap(),
-                            );
-                        }
-                        for idx in indices {
-                            let m = &self.ranked[idx];
-                            let selected = self.selected_model_id == m.spec.model_id;
-                            let runnable = m.estimate.fit.runnable();
-                            let base_fill = if selected {
-                                p.panel
-                                    .lerp_to_gamma(p.teal, if dark { 0.20 } else { 0.12 })
-                            } else {
-                                Color32::TRANSPARENT
-                            };
-                            let base_stroke = if selected {
-                                Stroke::new(1.0_f32, p.border_for(p.teal))
-                            } else {
-                                Stroke::new(0.75_f32, p.hairline)
-                            };
-
-                            ui.push_id(&m.spec.model_id, |ui| {
-                                let mut prepared = egui::Frame::new()
-                                    .fill(base_fill)
-                                    .stroke(base_stroke)
-                                    .corner_radius(5)
-                                    .inner_margin(egui::Margin::symmetric(8, 6))
-                                    .begin(ui);
-                                {
-                                    let ui = &mut prepared.content_ui;
-                                    ui.set_min_width(ui.available_width());
-                                    ui.style_mut().interaction.selectable_labels = false;
-
-                                    // Line 1: selection marker, model name, badges, fit, tok/s pill (all wrapping cleanly)
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 3.0);
-                                        let marker = if selected { "●" } else { "○" };
-                                        ui.label(
-                                            RichText::new(marker)
-                                                .strong()
-                                                .color(if selected {
-                                                    p.ink(p.teal)
-                                                } else {
-                                                    p.muted
-                                                }),
-                                        );
-                                        ui.label(
-                                            RichText::new(&m.spec.display_name)
-                                                .size(12.0)
-                                                .strong()
-                                                .color(if runnable { p.text } else { p.muted }),
-                                        );
-                                        if let Some(badge_txt) = &m.badge {
-                                            let tone = if m.is_suggested_best {
-                                                p.green
-                                            } else if badge_txt.contains("QUALITY") {
-                                                p.purple
-                                            } else {
-                                                p.teal
-                                            };
-                                            pill(ui, badge_txt, tone, dark, p);
-                                        }
-                                        if m.running {
-                                            pill(ui, "RUNNING", p.green, dark, p);
-                                        } else if m.downloaded {
-                                            pill(ui, "DOWNLOADED", p.teal, dark, p);
-                                        }
-                                        let fit_tone = match m.estimate.fit {
-                                            ExecutionFit::GpuOptimal => p.green,
-                                            ExecutionFit::CpuOptimal => p.teal,
-                                            ExecutionFit::GpuPartial | ExecutionFit::CpuTight => {
-                                                p.amber
-                                            }
-                                            ExecutionFit::TooLarge => p.coral,
-                                        };
-                                        pill(ui, m.estimate.fit.label(), fit_tone, dark, p);
-                                        if runnable {
-                                            let (tps_lbl, tps_tone) =
-                                                if let Some(meas) = m.measured_decode_tok_s {
-                                                    (
-                                                        format!("{meas:.1} tok/s · Measured"),
-                                                        p.green,
-                                                    )
-                                                } else {
-                                                    (
-                                                        format!(
-                                                            "~{:.1} tok/s",
-                                                            m.estimate.estimated_decode_tok_s
-                                                        ),
-                                                        p.teal,
-                                                    )
-                                                };
-                                            pill(ui, &tps_lbl, tps_tone, dark, p)
-                                                .on_hover_text(benchmark_tooltip(m));
-                                        }
-                                    });
-
-                                    // Line 2: compact technical metadata + benchmark provenance (or red TooLarge note)
-                                    ui.add_space(2.0);
-                                    let params = if m.spec.is_moe() {
-                                        format!(
-                                            "{:.1}B ({:.1}B active MoE)",
-                                            m.spec.total_params_b, m.spec.active_params_b
-                                        )
-                                    } else {
-                                        format!("{:.1}B", m.spec.total_params_b)
-                                    };
-                                    let mut detail_line = format!(
-                                        "{} · {} · {} · {:.2} GB · {}K ctx · {}",
-                                        m.spec.hf_repo,
-                                        m.spec.quant,
-                                        params,
-                                        m.spec.size_gb(),
-                                        m.estimate.recommended_ctx_size / 1024,
-                                        m.estimate.fit_note
-                                    );
-                                    if runnable {
-                                        let prov = provenance_inline(m);
-                                        if !prov.is_empty() {
-                                            detail_line.push_str(" · ");
-                                            detail_line.push_str(&prov);
-                                        }
-                                    }
-                                    let detail_color = if m.estimate.fit == ExecutionFit::TooLarge {
-                                        p.ink(p.coral)
-                                    } else {
-                                        p.muted
-                                    };
-                                    let detail_resp = ui.add(
-                                        egui::Label::new(
-                                            RichText::new(detail_line)
-                                                .size(10.5)
-                                                .color(detail_color),
-                                        )
-                                        .wrap()
-                                        .selectable(false),
-                                    );
-                                    if runnable {
-                                        detail_resp.on_hover_text(benchmark_tooltip(m));
-                                    }
-                                }
-
-                                let row_resp = prepared.allocate_space(ui);
-                                let mut interact = row_resp.interact(egui::Sense::click());
-                                if editable {
-                                    interact = interact.on_hover_cursor(egui::CursorIcon::PointingHand);
-                                    if !selected
-                                        && (interact.hovered()
-                                            || ui.rect_contains_pointer(row_resp.rect))
-                                    {
-                                        prepared.frame.fill = p.hover;
-                                        prepared.frame.stroke = Stroke::new(
-                                            1.0_f32,
-                                            p.border.lerp_to_gamma(p.muted, 0.45_f32),
-                                        );
-                                    }
-                                }
-                                prepared.paint(ui);
-
-                                if editable && interact.clicked() {
-                                    picked_spec = Some(m.spec.clone());
-                                }
-                            });
-                            ui.add_space(3.0);
-                        }
-                    });
+                if let Some(max_h) = max_list_height {
+                    let capped_height = max_h.clamp(220.0_f32, 340.0_f32);
+                    egui::ScrollArea::vertical()
+                        .id_salt(ui.id().with("local-llm-model-scroll"))
+                        .min_scrolled_height(capped_height)
+                        .max_height(capped_height)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| render_rows(ui, &mut picked_spec));
+                } else {
+                    render_rows(ui, &mut picked_spec);
+                }
             });
         if let Some(spec) = picked_spec {
             self.select_model_from_user(&spec);
             changed = true;
         }
 
-        // 5. TooLarge Warning + Pull & Start Action Row + Live Progress Bar
+        // 5. TooLarge Advisory Banner
         let selected_too_large_note = self
             .ranked
             .iter()
             .find(|m| m.spec.model_id == self.selected_model_id)
             .filter(|m| m.estimate.fit == ExecutionFit::TooLarge)
             .map(|m| m.estimate.fit_note.clone());
-
         if let Some(note) = &selected_too_large_note {
-            ui.add_space(6.0);
-            let warn_fill = p
-                .panel
-                .lerp_to_gamma(p.coral, if dark { 0.16 } else { 0.09 });
+            ui.add_space(6.0_f32);
             egui::Frame::new()
-                .fill(warn_fill)
+                .fill(p.wash(p.coral))
                 .stroke(Stroke::new(1.0_f32, p.border_for(p.coral)))
                 .corner_radius(7)
                 .inner_margin(egui::Margin::symmetric(10, 7))
@@ -1266,13 +1491,13 @@ impl LocalLlmPanel {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-                        pill(ui, "TOO LARGE FOR HARDWARE", p.coral, dark, p);
+                        design::pill_tag(ui, "EXCEEDS MEMORY", p.coral, true, true);
                         ui.add(
                             egui::Label::new(
                                 RichText::new(format!(
-                                    "{note}. Loading this model may fail or heavily swap."
+                                    "{note}. Loading this model may fail or swap heavily."
                                 ))
-                                .size(11.0)
+                                .size(11.0_f32)
                                 .color(p.text),
                             )
                             .wrap(),
@@ -1281,134 +1506,153 @@ impl LocalLlmPanel {
                 });
         }
 
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
-            let already_running = self.is_selected_running();
-            let has_hf_spec = self.selected_spec().is_some();
-            let btn_label = if self.busy_pulling {
-                if self.cancel.load(Ordering::Acquire) {
-                    "Cancelling…"
+        // 5b. Standalone Pull & Start Action Row (Create Workspace only; Settings uses modal footer)
+        if standalone_cta {
+            ui.add_space(7.0_f32);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+                let already_running = self.is_selected_running();
+                let has_hf_spec = self.selected_spec().is_some();
+                let btn_label = if self.busy_pulling {
+                    if self.cancel.load(Ordering::Acquire) {
+                        "Cancelling…"
+                    } else {
+                        "Pulling & starting…"
+                    }
+                } else if already_running {
+                    "Running selected model ✓"
                 } else {
-                    "Pulling & starting…"
+                    "Pull & Start Local LLM"
+                };
+                let pull_enabled = editable
+                    && !self.busy_pulling
+                    && !self.selected_model_id.trim().is_empty()
+                    && !already_running
+                    && has_hf_spec
+                    && endpoint_ok;
+                let hover_hint = if !endpoint_ok {
+                    "Enter a valid loopback URL (127.0.0.1 or localhost) first."
+                } else if !has_hf_spec {
+                    "External loopback model selected — managed Pull & Start applies to Hugging Face GGUF models."
+                } else {
+                    "Automatically installs llama-server (GPU if available, else CPU), pulls the selected GGUF from Hugging Face, and starts serving on loopback."
+                };
+                let btn_resp = ui
+                    .add_enabled_ui(pull_enabled, |ui| {
+                        theme::tinted_btn(ui, btn_label, p.accent)
+                    })
+                    .inner
+                    .on_hover_text(hover_hint)
+                    .on_disabled_hover_text(hover_hint);
+                if btn_resp.clicked() {
+                    self.trigger_pull_and_start(ctx);
                 }
-            } else if already_running {
-                "Running selected model ✓"
-            } else {
-                "Pull & Start Local LLM"
-            };
-            let pull_enabled = editable
-                && !self.busy_pulling
-                && !self.selected_model_id.trim().is_empty()
-                && !already_running
-                && has_hf_spec;
-            let hover_hint = if !has_hf_spec {
-                "External loopback model selected — managed Pull & Start applies to Hugging Face GGUF models."
-            } else {
-                "Automatically installs llama-server (GPU if available, else CPU), pulls the selected GGUF from Hugging Face, and starts serving on loopback."
-            };
-            let btn_resp = ui
-                .add_enabled(
-                    pull_enabled,
-                    egui::Button::new(RichText::new(btn_label).strong())
-                        .wrap_mode(egui::TextWrapMode::Extend),
-                )
-                .on_hover_text(hover_hint);
-            let btn_resp = if pull_enabled {
-                btn_resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-            } else {
-                btn_resp
-            };
-            if btn_resp.clicked() {
-                self.trigger_pull_and_start(ctx);
-            }
-            if self.busy_pulling
-                && ui
-                    .add_enabled(
-                        !self.cancel.load(Ordering::Acquire),
-                        egui::Button::new("Cancel").wrap_mode(egui::TextWrapMode::Extend),
+                let selected_display = if self.selected_model_id.trim().is_empty() {
+                    "(none)".to_owned()
+                } else {
+                    self.selected_model_id.clone()
+                };
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("Selected: {selected_display}"))
+                            .monospace()
+                            .size(11.0_f32)
+                            .color(p.muted),
                     )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-            {
+                    .wrap(),
+                );
+            });
+        }
+
+        // 5c. WOW 4-Stage Live Download & Startup Stepper Card
+        if let Some(prog) = self.progress.clone() {
+            ui.add_space(7.0_f32);
+            let cancelling = self.cancel.load(Ordering::Acquire);
+            if paint_download_progress_card(ui, &prog, cancelling, p, dark) {
                 self.cancel_pull();
             }
-            let selected_display = if self.selected_model_id.trim().is_empty() {
-                "(none)".to_owned()
-            } else {
-                self.selected_model_id.clone()
-            };
-            ui.add(
-                egui::Label::new(
-                    RichText::new(format!("Selected: {selected_display}"))
-                        .monospace()
-                        .size(11.0)
-                        .color(p.muted),
-                )
-                .wrap(),
-            );
-        });
-
-        if let Some(prog) = &self.progress {
-            ui.add_space(4.0);
-            if let Some(pct) = prog.pct() {
-                ui.horizontal(|ui| {
-                    let (spin_rect, _) = ui.allocate_exact_size(
-                        egui::Vec2::splat(14.0_f32),
-                        egui::Sense::hover(),
-                    );
-                    design::calm_spinner(ui, spin_rect, p.accent);
-                    ui.add(
-                        egui::ProgressBar::new(pct)
-                            .text(&prog.message)
-                            .animate(false),
-                    );
-                });
-            } else {
-                ui.horizontal(|ui| {
-                    let (spin_rect, _) = ui.allocate_exact_size(
-                        egui::Vec2::splat(14.0_f32),
-                        egui::Sense::hover(),
-                    );
-                    design::calm_spinner(ui, spin_rect, p.accent);
-                    ui.add(
-                        egui::Label::new(RichText::new(&prog.message).size(11.5).color(p.text))
-                            .wrap(),
-                    );
-                });
-            }
         }
+
+        // 5d. Calm Success / Status Notice
         if let Some(notice) = &self.notice {
-            ui.add_space(3.0);
+            ui.add_space(5.0_f32);
             ui.add(
                 egui::Label::new(
                     RichText::new(notice)
-                        .size(11.5)
+                        .size(11.5_f32)
                         .color(p.ink(p.green)),
                 )
                 .wrap(),
             );
         }
-        if let Some(err) = &self.error {
-            ui.add_space(3.0);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(err)
-                        .size(11.5)
-                        .color(p.ink(p.coral)),
-                )
-                .wrap(),
+
+        // 5e. WOW Structured Error Recovery Card
+        if let Some(err) = self.error.clone() {
+            ui.add_space(7.0_f32);
+            let (diag_title, diag_hint) = diagnose_local_llm_error(&err);
+            let detail_text = if diag_hint.is_empty() {
+                err.clone()
+            } else {
+                format!("{diag_hint}\n{err}")
+            };
+            let mut retry_clicked = false;
+            let mut reprobe_clicked = false;
+            let mut dismiss_clicked = false;
+            let can_retry = editable
+                && !self.busy_pulling
+                && endpoint_ok
+                && self.selected_spec().is_some();
+            design::state_card(
+                ui,
+                design::StateKind::Error,
+                diag_title,
+                &detail_text,
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                    if ui
+                        .add_enabled_ui(can_retry, |ui| {
+                            theme::tinted_btn(ui, "Retry", p.coral)
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        retry_clicked = true;
+                    }
+                    if ui
+                        .add_enabled_ui(editable && !self.busy_pulling, |ui| {
+                            theme::ghost_btn(ui, "Re-probe server")
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        reprobe_clicked = true;
+                    }
+                    if theme::ghost_btn(ui, "Copy").clicked() {
+                        ui.ctx().copy_text(err.clone());
+                    }
+                    if theme::ghost_btn(ui, "Dismiss").clicked() {
+                        dismiss_clicked = true;
+                    }
+                },
             );
+            if retry_clicked {
+                self.trigger_pull_and_start(ctx);
+            } else if reprobe_clicked {
+                self.error = None;
+                self.trigger_probe(ctx);
+            } else if dismiss_clicked {
+                self.error = None;
+            }
         }
 
         // 6. Advanced Local Endpoint Override (custom port / Ollama / LM Studio / vLLM)
-        ui.add_space(6.0);
+        ui.add_space(7.0_f32);
         ui.collapsing(
             "Advanced local endpoint (custom port / Ollama / LM Studio / vLLM)",
             |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
-                    ui.label(RichText::new("Presets:").size(11.0).color(p.muted));
+                    ui.label(RichText::new("Presets:").size(11.0_f32).color(p.muted));
                     for (label, url) in [
                         ("Managed (:18080)", "http://127.0.0.1:18080/v1"),
                         ("Ollama (:11434)", "http://127.0.0.1:11434/v1"),
@@ -1416,8 +1660,15 @@ impl LocalLlmPanel {
                         ("vLLM (:8000)", "http://127.0.0.1:8000/v1"),
                     ] {
                         let active = self.endpoint_base.trim().eq_ignore_ascii_case(url);
-                        if toggle_chip(ui, label, active, editable && !self.busy_pulling, p.teal, p)
-                            .clicked()
+                        if toggle_chip(
+                            ui,
+                            label,
+                            active,
+                            editable && !self.busy_pulling,
+                            p.teal,
+                            p,
+                        )
+                        .clicked()
                         {
                             self.endpoint_base = url.to_owned();
                             self.on_endpoint_edited();
@@ -1427,71 +1678,85 @@ impl LocalLlmPanel {
                     }
                 });
 
-                ui.add_space(5.0);
-                let url_w = (ui.available_width() - 150.0).clamp(140.0, 280.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-                    ui.label(RichText::new("Loopback base URL").size(11.5).color(p.muted));
-                    let url_resp = ui.add_enabled(
-                        editable && !self.busy_pulling,
-                        egui::TextEdit::singleline(&mut self.endpoint_base)
-                            .hint_text("http://127.0.0.1:18080/v1")
-                            .desired_width(url_w),
-                    );
-                    if url_resp.changed() {
-                        self.on_endpoint_edited();
-                        changed = true;
-                    }
-                    let enter =
-                        url_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if enter
-                        || ui
-                            .add_enabled(
-                                editable && !self.busy_pulling,
-                                egui::Button::new("Probe")
-                                    .wrap_mode(egui::TextWrapMode::Extend),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                ui.add_space(5.0_f32);
+                let mut do_probe = false;
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                        if ui
+                            .add_enabled_ui(editable && !self.busy_pulling, |ui| {
+                                theme::ghost_btn(ui, "Probe")
+                            })
+                            .inner
                             .clicked()
-                    {
-                        self.trigger_probe(ctx);
-                    }
+                        {
+                            do_probe = true;
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0_f32;
+                            ui.label(
+                                RichText::new("Loopback URL")
+                                    .size(11.5_f32)
+                                    .color(p.muted),
+                            );
+                            let url_resp = ui.add_enabled(
+                                editable && !self.busy_pulling,
+                                egui::TextEdit::singleline(&mut self.endpoint_base)
+                                    .hint_text("http://127.0.0.1:18080/v1")
+                                    .desired_width(ui.available_width().max(100.0_f32)),
+                            );
+                            if url_resp.changed() {
+                                self.on_endpoint_edited();
+                                changed = true;
+                            }
+                            if url_resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            {
+                                do_probe = true;
+                            }
+                        });
+                    });
                 });
+                if do_probe {
+                    self.trigger_probe(ctx);
+                }
 
                 if let Err(err) =
                     local_llm::normalize_loopback_endpoint_base(&self.endpoint_base)
                 {
-                    ui.add_space(3.0);
+                    ui.add_space(3.0_f32);
                     ui.add(
                         egui::Label::new(
-                            RichText::new(err).size(11.0).color(p.ink(p.coral)),
+                            RichText::new(err).size(11.0_f32).color(p.ink(p.coral)),
                         )
                         .wrap(),
                     );
                 }
 
-                // When targeting a non-managed endpoint that isn't live yet, still let users enter a model ID.
                 let ext_card_visible = self
                     .server_status
                     .as_ref()
                     .is_some_and(|st| st.healthy && !st.managed);
                 if !ext_card_visible && self.is_non_managed_endpoint() {
-                    ui.add_space(5.0);
-                    let model_w = (ui.available_width() - 140.0).clamp(140.0, 280.0);
+                    ui.add_space(5.0_f32);
                     let mut ext_model = if self.selected_hf_repo.is_none() {
                         self.selected_model_id.clone()
                     } else {
                         String::new()
                     };
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-                        ui.label(RichText::new("External model ID").size(11.5).color(p.muted));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                        ui.label(
+                            RichText::new("External model ID")
+                                .size(11.5_f32)
+                                .color(p.muted),
+                        );
                         if ui
                             .add_enabled(
                                 editable,
                                 egui::TextEdit::singleline(&mut ext_model)
                                     .hint_text("e.g. qwen3:8b or llama3.2:latest")
-                                    .desired_width(model_w),
+                                    .desired_width(ui.available_width().max(100.0_f32)),
                             )
                             .changed()
                         {
@@ -1501,13 +1766,13 @@ impl LocalLlmPanel {
                     });
                 }
 
-                ui.add_space(3.0);
+                ui.add_space(3.0_f32);
                 ui.add(
                     egui::Label::new(
                         RichText::new(
                             "Must remain on loopback (127.0.0.1 or localhost). Existing llama-server, Ollama, LM Studio, or vLLM endpoints on localhost also work here.",
                         )
-                        .size(10.5)
+                        .size(10.5_f32)
                         .color(p.muted),
                     )
                     .wrap(),
@@ -1516,6 +1781,789 @@ impl LocalLlmPanel {
         );
 
         changed
+    }
+}
+
+/// Vector accelerator emblem: silicon GPU die with pins for GPU rigs, precision core grid for CPU.
+fn paint_accelerator_emblem(
+    ui: &mut Ui,
+    is_gpu: bool,
+    tone: Color32,
+    p: theme::Palette,
+    dark: bool,
+) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(30.0_f32), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let painter = ui.painter();
+    let well = p.wash(tone);
+    let ink = p.ink_on(tone, well);
+    painter.rect(
+        rect,
+        7.0_f32,
+        well,
+        Stroke::new(1.0_f32, p.border_for(tone)),
+        egui::StrokeKind::Inside,
+    );
+    let c = rect.center();
+    if is_gpu {
+        // Stylized silicon GPU die + corner pins + compute core diamond
+        let die = Rect::from_center_size(c, Vec2::splat(13.0_f32));
+        painter.rect(
+            die,
+            2.5_f32,
+            ink.gamma_multiply(if dark { 0.20_f32 } else { 0.14_f32 }),
+            Stroke::new(1.25_f32, ink),
+            egui::StrokeKind::Inside,
+        );
+        let pin = Stroke::new(1.1_f32, ink.gamma_multiply(0.85_f32));
+        for offset in [-3.5_f32, 0.0_f32, 3.5_f32] {
+            painter.line_segment(
+                [Pos2::new(c.x + offset, die.top() - 3.0_f32), Pos2::new(c.x + offset, die.top())],
+                pin,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x + offset, die.bottom()), Pos2::new(c.x + offset, die.bottom() + 3.0_f32)],
+                pin,
+            );
+            painter.line_segment(
+                [Pos2::new(die.left() - 3.0_f32, c.y + offset), Pos2::new(die.left(), c.y + offset)],
+                pin,
+            );
+            painter.line_segment(
+                [Pos2::new(die.right(), c.y + offset), Pos2::new(die.right() + 3.0_f32, c.y + offset)],
+                pin,
+            );
+        }
+        let d = 3.0_f32;
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                Pos2::new(c.x, c.y - d),
+                Pos2::new(c.x + d, c.y),
+                Pos2::new(c.x, c.y + d),
+                Pos2::new(c.x - d, c.y),
+            ],
+            ink,
+            Stroke::NONE,
+        ));
+    } else {
+        // Clean 2×2 multi-core CPU grid
+        let cell = 4.5_f32;
+        let step = 3.2_f32;
+        for dx in [-step, step] {
+            for dy in [-step, step] {
+                let r = Rect::from_center_size(Pos2::new(c.x + dx, c.y + dy), Vec2::splat(cell));
+                painter.rect(
+                    r,
+                    1.2_f32,
+                    ink.gamma_multiply(if dark { 0.22_f32 } else { 0.16_f32 }),
+                    Stroke::new(1.1_f32, ink),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+    }
+}
+
+/// 2-track painted VRAM & System RAM Readiness Meter overlaying the selected model's memory footprint.
+fn paint_memory_readiness_meter(
+    ui: &mut Ui,
+    hw: &LocalHardwareProfile,
+    selected: Option<&RankedLocalModel>,
+    p: theme::Palette,
+    dark: bool,
+) {
+    let req_gb = selected.map(|m| m.estimate.required_memory_gb).unwrap_or(0.0);
+    let gpu_pct = selected.map(|m| m.estimate.gpu_offload_pct).unwrap_or(0);
+    let fit = selected.map(|m| m.estimate.fit);
+
+    let paint_track = |ui: &mut Ui,
+                       label: &str,
+                       used_gb: f64,
+                       cap_gb: f64,
+                       right_note: &str,
+                       tone: Color32| {
+        let ratio = if cap_gb > 0.05 {
+            (used_gb / cap_gb) as f32
+        } else {
+            0.0_f32
+        };
+        let fill_frac = ratio.clamp(0.0_f32, 1.0_f32);
+        let overflow = ratio > 1.0_f32;
+        let bar_col = if overflow { p.coral } else { tone };
+        let bar_ink = p.ink(bar_col);
+
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 3.0_f32;
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(right_note)
+                            .monospace()
+                            .size(10.5_f32)
+                            .color(if overflow { p.ink(p.coral) } else { p.muted }),
+                    );
+                    ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(label)
+                                .monospace()
+                                .size(10.5_f32)
+                                .strong()
+                                .color(p.text),
+                        );
+                    });
+                });
+            });
+            let w = ui.available_width().max(40.0_f32);
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 7.0_f32), Sense::hover());
+            let painter = ui.painter();
+            let track_bg = if dark { p.plinth } else { p.header };
+            painter.rect(
+                rect,
+                3.5_f32,
+                track_bg,
+                Stroke::new(0.75_f32, p.hairline),
+                egui::StrokeKind::Inside,
+            );
+            if fill_frac > 0.005_f32 {
+                let fill_w = (rect.width() * fill_frac).max(6.0_f32).min(rect.width());
+                let fill_rect =
+                    Rect::from_min_size(rect.min, egui::vec2(fill_w, rect.height()));
+                painter.rect_filled(fill_rect, 3.5_f32, bar_ink);
+            }
+        });
+    };
+
+    let has_vram = hw.has_gpu() && hw.total_vram_gb > 0.0;
+    let vram_used = if has_vram {
+        req_gb * (f64::from(gpu_pct) / 100.0)
+    } else {
+        0.0
+    };
+    let ram_used = if has_vram {
+        (req_gb - vram_used).max(0.0)
+    } else {
+        req_gb
+    };
+    let ram_cap = hw.ram_available_gb.max(hw.ram_total_gb).max(1.0);
+
+    let vram_tone = match fit {
+        Some(ExecutionFit::GpuOptimal) => p.green,
+        Some(ExecutionFit::GpuPartial) => p.amber,
+        Some(ExecutionFit::TooLarge) => p.coral,
+        _ => p.green,
+    };
+    let ram_tone = match fit {
+        Some(ExecutionFit::CpuOptimal | ExecutionFit::GpuOptimal) => p.green,
+        Some(ExecutionFit::CpuTight | ExecutionFit::GpuPartial) => p.amber,
+        Some(ExecutionFit::TooLarge) => p.coral,
+        None => p.teal,
+    };
+
+    let vram_note = if req_gb > 0.0 {
+        format!(
+            "{vram_used:.1}/{:.0} GB · {gpu_pct}% GPU",
+            hw.total_vram_gb
+        )
+    } else {
+        format!("{:.0} GB VRAM", hw.total_vram_gb)
+    };
+    let ram_note = if req_gb > 0.0 {
+        format!(
+            "{ram_used:.1}/{:.1} GB free ({:.0} GB)",
+            hw.ram_available_gb, hw.ram_total_gb
+        )
+    } else {
+        format!("{:.1}/{:.0} GB free", hw.ram_available_gb, hw.ram_total_gb)
+    };
+
+    let avail_w = ui.available_width();
+    if has_vram && avail_w >= 440.0_f32 {
+        let gutter = 22.0_f32;
+        let col_w = ((avail_w - gutter) * 0.5_f32).floor().max(120.0_f32);
+        let prev_spacing_x = ui.spacing().item_spacing.x;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0_f32;
+            let left_resp = ui.allocate_ui_with_layout(
+                egui::vec2(col_w, 0.0_f32),
+                egui::Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = prev_spacing_x;
+                    ui.set_width(col_w);
+                    paint_track(
+                        ui,
+                        "VRAM",
+                        vram_used,
+                        hw.total_vram_gb,
+                        &vram_note,
+                        vram_tone,
+                    );
+                },
+            );
+            let (gutter_rect, _) =
+                ui.allocate_exact_size(egui::vec2(gutter, 1.0_f32), Sense::hover());
+            let right_resp = ui.allocate_ui_with_layout(
+                egui::vec2(col_w, 0.0_f32),
+                egui::Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = prev_spacing_x;
+                    ui.set_width(col_w);
+                    paint_track(
+                        ui,
+                        "SYSTEM RAM",
+                        ram_used,
+                        ram_cap,
+                        &ram_note,
+                        ram_tone,
+                    );
+                },
+            );
+            let top = left_resp
+                .response
+                .rect
+                .top()
+                .min(right_resp.response.rect.top())
+                + 1.0_f32;
+            let bottom = left_resp
+                .response
+                .rect
+                .bottom()
+                .max(right_resp.response.rect.bottom())
+                - 1.0_f32;
+            if bottom > top {
+                let div_x = gutter_rect.center().x.round() + 0.5_f32;
+                ui.painter().line_segment(
+                    [Pos2::new(div_x, top), Pos2::new(div_x, bottom)],
+                    Stroke::new(1.0_f32, p.hairline),
+                );
+            }
+        });
+    } else {
+        if has_vram {
+            paint_track(ui, "VRAM", vram_used, hw.total_vram_gb, &vram_note, vram_tone);
+            ui.add_space(5.0_f32);
+        }
+        paint_track(ui, "SYSTEM RAM", ram_used, ram_cap, &ram_note, ram_tone);
+    }
+}
+
+/// Calm bottom lifecycle strip on the Hardware Instrument Plate.
+fn paint_server_lifecycle_strip(
+    ui: &mut Ui,
+    status: Option<&LocalServerStatus>,
+    endpoint_base: &str,
+    p: theme::Palette,
+    _dark: bool,
+) {
+    let (dot_tone, label, detail_items): (Color32, &str, Vec<String>) = match status {
+        Some(st) if st.healthy => {
+            let mut items = Vec::new();
+            if let Some(model) = st.active_model.as_deref().filter(|s| !s.is_empty()) {
+                items.push(model.to_owned());
+            }
+            if let Some(ms) = &st.state {
+                items.push(format!(":{}", ms.port));
+                items.push(format!("{}K ctx", ms.ctx_size / 1024));
+                if ms.gpu_layers > 0 {
+                    items.push(format!("{} GPU layers", ms.gpu_layers));
+                } else {
+                    items.push(format!("{} CPU threads", ms.threads));
+                }
+            } else if let Ok(parsed) = url::Url::parse(&st.endpoint_base) {
+                if let Some(port) = parsed.port_or_known_default() {
+                    items.push(format!(":{port}"));
+                }
+            }
+            let lbl = if st.managed { "LIVE" } else { "EXTERNAL LIVE" };
+            (p.green, lbl, items)
+        }
+        Some(st) => {
+            let port = url::Url::parse(endpoint_base)
+                .ok()
+                .and_then(|u| u.port_or_known_default())
+                .unwrap_or(DEFAULT_LOCAL_LLM_PORT);
+            (p.amber, "STOPPED", vec![format!(":{port}"), st.detail.clone()])
+        }
+        None => (p.teal, "PROBING", vec!["Checking loopback endpoint…".to_owned()]),
+    };
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 3.0);
+        let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0_f32), Sense::hover());
+        let dot_ink = p.ink(dot_tone);
+        ui.painter()
+            .circle_filled(dot_rect.center(), 4.5_f32, dot_ink.gamma_multiply(0.24_f32));
+        ui.painter().circle_filled(dot_rect.center(), 2.6_f32, dot_ink);
+        ui.label(
+            RichText::new(label)
+                .monospace()
+                .size(10.5_f32)
+                .strong()
+                .color(dot_ink),
+        );
+        for item in detail_items {
+            ui.label(RichText::new("·").size(11.0_f32).color(p.muted));
+            ui.add(
+                egui::Label::new(
+                    RichText::new(item)
+                        .monospace()
+                        .size(10.5_f32)
+                        .color(p.muted),
+                )
+                .wrap(),
+            );
+        }
+    });
+}
+
+/// Structured, pill-free 2-column model specimen row with inline 4px memory-fit bar
+/// and right-aligned tok/s telemetry. Returns `true` when clicked.
+fn paint_model_specimen_row(
+    ui: &mut Ui,
+    m: &RankedLocalModel,
+    selected: bool,
+    editable: bool,
+    hw_mem_cap: f64,
+    p: theme::Palette,
+    dark: bool,
+) -> bool {
+    let runnable = m.estimate.fit.runnable();
+    let fit_tone = match m.estimate.fit {
+        ExecutionFit::GpuOptimal => p.green,
+        ExecutionFit::CpuOptimal => p.teal,
+        ExecutionFit::GpuPartial | ExecutionFit::CpuTight => p.amber,
+        ExecutionFit::TooLarge => p.coral,
+    };
+    let fit_short = match m.estimate.fit {
+        ExecutionFit::GpuOptimal => "100% VRAM",
+        ExecutionFit::GpuPartial => "Hybrid GPU",
+        ExecutionFit::CpuOptimal => "CPU RAM",
+        ExecutionFit::CpuTight => "Tight RAM",
+        ExecutionFit::TooLarge => "Too large",
+    };
+
+    let base_fill = if selected {
+        p.wash(p.teal)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let base_stroke = if selected {
+        Stroke::new(1.1_f32, p.border_for(p.teal))
+    } else {
+        Stroke::new(0.75_f32, p.hairline)
+    };
+
+    ui.push_id(&m.spec.model_id, |ui| {
+        let mut prepared = egui::Frame::new()
+            .fill(base_fill)
+            .stroke(base_stroke)
+            .corner_radius(6)
+            .inner_margin(egui::Margin::symmetric(9, 7))
+            .begin(ui);
+        {
+            let ui = &mut prepared.content_ui;
+            ui.set_min_width(ui.available_width());
+            ui.style_mut().interaction.selectable_labels = false;
+
+            let show_two_col = ui.available_width() >= 330.0_f32;
+            let right_col_w = 104.0_f32;
+            let draw_telemetry_lane = |ui: &mut Ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0_f32;
+                    let (tps_text, tps_col) = if !runnable {
+                        ("Exceeds RAM".to_owned(), p.ink(p.coral))
+                    } else if let Some(meas) = m.measured_decode_tok_s {
+                        (format!("{meas:.1} tok/s ✓"), p.ink(p.green))
+                    } else {
+                        (
+                            format!("~{:.1} tok/s", m.estimate.estimated_decode_tok_s),
+                            p.text,
+                        )
+                    };
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(tps_text)
+                                .monospace()
+                                .size(11.5_f32)
+                                .strong()
+                                .color(tps_col),
+                        );
+                    });
+                    // Inline 4px memory-fit bar
+                    let bar_w = ui.available_width().max(48.0_f32);
+                    let (bar_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(bar_w, 4.0_f32), Sense::hover());
+                    let track_bg = if dark { p.plinth } else { p.header };
+                    ui.painter().rect_filled(bar_rect, 2.0_f32, track_bg);
+                    let ratio = if hw_mem_cap > 0.1 {
+                        (m.estimate.required_memory_gb / hw_mem_cap) as f32
+                    } else {
+                        0.0_f32
+                    };
+                    let fill_w = (bar_rect.width() * ratio.clamp(0.08_f32, 1.0_f32))
+                        .min(bar_rect.width());
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(bar_rect.min, egui::vec2(fill_w, bar_rect.height())),
+                        2.0_f32,
+                        p.ink(fit_tone),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{fit_short} · {:.1} GB",
+                                m.estimate.required_memory_gb
+                            ))
+                            .monospace()
+                            .size(9.5_f32)
+                            .color(if runnable { p.muted } else { p.ink(p.coral) }),
+                        );
+                    });
+                });
+            };
+
+            let draw_identity_lane = |ui: &mut Ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0_f32;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
+                        let marker = if selected { "●" } else { "○" };
+                        ui.label(
+                            RichText::new(marker)
+                                .strong()
+                                .color(if selected { p.ink(p.teal) } else { p.muted }),
+                        );
+                        ui.label(
+                            RichText::new(&m.spec.display_name)
+                                .size(12.5_f32)
+                                .strong()
+                                .color(if runnable { p.text } else { p.muted }),
+                        );
+                        // At most ONE calm inline state micro-label (zero multi-pill clutter)
+                        if m.running {
+                            design::pill_tag(ui, "LIVE", p.green, true, true);
+                        } else if m.is_suggested_best {
+                            design::pill_tag(ui, "BEST", p.green, true, false);
+                        } else if m.downloaded {
+                            design::pill_tag(ui, "CACHED", p.teal, true, false);
+                        }
+                    });
+                    let params = if m.spec.is_moe() {
+                        format!(
+                            "{:.1}B ({:.1}B MoE)",
+                            m.spec.total_params_b, m.spec.active_params_b
+                        )
+                    } else {
+                        format!("{:.1}B", m.spec.total_params_b)
+                    };
+                    let mut detail_line = format!(
+                        "{} · {} · {} · {}K ctx",
+                        m.spec.hf_repo,
+                        m.spec.quant,
+                        params,
+                        m.estimate.recommended_ctx_size / 1024
+                    );
+                    if !runnable {
+                        detail_line.push_str(" · ");
+                        detail_line.push_str(&m.estimate.fit_note);
+                    } else {
+                        let prov = provenance_inline(m);
+                        if !prov.is_empty() {
+                            detail_line.push_str(" · ");
+                            detail_line.push_str(&prov);
+                        }
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(detail_line)
+                                .size(10.5_f32)
+                                .color(if runnable { p.muted } else { p.ink(p.coral) }),
+                        )
+                        .wrap()
+                        .selectable(false),
+                    );
+                });
+            };
+
+            if show_two_col {
+                let avail = ui.available_width();
+                let left_w = (avail - right_col_w - 10.0_f32).max(120.0_f32);
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0_f32;
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(left_w, 0.0_f32),
+                        egui::Layout::top_down(Align::LEFT),
+                        draw_identity_lane,
+                    );
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(right_col_w, 0.0_f32),
+                        egui::Layout::top_down(Align::RIGHT),
+                        draw_telemetry_lane,
+                    );
+                });
+            } else {
+                draw_identity_lane(ui);
+                ui.add_space(4.0_f32);
+                draw_telemetry_lane(ui);
+            }
+        }
+
+        let row_resp = prepared.allocate_space(ui);
+        let mut interact = ui.interact(
+            row_resp.rect,
+            ui.id().with("specimen-row-click"),
+            Sense::click(),
+        );
+        if editable {
+            interact = interact.on_hover_cursor(egui::CursorIcon::PointingHand);
+            if !selected && (interact.hovered() || ui.rect_contains_pointer(row_resp.rect)) {
+                prepared.frame.fill = p.hover;
+                prepared.frame.stroke = Stroke::new(
+                    1.0_f32,
+                    p.border.lerp_to_gamma(p.muted, 0.45_f32),
+                );
+            }
+        }
+        prepared.paint(ui);
+        interact = interact.on_hover_text(benchmark_tooltip(m));
+        editable && interact.clicked()
+    })
+    .inner
+}
+
+/// 4-stage live download & server startup stepper card. Returns `true` when Cancel is clicked.
+fn paint_download_progress_card(
+    ui: &mut Ui,
+    prog: &PullProgress,
+    cancelling: bool,
+    p: theme::Palette,
+    dark: bool,
+) -> bool {
+    let phase_l = prog.phase.to_ascii_lowercase();
+    let msg_l = prog.message.to_ascii_lowercase();
+    let active_stage: usize = if phase_l.contains("live") || phase_l.contains("ready") {
+        3
+    } else if phase_l.contains("server")
+        || phase_l.contains("start")
+        || phase_l.contains("boot")
+        || phase_l.contains("health")
+        || msg_l.contains("starting llama")
+        || msg_l.contains("waiting for")
+    {
+        2
+    } else if phase_l.contains("model")
+        || phase_l.contains("download")
+        || phase_l.contains("gguf")
+        || prog.total_bytes.is_some()
+        || prog.downloaded_bytes > 0
+    {
+        1
+    } else {
+        0
+    };
+
+    let mut cancel_clicked = false;
+    let card_resp = egui::Frame::new()
+        .fill(p.wash(p.accent))
+        .stroke(Stroke::new(1.0_f32, p.border_for(p.accent)))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+
+            // 4-Stage Stepper Header
+            let stages = [
+                ("01", "Runtime"),
+                ("02", "Model GGUF"),
+                ("03", "Server"),
+                ("04", "Live"),
+            ];
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 3.0);
+                for (idx, (num, title)) in stages.iter().enumerate() {
+                    if idx > 0 {
+                        ui.label(RichText::new("→").size(10.5_f32).color(p.muted));
+                    }
+                    let done = idx < active_stage;
+                    let current = idx == active_stage;
+                    if done {
+                        ui.label(
+                            RichText::new(format!("✓ {title}"))
+                                .monospace()
+                                .size(10.5_f32)
+                                .strong()
+                                .color(p.ink(p.green)),
+                        );
+                    } else if current {
+                        design::inline_calm_spinner(ui, 11.0_f32, p.accent);
+                        ui.label(
+                            RichText::new(format!("{num} {title}"))
+                                .monospace()
+                                .size(10.5_f32)
+                                .strong()
+                                .color(p.ink(p.accent)),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(format!("{num} {title}"))
+                                .monospace()
+                                .size(10.5_f32)
+                                .color(p.muted),
+                        );
+                    }
+                }
+            });
+
+            ui.add_space(7.0_f32);
+
+            // Custom 8px Painted Progress Track
+            let track_w = ui.available_width().max(60.0_f32);
+            let (track_rect, _) =
+                ui.allocate_exact_size(egui::vec2(track_w, 8.0_f32), Sense::hover());
+            let painter = ui.painter();
+            let track_bg = if dark { p.plinth } else { p.panel };
+            painter.rect(
+                track_rect,
+                4.0_f32,
+                track_bg,
+                Stroke::new(0.75_f32, p.hairline),
+                egui::StrokeKind::Inside,
+            );
+            let fill_col = p.ink(if cancelling { p.amber } else { p.accent });
+            if let Some(pct) = prog.pct() {
+                let fill_w = (track_rect.width() * pct).max(6.0_f32).min(track_rect.width());
+                let fill_rect =
+                    Rect::from_min_size(track_rect.min, egui::vec2(fill_w, track_rect.height()));
+                painter.rect_filled(fill_rect, 4.0_f32, fill_col);
+                if fill_rect.width() > 8.0_f32 {
+                    painter.line_segment(
+                        [
+                            Pos2::new(fill_rect.left() + 3.0_f32, fill_rect.top() + 1.2_f32),
+                            Pos2::new(fill_rect.right() - 3.0_f32, fill_rect.top() + 1.2_f32),
+                        ],
+                        Stroke::new(1.0_f32, p.specular),
+                    );
+                }
+            } else {
+                // Calm stage-weighted indeterminate bar (driven by the active spinner repaint cadence)
+                let stage_frac = ((active_stage as f32) + 0.5_f32) / 4.0_f32;
+                let fill_w = (track_rect.width() * stage_frac).clamp(16.0_f32, track_rect.width());
+                let fill_rect =
+                    Rect::from_min_size(track_rect.min, egui::vec2(fill_w, track_rect.height()));
+                painter.rect_filled(fill_rect, 4.0_f32, fill_col.gamma_multiply(0.72_f32));
+            }
+
+            ui.add_space(6.0_f32);
+
+            // Crisp Telemetry + Right-Aligned [Cancel]
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add_enabled_ui(!cancelling, |ui| {
+                            theme::ghost_btn(ui, if cancelling { "Cancelling…" } else { "Cancel" })
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        cancel_clicked = true;
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                        let telemetry = format_pull_telemetry(prog);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(telemetry)
+                                    .monospace()
+                                    .size(11.0_f32)
+                                    .color(p.text),
+                            )
+                            .wrap(),
+                        );
+                    });
+                });
+            });
+        })
+        .response;
+    design::specimen_card_chrome(
+        ui.painter(),
+        card_resp.rect,
+        8.0_f32,
+        Some(p.accent),
+        p,
+        dark,
+    );
+    cancel_clicked
+}
+
+fn format_pull_telemetry(prog: &PullProgress) -> String {
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    if let (Some(total), Some(pct)) = (prog.total_bytes.filter(|&t| t > 0), prog.pct()) {
+        let dl = prog.downloaded_bytes as f64 / GB;
+        let tot = total as f64 / GB;
+        let mut s = format!("{dl:.2}/{tot:.2} GB ({:.0}%)", pct * 100.0);
+        if prog.speed_bytes_per_sec > 1024.0 {
+            let speed_mb = prog.speed_bytes_per_sec / MB;
+            let rem_bytes = total.saturating_sub(prog.downloaded_bytes) as f64;
+            let eta_secs = (rem_bytes / prog.speed_bytes_per_sec).ceil() as u64;
+            s.push_str(&format!(" · {speed_mb:.1} MB/s · ETA {}", fmt_eta(eta_secs)));
+        }
+        s
+    } else if !prog.message.trim().is_empty() {
+        prog.message.clone()
+    } else {
+        "Preparing local runtime…".to_owned()
+    }
+}
+
+fn fmt_eta(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+fn diagnose_local_llm_error(err: &str) -> (&'static str, &'static str) {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("disk") || lower.contains("no space") || lower.contains("enospc") {
+        (
+            "Insufficient free disk space",
+            "Free space in your local model cache or choose a smaller quantization from the gallery.",
+        )
+    } else if lower.contains("401") || lower.contains("403") || lower.contains("gated") {
+        (
+            "Hugging Face repository requires authentication",
+            "Set HF_TOKEN in your environment for gated repos, or choose an open-access GGUF model.",
+        )
+    } else if lower.contains("404") || lower.contains("not found") {
+        (
+            "Model file or release asset not found",
+            "Verify the repository slug and GGUF filename, or click Re-probe server.",
+        )
+    } else if lower.contains("address already in use") || lower.contains("eaddrinuse") {
+        (
+            "Local port is already in use",
+            "Stop the existing server or pick another loopback port under Advanced local endpoint.",
+        )
+    } else if lower.contains("out of memory") || lower.contains("cuda") && lower.contains("alloc") {
+        (
+            "Model exceeded available GPU/RAM memory",
+            "Enable 'Runnable only' and select a smaller quantization that fits your readiness meter.",
+        )
+    } else if lower.contains("loopback") {
+        (
+            "Endpoint must remain on loopback",
+            "Use http://127.0.0.1:<port>/v1 or http://localhost:<port>/v1.",
+        )
+    } else if lower.contains("timeout") || lower.contains("dns") || lower.contains("connect") {
+        (
+            "Could not reach Hugging Face or loopback server",
+            "Check your network connection or click Re-probe server to inspect local status.",
+        )
+    } else {
+        ("Local LLM setup failed", "")
     }
 }
 
@@ -1642,55 +2690,7 @@ fn benchmark_tooltip(m: &RankedLocalModel) -> String {
     lines.join("\n")
 }
 
-/// High-contrast, opaque WCAG AA badge pill that never wraps mid-text.
-fn pill(
-    ui: &mut Ui,
-    text: &str,
-    tone: Color32,
-    dark: bool,
-    p: theme::Palette,
-) -> egui::Response {
-    let fill = p
-        .panel
-        .lerp_to_gamma(tone, if dark { 0.24 } else { 0.15 });
-    let ink = p.ink_on(tone, fill);
-    let border = p
-        .border
-        .lerp_to_gamma(ink, if dark { 0.45 } else { 0.38 });
-    let rich = RichText::new(text)
-        .monospace()
-        .size(10.0)
-        .strong()
-        .color(ink);
-    let frame = egui::Frame::new()
-        .fill(fill)
-        .stroke(Stroke::new(1.0_f32, border))
-        .inner_margin(egui::Margin::symmetric(6, 2))
-        .corner_radius(4);
-    let galley = egui::WidgetText::from(rich).into_galley(
-        ui,
-        Some(egui::TextWrapMode::Extend),
-        f32::INFINITY,
-        egui::FontSelection::Default,
-    );
-    let desired = galley.size() + frame.total_margin().sum();
-    ui.allocate_ui_with_layout(
-        desired,
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            frame.show(ui, |ui| {
-                ui.add(
-                    egui::Label::new(galley)
-                        .wrap_mode(egui::TextWrapMode::Extend)
-                        .selectable(false),
-                );
-            });
-        },
-    )
-    .response
-}
-
-/// High-contrast opaque 1-click toggle chip (for known personas, served models, and presets).
+/// High-contrast opaque 1-click toggle chip (for served models, Runnable only, and endpoint presets).
 fn toggle_chip(
     ui: &mut Ui,
     label: &str,

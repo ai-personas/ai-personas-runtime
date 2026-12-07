@@ -7,7 +7,7 @@ use super::{
 };
 use crate::desktop::{data_view, design, document, html_view, theme};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use eframe::egui::{self, Align, Color32, CornerRadius, Rect, RichText, Stroke, Ui};
+use eframe::egui::{self, Align, Color32, CornerRadius, FontId, Rect, RichText, Stroke, Ui};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::io::Cursor;
@@ -120,15 +120,52 @@ struct NotebookImage {
     error: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AnsiColor {
+    #[default]
+    Default,
+    Black,
+    Red,
+    Green,
+    Yellow,
+    Blue,
+    Magenta,
+    Cyan,
+    White,
+    BrightBlack,
+    BrightRed,
+    BrightGreen,
+    BrightYellow,
+    BrightBlue,
+    BrightMagenta,
+    BrightCyan,
+    BrightWhite,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AnsiStyle {
+    fg: AnsiColor,
+    bold: bool,
+    dim: bool,
+}
+
+#[derive(Clone, Debug)]
+struct AnsiSpan {
+    text: String,
+    style: AnsiStyle,
+}
+
 enum CellOutput {
     Stream {
         kind: StreamKind,
         text: String,
+        styled_lines: Vec<Vec<AnsiSpan>>,
     },
     Error {
         ename: String,
         evalue: String,
         traceback: Vec<String>,
+        styled_traceback: Vec<Vec<AnsiSpan>>,
     },
     Display {
         execution_count: Option<i64>,
@@ -151,6 +188,7 @@ impl CellOutput {
                 ename,
                 evalue,
                 traceback,
+                ..
             } => {
                 ename.to_lowercase().contains(q_lower)
                     || evalue.to_lowercase().contains(q_lower)
@@ -402,6 +440,21 @@ fn parse_cell_outputs(outputs_val: Option<&Value>) -> Vec<CellOutput> {
         return Vec::new();
     };
     let mut parsed: Vec<CellOutput> = Vec::new();
+    let mut pending_stream: Option<(StreamKind, String)> = None;
+    let flush_stream =
+        |pending: &mut Option<(StreamKind, String)>, out: &mut Vec<CellOutput>| {
+            if let Some((kind, raw)) = pending.take() {
+                let (text, styled_lines) = parse_ansi_lines(&raw);
+                if !text.is_empty() {
+                    out.push(CellOutput::Stream {
+                        kind,
+                        text,
+                        styled_lines,
+                    });
+                }
+            }
+        };
+
     for out_val in items {
         let Some(obj) = out_val.as_object() else {
             continue;
@@ -412,32 +465,31 @@ fn parse_cell_outputs(outputs_val: Option<&Value>) -> Vec<CellOutput> {
             .unwrap_or("");
         match output_type {
             "stream" => {
-                let kind = match obj.get("name").or_else(|| obj.get("stream")).and_then(Value::as_str) {
+                let kind = match obj
+                    .get("name")
+                    .or_else(|| obj.get("stream"))
+                    .and_then(Value::as_str)
+                {
                     Some("stderr") => StreamKind::Stderr,
                     _ => StreamKind::Stdout,
                 };
                 let raw = obj.get("text").map(join_nb_strings).unwrap_or_default();
-                let cleaned = strip_ansi(&raw);
-                if cleaned.is_empty() {
+                if raw.is_empty() {
                     continue;
                 }
-                // Coalesce consecutive streams of identical kind into one clean output plate.
-                if let Some(CellOutput::Stream {
-                    kind: prev_kind,
-                    text: prev_text,
-                }) = parsed.last_mut()
-                {
+                // Coalesce consecutive raw streams of identical kind before ANSI parsing
+                // so SGR state and carriage-return overwrites work seamlessly across chunks.
+                if let Some((prev_kind, prev_raw)) = pending_stream.as_mut() {
                     if *prev_kind == kind {
-                        prev_text.push_str(&cleaned);
+                        prev_raw.push_str(&raw);
                         continue;
                     }
                 }
-                parsed.push(CellOutput::Stream {
-                    kind,
-                    text: cleaned,
-                });
+                flush_stream(&mut pending_stream, &mut parsed);
+                pending_stream = Some((kind, raw));
             }
             "error" | "pyerr" => {
+                flush_stream(&mut pending_stream, &mut parsed);
                 let ename = strip_ansi(
                     obj.get("ename")
                         .and_then(Value::as_str)
@@ -448,24 +500,39 @@ fn parse_cell_outputs(outputs_val: Option<&Value>) -> Vec<CellOutput> {
                         .and_then(Value::as_str)
                         .unwrap_or(""),
                 );
-                let mut traceback = Vec::new();
+                let mut raw_tb = String::new();
+                let mut any_tb = false;
                 if let Some(arr) = obj.get("traceback").and_then(Value::as_array) {
                     for line in arr {
                         if let Some(s) = line.as_str() {
-                            let stripped = strip_ansi(s);
-                            for sub in stripped.split('\n') {
-                                traceback.push(sub.to_owned());
+                            if any_tb {
+                                raw_tb.push('\n');
                             }
+                            raw_tb.push_str(s);
+                            any_tb = true;
                         }
                     }
                 }
+                let (plain_tb, styled_traceback) = if raw_tb.is_empty() {
+                    (String::new(), Vec::new())
+                } else {
+                    parse_ansi_lines(&raw_tb)
+                };
+                let traceback: Vec<String> =
+                    if plain_tb.is_empty() && styled_traceback.is_empty() {
+                        Vec::new()
+                    } else {
+                        plain_tb.split('\n').map(str::to_owned).collect()
+                    };
                 parsed.push(CellOutput::Error {
                     ename,
                     evalue,
                     traceback,
+                    styled_traceback,
                 });
             }
             "execute_result" | "display_data" | "pyout" => {
+                flush_stream(&mut pending_stream, &mut parsed);
                 let execution_count = obj
                     .get("execution_count")
                     .or_else(|| obj.get("prompt_number"))
@@ -537,6 +604,7 @@ fn parse_cell_outputs(outputs_val: Option<&Value>) -> Vec<CellOutput> {
             _ => {}
         }
     }
+    flush_stream(&mut pending_stream, &mut parsed);
     parsed
 }
 
@@ -573,7 +641,13 @@ fn decode_raster_image(
         let make_reader = || {
             let mut r = image::ImageReader::new(Cursor::new(&bytes));
             r.set_format(format);
-            r.with_guessed_format().map_err(|e| e.to_string())
+            let mut r = r.with_guessed_format().map_err(|e| e.to_string())?;
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(16_384);
+            limits.max_image_height = Some(16_384);
+            limits.max_alloc = Some(256 * 1024 * 1024);
+            r.limits(limits);
+            Ok::<_, String>(r)
         };
         let (w, h) = make_reader()?
             .into_dimensions()
@@ -653,6 +727,20 @@ fn decode_svg_image(raw: &str) -> NotebookImage {
     }
 }
 
+fn advance_utf8_char(input: &str, i: usize) -> usize {
+    if i >= input.len() {
+        return input.len();
+    }
+    let b = input.as_bytes()[i];
+    if b < 128 {
+        i + 1
+    } else if let Some(ch) = input[i..].chars().next() {
+        i + ch.len_utf8()
+    } else {
+        input.len()
+    }
+}
+
 /// Strip ANSI CSI/OSC/ESC terminal control sequences and normalize `\r\n` / `\r`
 /// carriage-return overwrites cleanly for notebook streams and tracebacks.
 fn strip_ansi(input: &str) -> String {
@@ -671,11 +759,12 @@ fn strip_ansi(input: &str) -> String {
                 b'[' => {
                     // CSI: ESC [ <params 0x30..=0x3F>* <interm 0x20..=0x2F>* <final 0x40..=0x7E>
                     i += 1;
-                    while i < len && !(0x40..=0x7E).contains(&bytes[i]) {
-                        i += 1;
-                    }
-                    if i < len {
-                        i += 1;
+                    while i < len {
+                        if (0x40..=0x7E).contains(&bytes[i]) {
+                            i += 1;
+                            break;
+                        }
+                        i = advance_utf8_char(input, i);
                     }
                 }
                 b']' => {
@@ -690,16 +779,17 @@ fn strip_ansi(input: &str) -> String {
                             i += 2;
                             break;
                         }
-                        i += 1;
+                        i = advance_utf8_char(input, i);
                     }
                 }
                 b'(' | b')' | b'*' | b'+' => {
-                    // Character set selection (ESC ( B)
-                    i = (i + 2).min(len);
+                    // Character set selection (ESC ( B); advance by full UTF-8 char to stay on boundary.
+                    i += 1;
+                    i = advance_utf8_char(input, i);
                 }
                 _ => {
-                    // Single-byte ESC sequence
-                    i += 1;
+                    // Single-character ESC sequence; advance by full UTF-8 char if non-ASCII.
+                    i = advance_utf8_char(input, i);
                 }
             }
             continue;
@@ -726,10 +816,507 @@ fn strip_ansi(input: &str) -> String {
             cleaned.push(ch);
             i += ch.len_utf8();
         } else {
-            i += 1;
+            break;
         }
     }
     cleaned
+}
+
+fn ansi_color_from_256_basic(n: u16) -> Option<AnsiColor> {
+    Some(match n {
+        0 => AnsiColor::Black,
+        1 => AnsiColor::Red,
+        2 => AnsiColor::Green,
+        3 => AnsiColor::Yellow,
+        4 => AnsiColor::Blue,
+        5 => AnsiColor::Magenta,
+        6 => AnsiColor::Cyan,
+        7 => AnsiColor::White,
+        8 => AnsiColor::BrightBlack,
+        9 => AnsiColor::BrightRed,
+        10 => AnsiColor::BrightGreen,
+        11 => AnsiColor::BrightYellow,
+        12 => AnsiColor::BrightBlue,
+        13 => AnsiColor::BrightMagenta,
+        14 => AnsiColor::BrightCyan,
+        15 => AnsiColor::BrightWhite,
+        _ => return None,
+    })
+}
+
+fn apply_ansi_sgr(style: &mut AnsiStyle, params: &str) {
+    if params.is_empty() {
+        *style = AnsiStyle::default();
+        return;
+    }
+    if !params
+        .bytes()
+        .all(|c| c.is_ascii_digit() || c == b';' || c == b':')
+    {
+        return;
+    }
+    let parts: Vec<&str> = params.split(';').collect();
+    let mut idx = 0_usize;
+    while idx < parts.len() {
+        let part = parts[idx];
+        if part.contains(':') {
+            idx += 1;
+            continue;
+        }
+        let code: u16 = if part.is_empty() {
+            0
+        } else if let Ok(v) = part.parse::<u16>() {
+            v
+        } else {
+            idx += 1;
+            continue;
+        };
+        match code {
+            0 => *style = AnsiStyle::default(),
+            1 => style.bold = true,
+            2 => style.dim = true,
+            22 => {
+                style.bold = false;
+                style.dim = false;
+            }
+            30 => style.fg = AnsiColor::Black,
+            31 => style.fg = AnsiColor::Red,
+            32 => style.fg = AnsiColor::Green,
+            33 => style.fg = AnsiColor::Yellow,
+            34 => style.fg = AnsiColor::Blue,
+            35 => style.fg = AnsiColor::Magenta,
+            36 => style.fg = AnsiColor::Cyan,
+            37 => style.fg = AnsiColor::White,
+            39 => style.fg = AnsiColor::Default,
+            90 => style.fg = AnsiColor::BrightBlack,
+            91 => style.fg = AnsiColor::BrightRed,
+            92 => style.fg = AnsiColor::BrightGreen,
+            93 => style.fg = AnsiColor::BrightYellow,
+            94 => style.fg = AnsiColor::BrightBlue,
+            95 => style.fg = AnsiColor::BrightMagenta,
+            96 => style.fg = AnsiColor::BrightCyan,
+            97 => style.fg = AnsiColor::BrightWhite,
+            38 | 48 | 58 => {
+                // Skip extended 256-color (`5;n`) or 24-bit RGB (`2;r;g;b`) payloads so
+                // their arguments are never misinterpreted as bold/dim/color SGR flags.
+                let next = parts.get(idx + 1).and_then(|s| s.parse::<u16>().ok());
+                if next == Some(5) {
+                    if code == 38 {
+                        if let Some(n) = parts.get(idx + 2).and_then(|s| s.parse::<u16>().ok()) {
+                            if let Some(c) = ansi_color_from_256_basic(n) {
+                                style.fg = c;
+                            }
+                        }
+                    }
+                    idx += 3;
+                    continue;
+                } else if next == Some(2) {
+                    idx += 5;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+}
+
+fn push_ansi_span(lines: &mut [Vec<AnsiSpan>], text: &str, style: AnsiStyle) {
+    if text.is_empty() {
+        return;
+    }
+    let Some(line) = lines.last_mut() else {
+        return;
+    };
+    if let Some(last) = line.last_mut() {
+        if last.style == style {
+            last.text.push_str(text);
+            return;
+        }
+    }
+    line.push(AnsiSpan {
+        text: text.to_owned(),
+        style,
+    });
+}
+
+/// Parse ANSI SGR color/style sequences (`0`, `1`, `2`, `22`, `30-37`, `39`, `90-97`)
+/// into per-line styled spans while safely stripping all other CSI/OSC/DCS/ESC sequences
+/// and normalizing `\r\n` / `\r` carriage-return overwrites without any UTF-8 boundary panics.
+fn parse_ansi_lines(input: &str) -> (String, Vec<Vec<AnsiSpan>>) {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut lines: Vec<Vec<AnsiSpan>> = vec![Vec::new()];
+    let mut style = AnsiStyle::default();
+    let mut i = 0_usize;
+
+    while i < len {
+        let b = bytes[i];
+        if b == 0x1B {
+            i += 1;
+            if i >= len {
+                break;
+            }
+            match bytes[i] {
+                b'[' => {
+                    // CSI: ESC [ <params>* <interm>* <final 0x40..=0x7E>
+                    i += 1;
+                    let param_start = i;
+                    let mut param_end = i;
+                    let mut final_byte = None;
+                    while i < len {
+                        let c = bytes[i];
+                        if (0x40..=0x7E).contains(&c) {
+                            param_end = i;
+                            final_byte = Some(c);
+                            i += 1;
+                            break;
+                        }
+                        i = advance_utf8_char(input, i);
+                    }
+                    if final_byte == Some(b'm')
+                        && param_start <= param_end
+                        && input.is_char_boundary(param_start)
+                        && input.is_char_boundary(param_end)
+                    {
+                        apply_ansi_sgr(&mut style, &input[param_start..param_end]);
+                    }
+                }
+                b']' => {
+                    // OSC: ESC ] ... (BEL | ESC \)
+                    i += 1;
+                    while i < len {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1B && bytes.get(i + 1) == Some(&b'\\') {
+                            i += 2;
+                            break;
+                        }
+                        i = advance_utf8_char(input, i);
+                    }
+                }
+                b'P' | b'X' | b'^' | b'_' => {
+                    // DCS / SOS / PM / APC string terminated by ST (ESC \)
+                    i += 1;
+                    while i < len {
+                        if bytes[i] == 0x1B && bytes.get(i + 1) == Some(&b'\\') {
+                            i += 2;
+                            break;
+                        }
+                        i = advance_utf8_char(input, i);
+                    }
+                }
+                b'(' | b')' | b'*' | b'+' => {
+                    // Character set selection (ESC ( B); advance by full UTF-8 char.
+                    i += 1;
+                    i = advance_utf8_char(input, i);
+                }
+                _ => {
+                    // Single-character ESC sequence; advance by full UTF-8 char if non-ASCII.
+                    i = advance_utf8_char(input, i);
+                }
+            }
+            continue;
+        }
+        if b == b'\r' {
+            if bytes.get(i + 1) == Some(&b'\n') {
+                lines.push(Vec::new());
+                i += 2;
+            } else {
+                // Carriage return overwrite (e.g. tqdm progress bars): clear current line.
+                if let Some(line) = lines.last_mut() {
+                    line.clear();
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'\n' {
+            lines.push(Vec::new());
+            i += 1;
+            continue;
+        }
+        let run_start = i;
+        while i < len {
+            let c = bytes[i];
+            if c == 0x1B || c == b'\r' || c == b'\n' {
+                break;
+            }
+            i = advance_utf8_char(input, i);
+        }
+        if i > run_start {
+            push_ansi_span(&mut lines, &input[run_start..i], style);
+        }
+    }
+
+    let mut plain = String::with_capacity(len);
+    for (li, line) in lines.iter().enumerate() {
+        if li > 0 {
+            plain.push('\n');
+        }
+        for span in line {
+            plain.push_str(&span.text);
+        }
+    }
+    (plain, lines)
+}
+
+fn trim_trailing_empty_ansi_lines(lines: &[Vec<AnsiSpan>]) -> &[Vec<AnsiSpan>] {
+    let mut end = lines.len();
+    while end > 0 && lines[end - 1].iter().all(|s| s.text.is_empty()) {
+        end -= 1;
+    }
+    &lines[..end]
+}
+
+fn ansi_fg_color(
+    style: AnsiStyle,
+    default_fg: Color32,
+    bg: Color32,
+    p: theme::Palette,
+    dark: bool,
+) -> Color32 {
+    let base = match style.fg {
+        AnsiColor::Default => default_fg,
+        AnsiColor::Black => {
+            if dark {
+                p.ink(Color32::from_rgb(138, 142, 150))
+            } else {
+                p.ink(Color32::from_rgb(28, 30, 27))
+            }
+        }
+        AnsiColor::Red => p.ink(p.coral),
+        AnsiColor::Green => p.ink(p.green),
+        AnsiColor::Yellow => p.ink(p.amber),
+        AnsiColor::Blue => p.ink(p.blue),
+        AnsiColor::Magenta => p.ink(p.purple),
+        AnsiColor::Cyan => p.ink(p.teal),
+        AnsiColor::White => {
+            if dark {
+                p.ink(Color32::from_rgb(228, 226, 220))
+            } else {
+                p.ink(Color32::from_rgb(64, 66, 62))
+            }
+        }
+        AnsiColor::BrightBlack => p.ink(p.muted),
+        AnsiColor::BrightRed => p.ink(if dark {
+            Color32::from_rgb(252, 134, 128)
+        } else {
+            Color32::from_rgb(196, 42, 42)
+        }),
+        AnsiColor::BrightGreen => p.ink(if dark {
+            Color32::from_rgb(126, 220, 166)
+        } else {
+            Color32::from_rgb(20, 128, 68)
+        }),
+        AnsiColor::BrightYellow => p.ink(if dark {
+            Color32::from_rgb(248, 206, 110)
+        } else {
+            Color32::from_rgb(154, 92, 8)
+        }),
+        AnsiColor::BrightBlue => p.ink(if dark {
+            Color32::from_rgb(148, 194, 250)
+        } else {
+            Color32::from_rgb(32, 92, 184)
+        }),
+        AnsiColor::BrightMagenta => p.ink(if dark {
+            Color32::from_rgb(214, 164, 244)
+        } else {
+            Color32::from_rgb(136, 54, 170)
+        }),
+        AnsiColor::BrightCyan => p.ink(if dark {
+            Color32::from_rgb(118, 222, 214)
+        } else {
+            Color32::from_rgb(14, 120, 118)
+        }),
+        AnsiColor::BrightWhite => {
+            if dark {
+                p.ink(Color32::from_rgb(252, 250, 245))
+            } else {
+                p.ink(Color32::from_rgb(14, 15, 12))
+            }
+        }
+    };
+    let adjusted = if style.bold {
+        let peak = if dark {
+            Color32::from_rgb(255, 253, 248)
+        } else {
+            Color32::from_rgb(12, 13, 10)
+        };
+        base.lerp_to_gamma(
+            peak,
+            if style.fg == AnsiColor::Default {
+                0.45_f32
+            } else {
+                0.16_f32
+            },
+        )
+    } else if style.dim {
+        base.lerp_to_gamma(
+            p.muted,
+            if style.fg == AnsiColor::Default {
+                0.70_f32
+            } else {
+                0.42_f32
+            },
+        )
+    } else {
+        base
+    };
+    p.ink_on(adjusted, bg)
+}
+
+fn find_ci_spans(haystack: &str, needle_lower: &str) -> Vec<(usize, usize)> {
+    if haystack.is_empty() || needle_lower.is_empty() {
+        return Vec::new();
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let hb = haystack.as_bytes();
+        let nb = needle_lower.as_bytes();
+        if nb.len() > hb.len() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut i = 0_usize;
+        while i + nb.len() <= hb.len() {
+            if hb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+                out.push((i, i + nb.len()));
+                i += nb.len();
+            } else {
+                i += 1;
+            }
+        }
+        return out;
+    }
+    let needle_chars: Vec<char> = needle_lower.chars().collect();
+    let h_chars: Vec<(usize, char)> = haystack.char_indices().collect();
+    let mut out = Vec::new();
+    let mut start_ci = 0_usize;
+    while start_ci < h_chars.len() {
+        let mut hi = start_ci;
+        let mut ni = 0_usize;
+        let mut matched = true;
+        while ni < needle_chars.len() {
+            if hi >= h_chars.len() {
+                matched = false;
+                break;
+            }
+            let (_, hc) = h_chars[hi];
+            let mut ok = true;
+            for lc in hc.to_lowercase() {
+                if ni >= needle_chars.len() || lc != needle_chars[ni] {
+                    ok = false;
+                    break;
+                }
+                ni += 1;
+            }
+            if !ok {
+                matched = false;
+                break;
+            }
+            hi += 1;
+        }
+        if matched {
+            let byte_start = h_chars[start_ci].0;
+            let byte_end = if hi < h_chars.len() {
+                h_chars[hi].0
+            } else {
+                haystack.len()
+            };
+            out.push((byte_start, byte_end));
+            start_ci = hi.max(start_ci + 1);
+        } else {
+            start_ci += 1;
+        }
+    }
+    out
+}
+
+fn append_ansi_span_with_query(
+    job: &mut egui::text::LayoutJob,
+    text: &str,
+    base_fmt: egui::TextFormat,
+    q_lower: &str,
+    p: theme::Palette,
+    dark: bool,
+) {
+    if q_lower.is_empty() || text.is_empty() {
+        job.append(text, 0.0_f32, base_fmt);
+        return;
+    }
+    let spans = find_ci_spans(text, q_lower);
+    if spans.is_empty() {
+        job.append(text, 0.0_f32, base_fmt);
+        return;
+    }
+    let hl_bg = if dark {
+        Color32::from_rgb(112, 84, 42)
+    } else {
+        Color32::from_rgb(248, 224, 152)
+    };
+    let hl_fg = if dark {
+        p.ink_on(Color32::from_rgb(255, 249, 238), hl_bg)
+    } else {
+        p.ink_on(p.text, hl_bg)
+    };
+    let mut cursor = 0_usize;
+    for (s, e) in spans {
+        if s > cursor {
+            job.append(&text[cursor..s], 0.0_f32, base_fmt.clone());
+        }
+        let mut hl_fmt = base_fmt.clone();
+        hl_fmt.background = hl_bg;
+        hl_fmt.color = hl_fg;
+        hl_fmt.expand_bg = hl_fmt.expand_bg.max(1.5_f32);
+        job.append(&text[s..e], 0.0_f32, hl_fmt);
+        cursor = e;
+    }
+    if cursor < text.len() {
+        job.append(&text[cursor..], 0.0_f32, base_fmt);
+    }
+}
+
+fn build_ansi_layout_job(
+    lines: &[Vec<AnsiSpan>],
+    font_size: f32,
+    default_fg: Color32,
+    bg_fill: Color32,
+    q_lower: &str,
+    p: theme::Palette,
+    dark: bool,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
+    let nl_fmt = egui::TextFormat {
+        font_id: FontId::monospace(font_size),
+        color: default_fg,
+        ..Default::default()
+    };
+    for (li, line) in lines.iter().enumerate() {
+        if li > 0 {
+            job.append("\n", 0.0_f32, nl_fmt.clone());
+        }
+        for span in line {
+            if span.text.is_empty() {
+                continue;
+            }
+            let color = ansi_fg_color(span.style, default_fg, bg_fill, p, dark);
+            let fmt = egui::TextFormat {
+                font_id: FontId::monospace(if span.style.bold {
+                    font_size + 0.25_f32
+                } else {
+                    font_size
+                }),
+                extra_letter_spacing: if span.style.bold { 0.2_f32 } else { 0.0_f32 },
+                color,
+                ..Default::default()
+            };
+            append_ansi_span_with_query(&mut job, &span.text, fmt, q_lower, p, dark);
+        }
+    }
+    job
 }
 
 // ---------------------------------------------------------------------------
@@ -744,6 +1331,22 @@ enum CellFilter {
     WithOutputs,
 }
 
+fn estimate_cell_height(cell: &NotebookCell, output_open: bool) -> f32 {
+    let lines = cell.source.lines().count().clamp(1, 80) as f32;
+    let body_h = match cell.kind {
+        CellKind::Markdown => (lines * 21.0_f32).clamp(36.0_f32, 640.0_f32),
+        CellKind::Code => (lines * 18.0_f32 + 16.0_f32).clamp(42.0_f32, 720.0_f32),
+        CellKind::Raw => (lines * 18.0_f32 + 16.0_f32).clamp(40.0_f32, 480.0_f32),
+    };
+    let outputs_h = if output_open && !cell.outputs.is_empty() {
+        (cell.outputs.len() as f32 * 96.0_f32).min(640.0_f32)
+    } else {
+        0.0_f32
+    };
+    // Card chrome + header strip + divider + body + outputs
+    64.0_f32 + body_h + outputs_h
+}
+
 struct NotebookView {
     nb: ParsedNotebook,
     filter: CellFilter,
@@ -752,10 +1355,23 @@ struct NotebookView {
     expanded_long_streams: HashSet<(usize, usize)>,
     wrap_code: bool,
     search_query: String,
+    search_query_lower: String,
+    visible_indices: Vec<usize>,
+    match_indices: Vec<usize>,
+    active_match: usize,
+    pending_scroll_to_cell: Option<usize>,
+    cell_heights: Vec<f32>,
+    last_layout_key: (i32, bool, bool),
 }
 
 impl NotebookView {
     fn new(nb: ParsedNotebook) -> Self {
+        let cell_heights = nb
+            .cells
+            .iter()
+            .map(|c| estimate_cell_height(c, true))
+            .collect();
+        let visible_indices = (0..nb.cells.len()).collect();
         Self {
             nb,
             filter: CellFilter::All,
@@ -764,12 +1380,101 @@ impl NotebookView {
             expanded_long_streams: HashSet::new(),
             wrap_code: false,
             search_query: String::new(),
+            search_query_lower: String::new(),
+            visible_indices,
+            match_indices: Vec::new(),
+            active_match: 0,
+            pending_scroll_to_cell: None,
+            cell_heights,
+            last_layout_key: (0, false, true),
+        }
+    }
+
+    fn cell_matches_filter(&self, cell: &NotebookCell) -> bool {
+        match self.filter {
+            CellFilter::All => true,
+            CellFilter::Code => cell.kind == CellKind::Code,
+            CellFilter::Markdown => cell.kind == CellKind::Markdown,
+            CellFilter::WithOutputs => !cell.outputs.is_empty(),
+        }
+    }
+
+    fn rebuild_visible_cache(&mut self) {
+        self.visible_indices.clear();
+        self.match_indices.clear();
+        let has_query = !self.search_query_lower.is_empty();
+        for (idx, cell) in self.nb.cells.iter().enumerate() {
+            if !self.cell_matches_filter(cell) {
+                continue;
+            }
+            if has_query {
+                if cell.matches_query(&self.search_query_lower) {
+                    self.visible_indices.push(idx);
+                    self.match_indices.push(idx);
+                }
+            } else {
+                self.visible_indices.push(idx);
+            }
+        }
+        if self.match_indices.is_empty() {
+            self.active_match = 0;
+        } else if self.active_match >= self.match_indices.len() {
+            self.active_match = 0;
+        }
+    }
+
+    fn set_find_query(&mut self, query: String) {
+        if self.search_query == query {
+            return;
+        }
+        self.search_query = query;
+        self.search_query_lower = self.search_query.trim().to_lowercase();
+        self.active_match = 0;
+        self.rebuild_visible_cache();
+        self.pending_scroll_to_cell = self.match_indices.first().copied();
+    }
+
+    fn set_filter(&mut self, filter: CellFilter) {
+        if self.filter == filter {
+            return;
+        }
+        self.filter = filter;
+        self.active_match = 0;
+        self.rebuild_visible_cache();
+        if !self.match_indices.is_empty() {
+            self.pending_scroll_to_cell = self.match_indices.first().copied();
+        }
+    }
+
+    fn reset_height_estimates(&mut self) {
+        for (idx, cell) in self.nb.cells.iter().enumerate() {
+            let overridden = self.cell_output_overrides.contains(&idx);
+            let output_open = if self.outputs_expanded {
+                !overridden
+            } else {
+                overridden
+            };
+            if let Some(slot) = self.cell_heights.get_mut(idx) {
+                *slot = estimate_cell_height(cell, output_open);
+            }
         }
     }
 
     fn toggle_cell_output(&mut self, cell_idx: usize) {
         if !self.cell_output_overrides.remove(&cell_idx) {
             self.cell_output_overrides.insert(cell_idx);
+        }
+        if let (Some(cell), Some(slot)) = (
+            self.nb.cells.get(cell_idx),
+            self.cell_heights.get_mut(cell_idx),
+        ) {
+            let overridden = self.cell_output_overrides.contains(&cell_idx);
+            let output_open = if self.outputs_expanded {
+                !overridden
+            } else {
+                overridden
+            };
+            *slot = estimate_cell_height(cell, output_open);
         }
     }
 }
@@ -795,7 +1500,7 @@ impl RenderedView for NotebookView {
     fn on_command(&mut self, cmd: ViewCommand, ctx: &egui::Context) {
         match cmd {
             ViewCommand::Find(query) => {
-                self.search_query = query;
+                self.set_find_query(query);
             }
             ViewCommand::Copy => {
                 ctx.copy_text(self.nb.all_code_source());
@@ -807,26 +1512,36 @@ impl RenderedView for NotebookView {
         }
     }
 
+    fn find_next(&mut self) {
+        if self.match_indices.is_empty() {
+            return;
+        }
+        self.active_match = (self.active_match + 1) % self.match_indices.len();
+        self.pending_scroll_to_cell = Some(self.match_indices[self.active_match]);
+    }
+
+    fn find_prev(&mut self) {
+        if self.match_indices.is_empty() {
+            return;
+        }
+        self.active_match = if self.active_match == 0 {
+            self.match_indices.len() - 1
+        } else {
+            self.active_match - 1
+        };
+        self.pending_scroll_to_cell = Some(self.match_indices[self.active_match]);
+    }
+
     fn find_status(&self) -> Option<(usize, usize)> {
-        let q_lower = self.search_query.trim().to_lowercase();
-        if q_lower.is_empty() {
+        if self.search_query_lower.is_empty() {
             return None;
         }
-        let count = self
-            .nb
-            .cells
-            .iter()
-            .filter(|cell| {
-                let kind_ok = match self.filter {
-                    CellFilter::All => true,
-                    CellFilter::Code => cell.kind == CellKind::Code,
-                    CellFilter::Markdown => cell.kind == CellKind::Markdown,
-                    CellFilter::WithOutputs => !cell.outputs.is_empty(),
-                };
-                kind_ok && cell.matches_query(&q_lower)
-            })
-            .count();
-        Some((usize::from(count > 0), count))
+        let total = self.match_indices.len();
+        if total == 0 {
+            Some((0, 0))
+        } else {
+            Some((self.active_match.min(total - 1) + 1, total))
+        }
     }
 
     fn metadata_chips(&self) -> Vec<MetadataChip> {
@@ -856,25 +1571,7 @@ impl RenderedView for NotebookView {
     fn ui(&mut self, ui: &mut Ui, _actions: &mut Vec<ShellAction>) {
         let p = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
-        let q_lower = self.search_query.trim().to_lowercase();
-
-        let match_count = if q_lower.is_empty() {
-            0
-        } else {
-            self.nb
-                .cells
-                .iter()
-                .filter(|cell| {
-                    let kind_ok = match self.filter {
-                        CellFilter::All => true,
-                        CellFilter::Code => cell.kind == CellKind::Code,
-                        CellFilter::Markdown => cell.kind == CellKind::Markdown,
-                        CellFilter::WithOutputs => !cell.outputs.is_empty(),
-                    };
-                    kind_ok && cell.matches_query(&q_lower)
-                })
-                .count()
-        };
+        let match_count = self.match_indices.len();
 
         // ONE sleek 28px frameless hairline strip: cell filter pills left + Collapse outputs / match pill right.
         let filter_items = [
@@ -889,6 +1586,8 @@ impl RenderedView for NotebookView {
                 format!("Outputs ({})", self.nb.with_outputs_count),
             ),
         ];
+        let mut next_filter: Option<CellFilter> = None;
+        let mut toggled_all_outputs = false;
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0_f32;
             ui.add_space(2.0_f32);
@@ -905,7 +1604,7 @@ impl RenderedView for NotebookView {
                             for (kind, label) in &filter_items {
                                 let active = self.filter == *kind;
                                 if compact_seg_button(ui, label, active, p).clicked() {
-                                    self.filter = *kind;
+                                    next_filter = Some(*kind);
                                 }
                             }
                         },
@@ -920,17 +1619,24 @@ impl RenderedView for NotebookView {
                                     .on_hover_text("Expand or collapse outputs for all code cells")
                                     .clicked()
                                 {
-                                    self.outputs_expanded = !self.outputs_expanded;
-                                    self.cell_output_overrides.clear();
+                                    toggled_all_outputs = true;
                                 }
                             }
-                            if !q_lower.is_empty() {
+                            if !self.search_query_lower.is_empty() {
                                 let tone = if match_count == 0 {
                                     p.muted
                                 } else {
                                     p.ink(p.amber)
                                 };
-                                neutral_pill(ui, &format!("match {match_count}"), tone, p);
+                                let label = if match_count > 0 {
+                                    format!(
+                                        "match {}/{match_count}",
+                                        self.active_match.min(match_count - 1) + 1
+                                    )
+                                } else {
+                                    "0 matches".to_owned()
+                                };
+                                neutral_pill(ui, &label, tone, p);
                             }
                         },
                     );
@@ -938,6 +1644,15 @@ impl RenderedView for NotebookView {
             ui.add_space(1.0_f32);
             design::divider_h(ui);
         });
+
+        if let Some(f) = next_filter {
+            self.set_filter(f);
+        }
+        if toggled_all_outputs {
+            self.outputs_expanded = !self.outputs_expanded;
+            self.cell_output_overrides.clear();
+            self.reset_height_estimates();
+        }
 
         if self.nb.truncated_cells > 0 {
             ui.label(
@@ -951,24 +1666,7 @@ impl RenderedView for NotebookView {
             ui.add_space(4.0_f32);
         }
 
-        let visible_indices: Vec<usize> = self
-            .nb
-            .cells
-            .iter()
-            .enumerate()
-            .filter(|(_, cell)| {
-                let kind_ok = match self.filter {
-                    CellFilter::All => true,
-                    CellFilter::Code => cell.kind == CellKind::Code,
-                    CellFilter::Markdown => cell.kind == CellKind::Markdown,
-                    CellFilter::WithOutputs => !cell.outputs.is_empty(),
-                };
-                kind_ok && cell.matches_query(&q_lower)
-            })
-            .map(|(i, _)| i)
-            .collect();
-
-        if visible_indices.is_empty() {
+        if self.visible_indices.is_empty() {
             render_notebook_notice(
                 ui,
                 if self.nb.cells.is_empty() {
@@ -991,25 +1689,45 @@ impl RenderedView for NotebookView {
             return;
         }
 
+        let avail_w_hint = ui.available_width().max(1.0_f32).min(NOTEBOOK_MAX_W);
+        let layout_key = (
+            (avail_w_hint / 24.0_f32).round() as i32,
+            self.wrap_code,
+            self.outputs_expanded,
+        );
+        if layout_key != self.last_layout_key {
+            self.last_layout_key = layout_key;
+            self.reset_height_estimates();
+        }
+
+        let active_match_cell = self.match_indices.get(self.active_match).copied();
+        let q_lower = self.search_query_lower.clone();
         let wrap = self.wrap_code;
         let lang = self.nb.language.clone();
         let lang_pill_text = document::language_label(&lang);
         let outputs_expanded = self.outputs_expanded;
         let cell_output_overrides = &self.cell_output_overrides;
+        let visible_indices = &self.visible_indices;
         let cells = &mut self.nb.cells;
+        let cell_heights = &mut self.cell_heights;
         let expanded_long_streams = &mut self.expanded_long_streams;
+        let mut pending_scroll = self.pending_scroll_to_cell.take();
         let mut toggle_output_cell: Option<usize> = None;
 
         egui::ScrollArea::vertical()
-            .id_salt(("notebook-scroll", self.filter as u8, &q_lower))
+            .id_salt(("notebook-scroll", self.filter as u8, q_lower.as_str()))
             .auto_shrink([false, false])
-            .show(ui, |ui| {
+            .show_viewport(ui, |ui, viewport| {
                 let outer_rect = ui.available_rect_before_wrap();
                 let avail = outer_rect.width().max(1.0_f32);
                 let col_w = avail.min(NOTEBOOK_MAX_W);
                 let pad_x = ((avail - col_w) * 0.5_f32).max(0.0_f32);
                 // Card Frame horizontal chrome: 14px inner margin + 1px stroke on each side (30px).
                 let inner_w = (col_w - 30.0_f32).max(1.0_f32);
+                let col_origin_y = outer_rect.top();
+                let overscan = 450.0_f32;
+                let vis_min_y = viewport.min.y - overscan;
+                let vis_max_y = viewport.max.y + overscan;
                 let col_rect = Rect::from_min_max(
                     egui::pos2(outer_rect.left() + pad_x, outer_rect.top()),
                     egui::pos2(
@@ -1024,7 +1742,22 @@ impl RenderedView for NotebookView {
                         .layout(egui::Layout::top_down(Align::Min)),
                     |ui| {
                         ui.set_width(col_w);
-                        for cell_idx in visible_indices {
+                        for &cell_idx in visible_indices {
+                            let est_h = cell_heights
+                                .get(cell_idx)
+                                .copied()
+                                .unwrap_or(140.0_f32)
+                                .max(36.0_f32);
+                            let rel_y = ui.cursor().top() - col_origin_y;
+                            let force_scroll = pending_scroll == Some(cell_idx);
+                            let in_viewport = rel_y + est_h >= vis_min_y && rel_y <= vis_max_y;
+
+                            if !in_viewport && !force_scroll {
+                                ui.allocate_space(egui::vec2(col_w, est_h));
+                                ui.add_space(8.0_f32);
+                                continue;
+                            }
+
                             let overridden = cell_output_overrides.contains(&cell_idx);
                             let output_open = if outputs_expanded {
                                 !overridden
@@ -1033,16 +1766,27 @@ impl RenderedView for NotebookView {
                             };
                             let cell = &mut cells[cell_idx];
                             let has_err = cell.has_error();
-                            let accent = match cell.kind {
-                                CellKind::Code if has_err => Some(CORAL),
-                                CellKind::Code => Some(theme::BLUE),
-                                CellKind::Markdown => None,
-                                CellKind::Raw => None,
+                            let is_active_match =
+                                !q_lower.is_empty() && active_match_cell == Some(cell_idx);
+                            let accent = if is_active_match {
+                                Some(p.amber)
+                            } else {
+                                match cell.kind {
+                                    CellKind::Code if has_err => Some(CORAL),
+                                    CellKind::Code => Some(theme::BLUE),
+                                    CellKind::Markdown => None,
+                                    CellKind::Raw => None,
+                                }
+                            };
+                            let border_stroke = if is_active_match {
+                                Stroke::new(1.5_f32, p.amber)
+                            } else {
+                                Stroke::new(1.0_f32, p.border)
                             };
 
                             let card = egui::Frame::new()
                                 .fill(p.panel)
-                                .stroke(Stroke::new(1.0_f32, p.border))
+                                .stroke(border_stroke)
                                 .corner_radius(8)
                                 .inner_margin(egui::Margin::symmetric(14, 11))
                                 .show(ui, |ui| {
@@ -1332,6 +2076,13 @@ impl RenderedView for NotebookView {
                                         }
                                     });
                                 });
+                            if let Some(slot) = cell_heights.get_mut(cell_idx) {
+                                *slot = card.response.rect.height().max(36.0_f32);
+                            }
+                            if force_scroll {
+                                card.response.scroll_to_me(Some(Align::Center));
+                                pending_scroll = None;
+                            }
                             design::specimen_card_chrome(
                                 ui.painter(),
                                 card.response.rect,
@@ -1347,6 +2098,9 @@ impl RenderedView for NotebookView {
                 );
             });
 
+        if pending_scroll.is_some() {
+            self.pending_scroll_to_cell = pending_scroll;
+        }
         if let Some(cell_idx) = toggle_output_cell {
             self.toggle_cell_output(cell_idx);
         }
@@ -1365,7 +2119,11 @@ fn render_cell_output(
     dark: bool,
 ) {
     match output {
-        CellOutput::Stream { kind, text } => {
+        CellOutput::Stream {
+            kind,
+            text,
+            styled_lines,
+        } => {
             let is_err = *kind == StreamKind::Stderr;
             let fill = if is_err {
                 p.field.lerp_to_gamma(CORAL, if dark { 0.14 } else { 0.08 })
@@ -1378,12 +2136,12 @@ fn render_cell_output(
                 p.hairline
             };
             let trimmed = text.trim_end_matches('\n');
-            let lines: Vec<&str> = trimmed.split('\n').collect();
+            let effective_lines = trim_trailing_empty_ansi_lines(styled_lines);
+            let line_count = effective_lines.len().max(1);
             let key = (cell_index, out_idx);
-            let is_long = lines.len() > STREAM_COLLAPSE_LINES;
+            let is_long = line_count > STREAM_COLLAPSE_LINES;
             let expanded = !is_long || expanded_streams.contains(&key);
 
-            let line_count = lines.len();
             egui::Frame::new()
                 .fill(fill)
                 .stroke(Stroke::new(1.0_f32, stroke))
@@ -1432,24 +2190,28 @@ fn render_cell_output(
                         } else {
                             p.ink_on(p.text, fill)
                         };
-                        let shown = if expanded {
-                            trimmed.to_owned()
+                        let shown_lines = if expanded {
+                            effective_lines
                         } else {
-                            lines[..STREAM_COLLAPSE_LINES].join("\n")
+                            &effective_lines[..STREAM_COLLAPSE_LINES.min(effective_lines.len())]
                         };
+                        let job = build_ansi_layout_job(
+                            shown_lines,
+                            12.5_f32,
+                            fg,
+                            fill,
+                            q_lower,
+                            p,
+                            dark,
+                        );
                         egui::ScrollArea::horizontal()
                             .id_salt(("nb-stream", cell_index, out_idx))
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
                                 ui.add(
-                                    egui::Label::new(
-                                        RichText::new(shown)
-                                            .monospace()
-                                            .size(12.5_f32)
-                                            .color(fg),
-                                    )
-                                    .selectable(true)
-                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                    egui::Label::new(job)
+                                        .selectable(true)
+                                        .wrap_mode(egui::TextWrapMode::Extend),
                                 );
                             });
                         if is_long {
@@ -1477,6 +2239,7 @@ fn render_cell_output(
             ename,
             evalue,
             traceback,
+            styled_traceback,
         } => {
             let fill = p.panel.lerp_to_gamma(CORAL, if dark { 0.13 } else { 0.07 });
             let stroke = CORAL.gamma_multiply(if dark { 0.55 } else { 0.50 });
@@ -1566,15 +2329,19 @@ fn render_cell_output(
                                                 .id_salt(("nb-tb-scroll", cell_index, out_idx))
                                                 .auto_shrink([false, true])
                                                 .show(ui, |ui| {
+                                                    let tb_job = build_ansi_layout_job(
+                                                        styled_traceback,
+                                                        12.0_f32,
+                                                        p.ink_on(p.text, p.plinth),
+                                                        p.plinth,
+                                                        q_lower,
+                                                        p,
+                                                        dark,
+                                                    );
                                                     ui.add(
-                                                        egui::Label::new(
-                                                            RichText::new(traceback.join("\n"))
-                                                                .monospace()
-                                                                .size(12.0_f32)
-                                                                .color(p.text),
-                                                        )
-                                                        .selectable(true)
-                                                        .wrap_mode(egui::TextWrapMode::Extend),
+                                                        egui::Label::new(tb_job)
+                                                            .selectable(true)
+                                                            .wrap_mode(egui::TextWrapMode::Extend),
                                                     );
                                                 });
                                         });

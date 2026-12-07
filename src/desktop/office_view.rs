@@ -276,14 +276,16 @@ impl Book {
         };
         let is_deck = matches!(ext_lower.as_str(), "pptx" | "odp");
         let mut pages = Vec::new();
+        let mut xml_budget = MAX_OFFICE_ARCHIVE_XML_BYTES;
         let files = match ext_lower.as_str() {
             "docx" => vec![("Document".to_owned(), "word/document.xml".to_owned())],
             "pptx" => {
                 // Relationship order in the presentation is the visible slide order.
-                let xml = xml_member(&mut zip, "ppt/presentation.xml")?;
-                let rels = xml_member(&mut zip, "ppt/_rels/presentation.xml.rels")?;
-                let doc = roxmltree::Document::parse(&xml).map_err(|e| e.to_string())?;
-                let links = roxmltree::Document::parse(&rels).map_err(|e| e.to_string())?;
+                let xml = xml_member(&mut zip, "ppt/presentation.xml", &mut xml_budget)?;
+                let rels =
+                    xml_member(&mut zip, "ppt/_rels/presentation.xml.rels", &mut xml_budget)?;
+                let doc = parse_office_xml(&xml)?;
+                let links = parse_office_xml(&rels)?;
                 let mut slides = Vec::new();
                 for node in doc.descendants().filter(|n| n.tag_name().name() == "sldId") {
                     let rid = node
@@ -307,8 +309,8 @@ impl Book {
             _ => vec![("Document".into(), "content.xml".into())],
         };
         for (name, path) in files {
-            let xml = xml_member(&mut zip, &path)?;
-            let doc = roxmltree::Document::parse(&xml).map_err(|e| e.to_string())?;
+            let xml = xml_member(&mut zip, &path, &mut xml_budget)?;
+            let doc = parse_office_xml(&xml)?;
             match ext_lower.as_str() {
                 "odp" => {
                     for (i, slide) in doc
@@ -336,7 +338,7 @@ impl Book {
                 "pptx" => {
                     let blocks = pptx_blocks(doc.root());
                     let subtitle = first_slide_title(&blocks);
-                    let notes = pptx_slide_notes(&mut zip, &path);
+                    let notes = pptx_slide_notes(&mut zip, &path, &mut xml_budget);
                     pages.push(Page {
                         name,
                         subtitle,
@@ -2742,14 +2744,42 @@ fn append_highlighted(
 // XML Extraction: DOCX, PPTX, ODT, ODP
 // ---------------------------------------------------------------------------
 
-fn xml_member(zip: &mut zip::ZipArchive<Cursor<&[u8]>>, name: &str) -> Result<String, String> {
+const MAX_OFFICE_XML_MEMBER_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_OFFICE_ARCHIVE_XML_BYTES: u64 = 64 * 1024 * 1024;
+
+fn parse_office_xml(xml: &str) -> Result<roxmltree::Document<'_>, String> {
+    roxmltree::Document::parse_with_options(
+        xml,
+        roxmltree::ParsingOptions {
+            allow_dtd: false,
+            nodes_limit: 500_000,
+        },
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn xml_member(
+    zip: &mut zip::ZipArchive<Cursor<&[u8]>>,
+    name: &str,
+    remaining_budget: &mut u64,
+) -> Result<String, String> {
     let mut entry = zip.by_name(name).map_err(|e| e.to_string())?;
-    if entry.size() > 32 * 1024 * 1024 {
+    let cap = MAX_OFFICE_XML_MEMBER_BYTES.min(*remaining_budget);
+    let mut raw = Vec::new();
+    entry
+        .by_ref()
+        .take(cap.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|e| e.to_string())?;
+    let read_len = raw.len() as u64;
+    if read_len > MAX_OFFICE_XML_MEMBER_BYTES {
         return Err("This XML part is too large for the reading view.".into());
     }
-    let mut xml = String::new();
-    entry.read_to_string(&mut xml).map_err(|e| e.to_string())?;
-    Ok(xml)
+    if read_len > *remaining_budget {
+        return Err("Archive XML content exceeds the 64 MiB reading-view budget.".into());
+    }
+    *remaining_budget = remaining_budget.saturating_sub(read_len);
+    String::from_utf8(raw).map_err(|e| format!("Invalid UTF-8 in XML part: {e}"))
 }
 
 fn blocks_plain_text(blocks: &[DocBlock]) -> String {
@@ -3086,7 +3116,11 @@ fn resolve_zip_path(base_dir: &str, target: &str) -> String {
     parts.join("/")
 }
 
-fn pptx_slide_notes(zip: &mut zip::ZipArchive<Cursor<&[u8]>>, slide_path: &str) -> Option<String> {
+fn pptx_slide_notes(
+    zip: &mut zip::ZipArchive<Cursor<&[u8]>>,
+    slide_path: &str,
+    remaining_budget: &mut u64,
+) -> Option<String> {
     let (dir, file) = match slide_path.rsplit_once('/') {
         Some((d, f)) => (d, f),
         None => ("", slide_path),
@@ -3096,8 +3130,8 @@ fn pptx_slide_notes(zip: &mut zip::ZipArchive<Cursor<&[u8]>>, slide_path: &str) 
     } else {
         format!("{dir}/_rels/{file}.rels")
     };
-    let rels_xml = xml_member(zip, &rels_path).ok()?;
-    let rels_doc = roxmltree::Document::parse(&rels_xml).ok()?;
+    let rels_xml = xml_member(zip, &rels_path, remaining_budget).ok()?;
+    let rels_doc = parse_office_xml(&rels_xml).ok()?;
     let target = rels_doc
         .descendants()
         .find(|n| {
@@ -3107,8 +3141,8 @@ fn pptx_slide_notes(zip: &mut zip::ZipArchive<Cursor<&[u8]>>, slide_path: &str) 
         })
         .and_then(|n| n.attribute("Target"))?;
     let notes_path = resolve_zip_path(dir, target);
-    let notes_xml = xml_member(zip, &notes_path).ok()?;
-    let notes_doc = roxmltree::Document::parse(&notes_xml).ok()?;
+    let notes_xml = xml_member(zip, &notes_path, remaining_budget).ok()?;
+    let notes_doc = parse_office_xml(&notes_xml).ok()?;
 
     let mut paragraphs = Vec::new();
     for sp in notes_doc

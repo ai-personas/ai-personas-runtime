@@ -1,4 +1,5 @@
 //! A bounded in-page preview of a single immutable package member.
+#![allow(dead_code)]
 use super::{issued_document, *};
 use crate::desktop::{
     data_view, design, document, html_view as html,
@@ -12,7 +13,7 @@ use rusqlite::OptionalExtension;
 use std::{
     collections::{HashMap, VecDeque},
     fmt::Write as _,
-    io::{Cursor, Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom},
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -1896,7 +1897,7 @@ impl Inline {
                     .inner_margin(egui::Margin::symmetric(12, 10))
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.spinner();
+                            design::inline_calm_spinner(ui, 14.0, p.accent);
                             ui.weak("Loading exact file…");
                         });
                     });
@@ -3118,7 +3119,12 @@ struct ViewPill<'a> {
 fn spatial_canvas_has_own_hud(active_id: &str) -> bool {
     matches!(
         active_id,
-        "builtin.kicad_canvas" | "builtin.spice_circuit" | "builtin.diagram"
+        "builtin.kicad_canvas"
+            | "builtin.spice_circuit"
+            | "builtin.diagram"
+            | "builtin.gerber_canvas"
+            | "builtin.image"
+            | "builtin.svg"
     )
 }
 
@@ -3772,7 +3778,7 @@ fn open_readonly(root: &Path) -> ai_personas::neural::Result<rusqlite::Connectio
     let db = rusqlite::Connection::open_with_flags(root.join("neural.sqlite"), flags)?;
     db.busy_timeout(Duration::from_secs(5))?;
     db.execute_batch(
-        "PRAGMA query_only=ON; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16384; PRAGMA mmap_size=2147418112;",
+        "PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16384; PRAGMA mmap_size=2147418112;",
     )?;
     let format: String =
         db.query_row("SELECT value FROM metadata WHERE key='format'", [], |r| {
@@ -4639,7 +4645,12 @@ fn render_via_registry(
     bytes_arc: Arc<[u8]>,
     is_large_markdown: bool,
 ) -> ai_personas::neural::Result<Content> {
-    let declared_mime = (!job.media.is_empty()).then_some(job.media.as_str());
+    let declared_mime = job
+        .media
+        .split(';')
+        .next()
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
     let probe = probe_bytes(&job.path, &bytes_arc, declared_mime);
     let profile = RenderProfile::InlineBounded {
         max_bytes: SOURCE_LIMIT,
@@ -4750,77 +4761,12 @@ fn render(
             let (image, count) = pdf::render(&bytes, job.page, max_side, cancelled)?;
             Ok(Content::Pdf(image, count))
         }
-        Kind::Vector => {
-            let (drawing, tree) =
-                ai_personas::vector_preview::render_with_tree(&bytes, 1.5_f32, None)
-                    .map_err(ai_personas::neural::failure)?;
-            let pixmap = drawing.pixels;
-            let (width, height) = (pixmap.width(), pixmap.height());
-            let image = image::RgbaImage::from_raw(width, height, pixmap.take())
-                .ok_or_else(|| ai_personas::neural::failure("Invalid SVG raster."))?;
-            let max_side = job.ctx.input(|i| i.max_texture_side).clamp(1, 2048) as u32;
-            let image = sized_thumbnail(image, max_side);
-            let pixels = egui::ColorImage::from_rgba_premultiplied(
-                [image.width() as usize, image.height() as usize],
-                image.as_raw(),
-            );
-            let omitted = drawing.omitted_external_images;
-            let note = (omitted > 0).then(|| {
-                format!(
-                    "{} omitted from this standalone drawing.",
-                    counted(omitted as u64, "external image", "external images")
-                )
-            });
-            let source_text = decode_text_bytes(&bytes);
-            let source_meta = source_text.as_ref().map(|t| TextMeta {
-                bytes: bytes.len(),
-                total_lines: t.lines().count(),
-            });
-            Ok(Content::Image {
-                pixels,
-                note,
-                drawing: straight_paths::Drawing::inspect(&tree, &bytes),
-                cam: None,
-                source_text,
-                source_meta,
-            })
-        }
-        Kind::Raster => {
-            let reader =
-                || image::ImageReader::new(Cursor::new(bytes.as_ref())).with_guessed_format();
-            let (w, h) = reader()?.into_dimensions()?;
-            if u64::from(w) * u64::from(h) > RASTER_PIXELS {
-                return Err(ai_personas::neural::failure(
-                    "The image dimensions exceed the inline preview size.",
-                ));
-            }
-            let reader = reader()?;
-            let note = (reader.format() == Some(image::ImageFormat::Gif))
-                .then(|| "First frame of the animation.".into());
-            let max_side = job.ctx.input(|i| i.max_texture_side).clamp(1, 2048) as u32;
-            let image = sized_thumbnail(reader.decode()?.to_rgba8(), max_side);
-            Ok(Content::Image {
-                pixels: egui::ColorImage::from_rgba_unmultiplied(
-                    [image.width() as usize, image.height() as usize],
-                    image.as_raw(),
-                ),
-                note,
-                drawing: None,
-                cam: None,
-                source_text: None,
-                source_meta: None,
-            })
-        }
-        Kind::Cam(excellon) => {
-            if let Some(content) =
-                render_cam_layer(job, &bytes, excellon, &cancelled, &job.cam_cancel)
-            {
-                return Ok(content);
-            }
-            if cancelled() {
-                return Err(ai_personas::neural::failure("Preview cancelled."));
-            }
-            studio_snapshot(state, job, &bytes, sha256)
+        // Unify single-file SVG, Raster, single-layer Gerber/Excellon, and CSV/TSV
+        // onto RendererRegistry (pure-Rust `builtin.gerber_canvas`, `builtin.svg`,
+        // `builtin.image`, `builtin.csv_table`, eliminating `python3` cold-start for
+        // single Gerber layers while keeping multi-layer ZIP CAM registration).
+        Kind::Vector | Kind::Raster | Kind::Cam(_) | Kind::Table(_) | Kind::Registry => {
+            render_via_registry(job, bytes, false)
         }
         Kind::Html => {
             let preview = html::Preview::read(&bytes)?;
@@ -4836,22 +4782,6 @@ fn render(
             })
         }
         Kind::Archive => Ok(Content::Archive(archive::Listing::read(&bytes)?)),
-        Kind::Table(tsv) => {
-            let text = match decode_text_bytes(&bytes) {
-                Some(t) => t,
-                None => return render_via_registry(job, bytes, false),
-            };
-            let meta = TextMeta {
-                bytes: bytes.len(),
-                total_lines: text.lines().count(),
-            };
-            let rows = data_view::delimited_rows(&text, tsv)?;
-            Ok(Content::Table {
-                rows,
-                source_text: text,
-                meta,
-            })
-        }
         Kind::Markdown => {
             if let Some(doc) = issued_document::Document::read(&bytes, &job.path, paths) {
                 return Ok(Content::Document(doc));
@@ -4860,7 +4790,6 @@ fn render(
             // never into a 65-line monochrome truncation cliff.
             render_via_registry(job, bytes, true)
         }
-        Kind::Registry => render_via_registry(job, bytes, false),
         Kind::Other => studio_snapshot(state, job, &bytes, sha256),
     }
 }

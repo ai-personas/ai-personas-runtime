@@ -370,17 +370,21 @@ pub(super) fn paint_radar(
             .collect();
         let len = pts.len();
         if len >= 3 {
-            // Triangle fan from center for clean translucent fill even for concave stars
+            // Single (n + 1)-vertex triangle-fan Mesh from center for clean translucent fill even for concave stars
             let ink = p.ink(hue);
             let fill = ink.gamma_multiply(if dark { 0.24_f32 } else { 0.20_f32 });
-            painter.extend((0..len).map(|i| {
-                let next = (i + 1) % len;
-                egui::Shape::convex_polygon(
-                    vec![center, pts[i], pts[next]],
-                    fill,
-                    Stroke::NONE,
-                )
-            }));
+            let mut mesh = egui::Mesh::default();
+            mesh.reserve_vertices(len + 1);
+            mesh.reserve_triangles(len);
+            mesh.colored_vertex(center, fill);
+            for &pt in &pts {
+                mesh.colored_vertex(pt, fill);
+            }
+            let len_u32 = len as u32;
+            for i in 0..len_u32 {
+                mesh.add_triangle(0, 1 + i, 1 + ((i + 1) % len_u32));
+            }
+            painter.add(mesh);
             if show_labels {
                 if len <= 16 {
                     let mut dots = [Pos2::ZERO; 16];

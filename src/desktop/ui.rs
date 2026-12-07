@@ -1610,7 +1610,7 @@ impl App {
                                     if self.busy {
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 8.0_f32;
-                                            ui.spinner();
+                                            design::inline_calm_spinner(ui, 14.0_f32, p.accent);
                                             ui.label(
                                                 RichText::new("Loading task details…")
                                                     .color(p.muted),
@@ -2074,7 +2074,7 @@ impl App {
         if self.view.loading_models {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0_f32;
-                ui.spinner();
+                design::inline_calm_spinner(ui, 14.0_f32, p.accent);
                 ui.label(RichText::new("Loading models…").size(12.0_f32).color(p.muted));
             });
         }
@@ -2285,7 +2285,7 @@ impl eframe::App for App {
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0_f32;
-                        ui.spinner();
+                        design::inline_calm_spinner(ui, 14.0_f32, theme::palette(ui).accent);
                         ui.label(
                             "Pausing work and waiting for its recorded outcome before closing.",
                         );

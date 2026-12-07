@@ -18,8 +18,6 @@ use std::os::unix::process::CommandExt;
 
 const JOB_TIMEOUT: Duration = Duration::from_secs(45);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
-const KICAD9_PPA_BIN: &str = "/home/dev/.local/opt/iris-kicad9-ppa/usr/bin/kicad-cli";
-const KICAD9_DEPS_LIB: &str = "/home/dev/.local/share/iris-kicad9-deps/usr/lib/x86_64-linux-gnu";
 const MAX_SCH_SIBLING_FILES: usize = 32;
 const MAX_SCH_SIBLING_BYTES: u64 = 32 * 1024 * 1024;
 
@@ -246,12 +244,23 @@ pub(super) fn executable(name: &str) -> Option<PathBuf> {
         if let Some(env_path) = std::env::var_os("KICAD_CLI") {
             let path = PathBuf::from(env_path);
             if !path.as_os_str().is_empty() && is_executable_file(&path) {
-                return std::fs::canonicalize(path).ok();
+                return ai_personas::platform::canonicalize(&path).ok();
             }
         }
     }
     let office_names = ["soffice", "libreoffice"];
+    #[cfg(windows)]
+    let python_names = ["python3", "python"];
     let single_name = [name];
+    #[cfg(windows)]
+    let candidates: &[&str] = if name == "soffice" {
+        &office_names
+    } else if name == "python3" {
+        &python_names
+    } else {
+        &single_name
+    };
+    #[cfg(not(windows))]
     let candidates: &[&str] = if name == "soffice" {
         &office_names
     } else {
@@ -266,42 +275,104 @@ pub(super) fn executable(name: &str) -> Option<PathBuf> {
             for candidate in candidates {
                 for path in ai_personas::platform::executable_candidates(&folder, candidate) {
                     if is_executable_file(&path) {
-                        return std::fs::canonicalize(path).ok();
+                        return ai_personas::platform::canonicalize(&path).ok();
                     }
                 }
             }
         }
     }
     let home = ai_personas::platform::home_dir().filter(|p| p.is_absolute());
-    if name == "kicad-cli" {
-        let mut fallbacks = Vec::new();
-        if let Some(h) = &home {
-            fallbacks.push(h.join(".local/bin/kicad-cli"));
+    let mut fallbacks = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        if name == "kicad-cli" {
+            fallbacks.push(PathBuf::from(
+                "/Applications/KiCad/KiCad.app/Contents/MacOS/kicad-cli",
+            ));
+            if let Some(h) = &home {
+                fallbacks.push(h.join("Applications/KiCad/KiCad.app/Contents/MacOS/kicad-cli"));
+            }
+        } else if name == "openscad" {
+            fallbacks.push(PathBuf::from(
+                "/Applications/OpenSCAD.app/Contents/MacOS/OpenSCAD",
+            ));
+        } else if name == "soffice" {
+            fallbacks.push(PathBuf::from(
+                "/Applications/LibreOffice.app/Contents/MacOS/soffice",
+            ));
+        } else if name == "blender" {
+            fallbacks.push(PathBuf::from(
+                "/Applications/Blender.app/Contents/MacOS/Blender",
+            ));
         }
-        fallbacks.push(PathBuf::from("/usr/bin/kicad-cli"));
-        fallbacks.push(PathBuf::from("/usr/local/bin/kicad-cli"));
-        if let Some(h) = &home {
-            fallbacks.push(h.join(".local/opt/iris-kicad9-ppa/usr/bin/kicad-cli"));
-        }
-        let ppa = PathBuf::from(KICAD9_PPA_BIN);
-        if !fallbacks.contains(&ppa) {
-            fallbacks.push(ppa);
-        }
-        for path in fallbacks {
-            if is_executable_file(&path) {
-                return std::fs::canonicalize(path).ok();
+        for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+            for candidate in candidates {
+                fallbacks.push(Path::new(dir).join(candidate));
             }
         }
-    } else if name == "openscad" {
-        let mut fallbacks = Vec::new();
-        if let Some(h) = &home {
-            fallbacks.push(h.join(".local/bin/openscad"));
-        }
-        fallbacks.push(PathBuf::from("/usr/bin/openscad"));
-        for path in fallbacks {
-            if is_executable_file(&path) {
-                return std::fs::canonicalize(path).ok();
+    }
+    #[cfg(windows)]
+    {
+        let program_roots: Vec<PathBuf> = ["ProgramFiles", "ProgramFiles(x86)"]
+            .iter()
+            .filter_map(|k| std::env::var_os(k).filter(|v| !v.is_empty()))
+            .map(PathBuf::from)
+            .collect();
+        if name == "kicad-cli" {
+            let mut kicad_roots: Vec<PathBuf> =
+                program_roots.iter().map(|r| r.join("KiCad")).collect();
+            if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+                kicad_roots.push(PathBuf::from(local).join("Programs").join("KiCad"));
             }
+            for kicad_root in kicad_roots {
+                if let Ok(entries) = std::fs::read_dir(&kicad_root) {
+                    let mut versions: Vec<PathBuf> = entries
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.is_dir())
+                        .collect();
+                    versions.sort();
+                    versions.reverse();
+                    for ver in versions {
+                        fallbacks.push(ver.join("bin").join("kicad-cli.exe"));
+                    }
+                }
+                fallbacks.push(kicad_root.join("bin").join("kicad-cli.exe"));
+            }
+        } else if name == "openscad" {
+            for root in &program_roots {
+                fallbacks.push(root.join("OpenSCAD").join("openscad.exe"));
+            }
+        } else if name == "soffice" {
+            for root in &program_roots {
+                fallbacks.push(root.join("LibreOffice").join("program").join("soffice.exe"));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if name == "kicad-cli" {
+            if let Some(h) = &home {
+                fallbacks.push(h.join(".local/bin/kicad-cli"));
+            }
+            fallbacks.push(PathBuf::from("/usr/bin/kicad-cli"));
+            fallbacks.push(PathBuf::from("/usr/local/bin/kicad-cli"));
+            if let Some(h) = &home {
+                fallbacks.push(h.join(".local/opt/iris-kicad9-ppa/usr/bin/kicad-cli"));
+            }
+        } else if name == "openscad" {
+            if let Some(h) = &home {
+                fallbacks.push(h.join(".local/bin/openscad"));
+            }
+            fallbacks.push(PathBuf::from("/usr/bin/openscad"));
+            fallbacks.push(PathBuf::from("/usr/local/bin/openscad"));
+        }
+    }
+    #[cfg(windows)]
+    let _ = &home;
+    for path in fallbacks {
+        if is_executable_file(&path) {
+            return ai_personas::platform::canonicalize(&path).ok();
         }
     }
     None
@@ -355,9 +426,7 @@ fn kicad_ld_library_path(exe: &Path) -> Option<OsString> {
         }
     }
     if !is_system_install {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute());
+        let home = ai_personas::platform::home_dir().filter(|p| p.is_absolute());
         if let Some(h) = &home {
             push_unique_dir(
                 &mut dirs,
@@ -380,7 +449,6 @@ fn kicad_ld_library_path(exe: &Path) -> Option<OsString> {
                     .join(MULTIARCH_LIB),
             );
         }
-        push_unique_dir(&mut dirs, PathBuf::from(KICAD9_DEPS_LIB));
     }
     if dirs.is_empty() {
         None
@@ -486,17 +554,65 @@ fn deny_network(command: &mut Command) {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))
 ))]
+fn fallback_audit_arch() -> Option<u32> {
+    #[cfg(all(target_arch = "x86", target_endian = "little"))]
+    return Some(0x4000_0003); // AUDIT_ARCH_I386
+    #[cfg(all(target_arch = "arm", target_endian = "little"))]
+    return Some(0x4000_0028); // AUDIT_ARCH_ARM
+    #[cfg(all(target_arch = "riscv64", target_endian = "little"))]
+    return Some(0xC000_00F3); // AUDIT_ARCH_RISCV64
+    #[cfg(all(target_arch = "riscv32", target_endian = "little"))]
+    return Some(0x4000_00F3); // AUDIT_ARCH_RISCV32
+    #[cfg(all(target_arch = "powerpc64", target_endian = "little"))]
+    return Some(0xC000_0015); // AUDIT_ARCH_PPC64LE
+    #[cfg(all(target_arch = "powerpc64", target_endian = "big"))]
+    return Some(0x8000_0015); // AUDIT_ARCH_PPC64
+    #[cfg(all(target_arch = "powerpc", target_endian = "big"))]
+    return Some(0x0000_0014); // AUDIT_ARCH_PPC
+    #[cfg(all(target_arch = "s390x", target_endian = "big"))]
+    return Some(0x8000_0016); // AUDIT_ARCH_S390X
+    #[cfg(all(target_arch = "loongarch64", target_endian = "little"))]
+    return Some(0xC000_0102); // AUDIT_ARCH_LOONGARCH64
+    #[allow(unreachable_code)]
+    None
+}
+
+#[cfg(all(
+    target_os = "linux",
+    not(all(
+        target_endian = "little",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))
+))]
 fn deny_network(command: &mut Command) {
-    // Fallback for non-x86_64/aarch64 Linux targets: deny outbound/new sockets.
+    // Fallback for non-x86_64/aarch64 Linux targets: validate seccomp_data.arch
+    // before checking syscall numbers, and fail closed on unknown architectures.
+    const SECCOMP_DATA_NR_OFFSET: u32 = 0;
+    const SECCOMP_DATA_ARCH_OFFSET: u32 = 4;
+    let Some(expected_arch) = fallback_audit_arch() else {
+        unsafe {
+            command.pre_exec(|| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "seccomp architecture audit constant unavailable",
+                ))
+            });
+        }
+        return;
+    };
     let ins = |code: u16, jt, jf, k| libc::sock_filter { code, jt, jf, k };
     let ld = (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16;
     let eq = (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16;
     let ret = (libc::BPF_RET | libc::BPF_K) as u16;
+    let eperm = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
     let filter = [
-        ins(ld, 0, 0, 0),
+        ins(ld, 0, 0, SECCOMP_DATA_ARCH_OFFSET),
+        ins(eq, 1, 0, expected_arch),
+        ins(ret, 0, 0, eperm),
+        ins(ld, 0, 0, SECCOMP_DATA_NR_OFFSET),
         ins(eq, 1, 0, libc::SYS_socket as u32),
         ins(eq, 0, 1, libc::SYS_connect as u32),
-        ins(ret, 0, 0, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32),
+        ins(ret, 0, 0, eperm),
         ins(ret, 0, 0, libc::SECCOMP_RET_ALLOW),
     ];
     // SAFETY: only prctl and errno inspection run in the forked child. The BPF
@@ -608,21 +724,17 @@ fn kicad_kiface_available(kiface: KiCadKiface) -> Result<(), String> {
         };
 
         let mut cmd = Command::new(&exe);
+        ai_personas::platform::apply_clean_env(&mut cmd, folder, true);
         cmd.args(&command_args)
             .current_dir(folder)
-            .env_clear()
-            .env("HOME", folder)
-            .env("TMPDIR", folder)
             .env("XDG_CACHE_HOME", folder)
             .env("XDG_CONFIG_HOME", folder)
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .stdout(log.try_clone().map_err(|e| e.to_string())?)
             .stderr(log.try_clone().map_err(|e| e.to_string())?);
+        ai_personas::platform::configure_no_window(&mut cmd);
         ai_personas::platform::configure_process_group(&mut cmd);
-        if let Some(path) = std::env::var_os("PATH") {
-            cmd.env("PATH", path);
-        }
         configure_kicad_env(&mut cmd, &exe);
         #[cfg(target_os = "linux")]
         deny_network(&mut cmd);
@@ -708,22 +820,27 @@ fn python_module_available(module: &str) -> bool {
     let Some(python) = executable("python3") else {
         return false;
     };
+    let stage = std::env::temp_dir();
     let mut cmd = Command::new(python);
+    ai_personas::platform::apply_clean_env(&mut cmd, &stage, true);
+    #[cfg(not(windows))]
+    cmd.env_remove("HOME");
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        cmd.env("APPDATA", appdata);
+    }
     cmd.args([
         "-E",
         "-c",
         "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec(sys.argv[1]) is not None else 1)",
         module,
     ])
-    .env_clear()
     .env("LC_ALL", "C")
     .stdin(Stdio::null())
     .stdout(Stdio::null())
     .stderr(Stdio::null());
+    ai_personas::platform::configure_no_window(&mut cmd);
     ai_personas::platform::configure_process_group(&mut cmd);
-    if let Some(path) = std::env::var_os("PATH") {
-        cmd.env("PATH", path);
-    }
     #[cfg(target_os = "linux")]
     deny_network(&mut cmd);
     let Ok(mut child) = cmd.spawn() else {
@@ -889,23 +1006,28 @@ fn run(
         // Closing the viewer must not race a converter starting after cancellation.
         cancelled(cancel)?;
         let mut cmd = Command::new(&exe);
+        ai_personas::platform::apply_clean_env(&mut cmd, folder, true);
         cmd.args(arguments)
             .current_dir(folder)
-            .env_clear()
-            .env("TMPDIR", folder)
             .env("XDG_CACHE_HOME", folder)
             .env("XDG_CONFIG_HOME", folder)
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .stdout(log.try_clone().map_err(|e| e.to_string())?)
             .stderr(log.try_clone().map_err(|e| e.to_string())?);
+        ai_personas::platform::configure_no_window(&mut cmd);
         ai_personas::platform::configure_process_group(&mut cmd);
-        // For python3 -E, omit HOME so site.getusersitepackages() resolves user packages
-        // (ezdxf, gerbonara, h5py, OCP, PIL) while keeping caches isolated in `folder`.
+        // For python3 -E, omit HOME on Unix (and preserve APPDATA on Windows) so
+        // site.getusersitepackages() resolves user packages (ezdxf, gerbonara,
+        // h5py, OCP, PIL) while keeping caches isolated in `folder`.
         if name == "python3" {
+            #[cfg(not(windows))]
+            cmd.env_remove("HOME");
+            #[cfg(windows)]
+            if let Some(appdata) = std::env::var_os("APPDATA") {
+                cmd.env("APPDATA", appdata);
+            }
             cmd.env("MPLCONFIGDIR", folder);
-        } else {
-            cmd.env("HOME", folder);
         }
         if name == "openscad" {
             cmd.env("QT_QPA_PLATFORM", "offscreen")
@@ -913,9 +1035,6 @@ fn run(
         }
         if name == "kicad-cli" {
             configure_kicad_env(&mut cmd, &exe);
-        }
-        if let Some(path) = std::env::var_os("PATH") {
-            cmd.env("PATH", path);
         }
         #[cfg(target_os = "linux")]
         deny_network(&mut cmd);

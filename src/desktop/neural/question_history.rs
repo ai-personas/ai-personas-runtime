@@ -157,7 +157,7 @@ impl History {
                 match &self.result {
                     None => {
                         ui.horizontal(|ui| {
-                            ui.spinner();
+                            design::inline_calm_spinner(ui, 14.0_f32, theme::palette(ui).accent);
                             ui.weak("Reading accepted decisions…");
                         });
                     }

@@ -389,7 +389,7 @@ impl Book {
                             design::pill_tag(ui, "Activity ended", theme::ACCENT, false, true);
                         }
                         if self.pending.is_some() {
-                            ui.spinner();
+                            design::inline_calm_spinner(ui, 14.0_f32, theme::palette(ui).accent);
                         }
                     });
                 };

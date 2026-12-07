@@ -8,6 +8,50 @@ use std::{
     process::{Child, Command, ExitStatus},
 };
 
+pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
+    let canon = fs::canonicalize(path)?;
+    #[cfg(windows)]
+    {
+        Ok(strip_windows_verbatim_prefix(canon))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(canon)
+    }
+}
+
+#[cfg(windows)]
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let Some(s) = path.to_str() else {
+        return path;
+    };
+    let has_trailing_space_or_dot = |p: &str| {
+        p.split(['\\', '/'])
+            .any(|seg| seg.ends_with(' ') || seg.ends_with('.'))
+    };
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        let stripped = format!(r"\\{unc}");
+        if stripped.encode_utf16().count() < 260 && !has_trailing_space_or_dot(&stripped) {
+            return PathBuf::from(stripped);
+        }
+        return path;
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        let is_drive_path = bytes.len() >= 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes.len() == 2 || bytes[2] == b'\\');
+        if is_drive_path
+            && rest.encode_utf16().count() < 260
+            && !has_trailing_space_or_dot(rest)
+        {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
 pub fn home_dir() -> Option<PathBuf> {
     if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(home));
@@ -75,6 +119,62 @@ pub fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+pub fn configure_no_window(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = command;
+    }
+}
+
+pub fn configure_tokio_no_window(command: &mut tokio::process::Command) {
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = command;
+    }
+}
+
+pub fn apply_clean_env(command: &mut Command, stage_dir: &Path, inherit_path: bool) {
+    command.env_clear();
+    #[cfg(windows)]
+    {
+        for key in ["SystemRoot", "WINDIR", "SYSTEMDRIVE", "PATHEXT"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        if inherit_path {
+            if let Some(path) = std::env::var_os("PATH") {
+                command.env("PATH", path);
+            }
+        }
+        command
+            .env("USERPROFILE", stage_dir)
+            .env("TEMP", stage_dir)
+            .env("TMP", stage_dir)
+            .env("LOCALAPPDATA", stage_dir);
+    }
+    #[cfg(not(windows))]
+    {
+        command.env("HOME", stage_dir).env("TMPDIR", stage_dir);
+        if inherit_path {
+            if let Some(path) = std::env::var_os("PATH") {
+                command.env("PATH", path);
+            }
+        }
+    }
+}
+
 pub fn configure_process_group(cmd: &mut Command) -> &mut Command {
     #[cfg(unix)]
     {
@@ -97,8 +197,10 @@ pub fn configure_process_group(cmd: &mut Command) -> &mut Command {
 pub fn kill_process_tree(child: &mut Child) {
     #[cfg(unix)]
     {
-        unsafe {
-            libc::kill(-(child.id() as i32), libc::SIGKILL);
+        if let Some(pid) = i32::try_from(child.id()).ok().filter(|&p| p > 1) {
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
         }
         let _ = child.kill();
     }

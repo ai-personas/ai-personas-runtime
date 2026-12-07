@@ -112,8 +112,16 @@ async fn worker(
     drop(request);
     controlled(
         async {
-            let mut child = tokio::process::Command::new(&node)
-                .env_clear()
+            let mut command = tokio::process::Command::new(&node);
+            crate::platform::configure_tokio_no_window(&mut command);
+            command.env_clear();
+            #[cfg(windows)]
+            for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+                if let Some(value) = std::env::var_os(key) {
+                    command.env(key, value);
+                }
+            }
+            let mut child = command
                 .args(["--permission", "--input-type=module", "-e", WORKER])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())

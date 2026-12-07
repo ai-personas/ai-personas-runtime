@@ -9,8 +9,13 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    process::Command,
-    sync::{OnceLock, RwLock},
+    io::Read,
+    process::{Command, Output, Stdio},
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Once, OnceLock, RwLock,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 #[cfg(target_os = "linux")]
 use std::{
@@ -146,8 +151,220 @@ pub struct ModelHardwareEstimate {
 }
 
 static CACHED_HARDWARE_PROFILE: OnceLock<RwLock<Option<LocalHardwareProfile>>> = OnceLock::new();
+/// Lock-free GPU availability cache: 0 = unknown, 1 = false, 2 = true.
+static CACHED_HAS_GPU: AtomicU8 = AtomicU8::new(0);
+static BACKGROUND_DETECT_ONCE: Once = Once::new();
+
+#[inline]
+fn store_cached_has_gpu(has_gpu: bool) {
+    CACHED_HAS_GPU.store(if has_gpu { 2 } else { 1 }, Ordering::Release);
+}
+
+/// Lock-free check for whether hardware detection has observed an active GPU.
+/// Returns `None` until `LocalHardwareProfile::detect()` / `detect_cached()` completes.
+pub fn try_cached_has_gpu() -> Option<bool> {
+    match CACHED_HAS_GPU.load(Ordering::Acquire) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+/// Spawn a one-shot background thread to warm `LocalHardwareProfile::detect_cached()`
+/// without blocking the UI thread.
+pub fn spawn_background_detect() {
+    BACKGROUND_DETECT_ONCE.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("local-llm-hw-detect".into())
+            .spawn(|| {
+                let _ = LocalHardwareProfile::detect_cached();
+            });
+    });
+}
+
+/// Lightweight point-in-time host CPU/RAM/GPU telemetry snapshot for live UI vitals.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct LiveVitalsSnapshot {
+    pub sampled_at_unix: i64,
+    pub cpu_percent: Option<f32>,
+    pub ram_used_gb: f32,
+    pub ram_total_gb: f32,
+    pub ram_available_gb: f32,
+    pub gpu_percent: Option<f32>,
+    pub vram_used_gb: Option<f32>,
+    pub vram_total_gb: Option<f32>,
+    pub temp_celsius: Option<f32>,
+    pub power_watts: Option<f32>,
+}
+
+/// Sample live CPU, memory, and GPU vitals.
+/// Uses zero-subprocess `/proc` + `/sys` reads on Linux (falling back to a short 800ms
+/// timeout-guarded `nvidia-smi` query only when DRM has no AMD/Intel GPU metrics and an active GPU
+/// is detected), zero-subprocess Win32 FFI + NVIDIA `nvidia-smi` fallback on Windows,
+/// and timeout-guarded fallbacks on macOS.
+pub fn sample_live_vitals(
+    prev_cpu: &mut Option<(u64, u64)>,
+    hw: Option<&LocalHardwareProfile>,
+) -> LiveVitalsSnapshot {
+    let sampled_at_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+
+    #[cfg(target_os = "linux")]
+    {
+        let cpu_percent = sample_linux_cpu_percent(prev_cpu);
+        let (ram_total_f64, ram_avail_f64) = detect_ram_gb();
+        let ram_total_gb = ram_total_f64 as f32;
+        let ram_available_gb = (ram_avail_f64 as f32).clamp(0.0, ram_total_gb);
+        let ram_used_gb = (ram_total_gb - ram_available_gb).max(0.0);
+        let (mut gpu_percent, mut vram_used_gb, mut vram_total_gb, mut temp_celsius, mut power_watts) =
+            sample_linux_drm_hwmon();
+        if gpu_percent.is_none()
+            && vram_used_gb.is_none()
+            && hw.is_some_and(|h| h.has_gpu())
+        {
+            if let Some(nv) = sample_nvidia_smi_vitals() {
+                if nv.gpu_percent.is_some() {
+                    gpu_percent = nv.gpu_percent;
+                }
+                if nv.vram_used_gb.is_some() {
+                    vram_used_gb = nv.vram_used_gb;
+                }
+                if nv.vram_total_gb.is_some() {
+                    vram_total_gb = nv.vram_total_gb;
+                }
+                if nv.temp_celsius.is_some() {
+                    temp_celsius = nv.temp_celsius;
+                }
+                if nv.power_watts.is_some() {
+                    power_watts = nv.power_watts;
+                }
+            }
+        }
+        if vram_total_gb.is_none() {
+            vram_total_gb = hw
+                .filter(|h| h.total_vram_gb > 0.0)
+                .map(|h| h.total_vram_gb as f32);
+        }
+        LiveVitalsSnapshot {
+            sampled_at_unix,
+            cpu_percent,
+            ram_used_gb,
+            ram_total_gb,
+            ram_available_gb,
+            gpu_percent,
+            vram_used_gb,
+            vram_total_gb,
+            temp_celsius,
+            power_watts,
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let cpu_percent = sample_windows_cpu_percent(prev_cpu);
+        let (ram_total_f64, ram_avail_f64) = sample_windows_ram_gb_ffi()
+            .unwrap_or_else(|| {
+                hw.map(|h| (h.ram_total_gb, h.ram_available_gb))
+                    .unwrap_or((0.0, 0.0))
+            });
+        let ram_total_gb = ram_total_f64 as f32;
+        let ram_available_gb = (ram_avail_f64 as f32).clamp(0.0, ram_total_gb);
+        let ram_used_gb = (ram_total_gb - ram_available_gb).max(0.0);
+        let has_nvidia = hw.is_some_and(|h| {
+            h.has_gpu()
+                && (matches!(h.accelerator, AcceleratorKind::Cuda { .. })
+                    || h.gpus.iter().any(|g| {
+                        let l = g.name.to_ascii_lowercase();
+                        l.contains("nvidia")
+                            || l.contains("geforce")
+                            || l.contains("rtx")
+                            || g.detection_source.contains("nvidia")
+                    }))
+        });
+        let nv = if has_nvidia {
+            sample_nvidia_smi_vitals().unwrap_or_default()
+        } else {
+            NvidiaVitals::default()
+        };
+        let vram_total_gb = nv.vram_total_gb.or_else(|| {
+            hw.filter(|h| h.total_vram_gb > 0.0)
+                .map(|h| h.total_vram_gb as f32)
+        });
+        LiveVitalsSnapshot {
+            sampled_at_unix,
+            cpu_percent,
+            ram_used_gb,
+            ram_total_gb,
+            ram_available_gb,
+            gpu_percent: nv.gpu_percent,
+            vram_used_gb: nv.vram_used_gb,
+            vram_total_gb,
+            temp_celsius: nv.temp_celsius,
+            power_watts: nv.power_watts,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = prev_cpu;
+        let (ram_total_f64, ram_avail_f64) = detect_ram_gb();
+        let ram_total_gb = ram_total_f64 as f32;
+        let ram_available_gb = (ram_avail_f64 as f32).clamp(0.0, ram_total_gb);
+        let ram_used_gb = (ram_total_gb - ram_available_gb).max(0.0);
+        let cpu_percent = sample_macos_cpu_percent(hw);
+        let vram_total_gb = hw
+            .filter(|h| h.total_vram_gb > 0.0)
+            .map(|h| h.total_vram_gb as f32);
+        LiveVitalsSnapshot {
+            sampled_at_unix,
+            cpu_percent,
+            ram_used_gb,
+            ram_total_gb,
+            ram_available_gb,
+            gpu_percent: None,
+            vram_used_gb: None,
+            vram_total_gb,
+            temp_celsius: None,
+            power_watts: None,
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        let _ = prev_cpu;
+        let (ram_total_gb, ram_available_gb) = hw
+            .map(|h| (h.ram_total_gb as f32, h.ram_available_gb as f32))
+            .unwrap_or((0.0, 0.0));
+        LiveVitalsSnapshot {
+            sampled_at_unix,
+            cpu_percent: None,
+            ram_used_gb: (ram_total_gb - ram_available_gb).max(0.0),
+            ram_total_gb,
+            ram_available_gb,
+            gpu_percent: None,
+            vram_used_gb: None,
+            vram_total_gb: hw
+                .filter(|h| h.total_vram_gb > 0.0)
+                .map(|h| h.total_vram_gb as f32),
+            temp_celsius: None,
+            power_watts: None,
+        }
+    }
+}
 
 impl LocalHardwareProfile {
+    /// Lock-free check for whether hardware detection has observed an active GPU.
+    pub fn try_cached_has_gpu() -> Option<bool> {
+        try_cached_has_gpu()
+    }
+
+    /// Spawn a one-shot background thread to warm `detect_cached()` without blocking the UI thread.
+    pub fn spawn_background_detect() {
+        spawn_background_detect()
+    }
+
     /// Return a cached `LocalHardwareProfile` (populated on first call via `detect()`).
     /// Prefer this on UI paths so subprocess probes (`nvidia-smi`, `sysctl`, PowerShell)
     /// are not re-executed repeatedly; call `detect()` explicitly to force a refresh.
@@ -155,6 +372,7 @@ impl LocalHardwareProfile {
         let lock = CACHED_HARDWARE_PROFILE.get_or_init(|| RwLock::new(None));
         if let Ok(guard) = lock.read() {
             if let Some(cached) = guard.as_ref() {
+                store_cached_has_gpu(cached.has_gpu());
                 return cached.clone();
             }
         }
@@ -163,12 +381,25 @@ impl LocalHardwareProfile {
 
     /// Perform fresh cross-platform hardware detection (also refreshes the cached profile).
     pub fn detect() -> Self {
+        #[cfg(target_os = "windows")]
+        let win_hw = detect_windows_hardware();
+        #[cfg(target_os = "windows")]
+        let (cpu_model, physical_cores, logical_cores, has_avx2, has_avx512, has_neon) =
+            detect_cpu(win_hw.as_ref());
+        #[cfg(not(target_os = "windows"))]
         let (cpu_model, physical_cores, logical_cores, has_avx2, has_avx512, has_neon) =
             detect_cpu();
+        #[cfg(target_os = "windows")]
+        let (ram_total_gb, ram_available_gb) = detect_ram_gb_with_windows(win_hw.as_ref());
+        #[cfg(not(target_os = "windows"))]
         let (ram_total_gb, ram_available_gb) = detect_ram_gb();
-        let (gpus, unexposed_host_gpus, mut gpu_access_hint) =
+        #[cfg(target_os = "windows")]
+        let (gpus, unexposed_host_gpus, mut gpu_access_hint, detected_cuda_ver) =
+            detect_gpus(&cpu_model, ram_total_gb, win_hw.as_ref());
+        #[cfg(not(target_os = "windows"))]
+        let (gpus, unexposed_host_gpus, mut gpu_access_hint, detected_cuda_ver) =
             detect_gpus(&cpu_model, ram_total_gb);
-        let accelerator = detect_accelerator(&gpus);
+        let accelerator = detect_accelerator(&gpus, detected_cuda_ver);
 
         let active_gpu = !gpus.is_empty() && accelerator.is_gpu();
         if !gpus.is_empty() && !accelerator.is_gpu() && gpu_access_hint.is_none() {
@@ -203,7 +434,7 @@ impl LocalHardwareProfile {
             (cpu_base_watts + 45.0).round()
         };
 
-        let electricity_usd_per_kwh = 0.15;
+        let electricity_usd_per_kwh = 0.18;
         let estimated_hourly_power_usd =
             (((estimated_load_watts / 1000.0) * electricity_usd_per_kwh) * 10_000.0).round()
                 / 10_000.0;
@@ -263,6 +494,7 @@ impl LocalHardwareProfile {
             capability_tier,
         };
 
+        store_cached_has_gpu(profile.has_gpu());
         let lock = CACHED_HARDWARE_PROFILE.get_or_init(|| RwLock::new(None));
         if let Ok(mut guard) = lock.write() {
             *guard = Some(profile.clone());
@@ -519,13 +751,29 @@ impl LocalHardwareProfile {
             matched_profile,
             confidence,
         ) = if self.has_gpu() && self.total_vram_gb >= 4.0 {
-            // Budget for 2 parallel slots (with --kv-unified) on >=20 GB GPUs, else 1 slot.
-            let gpu_slots: u32 = if self.total_vram_gb >= 20.0 { 2 } else { 1 };
+            // Budget for 2 parallel slots (with --kv-unified) on >=20 GB GPUs,
+            // falling back to 1 slot before downgrading to GpuPartial / TooLarge.
+            let gpu_fit = if self.total_vram_gb >= 20.0 {
+                candidates
+                    .iter()
+                    .find_map(|&c| {
+                        let r = mem_for(c, kv_bytes_gpu_q8, 2);
+                        (r <= usable_vram).then_some((c, r, 2u32))
+                    })
+                    .or_else(|| {
+                        candidates.iter().find_map(|&c| {
+                            let r = mem_for(c, kv_bytes_gpu_q8, 1);
+                            (r <= usable_vram).then_some((c, r, 1u32))
+                        })
+                    })
+            } else {
+                candidates.iter().find_map(|&c| {
+                    let r = mem_for(c, kv_bytes_gpu_q8, 1);
+                    (r <= usable_vram).then_some((c, r, 1u32))
+                })
+            };
 
-            if let Some((ctx, req)) = candidates.iter().find_map(|&c| {
-                let r = mem_for(c, kv_bytes_gpu_q8, gpu_slots);
-                (r <= usable_vram).then_some((c, r))
-            }) {
+            if let Some((ctx, req, gpu_slots)) = gpu_fit {
                 let inf = infer_tps_with_profiles(
                     self,
                     profiles,
@@ -907,12 +1155,64 @@ impl LocalHardwareProfile {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn detect_cpu(win_hw: Option<&WindowsHwSnapshot>) -> (String, usize, usize, bool, bool, bool) {
+    detect_cpu_inner(win_hw)
+}
+
+#[cfg(not(target_os = "windows"))]
 fn detect_cpu() -> (String, usize, usize, bool, bool, bool) {
-    #[cfg(target_os = "windows")]
+    detect_cpu_inner()
+}
+
+#[cfg(target_os = "windows")]
+fn detect_cpu_inner(win_hw: Option<&WindowsHwSnapshot>) -> (String, usize, usize, bool, bool, bool) {
     let mut logical = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    #[cfg(not(target_os = "windows"))]
+    let mut model = format!("{} ({logical} threads)", std::env::consts::ARCH);
+    let mut physical = if cfg!(target_arch = "aarch64") {
+        logical
+    } else {
+        (logical / 2).max(1)
+    };
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    let (has_avx2, has_avx512) = (
+        std::arch::is_x86_feature_detected!("avx2"),
+        std::arch::is_x86_feature_detected!("avx512f"),
+    );
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    let (has_avx2, has_avx512) = (false, false);
+    let has_neon = cfg!(target_arch = "aarch64");
+
+    if let Some(hw) = win_hw {
+        if !hw.cpu_name.is_empty() {
+            model = hw.cpu_name.clone();
+        }
+        if hw.physical_cores > 0 {
+            physical = hw.physical_cores;
+        }
+        if hw.logical_cores > 0 {
+            logical = hw.logical_cores;
+        }
+    } else if let Ok(id) = std::env::var("PROCESSOR_IDENTIFIER") {
+        if !id.trim().is_empty() {
+            model = id.trim().to_owned();
+        }
+    }
+
+    (
+        model,
+        physical.min(logical).max(1),
+        logical,
+        has_avx2,
+        has_avx512,
+        has_neon,
+    )
+}
+
+#[cfg(not(target_os = "windows"))]
+fn detect_cpu_inner() -> (String, usize, usize, bool, bool, bool) {
     let logical = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
@@ -923,12 +1223,12 @@ fn detect_cpu() -> (String, usize, usize, bool, bool, bool) {
         (logical / 2).max(1)
     };
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    let (mut has_avx2, mut has_avx512) = (
+    let (has_avx2, has_avx512) = (
         std::arch::is_x86_feature_detected!("avx2"),
         std::arch::is_x86_feature_detected!("avx512f"),
     );
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-    let (mut has_avx2, mut has_avx512) = (false, false);
+    let (has_avx2, has_avx512) = (false, false);
     let has_neon = cfg!(target_arch = "aarch64");
 
     #[cfg(target_os = "linux")]
@@ -962,14 +1262,6 @@ fn detect_cpu() -> (String, usize, usize, bool, bool, bool) {
                         cur_core = val.parse::<usize>().ok();
                     } else if key == "cpu cores" && reported_cpu_cores.is_none() {
                         reported_cpu_cores = val.parse::<usize>().ok();
-                    } else if key == "flags" {
-                        for flag in val.split_whitespace() {
-                            if flag == "avx2" {
-                                has_avx2 = true;
-                            } else if flag == "avx512f" {
-                                has_avx512 = true;
-                            }
-                        }
                     }
                 }
             }
@@ -1002,25 +1294,6 @@ fn detect_cpu() -> (String, usize, usize, bool, bool, bool) {
             .filter(|&n| n > 0)
         {
             physical = p;
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        if let Some((win_name, win_phys, win_log)) = detect_windows_cpu() {
-            if !win_name.is_empty() {
-                model = win_name;
-            }
-            if win_phys > 0 {
-                physical = win_phys;
-            }
-            if win_log > 0 {
-                logical = win_log;
-            }
-        } else if let Ok(id) = std::env::var("PROCESSOR_IDENTIFIER") {
-            if !id.trim().is_empty() {
-                model = id.trim().to_owned();
-            }
         }
     }
 
@@ -1079,6 +1352,131 @@ fn detect_linux_sysfs_physical_cores() -> Option<usize> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn read_linux_cgroup_memory_limit() -> Option<(u64, Option<u64>)> {
+    let parse_limit = |raw: &str| -> Option<u64> {
+        let t = raw.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("max") {
+            return None;
+        }
+        let val = t.parse::<u64>().ok()?;
+        // Ignore kernel sentinel "unlimited" values (e.g. 2^63 - 4096 in cgroup v1).
+        if val == 0 || val >= (1u64 << 60) {
+            return None;
+        }
+        Some(val)
+    };
+    let read_u64 = |p: &Path| -> Option<u64> { fs::read_to_string(p).ok()?.trim().parse().ok() };
+
+    let mut v2_dirs = Vec::new();
+    let mut v1_dirs = Vec::new();
+    if let Ok(cg) = fs::read_to_string("/proc/self/cgroup") {
+        for line in cg.lines() {
+            let mut parts = line.splitn(3, ':');
+            let _hier = parts.next();
+            let controllers = parts.next().unwrap_or("");
+            let rel = parts.next().unwrap_or("").trim().trim_start_matches('/');
+            if controllers.is_empty() && !rel.is_empty() {
+                v2_dirs.push(Path::new("/sys/fs/cgroup").join(rel));
+            } else if controllers.split(',').any(|c| c == "memory") && !rel.is_empty() {
+                v1_dirs.push(Path::new("/sys/fs/cgroup/memory").join(rel));
+            }
+        }
+    }
+    v2_dirs.push(PathBuf::from("/sys/fs/cgroup"));
+    v1_dirs.push(PathBuf::from("/sys/fs/cgroup/memory"));
+
+    // Walk cgroup v2 hierarchy (and root fallback) taking the tightest active limit.
+    let mut best_limit = None::<(u64, Option<u64>)>;
+    for dir in v2_dirs {
+        let mut cur_dir = Some(dir.as_path());
+        while let Some(d) = cur_dir {
+            if let Ok(raw) = fs::read_to_string(d.join("memory.max")) {
+                if let Some(lim) = parse_limit(&raw) {
+                    let cur = read_u64(&d.join("memory.current"));
+                    if best_limit.is_none_or(|(prev, _)| lim < prev) {
+                        best_limit = Some((lim, cur));
+                    }
+                }
+            }
+            if d == Path::new("/sys/fs/cgroup") {
+                break;
+            }
+            cur_dir = d.parent().filter(|p| p.starts_with("/sys/fs/cgroup"));
+        }
+    }
+    if best_limit.is_some() {
+        return best_limit;
+    }
+
+    // Fallback to cgroup v1 memory controller.
+    for dir in v1_dirs {
+        let mut cur_dir = Some(dir.as_path());
+        while let Some(d) = cur_dir {
+            if let Ok(raw) = fs::read_to_string(d.join("memory.limit_in_bytes")) {
+                if let Some(lim) = parse_limit(&raw) {
+                    let cur = read_u64(&d.join("memory.usage_in_bytes"));
+                    if best_limit.is_none_or(|(prev, _)| lim < prev) {
+                        best_limit = Some((lim, cur));
+                    }
+                }
+            }
+            if d == Path::new("/sys/fs/cgroup/memory") {
+                break;
+            }
+            cur_dir = d.parent().filter(|p| p.starts_with("/sys/fs/cgroup/memory"));
+        }
+    }
+    best_limit
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_available_ram_bytes(total_bytes: u64) -> Option<u64> {
+    let out = run_cmd_stdout("vm_stat", &[])?;
+    let mut page_size: u64 = 4096;
+    let mut avail_pages: u64 = 0;
+    for line in out.lines() {
+        if let Some(idx) = line.find("page size of ") {
+            let rest = &line[idx + "page size of ".len()..];
+            let parsed = parse_first_u64(rest);
+            if parsed >= 4096 {
+                page_size = parsed;
+            }
+            continue;
+        }
+        if let Some((key, val)) = line.split_once(':') {
+            let key_lower = key.trim().to_ascii_lowercase();
+            if matches!(
+                key_lower.as_str(),
+                "pages free" | "pages inactive" | "pages speculative" | "pages purgeable"
+            ) {
+                let digits = val.trim().trim_end_matches('.');
+                if let Ok(n) = digits.parse::<u64>() {
+                    avail_pages = avail_pages.saturating_add(n);
+                }
+            }
+        }
+    }
+    if avail_pages == 0 {
+        return None;
+    }
+    Some(avail_pages.saturating_mul(page_size).min(total_bytes))
+}
+
+#[cfg(target_os = "windows")]
+fn detect_ram_gb_with_windows(win_hw: Option<&WindowsHwSnapshot>) -> (f64, f64) {
+    if let Some((total, avail)) = sample_windows_ram_gb_ffi() {
+        return (total, avail);
+    }
+    if let Some(hw) = win_hw {
+        if let (Some(total), Some(avail)) = (hw.ram_total_gb, hw.ram_available_gb) {
+            return (total, avail);
+        }
+    }
+    (16.0, 8.0)
+}
+
+#[cfg(not(target_os = "windows"))]
 fn detect_ram_gb() -> (f64, f64) {
     #[cfg(target_os = "linux")]
     {
@@ -1093,10 +1491,19 @@ fn detect_ram_gb() -> (f64, f64) {
                 }
             }
             if total_kb > 0 {
-                return (
-                    total_kb as f64 / (1024.0 * 1024.0),
-                    avail_kb as f64 / (1024.0 * 1024.0),
-                );
+                let mut total_bytes = total_kb.saturating_mul(1024);
+                let mut avail_bytes = avail_kb.saturating_mul(1024).min(total_bytes);
+                if let Some((cg_limit, cg_used)) = read_linux_cgroup_memory_limit() {
+                    if cg_limit < total_bytes {
+                        total_bytes = cg_limit;
+                        avail_bytes = match cg_used {
+                            Some(used) => cg_limit.saturating_sub(used).min(avail_bytes),
+                            None => avail_bytes.min(cg_limit),
+                        };
+                    }
+                }
+                const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+                return (total_bytes as f64 / GIB, avail_bytes as f64 / GIB);
             }
         }
     }
@@ -1106,16 +1513,13 @@ fn detect_ram_gb() -> (f64, f64) {
         if let Some(bytes_str) = run_cmd_stdout("sysctl", &["-n", "hw.memsize"]) {
             let bytes = parse_first_u64(&bytes_str);
             if bytes > 0 {
-                let gb = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-                return (gb, gb * 0.65);
+                const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+                let total_gb = bytes as f64 / GIB;
+                let avail_gb = detect_macos_available_ram_bytes(bytes)
+                    .map(|b| b as f64 / GIB)
+                    .unwrap_or(total_gb * 0.65);
+                return (total_gb, avail_gb);
             }
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        if let Some((total_gb, avail_gb)) = detect_windows_ram_gb() {
-            return (total_gb, avail_gb);
         }
     }
 
@@ -1231,12 +1635,12 @@ fn has_linux_hardware_vulkan_icd() -> bool {
         lower.contains("library_path")
     };
 
-    for var in ["VK_ICD_FILENAMES", "VK_DRIVER_FILES"] {
+    // Per Vulkan Loader spec, VK_DRIVER_FILES / VK_ICD_FILENAMES override default ICD search paths
+    // rather than augmenting them; short-circuit immediately when set and non-empty.
+    for var in ["VK_DRIVER_FILES", "VK_ICD_FILENAMES"] {
         if let Ok(val) = std::env::var(var) {
-            for p in std::env::split_paths(&val) {
-                if is_hardware_icd_file(&p) {
-                    return true;
-                }
+            if !val.trim().is_empty() {
+                return std::env::split_paths(&val).any(|p| is_hardware_icd_file(&p));
             }
         }
     }
@@ -1270,7 +1674,10 @@ fn executable_in_path(name: &str) -> bool {
     false
 }
 
-fn detect_accelerator(gpus: &[DetectedGpu]) -> AcceleratorKind {
+fn detect_accelerator(
+    gpus: &[DetectedGpu],
+    detected_cuda_version: Option<String>,
+) -> AcceleratorKind {
     if gpus.is_empty() {
         return AcceleratorKind::Cpu;
     }
@@ -1301,8 +1708,9 @@ fn detect_accelerator(gpus: &[DetectedGpu]) -> AcceleratorKind {
         || first_lower.contains("l40")
         || gpus[0].detection_source.contains("nvidia")
     {
-        let cuda_version = detect_cuda_version();
-        return AcceleratorKind::Cuda { cuda_version };
+        return AcceleratorKind::Cuda {
+            cuda_version: detected_cuda_version,
+        };
     }
 
     if first_lower.contains("amd")
@@ -1355,16 +1763,118 @@ fn detect_accelerator(gpus: &[DetectedGpu]) -> AcceleratorKind {
     }
 }
 
-fn detect_cuda_version() -> Option<String> {
-    let out = run_cmd_stdout("nvidia-smi", &[])?;
-    let idx = out.find("CUDA Version:")?;
-    let rest = &out[idx + "CUDA Version:".len()..];
-    let ver = rest.split_whitespace().next()?.trim();
-    if !ver.is_empty() && ver.chars().all(|c| c.is_ascii_digit() || c == '.') {
-        Some(ver.to_owned())
-    } else {
-        None
+fn sort_gpus_discrete_first(gpus: &mut [DetectedGpu]) {
+    gpus.sort_by(|a, b| {
+        a.unified_memory.cmp(&b.unified_memory).then_with(|| {
+            b.vram_gb
+                .partial_cmp(&a.vram_gb)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    });
+}
+
+fn parse_leading_f64(s: &str) -> Option<f64> {
+    s.split_whitespace().next()?.trim().parse::<f64>().ok()
+}
+
+/// Parse single `nvidia-smi -q` output for BOTH CUDA version and all GPUs (name, VRAM, power limit).
+fn parse_nvidia_smi_query(out: &str) -> (Vec<DetectedGpu>, Option<String>) {
+    let mut cuda_version = None::<String>;
+    let mut gpus = Vec::new();
+
+    struct PendingGpu {
+        name: Option<String>,
+        vram_gb: Option<f64>,
+        power_limit_w: Option<f64>,
+        default_power_limit_w: Option<f64>,
     }
+    let flush = |pending: &mut Option<PendingGpu>, gpus: &mut Vec<DetectedGpu>| {
+        if let Some(p) = pending.take() {
+            if let Some(name) = p.name.filter(|s| !s.is_empty()) {
+                let vram_gb = p.vram_gb.unwrap_or_else(|| lookup_gpu_specs(&name).0);
+                let tdp_w = p
+                    .power_limit_w
+                    .or(p.default_power_limit_w)
+                    .filter(|&w| w > 10.0)
+                    .unwrap_or_else(|| lookup_gpu_specs(&name).1);
+                gpus.push(DetectedGpu {
+                    name,
+                    vram_gb,
+                    tdp_watts: tdp_w,
+                    unified_memory: false,
+                    detection_source: "nvidia-smi".to_owned(),
+                });
+            }
+        }
+    };
+
+    let mut current: Option<PendingGpu> = None;
+    let mut section = String::new();
+
+    for line in out.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+        if indent == 0 && trimmed.starts_with("GPU ") {
+            flush(&mut current, &mut gpus);
+            current = Some(PendingGpu {
+                name: None,
+                vram_gb: None,
+                power_limit_w: None,
+                default_power_limit_w: None,
+            });
+            section.clear();
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if key == "CUDA Version" && cuda_version.is_none() {
+                let ver = val.split_whitespace().next().unwrap_or("");
+                if !ver.is_empty() && ver.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                    cuda_version = Some(ver.to_owned());
+                }
+                continue;
+            }
+            if let Some(cur) = current.as_mut() {
+                if key == "Product Name" && !val.is_empty() && val != "N/A" {
+                    cur.name = Some(val.to_owned());
+                } else if section == "FB Memory Usage" && key == "Total" {
+                    if let Some(num) = parse_leading_f64(val) {
+                        let lower_val = val.to_ascii_lowercase();
+                        let gb = if lower_val.contains("gib") || lower_val.contains("gb") {
+                            num.round()
+                        } else {
+                            (num / 1024.0).round()
+                        };
+                        if gb > 0.0 {
+                            cur.vram_gb = Some(gb);
+                        }
+                    }
+                } else if section.contains("Power Readings") {
+                    if matches!(
+                        key,
+                        "Current Power Limit" | "Power Limit" | "Enforced Power Limit"
+                    ) {
+                        if let Some(w) = parse_leading_f64(val).filter(|&w| w > 10.0) {
+                            cur.power_limit_w = Some(w);
+                        }
+                    } else if key == "Default Power Limit" {
+                        if let Some(w) = parse_leading_f64(val).filter(|&w| w > 10.0) {
+                            cur.default_power_limit_w = Some(w);
+                        }
+                    }
+                }
+            }
+        } else if current.is_some() && indent <= 4 {
+            section = trimmed.to_owned();
+        }
+    }
+    flush(&mut current, &mut gpus);
+    sort_gpus_discrete_first(&mut gpus);
+    (gpus, cuda_version)
 }
 
 fn apple_unified_vram_gb(ram_total_gb: f64) -> f64 {
@@ -1434,43 +1944,69 @@ fn build_unexposed_gpu_hint(
     }
 }
 
+#[cfg(target_os = "windows")]
 fn detect_gpus(
     cpu_model: &str,
     ram_total_gb: f64,
-) -> (Vec<DetectedGpu>, Vec<DetectedGpu>, Option<String>) {
-    // 1. Try nvidia-smi first (exact model, VRAM MiB, and power limit W on Linux & Windows).
-    if let Some(out) = run_cmd_stdout(
-        "nvidia-smi",
-        &[
-            "--query-gpu=name,memory.total,power.limit",
-            "--format=csv,noheader,nounits",
-        ],
-    ) {
-        let mut gpus = Vec::new();
-        for line in out.lines() {
-            let cols: Vec<&str> = line.split(',').map(str::trim).collect();
-            if let Some(name) = cols.first().filter(|s| !s.is_empty()) {
-                let vram_gb = cols
-                    .get(1)
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .map(|mib| (mib / 1024.0).round())
-                    .unwrap_or_else(|| lookup_gpu_specs(name).0);
-                let tdp_w = cols
-                    .get(2)
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .filter(|&w| w > 10.0)
-                    .unwrap_or_else(|| lookup_gpu_specs(name).1);
-                gpus.push(DetectedGpu {
-                    name: (*name).to_owned(),
-                    vram_gb,
-                    tdp_watts: tdp_w,
-                    unified_memory: false,
-                    detection_source: "nvidia-smi".to_owned(),
-                });
-            }
-        }
+    win_hw: Option<&WindowsHwSnapshot>,
+) -> (Vec<DetectedGpu>, Vec<DetectedGpu>, Option<String>, Option<String>) {
+    detect_gpus_inner(cpu_model, ram_total_gb, win_hw)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn detect_gpus(
+    cpu_model: &str,
+    ram_total_gb: f64,
+) -> (Vec<DetectedGpu>, Vec<DetectedGpu>, Option<String>, Option<String>) {
+    detect_gpus_inner(cpu_model, ram_total_gb)
+}
+
+fn detect_gpus_inner(
+    cpu_model: &str,
+    ram_total_gb: f64,
+    #[cfg(target_os = "windows")] win_hw: Option<&WindowsHwSnapshot>,
+) -> (Vec<DetectedGpu>, Vec<DetectedGpu>, Option<String>, Option<String>) {
+    // 1. Single `nvidia-smi -q` call extracts CUDA version, exact GPU names, VRAM, and power limits.
+    if let Some(out) = run_cmd_stdout("nvidia-smi", &["-q"]) {
+        let (gpus, cuda_ver) = parse_nvidia_smi_query(&out);
         if !gpus.is_empty() {
-            return (gpus, Vec::new(), None);
+            return (gpus, Vec::new(), None, cuda_ver);
+        }
+        // Fallback CSV query only if `-q` ran cleanly yet reported no GPUs in standard section layout.
+        if let Some(csv) = run_cmd_stdout(
+            "nvidia-smi",
+            &[
+                "--query-gpu=name,memory.total,power.limit",
+                "--format=csv,noheader,nounits",
+            ],
+        ) {
+            let mut csv_gpus = Vec::new();
+            for line in csv.lines() {
+                let cols: Vec<&str> = line.split(',').map(str::trim).collect();
+                if let Some(name) = cols.first().filter(|s| !s.is_empty()) {
+                    let vram_gb = cols
+                        .get(1)
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .map(|mib| (mib / 1024.0).round())
+                        .unwrap_or_else(|| lookup_gpu_specs(name).0);
+                    let tdp_w = cols
+                        .get(2)
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .filter(|&w| w > 10.0)
+                        .unwrap_or_else(|| lookup_gpu_specs(name).1);
+                    csv_gpus.push(DetectedGpu {
+                        name: (*name).to_owned(),
+                        vram_gb,
+                        tdp_watts: tdp_w,
+                        unified_memory: false,
+                        detection_source: "nvidia-smi".to_owned(),
+                    });
+                }
+            }
+            if !csv_gpus.is_empty() {
+                sort_gpus_discrete_first(&mut csv_gpus);
+                return (csv_gpus, Vec::new(), None, cuda_ver);
+            }
         }
     }
 
@@ -1657,10 +2193,6 @@ fn detect_gpus(
                 } else if vendor == LinuxGpuVendor::Nvidia {
                     (format!("NVIDIA GPU ({pci_id})"), 12.0, 250.0)
                 } else if vendor == LinuxGpuVendor::Amd {
-                    // Skip tiny display-only AMD iGPUs (< 2 GB VRAM) unless Strix Halo.
-                    if sys_vram_gb.is_some_and(|v| v < 2.0) {
-                        continue;
-                    }
                     (format!("AMD Radeon GPU ({pci_id})"), 16.0, 250.0)
                 } else {
                     (format!("Intel Arc GPU ({pci_id})"), 12.0, 180.0)
@@ -1672,6 +2204,15 @@ fn detect_gpus(
                     || name_lower.contains("8060s")
                     || name_lower.contains("8050s")
                     || name_lower.contains("ai max");
+
+                // Skip tiny display-only AMD iGPUs (< 2 GB VRAM) regardless of whether sysfs
+                // exposed a product_name or PCI match, except Strix Halo unified-memory APUs.
+                if vendor == LinuxGpuVendor::Amd
+                    && !is_strix_halo
+                    && sys_vram_gb.is_some_and(|v| v < 2.0)
+                {
+                    continue;
+                }
 
                 let vram_gb = if is_strix_halo {
                     sys_vram_gb
@@ -1745,12 +2286,14 @@ fn detect_gpus(
             }
         }
 
+        sort_gpus_discrete_first(&mut accessible);
+        sort_gpus_discrete_first(&mut unexposed);
         if !accessible.is_empty() {
-            return (accessible, unexposed, None);
+            return (accessible, unexposed, None, None);
         }
         if !unexposed.is_empty() {
             let hint = build_unexposed_gpu_hint(&unexposed, unexposed_vendor, unexposed_eacces);
-            return (Vec::new(), unexposed, Some(hint));
+            return (Vec::new(), unexposed, Some(hint), None);
         }
     }
 
@@ -1759,17 +2302,18 @@ fn detect_gpus(
     {
         if let Some(mac_gpus) = detect_macos_gpus(cpu_model, ram_total_gb) {
             if !mac_gpus.is_empty() {
-                return (mac_gpus, Vec::new(), None);
+                return (mac_gpus, Vec::new(), None, None);
             }
         }
     }
 
-    // 5. Windows GPU fallback via PowerShell Win32_VideoController + registry qwMemorySize.
+    // 5. Windows GPU fallback from the single combined PowerShell CIM + registry probe.
     #[cfg(target_os = "windows")]
     {
-        let win_gpus = detect_windows_gpus(ram_total_gb);
-        if !win_gpus.is_empty() {
-            return (win_gpus, Vec::new(), None);
+        if let Some(hw) = win_hw {
+            if !hw.gpus.is_empty() {
+                return (hw.gpus.clone(), Vec::new(), None, None);
+            }
         }
     }
 
@@ -1788,10 +2332,11 @@ fn detect_gpus(
             }],
             Vec::new(),
             None,
+            None,
         );
     }
 
-    (Vec::new(), Vec::new(), None)
+    (Vec::new(), Vec::new(), None, None)
 }
 
 #[cfg(target_os = "macos")]
@@ -1800,6 +2345,7 @@ fn detect_macos_gpus(cpu_model: &str, ram_total_gb: f64) -> Option<Vec<DetectedG
     let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
     let displays = val["SPDisplaysDataType"].as_array()?;
     let mut gpus = Vec::new();
+    let mut added_apple_unified = false;
 
     for item in displays {
         let Some(model) = item["sppci_model"]
@@ -1811,6 +2357,10 @@ fn detect_macos_gpus(cpu_model: &str, ram_total_gb: f64) -> Option<Vec<DetectedG
         };
         let lower = model.to_ascii_lowercase();
         if lower.contains("apple") || cpu_model.to_ascii_lowercase().contains("apple m") {
+            if added_apple_unified {
+                continue;
+            }
+            added_apple_unified = true;
             let gpu_label = if lower.contains("apple m") {
                 format!("{model} Metal GPU")
             } else {
@@ -1844,6 +2394,7 @@ fn detect_macos_gpus(cpu_model: &str, ram_total_gb: f64) -> Option<Vec<DetectedG
             });
         }
     }
+    sort_gpus_discrete_first(&mut gpus);
     Some(gpus)
 }
 
@@ -1862,6 +2413,16 @@ fn parse_human_vram_gb(s: &str) -> Option<f64> {
 }
 
 #[cfg(target_os = "windows")]
+struct WindowsHwSnapshot {
+    cpu_name: String,
+    physical_cores: usize,
+    logical_cores: usize,
+    ram_total_gb: Option<f64>,
+    ram_available_gb: Option<f64>,
+    gpus: Vec<DetectedGpu>,
+}
+
+#[cfg(target_os = "windows")]
 fn run_powershell_json(script: &str) -> Option<serde_json::Value> {
     let out = run_cmd_stdout(
         "powershell",
@@ -1873,82 +2434,80 @@ fn run_powershell_json(script: &str) -> Option<serde_json::Value> {
     serde_json::from_str(&out).ok()
 }
 
+/// Single combined PowerShell hardware probe on Windows (CPU + OS RAM + GPU/CurrentControlSet registry),
+/// handling both `REG_QWORD` and `REG_BINARY` `HardwareInformation.qwMemorySize`.
 #[cfg(target_os = "windows")]
-fn detect_windows_cpu() -> Option<(String, usize, usize)> {
-    let val = run_powershell_json(
-        "Get-CimInstance Win32_Processor | Select-Object Name,NumberOfCores,NumberOfLogicalProcessors | ConvertTo-Json -Compress",
-    )?;
-    let items: Vec<&serde_json::Value> = if let Some(arr) = val.as_array() {
-        arr.iter().collect()
-    } else {
-        vec![&val]
+fn detect_windows_hardware() -> Option<WindowsHwSnapshot> {
+    const SCRIPT: &str = r#"
+$cpus = @(Get-CimInstance Win32_Processor | Select-Object Name,NumberOfCores,NumberOfLogicalProcessors);
+$os = Get-CimInstance Win32_OperatingSystem | Select-Object TotalVisibleMemorySize,FreePhysicalMemory;
+$reg = @{};
+Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0*' -ErrorAction SilentlyContinue | ForEach-Object {
+    if ($_.DriverDesc) {
+        $v = $_.'HardwareInformation.qwMemorySize';
+        if ($null -ne $v) {
+            $bytes = [uint64]0;
+            if ($v -is [byte[]]) {
+                if ($v.Length -ge 8) { $bytes = [BitConverter]::ToUInt64($v, 0) }
+                elseif ($v.Length -ge 4) { $bytes = [uint64][BitConverter]::ToUInt32($v, 0) }
+            } else {
+                try { $bytes = [uint64]$v } catch { $bytes = [uint64]0 }
+            }
+            if ($bytes -gt 0) {
+                $reg[$_.DriverDesc.ToLowerInvariant()] = $bytes
+            }
+        }
+    }
+};
+$gpus = @(Get-CimInstance Win32_VideoController | ForEach-Object {
+    $k = if ($_.Name) { $_.Name.ToLowerInvariant() } else { '' };
+    [PSCustomObject]@{
+        Name = $_.Name
+        AdapterRAM = [uint64]($_.AdapterRAM)
+        QwMem = if ($reg.ContainsKey($k)) { $reg[$k] } else { [uint64]0 }
+    }
+});
+[PSCustomObject]@{ Cpus = $cpus; Os = $os; Gpus = $gpus } | ConvertTo-Json -Depth 4 -Compress
+"#;
+    let val = run_powershell_json(SCRIPT)?;
+
+    let cpu_items: Vec<&serde_json::Value> = match &val["Cpus"] {
+        serde_json::Value::Array(arr) => arr.iter().collect(),
+        obj if obj.is_object() => vec![obj],
+        _ => Vec::new(),
     };
-    let name = items
+    let cpu_name = cpu_items
         .first()
         .and_then(|v| v["Name"].as_str())
         .map(str::trim)
         .unwrap_or("")
         .to_owned();
-    let phys: usize = items
+    let physical_cores: usize = cpu_items
         .iter()
         .filter_map(|v| v["NumberOfCores"].as_u64())
         .map(|n| n as usize)
         .sum();
-    let log: usize = items
+    let logical_cores: usize = cpu_items
         .iter()
         .filter_map(|v| v["NumberOfLogicalProcessors"].as_u64())
         .map(|n| n as usize)
         .sum();
-    if name.is_empty() && phys == 0 {
-        None
-    } else {
-        Some((name, phys, log))
-    }
-}
 
-#[cfg(target_os = "windows")]
-fn detect_windows_ram_gb() -> Option<(f64, f64)> {
-    let val = run_powershell_json(
-        "Get-CimInstance Win32_OperatingSystem | Select-Object TotalVisibleMemorySize,FreePhysicalMemory | ConvertTo-Json -Compress",
-    )?;
-    let total_kb = val["TotalVisibleMemorySize"].as_u64()?;
-    let free_kb = val["FreePhysicalMemory"].as_u64().unwrap_or(total_kb / 2);
-    if total_kb == 0 {
-        return None;
-    }
-    Some((
-        total_kb as f64 / (1024.0 * 1024.0),
-        free_kb as f64 / (1024.0 * 1024.0),
-    ))
-}
+    let total_kb = val["Os"]["TotalVisibleMemorySize"].as_u64().filter(|&k| k > 0);
+    let ram_total_gb = total_kb.map(|k| k as f64 / (1024.0 * 1024.0));
+    let ram_available_gb = total_kb.map(|t| {
+        let free_kb = val["Os"]["FreePhysicalMemory"].as_u64().unwrap_or(t / 2);
+        free_kb as f64 / (1024.0 * 1024.0)
+    });
+    let effective_ram_gb = ram_total_gb.unwrap_or(16.0);
 
-#[cfg(target_os = "windows")]
-fn detect_windows_gpus(ram_total_gb: f64) -> Vec<DetectedGpu> {
-    const SCRIPT: &str = r#"
-$reg = @{};
-Get-ItemProperty 'HKLM:\SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0*' -ErrorAction SilentlyContinue | ForEach-Object {
-    if ($_.DriverDesc -and $_.'HardwareInformation.qwMemorySize') {
-        $reg[$_.DriverDesc] = [uint64]$_.'HardwareInformation.qwMemorySize'
-    }
-};
-Get-CimInstance Win32_VideoController | ForEach-Object {
-    [PSCustomObject]@{
-        Name = $_.Name
-        AdapterRAM = [uint64]($_.AdapterRAM)
-        QwMem = if ($reg.ContainsKey($_.Name)) { $reg[$_.Name] } else { [uint64]0 }
-    }
-} | ConvertTo-Json -Compress
-"#;
-    let Some(val) = run_powershell_json(SCRIPT) else {
-        return Vec::new();
-    };
-    let items: Vec<&serde_json::Value> = if let Some(arr) = val.as_array() {
-        arr.iter().collect()
-    } else {
-        vec![&val]
+    let gpu_items: Vec<&serde_json::Value> = match &val["Gpus"] {
+        serde_json::Value::Array(arr) => arr.iter().collect(),
+        obj if obj.is_object() => vec![obj],
+        _ => Vec::new(),
     };
     let mut gpus = Vec::new();
-    for item in items {
+    for item in gpu_items {
         let Some(name) = item["Name"]
             .as_str()
             .map(str::trim)
@@ -1982,7 +2541,7 @@ Get-CimInstance Win32_VideoController | ForEach-Object {
         let vram_gb = if is_strix_halo {
             qw_gb
                 .filter(|&v| v >= 8.0)
-                .unwrap_or_else(|| (ram_total_gb * 0.75).round().max(16.0))
+                .unwrap_or_else(|| (effective_ram_gb * 0.75).round().max(16.0))
         } else {
             qw_gb
                 .or_else(|| spec.map(|s| s.0))
@@ -2001,10 +2560,46 @@ Get-CimInstance Win32_VideoController | ForEach-Object {
             detection_source: "Win32_VideoController".to_owned(),
         });
     }
-    gpus
+    sort_gpus_discrete_first(&mut gpus);
+    Some(WindowsHwSnapshot {
+        cpu_name,
+        physical_cores,
+        logical_cores,
+        ram_total_gb,
+        ram_available_gb,
+        gpus,
+    })
 }
 
-/// DNF table matching: any group matches; all tokens within a group must be present.
+/// Match `needle` inside lowercase `haystack` on ASCII alphanumeric word boundaries
+/// so short SKU tokens (`m4`, `a10`, `a40`, `t4`, `l4`) never match substrings like `sxm4` or `a4000`.
+pub(super) fn contains_word(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.len() > hb.len() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let end = idx + nb.len();
+        let left_ok = idx == 0 || !hb[idx - 1].is_ascii_alphanumeric();
+        let right_ok = end == hb.len() || !hb[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+        while start < haystack.len() && !haystack.is_char_boundary(start) {
+            start += 1;
+        }
+    }
+    false
+}
+
+/// DNF table matching: any group matches; all tokens within a group must match on word boundaries.
 /// Returns `Some((vram_gb, tdp_watts, est_8b_decode_tok_s, est_rig_usd, vram_bandwidth_gb_s))`.
 fn lookup_gpu_specs_opt(name: &str) -> Option<(f64, f64, f64, f64, f64)> {
     let l = name.to_ascii_lowercase();
@@ -2116,7 +2711,14 @@ fn lookup_gpu_specs_opt(name: &str) -> Option<(f64, f64, f64, f64, f64)> {
         (&[&["b200"]], 192.0, 1000.0, 250.0, 35000.0, 8000.0),
         (&[&["h200"]], 141.0, 700.0, 200.0, 32000.0, 4800.0),
         (&[&["h100"]], 80.0, 700.0, 172.0, 28000.0, 3350.0),
-        (&[&["a100", "80"]], 80.0, 400.0, 140.0, 14000.0, 2039.0),
+        (
+            &[&["a100", "80gb"], &["a100", "80g"], &["a100", "80"]],
+            80.0,
+            400.0,
+            140.0,
+            14000.0,
+            2039.0,
+        ),
         (&[&["a100"]], 40.0, 400.0, 118.0, 9000.0, 1555.0),
         (
             &[&["rtx 6000 ada"], &["6000 ada"]],
@@ -2225,54 +2827,73 @@ fn lookup_gpu_specs_opt(name: &str) -> Option<(f64, f64, f64, f64, f64)> {
         (&[&["b570"]], 10.0, 150.0, 36.0, 300.0, 380.0),
         (&[&["a770"]], 16.0, 225.0, 36.0, 400.0, 560.0),
         (&[&["a750"]], 8.0, 225.0, 35.0, 320.0, 512.0),
-        // ---- Apple Silicon ----
-        (&[&["m3 ultra"]], 96.0, 140.0, 112.0, 5000.0, 800.0),
+        // ---- Apple Silicon (gated on "apple") ----
+        (&[&["apple", "m3 ultra"]], 96.0, 140.0, 112.0, 5000.0, 800.0),
         (
-            &[&["m2 ultra"], &["m1 ultra"], &["apple m", "ultra"]],
+            &[
+                &["apple", "m2 ultra"],
+                &["apple", "m1 ultra"],
+                &["apple", "ultra"],
+            ],
             96.0,
             135.0,
             98.0,
             4500.0,
             800.0,
         ),
-        (&[&["m4 max"]], 48.0, 85.0, 82.0, 3800.0, 546.0),
+        (&[&["apple", "m4 max"]], 48.0, 85.0, 82.0, 3800.0, 546.0),
         (
-            &[&["m3 max"], &["m2 max"], &["m1 max"], &["apple m", "max"]],
+            &[
+                &["apple", "m3 max"],
+                &["apple", "m2 max"],
+                &["apple", "m1 max"],
+                &["apple", "max"],
+            ],
             48.0,
             85.0,
             64.0,
             3400.0,
             400.0,
         ),
-        (&[&["m4 pro"]], 24.0, 55.0, 42.0, 2400.0, 273.0),
-        (&[&["m2 pro"], &["m1 pro"]], 24.0, 55.0, 32.0, 2000.0, 200.0),
+        (&[&["apple", "m4 pro"]], 24.0, 55.0, 42.0, 2400.0, 273.0),
         (
-            &[&["m3 pro"], &["apple m", "pro"]],
+            &[&["apple", "m2 pro"], &["apple", "m1 pro"]],
+            24.0,
+            55.0,
+            32.0,
+            2000.0,
+            200.0,
+        ),
+        (
+            &[&["apple", "m3 pro"], &["apple", "pro"]],
             18.0,
             50.0,
             24.0,
             2100.0,
             150.0,
         ),
-        (&[&["apple m4"], &["m4"]], 16.0, 32.0, 19.5, 1500.0, 120.0),
+        (&[&["apple", "m4"]], 16.0, 32.0, 19.5, 1500.0, 120.0),
         (
-            &[&["apple m3"], &["apple m2"]],
+            &[&["apple", "m3"], &["apple", "m2"]],
             16.0,
             30.0,
             16.5,
             1300.0,
             100.0,
         ),
-        (&[&["apple m1"], &["apple m"]], 16.0, 28.0, 11.5, 1100.0, 68.0),
+        (&[&["apple", "m1"]], 16.0, 28.0, 11.5, 1100.0, 68.0),
     ];
 
     for &(groups, vram, tdp, tok_s, rig_usd, bw) in TABLE {
         if groups
             .iter()
-            .any(|group| !group.is_empty() && group.iter().all(|tok| l.contains(tok)))
+            .any(|group| !group.is_empty() && group.iter().all(|tok| contains_word(&l, tok)))
         {
             return Some((vram, tdp, tok_s, rig_usd, bw));
         }
+    }
+    if l.contains("apple m") {
+        return Some((16.0, 28.0, 11.5, 1100.0, 68.0));
     }
     None
 }
@@ -2518,10 +3139,438 @@ fn parse_first_u64(s: &str) -> u64 {
         .unwrap_or(0)
 }
 
+pub(super) fn run_cmd_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<Output> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    crate::platform::configure_no_window(cmd);
+    let mut child = cmd.spawn().ok()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stdout_pipe {
+            let _ = pipe.take(4 * 1024 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stderr_pipe {
+            let _ = pipe.take(4 * 1024 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    crate::platform::kill_process_tree(&mut child);
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                crate::platform::kill_process_tree(&mut child);
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let stderr = stderr_thread.join().unwrap_or_default();
+    status.map(|status| Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 fn run_cmd_stdout(bin: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(bin).args(args).output().ok()?;
+    let mut cmd = Command::new(bin);
+    cmd.args(args);
+    let out = run_cmd_with_timeout(&mut cmd, Duration::from_secs(5))?;
     if !out.status.success() {
         return None;
     }
     Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn sample_linux_cpu_percent(prev_cpu: &mut Option<(u64, u64)>) -> Option<f32> {
+    let stat = fs::read_to_string("/proc/stat").ok()?;
+    let first = stat.lines().next()?;
+    let rest = first.strip_prefix("cpu ")?;
+    let vals: Vec<u64> = rest
+        .split_whitespace()
+        .filter_map(|s| s.parse::<u64>().ok())
+        .collect();
+    if vals.len() < 4 {
+        return None;
+    }
+    let total: u64 = vals.iter().copied().sum();
+    let idle = vals[3].saturating_add(vals.get(4).copied().unwrap_or(0));
+    let pct = prev_cpu.and_then(|(prev_total, prev_idle)| {
+        let dt = total.saturating_sub(prev_total);
+        if dt == 0 {
+            return None;
+        }
+        let di = idle.saturating_sub(prev_idle);
+        let busy = dt.saturating_sub(di);
+        Some(((busy as f64 / dt as f64) * 100.0).clamp(0.0, 100.0) as f32)
+    });
+    *prev_cpu = Some((total, idle));
+    pct
+}
+
+#[cfg(target_os = "linux")]
+fn read_hwmon_temp_and_power(hwmon_dir: &Path) -> (Option<f32>, Option<f32>) {
+    let mut temp = None::<f32>;
+    let mut power = None::<f32>;
+    if let Ok(entries) = fs::read_dir(hwmon_dir) {
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for p in paths {
+            if temp.is_none() {
+                if let Some(raw) = fs::read_to_string(p.join("temp1_input")).ok() {
+                    if let Ok(mc) = raw.trim().parse::<f32>() {
+                        let c = mc / 1000.0;
+                        if (-20.0..=150.0).contains(&c) {
+                            temp = Some(c);
+                        }
+                    }
+                }
+            }
+            if power.is_none() {
+                let raw = fs::read_to_string(p.join("power1_average"))
+                    .or_else(|_| fs::read_to_string(p.join("power1_input")))
+                    .ok();
+                if let Some(raw) = raw {
+                    if let Ok(uw) = raw.trim().parse::<f32>() {
+                        let w = uw / 1_000_000.0;
+                        if (0.0..=2000.0).contains(&w) {
+                            power = Some(w);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (temp, power)
+}
+
+#[cfg(target_os = "linux")]
+fn sample_linux_drm_hwmon() -> (Option<f32>, Option<f32>, Option<f32>, Option<f32>, Option<f32>) {
+    let mut gpu_percent = None::<f32>;
+    let mut vram_used_gb = None::<f32>;
+    let mut vram_total_gb = None::<f32>;
+    let mut temp_celsius = None::<f32>;
+    let mut power_watts = None::<f32>;
+
+    if let Ok(entries) = fs::read_dir("/sys/class/drm") {
+        let mut cards: Vec<(u32, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if let Some(rest) = fname.strip_prefix("card") {
+                if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                    if let Ok(num) = rest.parse::<u32>() {
+                        cards.push((num, entry.path().join("device")));
+                    }
+                }
+            }
+        }
+        cards.sort_by_key(|(n, _)| *n);
+        const GIB_F64: f64 = 1024.0 * 1024.0 * 1024.0;
+        let mut best_vram_total = 0u64;
+        for (_, dev) in cards {
+            let card_vram_total = fs::read_to_string(dev.join("mem_info_vram_total"))
+                .or_else(|_| fs::read_to_string(dev.join("lmem_total")))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            let card_busy = fs::read_to_string(dev.join("gpu_busy_percent"))
+                .ok()
+                .and_then(|s| s.trim().parse::<f32>().ok())
+                .filter(|v| (0.0..=100.0).contains(v));
+            let card_vram_used = fs::read_to_string(dev.join("mem_info_vram_used"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            if card_vram_total > best_vram_total || (best_vram_total == 0 && card_busy.is_some()) {
+                best_vram_total = card_vram_total;
+                if card_busy.is_some() {
+                    gpu_percent = card_busy;
+                }
+                if card_vram_total > 0 {
+                    vram_total_gb = Some((card_vram_total as f64 / GIB_F64) as f32);
+                }
+                if let Some(used) = card_vram_used {
+                    vram_used_gb = Some((used as f64 / GIB_F64) as f32);
+                }
+                let (t, p) = read_hwmon_temp_and_power(&dev.join("hwmon"));
+                if t.is_some() {
+                    temp_celsius = t;
+                }
+                if p.is_some() {
+                    power_watts = p;
+                }
+            }
+        }
+    }
+
+    if temp_celsius.is_none() || power_watts.is_none() {
+        if let Ok(entries) = fs::read_dir("/sys/class/hwmon") {
+            let mut hwmons: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            hwmons.sort();
+            for hwmon in hwmons {
+                let name = fs::read_to_string(hwmon.join("name"))
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase();
+                let is_relevant = matches!(
+                    name.as_str(),
+                    "amdgpu" | "nouveau" | "xe" | "i915" | "k10temp" | "coretemp" | "zenpower"
+                );
+                if !is_relevant {
+                    continue;
+                }
+                if temp_celsius.is_none() {
+                    if let Ok(raw) = fs::read_to_string(hwmon.join("temp1_input")) {
+                        if let Ok(mc) = raw.trim().parse::<f32>() {
+                            let c = mc / 1000.0;
+                            if (-20.0..=150.0).contains(&c) {
+                                temp_celsius = Some(c);
+                            }
+                        }
+                    }
+                }
+                if power_watts.is_none() {
+                    let raw = fs::read_to_string(hwmon.join("power1_average"))
+                        .or_else(|_| fs::read_to_string(hwmon.join("power1_input")))
+                        .ok();
+                    if let Some(raw) = raw {
+                        if let Ok(uw) = raw.trim().parse::<f32>() {
+                            let w = uw / 1_000_000.0;
+                            if (0.0..=2000.0).contains(&w) {
+                                power_watts = Some(w);
+                            }
+                        }
+                    }
+                }
+                if temp_celsius.is_some() && power_watts.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+
+    (gpu_percent, vram_used_gb, vram_total_gb, temp_celsius, power_watts)
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[derive(Default)]
+struct NvidiaVitals {
+    gpu_percent: Option<f32>,
+    vram_used_gb: Option<f32>,
+    vram_total_gb: Option<f32>,
+    temp_celsius: Option<f32>,
+    power_watts: Option<f32>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn parse_nvidia_smi_vitals_csv(text: &str) -> Option<NvidiaVitals> {
+    let parse_f32 = |s: &str| -> Option<f32> {
+        let t = s.trim();
+        if t.is_empty() {
+            return None;
+        }
+        t.parse::<f32>().ok().filter(|v| v.is_finite())
+    };
+
+    let mut util_sum = 0.0_f32;
+    let mut util_count = 0_u32;
+    let mut vram_used_mib = 0.0_f64;
+    let mut has_vram_used = false;
+    let mut vram_total_mib = 0.0_f64;
+    let mut has_vram_total = false;
+    let mut max_temp = None::<f32>;
+    let mut power_sum = 0.0_f32;
+    let mut has_power = false;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split(',').collect();
+        if cols.len() < 3 {
+            continue;
+        }
+        if let Some(u) = parse_f32(cols[0]).filter(|v| (0.0..=100.0).contains(v)) {
+            util_sum += u;
+            util_count += 1;
+        }
+        if let Some(used) = parse_f32(cols[1]).filter(|v| *v >= 0.0) {
+            vram_used_mib += f64::from(used);
+            has_vram_used = true;
+        }
+        if let Some(total) = parse_f32(cols[2]).filter(|v| *v > 0.0) {
+            vram_total_mib += f64::from(total);
+            has_vram_total = true;
+        }
+        if let Some(t) = cols
+            .get(3)
+            .and_then(|s| parse_f32(s))
+            .filter(|v| (-20.0..=150.0).contains(v))
+        {
+            max_temp = Some(max_temp.map_or(t, |prev| prev.max(t)));
+        }
+        if let Some(w) = cols
+            .get(4)
+            .and_then(|s| parse_f32(s))
+            .filter(|v| (0.0..=2000.0).contains(v))
+        {
+            power_sum += w;
+            has_power = true;
+        }
+    }
+
+    let vitals = NvidiaVitals {
+        gpu_percent: (util_count > 0).then(|| (util_sum / util_count as f32).clamp(0.0, 100.0)),
+        vram_used_gb: has_vram_used.then_some((vram_used_mib / 1024.0) as f32),
+        vram_total_gb: has_vram_total.then_some((vram_total_mib / 1024.0) as f32),
+        temp_celsius: max_temp,
+        power_watts: has_power.then_some(power_sum),
+    };
+    if vitals.gpu_percent.is_none()
+        && vitals.vram_used_gb.is_none()
+        && vitals.vram_total_gb.is_none()
+        && vitals.temp_celsius.is_none()
+        && vitals.power_watts.is_none()
+    {
+        return None;
+    }
+    Some(vitals)
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn sample_nvidia_smi_vitals() -> Option<NvidiaVitals> {
+    let mut cmd = Command::new("nvidia-smi");
+    cmd.args([
+        "--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw",
+        "--format=csv,noheader,nounits",
+    ]);
+    let out = run_cmd_with_timeout(&mut cmd, Duration::from_millis(800))?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_nvidia_smi_vitals_csv(&text)
+}
+
+#[cfg(target_os = "windows")]
+fn sample_windows_ram_gb_ffi() -> Option<(f64, f64)> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut status = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    if ok == 0 || status.ull_total_phys == 0 {
+        return None;
+    }
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    Some((
+        status.ull_total_phys as f64 / GIB,
+        status.ull_avail_phys as f64 / GIB,
+    ))
+}
+
+#[cfg(target_os = "windows")]
+fn sample_windows_cpu_percent(prev_cpu: &mut Option<(u64, u64)>) -> Option<f32> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+    impl FileTime {
+        fn as_u64(&self) -> u64 {
+            ((self.dw_high_date_time as u64) << 32) | (self.dw_low_date_time as u64)
+        }
+    }
+    extern "system" {
+        fn GetSystemTimes(
+            lp_idle_time: *mut FileTime,
+            lp_kernel_time: *mut FileTime,
+            lp_user_time: *mut FileTime,
+        ) -> i32;
+    }
+    let mut idle = FileTime::default();
+    let mut kernel = FileTime::default();
+    let mut user = FileTime::default();
+    let ok = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) };
+    if ok == 0 {
+        return None;
+    }
+    let idle_u = idle.as_u64();
+    // On Windows, kernel time includes idle time.
+    let total_u = kernel.as_u64().saturating_add(user.as_u64());
+    let pct = prev_cpu.and_then(|(prev_total, prev_idle)| {
+        let dt = total_u.saturating_sub(prev_total);
+        if dt == 0 {
+            return None;
+        }
+        let di = idle_u.saturating_sub(prev_idle);
+        let busy = dt.saturating_sub(di);
+        Some(((busy as f64 / dt as f64) * 100.0).clamp(0.0, 100.0) as f32)
+    });
+    *prev_cpu = Some((total_u, idle_u));
+    pct
+}
+
+#[cfg(target_os = "macos")]
+fn sample_macos_cpu_percent(hw: Option<&LocalHardwareProfile>) -> Option<f32> {
+    let mut cmd = Command::new("ps");
+    cmd.args(["-A", "-o", "%cpu"]);
+    let out = run_cmd_with_timeout(&mut cmd, Duration::from_secs(2))?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let sum: f64 = text
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .sum();
+    let logical = hw
+        .map(|h| h.logical_cores)
+        .filter(|&c| c > 0)
+        .or_else(|| std::thread::available_parallelism().ok().map(|n| n.get()))
+        .unwrap_or(1) as f64;
+    Some(((sum / logical).clamp(0.0, 100.0)) as f32)
 }

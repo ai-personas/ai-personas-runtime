@@ -8,28 +8,8 @@ mod correspondence;
 mod field_report;
 mod packet;
 
-const ALERT_RED: Color32 = Color32::from_rgb(237, 133, 130);
-
-fn is_display_safe(text: &str) -> bool {
-    text.chars().all(|c| {
-        c.is_ascii()
-            || matches!(
-                c,
-                '“' | '”' | '‘' | '’' | '—' | '–' | '…' | '·' | '×' | '•' | '°'
-                    | 'À'..='Ö' | 'Ø'..='ö' | 'ø'..='ÿ'
-            )
-    })
-}
-
 pub(super) fn safe_display(text: &str, size: f32, color: Color32) -> RichText {
-    if is_display_safe(text) {
-        design::display(text, size).color(color)
-    } else {
-        RichText::new(text)
-            .size((size * 0.88_f32).max(13.0_f32))
-            .strong()
-            .color(color)
-    }
+    design::safe_display(text, size, color)
 }
 
 enum SelectedCache {
@@ -110,6 +90,8 @@ struct TriageCache {
 #[derive(Default)]
 pub(super) struct Inbox {
     tab: InboxTab,
+    request_filter: RequestFilter,
+    show_all_paused: bool,
     selected: String,
     selected_cache: Option<SelectedCache>,
     messages_page: usize,
@@ -139,22 +121,57 @@ fn is_workspace_user_message(e: &Value) -> bool {
 enum InboxTab {
     #[default]
     Active,
+    Requests,
     Deliveries,
-    Paused,
-    Open,
-    InProgress,
-    Closed,
     Messages,
 }
 
-impl InboxTab {
-    fn includes(self, state: &str) -> bool {
-        match self {
-            Self::Active => matches!(state, "open" | "in_progress"),
-            Self::Open => state == "open",
-            Self::InProgress => state == "in_progress",
-            Self::Closed => matches!(state, "completed" | "unable" | "withdrawn"),
-            Self::Deliveries | Self::Paused | Self::Messages => false,
+#[derive(Clone, Copy, Default, Hash, PartialEq, Eq)]
+enum RequestFilter {
+    #[default]
+    Open,
+    InProgress,
+    Closed,
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+enum ResponseOutcome {
+    Take,
+    Observe,
+    Progress,
+    Complete,
+    Unable,
+}
+
+impl Inbox {
+    fn ensure_tab_for_request_state(&mut self, state: &str) {
+        match state {
+            "open" => {
+                if self.tab != InboxTab::Active
+                    && !(self.tab == InboxTab::Requests
+                        && self.request_filter == RequestFilter::Open)
+                {
+                    self.tab = InboxTab::Requests;
+                    self.request_filter = RequestFilter::Open;
+                }
+            }
+            "in_progress" => {
+                if self.tab != InboxTab::Active
+                    && !(self.tab == InboxTab::Requests
+                        && self.request_filter == RequestFilter::InProgress)
+                {
+                    self.tab = InboxTab::Requests;
+                    self.request_filter = RequestFilter::InProgress;
+                }
+            }
+            _ => {
+                if !(self.tab == InboxTab::Requests
+                    && self.request_filter == RequestFilter::Closed)
+                {
+                    self.tab = InboxTab::Requests;
+                    self.request_filter = RequestFilter::Closed;
+                }
+            }
         }
     }
 }
@@ -463,6 +480,7 @@ enum DetailTab {
 struct Draft {
     basis: String,
     note: String,
+    outcome: Option<ResponseOutcome>,
     picker: super::input_files::Picker,
     attachments: Vec<ai_personas::neural::input_files::CapturedFile>,
     field: field_report::Reader,
@@ -545,8 +563,19 @@ pub(super) fn phase(state: &str) -> (&'static str, Color32) {
         "in_progress" => ("In progress", TEAL),
         "completed" => ("Reported complete", theme::GREEN),
         "unable" => ("Unable to complete", PURPLE),
-        "withdrawn" => ("Withdrawn by requester", Color32::GRAY),
-        _ => ("Unknown state", Color32::GRAY),
+        "withdrawn" => ("Withdrawn by requester", Color32::from_rgb(138, 135, 128)),
+        _ => ("Unknown state", Color32::from_rgb(138, 135, 128)),
+    }
+}
+
+fn phase_in(state: &str, p: theme::Palette) -> (&'static str, Color32) {
+    match state {
+        "open" => ("Open", theme::ACCENT),
+        "in_progress" => ("In progress", TEAL),
+        "completed" => ("Reported complete", theme::GREEN),
+        "unable" => ("Unable to complete", PURPLE),
+        "withdrawn" => ("Withdrawn by requester", p.muted),
+        _ => ("Unknown state", p.muted),
     }
 }
 
@@ -581,13 +610,8 @@ impl App {
                             if self.persona != *requester {
                                 self.persona.clone_from(requester);
                             }
-                            if !self.inbox.tab.includes(state) {
-                                self.inbox.tab = if InboxTab::Closed.includes(state) {
-                                    InboxTab::Closed
-                                } else {
-                                    InboxTab::Active
-                                };
-                            }
+                            let state_owned = state.clone();
+                            self.inbox.ensure_tab_for_request_state(&state_owned);
                             return;
                         }
                     }
@@ -625,13 +649,7 @@ impl App {
             if self.persona != requester {
                 self.persona.clone_from(&requester);
             }
-            if !self.inbox.tab.includes(&state) {
-                self.inbox.tab = if InboxTab::Closed.includes(&state) {
-                    InboxTab::Closed
-                } else {
-                    InboxTab::Active
-                };
-            }
+            self.inbox.ensure_tab_for_request_state(&state);
             self.inbox.selected_cache = Some(SelectedCache::Found {
                 id: id.to_owned(),
                 index,
@@ -1324,23 +1342,24 @@ impl App {
         let tab = (ui.available_width() < 870.0_f32)
             .then_some(self.inbox.detail_tab)
             .flatten();
+        let req_filter = (self.inbox.tab == InboxTab::Requests).then_some(self.inbox.request_filter);
         let messages_page = (self.inbox.tab == InboxTab::Messages).then_some(self.inbox.messages_page);
         egui::ScrollArea::vertical()
-            .id_salt(("human-inbox", &self.inbox.selected, self.inbox.tab, tab, messages_page))
+            .id_salt((
+                "human-inbox",
+                &self.inbox.selected,
+                self.inbox.tab,
+                req_filter,
+                tab,
+                messages_page,
+            ))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let content_w = (ui.available_width() - 6.0_f32).max(240.0_f32);
                 ui.set_width(content_w);
                 ui.set_max_width(content_w);
                 if !self.inbox.selected.is_empty() {
-                    if ui
-                        .add(
-                            egui::Button::new("← Back to Needs you")
-                                .small()
-                                .wrap_mode(egui::TextWrapMode::Extend),
-                        )
-                        .clicked()
-                    {
+                    if theme::ghost_btn(ui, "← Back to Needs you").clicked() {
                         self.inbox.list();
                     } else if let Some(r) = self.resolve_selected_request() {
                         self.request_detail(ui, &r);
@@ -1398,7 +1417,7 @@ impl App {
                 let action_required_count = urgent_count + unreviewed_count;
                 let mut resume_all_clicked = false;
                 let command_accent = if runtime_error_count > 0 {
-                    ALERT_RED
+                    palette.coral
                 } else if urgent_count > 0 {
                     theme::ACCENT
                 } else if unreviewed_count > 0 {
@@ -1423,7 +1442,7 @@ impl App {
                         ui.set_max_width(inner_w);
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(8.0_f32, 5.0_f32);
-                            ui.label(design::display("Needs you", 24.0_f32).color(palette.text));
+                            ui.label(design::safe_display("Needs you", 24.0_f32, palette.text));
                             design::divider_v(ui, 18.0_f32);
                             if action_required_count == 0 {
                                 pill_badge(
@@ -1527,18 +1546,12 @@ impl App {
                 }
                 ui.add_space(7.0_f32);
 
+                let total_requests = open + in_progress + closed;
                 let tabs = [
                     (InboxTab::Active, "Action required", Some(action_required_count)),
-                    (
-                        InboxTab::Deliveries,
-                        "Deliveries to review",
-                        Some(unreviewed_count),
-                    ),
-                    (InboxTab::Paused, "Paused", Some(paused_count)),
-                    (InboxTab::Open, "Open", Some(open)),
-                    (InboxTab::InProgress, "In progress", Some(in_progress)),
-                    (InboxTab::Closed, "Closed", Some(closed)),
-                    (InboxTab::Messages, "Workspace inbox", Some(messages_count)),
+                    (InboxTab::Requests, "Requests", Some(total_requests)),
+                    (InboxTab::Deliveries, "Deliveries", Some(unreviewed_count)),
+                    (InboxTab::Messages, "Messages", Some(messages_count)),
                 ];
                 if design::segmented_tabs(ui, "inbox-triage-tabs", &mut self.inbox.tab, &tabs, None)
                 {
@@ -1557,14 +1570,7 @@ impl App {
                             )
                             .wrap(),
                         );
-                        if ui
-                            .add(
-                                egui::Button::new("Open issued editions →")
-                                    .small()
-                                    .wrap_mode(egui::TextWrapMode::Extend),
-                            )
-                            .clicked()
-                        {
+                        if theme::ghost_btn(ui, "Open issued editions →").clicked() {
                             self.tool = Some(Tool::Artifacts);
                             self.artifact_mode = ArtifactView::Editions;
                         }
@@ -1600,13 +1606,7 @@ impl App {
                                     .wrap(),
                                 );
                                 ui.add_space(4.0_f32);
-                                if ui
-                                    .add(
-                                        egui::Button::new("Open issued editions →")
-                                            .wrap_mode(egui::TextWrapMode::Extend),
-                                    )
-                                    .clicked()
-                                {
+                                if theme::ghost_btn(ui, "Open issued editions →").clicked() {
                                     self.tool = Some(Tool::Artifacts);
                                     self.artifact_mode = ArtifactView::Editions;
                                 }
@@ -1618,41 +1618,6 @@ impl App {
                                 self.inbox.triage_cache.unreviewed_deliveries.get(pos)
                             {
                                 self.inbox_delivery_card_at(ui, idx);
-                                ui.add_space(8.0_f32);
-                            }
-                        }
-                    }
-                    return;
-                }
-
-                if self.inbox.tab == InboxTab::Paused {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(
-                                "Paused personas and scheduling holds do not take new turns until resumed. Explicitly stopped participations remain separate.",
-                            )
-                            .color(palette.muted),
-                        )
-                        .wrap(),
-                    );
-                    ui.add_space(8.0_f32);
-                    if paused_count == 0 {
-                        triage_card(ui, theme::GREEN, |ui| {
-                            ui.strong("No paused personas or scheduling holds");
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(
-                                        "All personas and workspace scopes are currently eligible for scheduling.",
-                                    )
-                                    .color(palette.muted),
-                                )
-                                .wrap(),
-                            );
-                        });
-                    } else {
-                        for pos in 0..paused_count {
-                            if let Some(&idx) = self.inbox.triage_cache.paused_controls.get(pos) {
-                                self.paused_control_card_at(ui, idx);
                                 ui.add_space(8.0_f32);
                             }
                         }
@@ -1749,27 +1714,13 @@ impl App {
                                 self.attachment_links(ui, &b["references"], None);
                                 ui.add_space(4.0_f32);
                                 ui.horizontal_wrapped(|ui| {
-                                    if ui
-                                        .add(
-                                            egui::Button::new("Read message")
-                                                .small()
-                                                .wrap_mode(egui::TextWrapMode::Extend),
-                                        )
-                                        .clicked()
-                                    {
+                                    if theme::ghost_btn(ui, "Read message").clicked() {
                                         self.open_resource(
                                             ui.ctx(),
                                             format!("experience:event-{event_id}@1"),
                                         );
                                     }
-                                    if ui
-                                        .add(
-                                            egui::Button::new("Reply…")
-                                                .small()
-                                                .wrap_mode(egui::TextWrapMode::Extend),
-                                        )
-                                        .clicked()
-                                    {
+                                    if theme::tinted_btn(ui, "Reply…", TEAL).clicked() {
                                         self.dialog = Some(Dialog::Participation {
                                             work: work_id.clone(),
                                             title: self.work_name(&work_id),
@@ -1833,16 +1784,8 @@ impl App {
                     unknown.is_empty()
                 };
 
-                let filter = self.inbox.tab;
-                let visible_count = match filter {
-                    InboxTab::Active => self.inbox.triage_cache.active_requests.len(),
-                    InboxTab::Open => self.inbox.triage_cache.open_requests.len(),
-                    InboxTab::InProgress => self.inbox.triage_cache.in_progress_requests.len(),
-                    InboxTab::Closed => self.inbox.triage_cache.closed_requests.len(),
-                    InboxTab::Deliveries | InboxTab::Paused | InboxTab::Messages => 0,
-                };
-
-                if filter == InboxTab::Active {
+                if self.inbox.tab == InboxTab::Active {
+                    let visible_count = self.inbox.triage_cache.active_requests.len();
                     if paused_count > 0 {
                         let heading = if paused_persona_count == paused_count {
                             "Paused personas"
@@ -1859,28 +1802,31 @@ impl App {
                             heading,
                             &detail,
                             if runtime_error_count > 0 {
-                                ALERT_RED
+                                palette.coral
                             } else {
                                 theme::ACCENT
                             },
                         );
-                        for pos in 0..paused_count.min(4) {
+                        let shown_paused = if self.inbox.show_all_paused {
+                            paused_count
+                        } else {
+                            paused_count.min(4)
+                        };
+                        for pos in 0..shown_paused {
                             if let Some(&idx) = self.inbox.triage_cache.paused_controls.get(pos) {
                                 self.paused_control_card_at(ui, idx);
                                 ui.add_space(8.0_f32);
                             }
                         }
-                        if paused_count > 4
-                            && ui
-                                .add(
-                                    egui::Button::new(format!(
-                                        "View all {paused_count} paused holds →"
-                                    ))
-                                    .wrap_mode(egui::TextWrapMode::Extend),
-                                )
-                                .clicked()
-                        {
-                            self.inbox.tab = InboxTab::Paused;
+                        if paused_count > 4 {
+                            let toggle_lbl = if self.inbox.show_all_paused {
+                                "Show fewer paused holds".to_owned()
+                            } else {
+                                format!("Show all {paused_count} paused holds")
+                            };
+                            if theme::ghost_btn(ui, &toggle_lbl).clicked() {
+                                self.inbox.show_all_paused = !self.inbox.show_all_paused;
+                            }
                         }
                         ui.add_space(8.0_f32);
                     }
@@ -1937,14 +1883,11 @@ impl App {
                             }
                         }
                         if unreviewed_count > 4
-                            && ui
-                                .add(
-                                    egui::Button::new(format!(
-                                        "View all {unreviewed_count} deliveries to review →"
-                                    ))
-                                    .wrap_mode(egui::TextWrapMode::Extend),
-                                )
-                                .clicked()
+                            && theme::ghost_btn(
+                                ui,
+                                &format!("View all {unreviewed_count} deliveries to review →"),
+                            )
+                            .clicked()
                         {
                             self.inbox.tab = InboxTab::Deliveries;
                         }
@@ -1968,28 +1911,22 @@ impl App {
                             );
                             ui.add_space(6.0_f32);
                             ui.horizontal_wrapped(|ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new("Open issued editions →")
-                                            .wrap_mode(egui::TextWrapMode::Extend),
-                                    )
-                                    .clicked()
-                                {
+                                if theme::ghost_btn(ui, "Open issued editions →").clicked() {
                                     self.tool = Some(Tool::Artifacts);
                                     self.artifact_mode = ArtifactView::Editions;
                                 }
                                 if closed > 0
-                                    && ui
-                                        .add(
-                                            egui::Button::new(format!(
-                                                "View {closed} closed {}",
-                                                if closed == 1 { "request" } else { "requests" }
-                                            ))
-                                            .wrap_mode(egui::TextWrapMode::Extend),
-                                        )
-                                        .clicked()
+                                    && theme::ghost_btn(
+                                        ui,
+                                        &format!(
+                                            "View {closed} closed {}",
+                                            if closed == 1 { "request" } else { "requests" }
+                                        ),
+                                    )
+                                    .clicked()
                                 {
-                                    self.inbox.tab = InboxTab::Closed;
+                                    self.inbox.tab = InboxTab::Requests;
+                                    self.inbox.request_filter = RequestFilter::Closed;
                                 }
                             });
                         });
@@ -1997,24 +1934,44 @@ impl App {
                     return;
                 }
 
+                // Requests view with inline Open · In progress · Closed sub-filter
+                let req_sub_tabs = [
+                    (RequestFilter::Open, "Open", Some(open)),
+                    (RequestFilter::InProgress, "In progress", Some(in_progress)),
+                    (RequestFilter::Closed, "Closed", Some(closed)),
+                ];
+                design::segmented_tabs(
+                    ui,
+                    "inbox-request-filter",
+                    &mut self.inbox.request_filter,
+                    &req_sub_tabs,
+                    None,
+                );
+                ui.add_space(8.0_f32);
+
+                let req_filter = self.inbox.request_filter;
+                let visible_count = match req_filter {
+                    RequestFilter::Open => self.inbox.triage_cache.open_requests.len(),
+                    RequestFilter::InProgress => {
+                        self.inbox.triage_cache.in_progress_requests.len()
+                    }
+                    RequestFilter::Closed => self.inbox.triage_cache.closed_requests.len(),
+                };
+
                 if visible_count == 0 {
-                    let (label, detail) = match filter {
-                        InboxTab::Open => (
+                    let (label, detail) = match req_filter {
+                        RequestFilter::Open => (
                             "No open requests",
                             "When a persona asks for help, you can take the request and its files here.",
                         ),
-                        InboxTab::InProgress => (
+                        RequestFilter::InProgress => (
                             "No requests in progress",
                             "Requests someone has taken will appear here.",
                         ),
-                        InboxTab::Closed => (
+                        RequestFilter::Closed => (
                             "No closed requests",
                             "Completed requests and reports of difficulties will appear here.",
                         ),
-                        InboxTab::Active
-                        | InboxTab::Deliveries
-                        | InboxTab::Paused
-                        | InboxTab::Messages => return,
                     };
                     triage_card(ui, palette.muted, |ui| {
                         ui.strong(if unknown_empty {
@@ -2028,13 +1985,14 @@ impl App {
                     });
                 } else {
                     for pos in 0..visible_count {
-                        let idx = match filter {
-                            InboxTab::Open => self.inbox.triage_cache.open_requests.get(pos),
-                            InboxTab::InProgress => {
+                        let idx = match req_filter {
+                            RequestFilter::Open => self.inbox.triage_cache.open_requests.get(pos),
+                            RequestFilter::InProgress => {
                                 self.inbox.triage_cache.in_progress_requests.get(pos)
                             }
-                            InboxTab::Closed => self.inbox.triage_cache.closed_requests.get(pos),
-                            _ => None,
+                            RequestFilter::Closed => {
+                                self.inbox.triage_cache.closed_requests.get(pos)
+                            }
                         }
                         .copied();
                         if let Some(idx) = idx {
@@ -2142,7 +2100,7 @@ impl App {
             });
 
         let accent = if is_runtime_error || is_quota || state == "canceled" {
-            ALERT_RED
+            palette.coral
         } else {
             theme::ACCENT
         };
@@ -2244,14 +2202,14 @@ impl App {
                         pill_badge(
                             ui,
                             "Quota limit",
-                            ALERT_RED,
+                            palette.coral,
                             "Model provider reported insufficient quota on the failed call",
                         );
                     } else if is_runtime_error {
                         pill_badge(
                             ui,
                             "Paused after error",
-                            ALERT_RED,
+                            palette.coral,
                             "Automatically paused by runtime after a failed or interrupted call",
                         );
                     } else if origin_kind == "operator" && !origin_actor.is_empty() {
@@ -2303,7 +2261,7 @@ impl App {
                                     RichText::new(format!("Last failed call · {summary}"))
                                         .size(12.5_f32)
                                         .strong()
-                                        .color(palette.ink(ALERT_RED)),
+                                        .color(palette.ink(palette.coral)),
                                 )
                                 .wrap(),
                             );
@@ -2358,13 +2316,15 @@ impl App {
 
                 ui.add_space(5.0_f32);
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 6.0_f32);
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0_f32, 6.0_f32);
                     if state != "running"
                         && ui
-                            .add_enabled(!busy, theme::primary(resume_label))
+                            .add_enabled_ui(!busy, |ui| theme::primary_btn(ui, resume_label))
+                            .inner
                             .on_hover_text(format!(
                                 "Set {scope} scheduling back to running"
                             ))
+                            .on_disabled_hover_text("Waiting for the current action to finish.")
                             .clicked()
                     {
                         action = Some(PausedAction::Enable {
@@ -2374,41 +2334,43 @@ impl App {
                     }
                     if !linked_activity_inline {
                         if let Some(ref wid) = associated_work {
-                            if ui
-                                .add(
-                                    egui::Button::new("Open activity →")
-                                        .wrap_mode(egui::TextWrapMode::Extend),
-                                )
-                                .clicked()
-                            {
+                            if theme::ghost_btn(ui, "Open activity →").clicked() {
                                 action = Some(PausedAction::OpenActivity(wid.clone()));
                             }
                         }
                     }
-                    if let Some(ref receipt) = last_receipt {
-                        if ui
-                            .add(
-                                egui::Button::new("Inspect receipt")
-                                    .small()
-                                    .wrap_mode(egui::TextWrapMode::Extend),
+                    if last_receipt.is_some() || record_ref.is_some() {
+                        design::divider_v(ui, 14.0_f32);
+                        if let Some(ref receipt) = last_receipt {
+                            if truncated_link(
+                                ui,
+                                "Inspect receipt",
+                                palette.muted,
+                                11.5_f32,
+                                false,
+                                receipt,
                             )
-                            .on_hover_text(receipt)
                             .clicked()
-                        {
-                            action = Some(PausedAction::OpenResource(receipt.clone()));
+                            {
+                                action = Some(PausedAction::OpenResource(receipt.clone()));
+                            }
                         }
-                    }
-                    if let Some(ref rec) = record_ref {
-                        if ui
-                            .add(
-                                egui::Button::new("Control record")
-                                    .small()
-                                    .wrap_mode(egui::TextWrapMode::Extend),
+                        if last_receipt.is_some() && record_ref.is_some() {
+                            ui.label(RichText::new("·").size(11.5_f32).color(palette.muted));
+                        }
+                        if let Some(ref rec) = record_ref {
+                            if truncated_link(
+                                ui,
+                                "Control record",
+                                palette.muted,
+                                11.5_f32,
+                                false,
+                                &format!("{scope_tag}\n{rec}"),
                             )
-                            .on_hover_text(format!("{scope_tag}\n{rec}"))
                             .clicked()
-                        {
-                            action = Some(PausedAction::OpenResource(rec.clone()));
+                            {
+                                action = Some(PausedAction::OpenResource(rec.clone()));
+                            }
                         }
                     }
                 });
@@ -2521,7 +2483,13 @@ impl App {
                         },
                     );
                     if owner.is_empty() {
-                        ui.painter().circle_filled(mark.center(), 14.0_f32, palette.header);
+                        ui.painter().rect(
+                            mark,
+                            7,
+                            palette.header,
+                            Stroke::new(0.85_f32, palette.border),
+                            egui::StrokeKind::Inside,
+                        );
                         theme::paint_icon(ui.painter(), mark.shrink(5.5_f32), Icon::People, palette.muted);
                     } else {
                         self.paint_persona_sigil(
@@ -2576,7 +2544,7 @@ impl App {
                     if let Some(c) = cached_check {
                         if c.summary_all_passed || c.summary_has_issues {
                             let is_issue = c.summary_has_issues;
-                            let seal_col = if is_issue { ALERT_RED } else { theme::GREEN };
+                            let seal_col = if is_issue { palette.coral } else { theme::GREEN };
                             let (seal_r, seal_resp) = ui.allocate_exact_size(
                                 egui::Vec2::splat(18.0_f32),
                                 egui::Sense::hover(),
@@ -2772,8 +2740,7 @@ impl App {
                 ui.add_space(5.0_f32);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 6.0_f32);
-                    if ui
-                        .add(theme::primary("Inspect delivery →"))
+                    if theme::primary_btn(ui, "Inspect delivery →")
                         .on_hover_text(href)
                         .clicked()
                     {
@@ -2782,12 +2749,7 @@ impl App {
                             work.to_owned(),
                         ));
                     }
-                    if ui
-                        .add(
-                            egui::Button::new("Save handoff…")
-                                .small()
-                                .wrap_mode(egui::TextWrapMode::Extend),
-                        )
+                    if theme::ghost_btn(ui, "Save handoff…")
                         .on_hover_text("Save the printable delivery sheet and its exact files")
                         .clicked()
                     {
@@ -2798,12 +2760,7 @@ impl App {
                         ));
                     }
                     if file_count > 1
-                        && ui
-                            .add(
-                                egui::Button::new("Save ZIP…")
-                                    .small()
-                                    .wrap_mode(egui::TextWrapMode::Extend),
-                            )
+                        && theme::ghost_btn(ui, "Save ZIP…")
                             .on_hover_text("Save this edition’s files with their original paths")
                             .clicked()
                     {
@@ -2902,7 +2859,7 @@ impl App {
         let req_id = s(&record["reference"], "id").to_owned();
         let rev = req_handle.rsplit_once('@').map(|(_, r)| r.to_owned());
         let state = s(body, "state");
-        let (status, color) = phase(state);
+        let (status, color) = phase_in(state, palette);
         let active = matches!(state, "open" | "in_progress");
         let requester = s(body, "requester");
         let requester_name = self.label(requester).to_owned();
@@ -2999,7 +2956,13 @@ impl App {
                         },
                     );
                     if requester.is_empty() {
-                        ui.painter().circle_filled(mark.center(), 14.0_f32, palette.header);
+                        ui.painter().rect(
+                            mark,
+                            7,
+                            palette.header,
+                            Stroke::new(0.85_f32, palette.border),
+                            egui::StrokeKind::Inside,
+                        );
                         theme::paint_icon(ui.painter(), mark.shrink(5.5_f32), Icon::People, palette.muted);
                     } else {
                         self.paint_persona_sigil(
@@ -3064,7 +3027,7 @@ impl App {
                         pill_badge(
                             ui,
                             "Requester paused",
-                            ALERT_RED,
+                            palette.coral,
                             "Scheduling is currently paused for the requesting persona",
                         );
                         third_pill_kind = "paused";
@@ -3193,20 +3156,16 @@ impl App {
                 ui.add_space(5.0_f32);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 6.0_f32);
-                    let open_btn = if active {
-                        theme::primary("Open request →")
+                    let open_clicked = if active {
+                        theme::primary_btn(ui, "Open request →").clicked()
                     } else {
-                        egui::Button::new("Open request →").wrap_mode(egui::TextWrapMode::Extend)
+                        theme::ghost_btn(ui, "Open request →").clicked()
                     };
-                    if ui.add(open_btn).clicked() {
+                    if open_clicked {
                         action = Some(RequestCardAction::OpenRequest(req_id.clone()));
                     }
                     if let Some(ref deliv) = linked_delivery {
-                        if ui
-                            .add(
-                                egui::Button::new("Inspect delivery →")
-                                    .wrap_mode(egui::TextWrapMode::Extend),
-                            )
+                        if theme::ghost_btn(ui, "Inspect delivery →")
                             .on_hover_text(deliv)
                             .clicked()
                         {
@@ -3241,7 +3200,8 @@ impl App {
         let requester = s(body, "requester");
         let work = s(body, "work");
         let state = s(body, "state");
-        let (status, color) = phase(state);
+        let p = theme::palette(ui);
+        let (status, color) = phase_in(state, p);
         let active = matches!(state, "open" | "in_progress");
         let ended = self.home_index.activity(work).is_some_and(|a| a.phase == "dissolved");
         let requester_paused = !requester.is_empty()
@@ -3256,7 +3216,6 @@ impl App {
         });
         let response_visible = active || has_draft;
         let files = body["artifacts"].as_array().map_or(0, Vec::len);
-        let p = theme::palette(ui);
         ui.add_space(8.0_f32);
         egui::Frame::new()
             .fill(p.header)
@@ -3274,7 +3233,7 @@ impl App {
                         pill_badge(
                             ui,
                             "Requester paused",
-                            ALERT_RED,
+                            p.coral,
                             "Scheduling is currently paused for the requesting persona",
                         );
                     }
@@ -3308,24 +3267,16 @@ impl App {
                 ui.add_space(4.0_f32);
                 ui.horizontal_wrapped(|ui| {
                     if ended {
-                        if ui
-                            .add(
-                                egui::Button::new("Open activity →")
-                                    .wrap_mode(egui::TextWrapMode::Extend),
-                            )
-                            .clicked()
-                        {
+                        if theme::ghost_btn(ui, "Open activity →").clicked() {
                             self.open_home_activity(work);
                         }
                     } else {
-                        let open_activity = if body["field_packet"].is_object() {
-                            egui::Button::new("Open activity →")
-                                .wrap_mode(egui::TextWrapMode::Extend)
+                        let open_resp = if body["field_packet"].is_object() {
+                            theme::ghost_btn(ui, "Open activity →")
                         } else {
-                            theme::primary("Open activity →")
+                            theme::primary_btn(ui, "Open activity →")
                         };
-                        if ui
-                            .add(open_activity)
+                        if open_resp
                             .on_hover_text(format!(
                                 "Open this activity with the composer addressed to {}",
                                 self.label(requester)
@@ -3337,22 +3288,14 @@ impl App {
                     }
                     let handoff = "Save the printable request and its exact attachments. Active requests with a verified origin include a fillable field report.";
                     if !body["field_packet"].is_object()
-                        && ui
-                            .add(
-                                egui::Button::new("Save handoff…")
-                                    .wrap_mode(egui::TextWrapMode::Extend),
-                            )
+                        && theme::ghost_btn(ui, "Save handoff…")
                             .on_hover_text(handoff)
                             .clicked()
                     {
                         self.save_current_request(record, true);
                     }
                     if files > 0
-                        && ui
-                            .add(
-                                egui::Button::new("Save files as ZIP…")
-                                    .wrap_mode(egui::TextWrapMode::Extend),
-                            )
+                        && theme::ghost_btn(ui, "Save files as ZIP…")
                             .on_hover_text("Save the request files with their original paths")
                             .clicked()
                     {
@@ -3798,7 +3741,7 @@ impl App {
             }
             ui.add(
                 egui::TextEdit::multiline(&mut draft.note)
-                    .id(egui::Id::new(("human-return", &self.root, key)))
+                    .id(egui::Id::new(("human-return", &self.root, &key)))
                     .hint_text(if draft.field.report.is_some() { "Add a note as the submitting operator (optional)…" }
                         else { "Describe what you did, observed or still need…" })
                     .desired_rows(3)
@@ -3827,109 +3770,147 @@ impl App {
             let imported = draft.field.report.is_some();
             let written = imported || !draft.note.trim().is_empty();
             let has_evidence = written || !draft.attachments.is_empty();
-            ui.add_space(4.0_f32);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 6.0_f32);
-                if body["state"] == "open" {
-                    let take_label = if imported {
-                        "Take & send report"
-                    } else {
-                        "Take request"
-                    };
-                    if ui
-                        .add_enabled_ui(form_ready, |ui| theme::primary_btn(ui, take_label))
-                        .inner
-                        .on_disabled_hover_text(form_blocked.unwrap_or(""))
-                        .clicked()
-                    {
-                        action = Some(Response::Take);
-                    }
-                }
-                if holder != Some(operator.as_str()) {
-                    let obs_enabled = form_ready && has_evidence;
-                    let obs_disabled_tip = form_blocked
-                        .unwrap_or("Write a note, import a field report, or attach a file first.");
-                    let obs_resp = ui
-                        .add_enabled_ui(obs_enabled, |ui| {
-                            if may_manage {
-                                theme::tinted_btn(ui, "Send observation", TEAL)
-                            } else {
-                                theme::primary_btn(ui, "Send observation")
-                            }
-                        })
-                        .inner
-                        .on_hover_text(
-                            "Send your report to the requesting persona. Keep the current status and holder.",
-                        )
-                        .on_disabled_hover_text(obs_disabled_tip);
-                    if obs_resp.clicked() {
-                        action = Some(Response::Contribute);
-                    }
-                }
-                if !may_manage {
-                    return;
-                }
-                let note_enabled = form_ready && written;
-                if body["state"] == "in_progress" {
-                    let prog_disabled_tip = form_blocked
-                        .unwrap_or("Write a progress note or import a field report first.");
-                    if ui
-                        .add_enabled_ui(note_enabled, |ui| {
-                            theme::primary_btn(ui, "Send progress")
-                        })
-                        .inner
-                        .on_disabled_hover_text(prog_disabled_tip)
-                        .clicked()
-                    {
-                        action = Some(Response::Update);
-                    }
-                }
-                let complete_disabled_tip = form_blocked
-                    .unwrap_or("Write a completion summary or import a field report first.");
+            ui.add_space(6.0_f32);
+            let p = theme::palette(ui);
+            let req_state = s(body, "state");
+            if !may_manage {
+                let obs_enabled = form_ready && has_evidence;
+                let obs_disabled_tip = form_blocked
+                    .unwrap_or("Write a note, import a field report, or attach a file first.");
                 if ui
-                    .add_enabled_ui(note_enabled, |ui| {
-                        theme::tinted_btn(ui, "Report completion", theme::GREEN)
+                    .add_enabled_ui(obs_enabled, |ui| {
+                        theme::primary_btn(ui, "Send observation")
                     })
                     .inner
-                    .on_hover_text("Mark this outside step complete and send your summary.")
-                    .on_disabled_hover_text(complete_disabled_tip)
+                    .on_hover_text(
+                        "Send your report to the requesting persona. Keep the current status and holder.",
+                    )
+                    .on_disabled_hover_text(obs_disabled_tip)
                     .clicked()
                 {
-                    action = Some(Response::Complete);
+                    action = Some(Response::Contribute);
                 }
-                let unable_disabled_tip = form_blocked.unwrap_or(
-                    "Explain why this step cannot be completed in the note above first.",
+            } else {
+                let mut outcome_tabs: Vec<(ResponseOutcome, &'static str, Option<usize>)> =
+                    Vec::with_capacity(4);
+                let default_outcome = if req_state == "open" {
+                    outcome_tabs.push((ResponseOutcome::Take, "Take", None));
+                    if holder != Some(operator.as_str()) {
+                        outcome_tabs.push((ResponseOutcome::Observe, "Observe", None));
+                    }
+                    outcome_tabs.push((ResponseOutcome::Complete, "Complete", None));
+                    outcome_tabs.push((ResponseOutcome::Unable, "Unable", None));
+                    ResponseOutcome::Take
+                } else {
+                    outcome_tabs.push((ResponseOutcome::Progress, "Progress", None));
+                    if holder != Some(operator.as_str()) {
+                        outcome_tabs.push((ResponseOutcome::Observe, "Observe", None));
+                    }
+                    outcome_tabs.push((ResponseOutcome::Complete, "Complete", None));
+                    outcome_tabs.push((ResponseOutcome::Unable, "Unable", None));
+                    ResponseOutcome::Progress
+                };
+                let mut selected_outcome = draft
+                    .outcome
+                    .filter(|o| outcome_tabs.iter().any(|(tab, _, _)| tab == o))
+                    .unwrap_or(default_outcome);
+                design::segmented_tabs(
+                    ui,
+                    ("human-return-outcome", &self.root, &key),
+                    &mut selected_outcome,
+                    &outcome_tabs,
+                    None,
                 );
-                if ui
-                    .add_enabled_ui(note_enabled, |ui| {
-                        theme::tinted_btn(ui, "Unable to complete", theme::CORAL)
-                    })
-                    .inner
-                    .on_hover_text("Report that this outside step cannot be completed.")
-                    .on_disabled_hover_text(unable_disabled_tip)
-                    .clicked()
-                {
-                    action = Some(Response::Unable);
-                }
-                if body["state"] == "in_progress" {
-                    let release_label = if imported {
-                        "Release & send report"
-                    } else {
-                        "Release request"
+                draft.outcome = Some(selected_outcome);
+
+                let (cta_label, helper_text, response_kind, can_submit, disabled_tip) =
+                    match selected_outcome {
+                        ResponseOutcome::Take => (
+                            if imported {
+                                "Take & send report"
+                            } else {
+                                "Take request"
+                            },
+                            "Claim responsibility for this outside step so teammates know you hold it.",
+                            Response::Take,
+                            form_ready,
+                            form_blocked.unwrap_or(""),
+                        ),
+                        ResponseOutcome::Observe => (
+                            "Send observation",
+                            "Send your findings to the requester without changing status or holder.",
+                            Response::Contribute,
+                            form_ready && has_evidence,
+                            form_blocked.unwrap_or(
+                                "Write a note, import a field report, or attach a file first.",
+                            ),
+                        ),
+                        ResponseOutcome::Progress => (
+                            "Send progress",
+                            "Send an interim progress update while keeping responsibility for this step.",
+                            Response::Update,
+                            form_ready && written,
+                            form_blocked.unwrap_or(
+                                "Write a progress note or import a field report first.",
+                            ),
+                        ),
+                        ResponseOutcome::Complete => (
+                            "Report completion",
+                            "Mark this outside step complete and send your summary to the requester.",
+                            Response::Complete,
+                            form_ready && written,
+                            form_blocked.unwrap_or(
+                                "Write a completion summary or import a field report first.",
+                            ),
+                        ),
+                        ResponseOutcome::Unable => (
+                            "Unable to complete",
+                            "Report that this outside step cannot be completed with your explanation.",
+                            Response::Unable,
+                            form_ready && written,
+                            form_blocked.unwrap_or(
+                                "Explain why this step cannot be completed in the note above first.",
+                            ),
+                        ),
                     };
+
+                ui.add_space(3.0_f32);
+                ui.add(
+                    egui::Label::new(RichText::new(helper_text).size(11.5_f32).color(p.muted))
+                        .wrap(),
+                );
+                ui.add_space(6.0_f32);
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0_f32, 6.0_f32);
                     if ui
-                        .add_enabled_ui(form_ready, |ui| theme::ghost_btn(ui, release_label))
+                        .add_enabled_ui(can_submit, |ui| theme::primary_btn(ui, cta_label))
                         .inner
-                        .on_hover_text(
-                            "Release this step back to open so another operator can take it.",
-                        )
-                        .on_disabled_hover_text(form_blocked.unwrap_or(""))
+                        .on_disabled_hover_text(disabled_tip)
                         .clicked()
                     {
-                        action = Some(Response::Release);
+                        action = Some(response_kind);
                     }
-                }
-            });
+                    if req_state == "in_progress" {
+                        let release_label = if imported {
+                            "Release & send report"
+                        } else {
+                            "Release request"
+                        };
+                        if ui
+                            .add_enabled_ui(form_ready, |ui| theme::ghost_btn(ui, release_label))
+                            .inner
+                            .on_hover_text(
+                                "Release this step back to open so another operator can take it.",
+                            )
+                            .on_disabled_hover_text(form_blocked.unwrap_or(""))
+                            .clicked()
+                        {
+                            action = Some(Response::Release);
+                        }
+                    }
+                });
+            }
         });
         if let Some(action) = action {
             if let Some(attempt) = draft.attempt.as_ref().filter(|old| {

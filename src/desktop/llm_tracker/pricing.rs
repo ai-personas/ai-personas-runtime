@@ -7,9 +7,10 @@
 use crate::desktop::providers::CatalogModelPrice;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
-    path::PathBuf,
+    io::Write,
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -60,6 +61,9 @@ pub struct RateCard {
     pub cached_read_per_m: f64,
     #[serde(default)]
     pub cache_write_per_m: f64,
+    /// Optional extended 1-hour prompt-cache write rate (e.g. Anthropic 2× input).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_1h_per_m: Option<f64>,
     pub output_per_m: f64,
     #[serde(default)]
     pub label: String,
@@ -71,6 +75,7 @@ impl Default for RateCard {
             input_per_m: 0.50,
             cached_read_per_m: 0.125,
             cache_write_per_m: 0.625,
+            cache_write_1h_per_m: None,
             output_per_m: 2.00,
             label: "Mid-tier API benchmark".to_owned(),
         }
@@ -109,10 +114,16 @@ pub struct ResolvedRate {
 pub struct TokenCostBreakdown {
     pub market_equiv_usd: f64,
     pub uncached_equiv_usd: f64,
-    pub cache_savings_usd: f64,
+    /// Exact signed net cache savings: always equals `uncached_equiv_usd - market_equiv_usd`.
+    /// May be negative on cold cache-write turns where the write surcharge exceeds read discounts.
+    pub net_cache_savings_usd: f64,
+    /// Gross savings from cached prompt reads (`cached * (input_rate - cached_read_rate)`).
+    pub gross_cache_read_savings_usd: f64,
+    /// Surcharge from cache writes above base input rate (`writes * (write_rate - input_rate)`).
+    pub cache_write_surcharge_usd: f64,
 }
 
-/// Compute market-equivalent token cost and prompt-cache savings in USD.
+/// Compute market-equivalent token cost and exact signed prompt-cache economics in USD.
 pub fn compute_token_cost(
     input_tokens: u64,
     cached_read_tokens: u64,
@@ -120,29 +131,64 @@ pub fn compute_token_cost(
     output_tokens: u64,
     rate: &RateCard,
 ) -> TokenCostBreakdown {
+    compute_token_cost_tiered(
+        input_tokens,
+        cached_read_tokens,
+        cache_write_tokens,
+        0,
+        output_tokens,
+        rate,
+    )
+}
+
+/// Compute market-equivalent token cost supporting both standard (5m) and extended (1h) cache writes.
+pub fn compute_token_cost_tiered(
+    input_tokens: u64,
+    cached_read_tokens: u64,
+    cache_write_5m_tokens: u64,
+    cache_write_1h_tokens: u64,
+    output_tokens: u64,
+    rate: &RateCard,
+) -> TokenCostBreakdown {
     let cached = cached_read_tokens.min(input_tokens);
-    let writes = cache_write_tokens.min(input_tokens.saturating_sub(cached));
-    let fresh_input = input_tokens.saturating_sub(cached).saturating_sub(writes);
-    let write_rate = if rate.cache_write_per_m > 0.0 {
+    let rem_after_cached = input_tokens.saturating_sub(cached);
+    let writes_1h = cache_write_1h_tokens.min(rem_after_cached);
+    let writes_5m = cache_write_5m_tokens.min(rem_after_cached.saturating_sub(writes_1h));
+    let fresh_input = rem_after_cached
+        .saturating_sub(writes_1h)
+        .saturating_sub(writes_5m);
+    let write_5m_rate = if rate.cache_write_per_m > 0.0 {
         rate.cache_write_per_m
     } else {
         rate.input_per_m
     };
+    let write_1h_rate = rate
+        .cache_write_1h_per_m
+        .filter(|&r| r > 0.0)
+        .unwrap_or(write_5m_rate);
 
     let uncached_equiv_usd = ((input_tokens as f64) * rate.input_per_m
         + (output_tokens as f64) * rate.output_per_m)
         / 1_000_000.0;
     let market_equiv_usd = ((fresh_input as f64) * rate.input_per_m
         + (cached as f64) * rate.cached_read_per_m
-        + (writes as f64) * write_rate
+        + (writes_5m as f64) * write_5m_rate
+        + (writes_1h as f64) * write_1h_rate
         + (output_tokens as f64) * rate.output_per_m)
         / 1_000_000.0;
-    let cache_savings_usd = (uncached_equiv_usd - market_equiv_usd).max(0.0);
+    let gross_cache_read_savings_usd =
+        ((cached as f64) * (rate.input_per_m - rate.cached_read_per_m)) / 1_000_000.0;
+    let cache_write_surcharge_usd = ((writes_5m as f64) * (write_5m_rate - rate.input_per_m)
+        + (writes_1h as f64) * (write_1h_rate - rate.input_per_m))
+        / 1_000_000.0;
+    let net_cache_savings_usd = uncached_equiv_usd - market_equiv_usd;
 
     TokenCostBreakdown {
         market_equiv_usd,
         uncached_equiv_usd,
-        cache_savings_usd,
+        net_cache_savings_usd,
+        gross_cache_read_savings_usd,
+        cache_write_surcharge_usd,
     }
 }
 
@@ -231,18 +277,13 @@ impl AccountPlanStore {
         let Some(path) = Self::store_path() else {
             return;
         };
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         if let Ok(data) = serde_json::to_vec_pretty(self) {
-            let tmp = path.with_extension("json.tmp");
-            if fs::write(&tmp, data).is_ok() {
-                let _ = fs::rename(&tmp, &path);
-            }
+            let _ = write_atomic_json(&path, &data);
         }
     }
 
-    pub fn record(&mut self, snap: AccountPlanSnapshot) {
+    /// Update in-memory plan store without blocking on disk I/O (caller persists off-thread).
+    pub fn record_in_memory(&mut self, snap: AccountPlanSnapshot) {
         if snap.account_hashes.is_empty() {
             let mkey = format!("{}::{}", snap.provider_kind, snap.billing_month);
             self.monthly.insert(mkey, snap.clone());
@@ -254,6 +295,11 @@ impl AccountPlanStore {
                 self.latest.insert(format!("acct:{h}"), snap.clone());
             }
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn record(&mut self, snap: AccountPlanSnapshot) {
+        self.record_in_memory(snap);
         self.save();
     }
 
@@ -525,11 +571,21 @@ pub struct DeployedInstanceUsage {
     pub total_tokens: u64,
     pub input_tokens: u64,
     pub cached_tokens: u64,
+    pub cache_reported_input_tokens: u64,
+    pub cache_reported_calls: u64,
     pub output_tokens: u64,
     pub hypothetical_api_usd: f64,
     pub effective_usd_per_m_tokens: Option<f64>,
     pub savings_vs_api_usd: f64,
     pub models_observed: Vec<String>,
+}
+
+impl DeployedInstanceUsage {
+    pub fn cache_hit_ratio(&self) -> Option<f64> {
+        (self.cache_reported_calls > 0 && self.cache_reported_input_tokens > 0).then_some(
+            (self.cached_tokens as f64 / self.cache_reported_input_tokens as f64).clamp(0.0, 1.0),
+        )
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -568,6 +624,10 @@ pub struct EconomicsConfig {
     pub cloud_hosting: CloudHostingConfig,
 }
 
+pub fn billing_override_key(provider_label: &str, model: &str) -> String {
+    format!("{provider_label}::{model}")
+}
+
 impl EconomicsConfig {
     pub fn config_path() -> Option<PathBuf> {
         state_base().map(|b| b.join("ai-personas/llm-economics.json"))
@@ -585,15 +645,31 @@ impl EconomicsConfig {
 
     pub fn save(&self) -> Result<(), String> {
         let path = Self::config_path().ok_or("Could not resolve state directory.")?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("Failed creating state dir: {e}"))?;
-        }
         let data = serde_json::to_vec_pretty(self)
             .map_err(|e| format!("Failed encoding economics config: {e}"))?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, data).map_err(|e| format!("Failed writing economics config: {e}"))?;
-        fs::rename(&tmp, &path).map_err(|e| format!("Failed persisting economics config: {e}"))?;
-        Ok(())
+        write_atomic_json(&path, &data)
+    }
+
+    /// Look up user billing override keyed by `(provider_label, model)` first,
+    /// falling back to legacy bare `model` and then `provider_label`.
+    pub fn billing_override(&self, provider_label: &str, model: &str) -> Option<BillingMode> {
+        let scoped = billing_override_key(provider_label, model);
+        self.billing_overrides
+            .get(&scoped)
+            .or_else(|| self.billing_overrides.get(model))
+            .or_else(|| self.billing_overrides.get(provider_label))
+            .copied()
+    }
+
+    pub fn set_billing_override(&mut self, provider_label: &str, model: &str, mode: BillingMode) {
+        let scoped = billing_override_key(provider_label, model);
+        self.billing_overrides.insert(scoped, mode);
+    }
+
+    pub fn clear_billing_override(&mut self, provider_label: &str, model: &str) {
+        let scoped = billing_override_key(provider_label, model);
+        self.billing_overrides.remove(&scoped);
+        self.billing_overrides.remove(model);
     }
 }
 
@@ -622,14 +698,8 @@ impl PricingCatalogCache {
         let Some(path) = Self::cache_path() else {
             return;
         };
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         if let Ok(data) = serde_json::to_vec(self) {
-            let tmp = path.with_extension("json.tmp");
-            if fs::write(&tmp, data).is_ok() {
-                let _ = fs::rename(&tmp, &path);
-            }
+            let _ = write_atomic_json(&path, &data);
         }
     }
 
@@ -642,11 +712,27 @@ impl PricingCatalogCache {
     }
 }
 
-fn state_base() -> Option<PathBuf> {
+pub(crate) fn state_base() -> Option<PathBuf> {
     if let Some(v) = std::env::var_os("XDG_STATE_HOME").filter(|s| !s.is_empty()) {
         return Some(PathBuf::from(v));
     }
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state"))
+    ai_personas::platform::home_dir().map(|h| h.join(".local/state"))
+}
+
+fn write_atomic_json(path: &Path, data: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "Could not resolve parent state directory.".to_owned())?;
+    fs::create_dir_all(parent).map_err(|e| format!("Failed creating state dir: {e}"))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|e| format!("Failed creating temp file: {e}"))?;
+    tmp.as_file_mut()
+        .write_all(data)
+        .map_err(|e| format!("Failed writing temp file: {e}"))?;
+    let _ = tmp.as_file().sync_all();
+    tmp.persist(path)
+        .map_err(|e| format!("Failed persisting {}: {}", path.display(), e.error))?;
+    Ok(())
 }
 
 pub fn now_unix() -> u64 {
@@ -657,6 +743,7 @@ pub fn now_unix() -> u64 {
 }
 
 /// Infer default billing mode from transport profile, provider label, model slug, and user overrides.
+#[allow(dead_code)]
 pub fn infer_billing_mode(
     transport_profile: &str,
     provider_label: &str,
@@ -664,10 +751,21 @@ pub fn infer_billing_mode(
     catalog: &PricingCatalogCache,
     config: &EconomicsConfig,
 ) -> BillingMode {
-    if let Some(&mode) = config.billing_overrides.get(model) {
-        return mode;
-    }
-    if let Some(&mode) = config.billing_overrides.get(provider_label) {
+    infer_billing_mode_for_call(transport_profile, provider_label, model, None, catalog, config)
+}
+
+/// Infer billing mode for a specific call, preserving measured positive API charges
+/// (`actual_cost_microusd > 0`) as `PayPerToken` unless the call is OAuth/Local or has
+/// an explicit user billing override.
+pub fn infer_billing_mode_for_call(
+    transport_profile: &str,
+    provider_label: &str,
+    model: &str,
+    actual_cost_microusd: Option<u64>,
+    catalog: &PricingCatalogCache,
+    config: &EconomicsConfig,
+) -> BillingMode {
+    if let Some(mode) = config.billing_override(provider_label, model) {
         return mode;
     }
     let lower_prof = transport_profile.to_ascii_lowercase();
@@ -687,11 +785,12 @@ pub fn infer_billing_mode(
     {
         return BillingMode::LocalSelfHosted;
     }
+    // Never zero out a positive provider-reported billed charge under inferred FreeApi.
+    if actual_cost_microusd.is_some_and(|m| m > 0) {
+        return BillingMode::PayPerToken;
+    }
     if lower_model.ends_with(":free")
-        || catalog
-            .models
-            .get(model)
-            .is_some_and(|p| p.is_free)
+        || catalog.models.get(model).is_some_and(|p| p.is_free)
     {
         return BillingMode::FreeApi;
     }
@@ -703,14 +802,34 @@ fn catalog_to_rate(id: &str, p: &CatalogModelPrice) -> RateCard {
         .cached_read_per_m
         .unwrap_or_else(|| (p.input_per_m * 0.25).max(0.0));
     let cache_write = p.cache_write_per_m.unwrap_or(p.input_per_m);
+    let cache_write_1h = id
+        .to_ascii_lowercase()
+        .contains("claude-")
+        .then(|| (p.input_per_m * 2.0).max(cache_write));
     RateCard {
         input_per_m: p.input_per_m,
         cached_read_per_m: cached_read,
         cache_write_per_m: cache_write,
+        cache_write_1h_per_m: cache_write_1h,
         output_per_m: p.output_per_m,
         label: id.to_owned(),
     }
 }
+
+const BARE_VENDOR_PREFIXES: &[&str] = &[
+    "openai/",
+    "anthropic/",
+    "google/",
+    "x-ai/",
+    "deepseek/",
+    "qwen/",
+    "meta-llama/",
+    "mistralai/",
+    "z-ai/",
+    "moonshotai/",
+    "cohere/",
+    "nvidia/",
+];
 
 /// Resolve the market-equivalent API rate for ANY model (including `:free`, OAuth, or self-hosted).
 pub fn resolve_market_rate(
@@ -727,98 +846,81 @@ pub fn resolve_market_rate(
         };
     }
 
-    // 1. Exact paid entry in live OpenRouter catalogue (try as-is and with vendor prefixes).
-    if let Some(price) = catalog.models.get(clean) {
+    let lookup_paid = |id: &str, source: RateSource| -> Option<ResolvedRate> {
+        let price = catalog.models.get(id)?;
         if !price.is_free && (price.input_per_m > 0.0 || price.output_per_m > 0.0) {
-            return ResolvedRate {
-                rate: catalog_to_rate(clean, price),
-                source: RateSource::LiveCatalog,
-                matched_id: clean.to_owned(),
-            };
+            Some(ResolvedRate {
+                rate: catalog_to_rate(id, price),
+                source,
+                matched_id: id.to_owned(),
+            })
+        } else {
+            None
         }
+    };
+
+    // 1. Exact paid entry in live OpenRouter catalogue.
+    if let Some(res) = lookup_paid(clean, RateSource::LiveCatalog) {
+        return res;
     }
 
-    // 2. If `:free` (or `:exacto`/`:extended`), strip suffix and look up the paid counterpart!
+    // 2. Strip routing suffix (`:free`, `:exacto`, `:extended`, etc.) and build normalized candidates.
     let base_slug = clean.split(':').next().unwrap_or(clean);
-    if base_slug != clean {
-        if let Some(price) = catalog.models.get(base_slug) {
-            if !price.is_free && (price.input_per_m > 0.0 || price.output_per_m > 0.0) {
-                return ResolvedRate {
-                    rate: catalog_to_rate(base_slug, price),
-                    source: RateSource::LiveCatalogPaidCounterpart,
-                    matched_id: base_slug.to_owned(),
-                };
-            }
+    let had_tag = base_slug != clean;
+    let catalog_src = if had_tag {
+        RateSource::LiveCatalogPaidCounterpart
+    } else {
+        RateSource::LiveCatalog
+    };
+
+    let mut candidates: Vec<String> = Vec::new();
+    let mut seen_cand: BTreeSet<String> = BTreeSet::new();
+    let mut push_cand = |s: String| {
+        if !s.is_empty() && seen_cand.insert(s.clone()) {
+            candidates.push(s);
+        }
+    };
+
+    push_cand(base_slug.to_owned());
+    if let Some(dotted) = anthropic_hyphen_version_to_dot(base_slug) {
+        push_cand(dotted);
+    }
+    for stripped in strip_model_version_suffixes(base_slug) {
+        if let Some(dotted) = anthropic_hyphen_version_to_dot(&stripped) {
+            push_cand(dotted);
+        }
+        push_cand(stripped);
+    }
+
+    // 2b. Check all direct/stripped/dotted candidates against live catalog.
+    for cand in &candidates {
+        if let Some(res) = lookup_paid(cand, catalog_src) {
+            return res;
         }
     }
 
-    // 2b. Strip dated `-YYYYMMDD` suffix (e.g. `anthropic/claude-sonnet-4-20250514` -> `anthropic/claude-sonnet-4`).
-    let undated_slug = strip_yyyymmdd_suffix(base_slug);
-    if let Some(stripped) = undated_slug {
-        if let Some(price) = catalog.models.get(stripped) {
-            if !price.is_free && (price.input_per_m > 0.0 || price.output_per_m > 0.0) {
-                return ResolvedRate {
-                    rate: catalog_to_rate(stripped, price),
-                    source: RateSource::LiveCatalog,
-                    matched_id: stripped.to_owned(),
-                };
-            }
+    // 3. Bare model slugs (without vendor prefix): try known commercial/open-weight vendor prefixes.
+    for cand in &candidates {
+        if cand.contains('/') {
+            continue;
         }
-        if let Some(dotted) = anthropic_hyphen_version_to_dot(stripped) {
-            if let Some(price) = catalog.models.get(&dotted) {
-                if !price.is_free && (price.input_per_m > 0.0 || price.output_per_m > 0.0) {
-                    return ResolvedRate {
-                        rate: catalog_to_rate(&dotted, price),
-                        source: RateSource::LiveCatalog,
-                        matched_id: dotted,
-                    };
-                }
-            }
-        }
-    }
-
-    // 3. Bare model slug (e.g. "gpt-5.4" -> "openai/gpt-5.4", "claude-sonnet-4-20250514" -> "anthropic/claude-sonnet-4").
-    if !base_slug.contains('/') {
-        let mut slug_variants: Vec<String> = vec![base_slug.to_owned()];
-        if let Some(stripped) = undated_slug {
-            slug_variants.push(stripped.to_owned());
-            if let Some(dotted) = anthropic_hyphen_version_to_dot(stripped) {
-                slug_variants.push(dotted);
-            }
-        } else if let Some(dotted) = anthropic_hyphen_version_to_dot(base_slug) {
-            slug_variants.push(dotted);
-        }
-        for slug in &slug_variants {
-            for prefix in [
-                "openai/",
-                "anthropic/",
-                "google/",
-                "deepseek/",
-                "qwen/",
-                "meta-llama/",
-            ] {
-                let candidate = format!("{prefix}{slug}");
-                if let Some(price) = catalog.models.get(&candidate) {
-                    if !price.is_free && (price.input_per_m > 0.0 || price.output_per_m > 0.0) {
-                        return ResolvedRate {
-                            rate: catalog_to_rate(&candidate, price),
-                            source: RateSource::LiveCatalog,
-                            matched_id: candidate,
-                        };
-                    }
-                }
+        for prefix in BARE_VENDOR_PREFIXES {
+            let full = format!("{prefix}{cand}");
+            if let Some(res) = lookup_paid(&full, catalog_src) {
+                return res;
             }
         }
     }
 
     // 4. Built-in reference market price family table (published commercial API tiers).
     let lower = base_slug.to_ascii_lowercase();
-    if let Some((family, inp, cached, write, out)) = match_builtin_family(&lower) {
+    if let Some((family, inp, cached, write, write_1h, out)) = match_builtin_family(&lower) {
         return ResolvedRate {
             rate: RateCard {
                 input_per_m: inp,
                 cached_read_per_m: cached,
                 cache_write_per_m: write,
+                cache_write_1h_per_m: write_1h,
                 output_per_m: out,
                 label: family.to_owned(),
             },
@@ -835,22 +937,80 @@ pub fn resolve_market_rate(
     }
 }
 
-fn strip_yyyymmdd_suffix(slug: &str) -> Option<&str> {
-    let (head, tail) = slug.rsplit_once('-')?;
-    if !head.is_empty()
-        && tail.len() == 8
-        && tail.starts_with("20")
-        && tail.bytes().all(|b| b.is_ascii_digit())
-    {
-        Some(head)
-    } else {
-        None
+fn strip_single_suffix(slug: &str) -> Option<&str> {
+    let lower = slug.to_ascii_lowercase();
+    // `-latest`
+    if lower.ends_with("-latest") && slug.len() > 7 {
+        return Some(&slug[..slug.len() - 7]);
     }
+    // `-YYYY-MM-DD` (11 bytes)
+    if slug.len() > 11 {
+        let tail = &slug[slug.len() - 11..];
+        let b = tail.as_bytes();
+        if b[0] == b'-'
+            && b[1] == b'2'
+            && b[2] == b'0'
+            && b[3].is_ascii_digit()
+            && b[4].is_ascii_digit()
+            && b[5] == b'-'
+            && b[6].is_ascii_digit()
+            && b[7].is_ascii_digit()
+            && b[8] == b'-'
+            && b[9].is_ascii_digit()
+            && b[10].is_ascii_digit()
+        {
+            return Some(&slug[..slug.len() - 11]);
+        }
+    }
+    // `-YYYYMMDD` (9 bytes)
+    if slug.len() > 9 {
+        let tail = &slug[slug.len() - 9..];
+        let b = tail.as_bytes();
+        if b[0] == b'-'
+            && b[1] == b'2'
+            && b[2] == b'0'
+            && b[3..9].iter().all(u8::is_ascii_digit)
+        {
+            return Some(&slug[..slug.len() - 9]);
+        }
+    }
+    // `-preview-MM-DD` (14 bytes)
+    if slug.len() > 14 {
+        let tail = &lower[lower.len() - 14..];
+        let b = tail.as_bytes();
+        if tail.starts_with("-preview-")
+            && b[9].is_ascii_digit()
+            && b[10].is_ascii_digit()
+            && b[11] == b'-'
+            && b[12].is_ascii_digit()
+            && b[13].is_ascii_digit()
+        {
+            return Some(&slug[..slug.len() - 14]);
+        }
+    }
+    // `-preview` (8 bytes)
+    if lower.ends_with("-preview") && slug.len() > 8 {
+        return Some(&slug[..slug.len() - 8]);
+    }
+    None
 }
 
-/// Convert Anthropic hyphenated minor versions like `claude-sonnet-4-5` or
-/// `claude-3-7-sonnet` into OpenRouter's dotted style (`claude-sonnet-4.5`,
-/// `claude-3.7-sonnet`).
+fn strip_model_version_suffixes(slug: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = slug;
+    while let Some(next) = strip_single_suffix(cur) {
+        if next.is_empty() || next == cur {
+            break;
+        }
+        out.push(next.to_owned());
+        cur = next;
+    }
+    out
+}
+
+/// Convert Anthropic hyphenated minor versions like `claude-sonnet-4-5`,
+/// `anthropic/claude-opus-4-6`, or `claude-3-7-sonnet` into dotted style
+/// (`claude-sonnet-4.5`, `anthropic/claude-opus-4.6`, `claude-3.7-sonnet`).
 fn anthropic_hyphen_version_to_dot(slug: &str) -> Option<String> {
     let lower = slug.to_ascii_lowercase();
     if !lower.contains("claude-") {
@@ -895,7 +1055,7 @@ fn contains_token(haystack: &str, needle: &str) -> bool {
     false
 }
 
-fn match_builtin_family(lower: &str) -> Option<(&'static str, f64, f64, f64, f64)> {
+fn match_builtin_family(lower: &str) -> Option<(&'static str, f64, f64, f64, Option<f64>, f64)> {
     struct FamilySpec {
         needles: &'static [&'static str],
         token_boundary: bool,
@@ -904,12 +1064,13 @@ fn match_builtin_family(lower: &str) -> Option<(&'static str, f64, f64, f64, f64
         input_per_m: f64,
         cached_read_per_m: f64,
         cache_write_per_m: f64,
+        cache_write_1h_per_m: Option<f64>,
         output_per_m: f64,
     }
 
     // Ordered most-specific first; prices in USD per 1M tokens
-    // (input, cached_read, cache_write, output).
-    // Anthropic families use 1.25× input for 5m prompt-cache writes; all others use 1.0× input.
+    // (input, cached_read, cache_write_5m, optional cache_write_1h, output).
+    // Anthropic families use 1.25× input for 5m prompt-cache writes and 2.0× for 1h writes.
     const FAMILIES: &[FamilySpec] = &[
         FamilySpec {
             needles: &["gpt-oss"],
@@ -919,76 +1080,192 @@ fn match_builtin_family(lower: &str) -> Option<(&'static str, f64, f64, f64, f64
             input_per_m: 0.15,
             cached_read_per_m: 0.04,
             cache_write_per_m: 0.15,
+            cache_write_1h_per_m: None,
             output_per_m: 0.60,
         },
         FamilySpec {
-            needles: &["gpt-6", "gpt-5.4", "gpt-5.3", "gpt-5-pro"],
+            needles: &["gpt-5-pro", "gpt-5.2-pro"],
+            token_boundary: false,
+            closed_weights_only: true,
+            label: "OpenAI GPT-5 Pro tier",
+            input_per_m: 15.00,
+            cached_read_per_m: 1.50,
+            cache_write_per_m: 15.00,
+            cache_write_1h_per_m: None,
+            output_per_m: 120.00,
+        },
+        FamilySpec {
+            needles: &["gpt-5-nano"],
+            token_boundary: false,
+            closed_weights_only: true,
+            label: "OpenAI GPT-5 Nano tier",
+            input_per_m: 0.05,
+            cached_read_per_m: 0.005,
+            cache_write_per_m: 0.05,
+            cache_write_1h_per_m: None,
+            output_per_m: 0.40,
+        },
+        FamilySpec {
+            needles: &["gpt-5-mini"],
+            token_boundary: false,
+            closed_weights_only: true,
+            label: "OpenAI GPT-5 Mini tier",
+            input_per_m: 0.25,
+            cached_read_per_m: 0.025,
+            cache_write_per_m: 0.25,
+            cache_write_1h_per_m: None,
+            output_per_m: 2.00,
+        },
+        FamilySpec {
+            needles: &["codex-mini"],
+            token_boundary: false,
+            closed_weights_only: true,
+            label: "OpenAI Codex Mini tier",
+            input_per_m: 1.50,
+            cached_read_per_m: 0.375,
+            cache_write_per_m: 1.50,
+            cache_write_1h_per_m: None,
+            output_per_m: 6.00,
+        },
+        FamilySpec {
+            needles: &["gpt-6", "gpt-5.4", "gpt-5.3"],
             token_boundary: false,
             closed_weights_only: true,
             label: "OpenAI Frontier (GPT-5.4/6 tier)",
             input_per_m: 2.50,
             cached_read_per_m: 0.25,
             cache_write_per_m: 2.50,
+            cache_write_1h_per_m: None,
             output_per_m: 15.00,
-        },
-        FamilySpec {
-            needles: &["gpt-5-mini", "gpt-5-nano", "o4-mini", "o3-mini", "o1-mini"],
-            token_boundary: true,
-            closed_weights_only: true,
-            label: "OpenAI Mini Reasoning tier",
-            input_per_m: 0.50,
-            cached_read_per_m: 0.125,
-            cache_write_per_m: 0.50,
-            output_per_m: 2.00,
         },
         FamilySpec {
             needles: &["gpt-5", "codex"],
             token_boundary: false,
             closed_weights_only: true,
-            label: "OpenAI Frontier Reasoning tier",
-            input_per_m: 2.00,
-            cached_read_per_m: 0.25,
-            cache_write_per_m: 2.00,
+            label: "OpenAI GPT-5 / Codex tier",
+            input_per_m: 1.25,
+            cached_read_per_m: 0.125,
+            cache_write_per_m: 1.25,
+            cache_write_1h_per_m: None,
             output_per_m: 10.00,
         },
         FamilySpec {
-            needles: &["o3", "o1"],
+            needles: &["o4-mini", "o3-mini", "o1-mini"],
             token_boundary: true,
             closed_weights_only: true,
-            label: "OpenAI Frontier Reasoning tier",
-            input_per_m: 2.00,
-            cached_read_per_m: 0.25,
-            cache_write_per_m: 2.00,
-            output_per_m: 10.00,
+            label: "OpenAI o3/o4-mini Reasoning tier",
+            input_per_m: 1.10,
+            cached_read_per_m: 0.275,
+            cache_write_per_m: 1.10,
+            cache_write_1h_per_m: None,
+            output_per_m: 4.40,
         },
         FamilySpec {
-            needles: &["gpt-4.1-mini", "gpt-4o-mini"],
-            token_boundary: false,
+            needles: &["o1"],
+            token_boundary: true,
             closed_weights_only: true,
-            label: "OpenAI Mini tier",
-            input_per_m: 0.40,
-            cached_read_per_m: 0.10,
-            cache_write_per_m: 0.40,
-            output_per_m: 1.60,
+            label: "OpenAI o1 Reasoning tier",
+            input_per_m: 15.00,
+            cached_read_per_m: 7.50,
+            cache_write_per_m: 15.00,
+            cache_write_1h_per_m: None,
+            output_per_m: 60.00,
         },
         FamilySpec {
-            needles: &["gpt-4.1", "gpt-4o"],
-            token_boundary: false,
+            needles: &["o3"],
+            token_boundary: true,
             closed_weights_only: true,
-            label: "OpenAI GPT-4.1/4o tier",
+            label: "OpenAI o3 Reasoning tier",
             input_per_m: 2.00,
             cached_read_per_m: 0.50,
             cache_write_per_m: 2.00,
+            cache_write_1h_per_m: None,
             output_per_m: 8.00,
         },
         FamilySpec {
-            needles: &["claude-opus", "opus-4"],
+            needles: &["gpt-4.1-nano"],
             token_boundary: false,
             closed_weights_only: true,
-            label: "Anthropic Opus tier",
+            label: "OpenAI GPT-4.1 Nano tier",
+            input_per_m: 0.10,
+            cached_read_per_m: 0.025,
+            cache_write_per_m: 0.10,
+            cache_write_1h_per_m: None,
+            output_per_m: 0.40,
+        },
+        FamilySpec {
+            needles: &["gpt-4o-mini"],
+            token_boundary: false,
+            closed_weights_only: true,
+            label: "OpenAI GPT-4o Mini tier",
+            input_per_m: 0.15,
+            cached_read_per_m: 0.075,
+            cache_write_per_m: 0.15,
+            cache_write_1h_per_m: None,
+            output_per_m: 0.60,
+        },
+        FamilySpec {
+            needles: &["gpt-4.1-mini"],
+            token_boundary: false,
+            closed_weights_only: true,
+            label: "OpenAI GPT-4.1 Mini tier",
+            input_per_m: 0.40,
+            cached_read_per_m: 0.10,
+            cache_write_per_m: 0.40,
+            cache_write_1h_per_m: None,
+            output_per_m: 1.60,
+        },
+        FamilySpec {
+            needles: &["gpt-4o"],
+            token_boundary: false,
+            closed_weights_only: true,
+            label: "OpenAI GPT-4o tier",
+            input_per_m: 2.50,
+            cached_read_per_m: 1.25,
+            cache_write_per_m: 2.50,
+            cache_write_1h_per_m: None,
+            output_per_m: 10.00,
+        },
+        FamilySpec {
+            needles: &["gpt-4.1"],
+            token_boundary: false,
+            closed_weights_only: true,
+            label: "OpenAI GPT-4.1 tier",
+            input_per_m: 2.00,
+            cached_read_per_m: 0.50,
+            cache_write_per_m: 2.00,
+            cache_write_1h_per_m: None,
+            output_per_m: 8.00,
+        },
+        FamilySpec {
+            needles: &[
+                "claude-opus-4-6",
+                "claude-opus-4.6",
+                "claude-opus-4-5",
+                "claude-opus-4.5",
+                "opus-4-6",
+                "opus-4.6",
+                "opus-4-5",
+                "opus-4.5",
+            ],
+            token_boundary: false,
+            closed_weights_only: true,
+            label: "Anthropic Opus 4.5/4.6 tier",
+            input_per_m: 5.00,
+            cached_read_per_m: 0.50,
+            cache_write_per_m: 6.25,
+            cache_write_1h_per_m: Some(10.00),
+            output_per_m: 25.00,
+        },
+        FamilySpec {
+            needles: &["claude-opus", "opus-4", "opus-3"],
+            token_boundary: false,
+            closed_weights_only: true,
+            label: "Anthropic Legacy Opus tier",
             input_per_m: 15.00,
             cached_read_per_m: 1.50,
             cache_write_per_m: 18.75,
+            cache_write_1h_per_m: Some(30.00),
             output_per_m: 75.00,
         },
         FamilySpec {
@@ -999,7 +1276,24 @@ fn match_builtin_family(lower: &str) -> Option<(&'static str, f64, f64, f64, f64
             input_per_m: 3.00,
             cached_read_per_m: 0.30,
             cache_write_per_m: 3.75,
+            cache_write_1h_per_m: Some(6.00),
             output_per_m: 15.00,
+        },
+        FamilySpec {
+            needles: &[
+                "claude-haiku-4-5",
+                "claude-haiku-4.5",
+                "haiku-4-5",
+                "haiku-4.5",
+            ],
+            token_boundary: false,
+            closed_weights_only: true,
+            label: "Anthropic Haiku 4.5 tier",
+            input_per_m: 1.00,
+            cached_read_per_m: 0.10,
+            cache_write_per_m: 1.25,
+            cache_write_1h_per_m: Some(2.00),
+            output_per_m: 5.00,
         },
         FamilySpec {
             needles: &["claude-haiku", "haiku"],
@@ -1009,6 +1303,7 @@ fn match_builtin_family(lower: &str) -> Option<(&'static str, f64, f64, f64, f64
             input_per_m: 0.80,
             cached_read_per_m: 0.08,
             cache_write_per_m: 1.00,
+            cache_write_1h_per_m: Some(1.60),
             output_per_m: 4.00,
         },
         FamilySpec {
@@ -1019,7 +1314,30 @@ fn match_builtin_family(lower: &str) -> Option<(&'static str, f64, f64, f64, f64
             input_per_m: 1.25,
             cached_read_per_m: 0.31,
             cache_write_per_m: 1.25,
+            cache_write_1h_per_m: None,
             output_per_m: 10.00,
+        },
+        FamilySpec {
+            needles: &["gemini-2.5-flash-lite", "gemini-2.0-flash-lite"],
+            token_boundary: false,
+            closed_weights_only: true,
+            label: "Google Gemini Flash-Lite tier",
+            input_per_m: 0.10,
+            cached_read_per_m: 0.025,
+            cache_write_per_m: 0.10,
+            cache_write_1h_per_m: None,
+            output_per_m: 0.40,
+        },
+        FamilySpec {
+            needles: &["gemini-2.5-flash"],
+            token_boundary: false,
+            closed_weights_only: true,
+            label: "Google Gemini 2.5 Flash tier",
+            input_per_m: 0.30,
+            cached_read_per_m: 0.075,
+            cache_write_per_m: 0.30,
+            cache_write_1h_per_m: None,
+            output_per_m: 2.50,
         },
         FamilySpec {
             needles: &["gemini", "gemma"],
@@ -1029,7 +1347,41 @@ fn match_builtin_family(lower: &str) -> Option<(&'static str, f64, f64, f64, f64
             input_per_m: 0.20,
             cached_read_per_m: 0.05,
             cache_write_per_m: 0.20,
+            cache_write_1h_per_m: None,
             output_per_m: 0.60,
+        },
+        FamilySpec {
+            needles: &["grok-code-fast"],
+            token_boundary: false,
+            closed_weights_only: true,
+            label: "xAI Grok Code Fast tier",
+            input_per_m: 0.20,
+            cached_read_per_m: 0.02,
+            cache_write_per_m: 0.20,
+            cache_write_1h_per_m: None,
+            output_per_m: 1.50,
+        },
+        FamilySpec {
+            needles: &["grok-3-mini"],
+            token_boundary: false,
+            closed_weights_only: true,
+            label: "xAI Grok 3 Mini tier",
+            input_per_m: 0.30,
+            cached_read_per_m: 0.075,
+            cache_write_per_m: 0.30,
+            cache_write_1h_per_m: None,
+            output_per_m: 0.50,
+        },
+        FamilySpec {
+            needles: &["grok-4", "grok-3", "grok"],
+            token_boundary: false,
+            closed_weights_only: true,
+            label: "xAI Grok Frontier tier",
+            input_per_m: 3.00,
+            cached_read_per_m: 0.75,
+            cache_write_per_m: 3.00,
+            cache_write_1h_per_m: None,
+            output_per_m: 15.00,
         },
         FamilySpec {
             needles: &["ernie-5.5-flash", "ernie"],
@@ -1039,6 +1391,7 @@ fn match_builtin_family(lower: &str) -> Option<(&'static str, f64, f64, f64, f64
             input_per_m: 0.25,
             cached_read_per_m: 0.06,
             cache_write_per_m: 0.25,
+            cache_write_1h_per_m: None,
             output_per_m: 1.00,
         },
         FamilySpec {
@@ -1049,6 +1402,7 @@ fn match_builtin_family(lower: &str) -> Option<(&'static str, f64, f64, f64, f64
             input_per_m: 0.60,
             cached_read_per_m: 0.15,
             cache_write_per_m: 0.60,
+            cache_write_1h_per_m: None,
             output_per_m: 2.40,
         },
         FamilySpec {
@@ -1059,6 +1413,7 @@ fn match_builtin_family(lower: &str) -> Option<(&'static str, f64, f64, f64, f64
             input_per_m: 0.35,
             cached_read_per_m: 0.09,
             cache_write_per_m: 0.35,
+            cache_write_1h_per_m: None,
             output_per_m: 1.20,
         },
         FamilySpec {
@@ -1069,6 +1424,7 @@ fn match_builtin_family(lower: &str) -> Option<(&'static str, f64, f64, f64, f64
             input_per_m: 0.55,
             cached_read_per_m: 0.14,
             cache_write_per_m: 0.55,
+            cache_write_1h_per_m: None,
             output_per_m: 2.19,
         },
         FamilySpec {
@@ -1079,6 +1435,7 @@ fn match_builtin_family(lower: &str) -> Option<(&'static str, f64, f64, f64, f64
             input_per_m: 0.27,
             cached_read_per_m: 0.07,
             cache_write_per_m: 0.27,
+            cache_write_1h_per_m: None,
             output_per_m: 1.10,
         },
         FamilySpec {
@@ -1089,6 +1446,7 @@ fn match_builtin_family(lower: &str) -> Option<(&'static str, f64, f64, f64, f64
             input_per_m: 0.45,
             cached_read_per_m: 0.11,
             cache_write_per_m: 0.45,
+            cache_write_1h_per_m: None,
             output_per_m: 1.80,
         },
         FamilySpec {
@@ -1099,7 +1457,30 @@ fn match_builtin_family(lower: &str) -> Option<(&'static str, f64, f64, f64, f64
             input_per_m: 0.20,
             cached_read_per_m: 0.05,
             cache_write_per_m: 0.20,
+            cache_write_1h_per_m: None,
             output_per_m: 0.80,
+        },
+        FamilySpec {
+            needles: &["kimi", "moonshot"],
+            token_boundary: false,
+            closed_weights_only: false,
+            label: "Moonshot Kimi API tier",
+            input_per_m: 0.60,
+            cached_read_per_m: 0.15,
+            cache_write_per_m: 0.60,
+            cache_write_1h_per_m: None,
+            output_per_m: 2.50,
+        },
+        FamilySpec {
+            needles: &["command-a", "command-r"],
+            token_boundary: false,
+            closed_weights_only: false,
+            label: "Cohere Command API tier",
+            input_per_m: 2.50,
+            cached_read_per_m: 0.625,
+            cache_write_per_m: 2.50,
+            cache_write_1h_per_m: None,
+            output_per_m: 10.00,
         },
         FamilySpec {
             needles: &["llama-4", "llama-3.3", "llama-3.1-405", "llama"],
@@ -1109,6 +1490,7 @@ fn match_builtin_family(lower: &str) -> Option<(&'static str, f64, f64, f64, f64
             input_per_m: 0.25,
             cached_read_per_m: 0.06,
             cache_write_per_m: 0.25,
+            cache_write_1h_per_m: None,
             output_per_m: 0.90,
         },
         FamilySpec {
@@ -1119,6 +1501,7 @@ fn match_builtin_family(lower: &str) -> Option<(&'static str, f64, f64, f64, f64
             input_per_m: 0.50,
             cached_read_per_m: 0.125,
             cache_write_per_m: 0.50,
+            cache_write_1h_per_m: None,
             output_per_m: 1.50,
         },
         FamilySpec {
@@ -1129,6 +1512,7 @@ fn match_builtin_family(lower: &str) -> Option<(&'static str, f64, f64, f64, f64
             input_per_m: 0.15,
             cached_read_per_m: 0.04,
             cache_write_per_m: 0.15,
+            cache_write_1h_per_m: None,
             output_per_m: 0.60,
         },
         FamilySpec {
@@ -1139,6 +1523,7 @@ fn match_builtin_family(lower: &str) -> Option<(&'static str, f64, f64, f64, f64
             input_per_m: 0.25,
             cached_read_per_m: 0.06,
             cache_write_per_m: 0.25,
+            cache_write_1h_per_m: None,
             output_per_m: 1.00,
         },
         FamilySpec {
@@ -1149,6 +1534,7 @@ fn match_builtin_family(lower: &str) -> Option<(&'static str, f64, f64, f64, f64
             input_per_m: 0.15,
             cached_read_per_m: 0.04,
             cache_write_per_m: 0.15,
+            cache_write_1h_per_m: None,
             output_per_m: 0.50,
         },
         FamilySpec {
@@ -1159,6 +1545,7 @@ fn match_builtin_family(lower: &str) -> Option<(&'static str, f64, f64, f64, f64
             input_per_m: 0.15,
             cached_read_per_m: 0.04,
             cache_write_per_m: 0.15,
+            cache_write_1h_per_m: None,
             output_per_m: 0.50,
         },
     ];
@@ -1189,6 +1576,7 @@ fn match_builtin_family(lower: &str) -> Option<(&'static str, f64, f64, f64, f64
                 spec.input_per_m,
                 spec.cached_read_per_m,
                 spec.cache_write_per_m,
+                spec.cache_write_1h_per_m,
                 spec.output_per_m,
             ));
         }
@@ -1201,6 +1589,7 @@ fn match_builtin_family(lower: &str) -> Option<(&'static str, f64, f64, f64, f64
                     spec.input_per_m,
                     spec.cached_read_per_m,
                     spec.cache_write_per_m,
+                    spec.cache_write_1h_per_m,
                     spec.output_per_m,
                 ));
             }

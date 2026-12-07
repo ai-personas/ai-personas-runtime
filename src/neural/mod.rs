@@ -66,10 +66,10 @@ pub fn failure(message: impl Into<String>) -> Error {
     std::io::Error::other(message.into()).into()
 }
 pub fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
+        Err(_) => 0,
+    }
 }
 pub fn id(prefix: &str) -> Result<String> {
     let mut bytes = [0u8; 16];

@@ -114,7 +114,22 @@ impl SessionOwner {
                 .create(true)
                 .truncate(false)
                 .open(root.join(LOCK_FILE_NAME))?;
-            if !crate::platform::try_lock_exclusive(&lock)? {
+            let mut locked = false;
+            for attempt in 0..5 {
+                match crate::platform::try_lock_exclusive(&lock) {
+                    Ok(true) => {
+                        locked = true;
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(err) => return Err(err.into()),
+                }
+                if attempt < 4 {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+            if !locked {
                 return Err(failure("another runner session owns this state"));
             }
             let mut temp = tempfile::NamedTempFile::new_in(root)?;

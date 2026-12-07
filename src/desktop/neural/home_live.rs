@@ -89,7 +89,9 @@ impl App {
     ) -> Option<String> {
         let worker = self.runner_observation.has_worker(work, actor);
         if worker && observations.iter().all(|o| o.unresolved()) {
-            ui.horizontal(|ui| theme::badge(ui, "Admitted by runner", TEAL));
+            ui.horizontal(|ui| {
+                design::pill_tag(ui, "Admitted by runner", TEAL, false, true);
+            });
         }
         let mut resource = None;
         for (n, observation) in observations.iter().enumerate() {
@@ -149,13 +151,10 @@ fn observation_line(
     match observation {
         Observation::Call(call) => {
             let state = s(call, "state");
-            let badge = if !worker || matches!(state, "prepared" | "probe_prepared") {
-                p.muted
-            } else {
-                TEAL
-            };
+            let is_live = worker && !matches!(state, "prepared" | "probe_prepared");
+            let badge = if is_live { TEAL } else { p.muted };
             ui.horizontal_wrapped(|ui| {
-                theme::badge(ui, live_board::call_stage(call, now, worker), badge);
+                design::pill_tag(ui, live_board::call_stage(call, now, worker), badge, false, is_live);
             });
             live_board::prepared_selection(ui, call);
             if let (Some(bytes), Some(at)) =
@@ -164,14 +163,15 @@ fn observation_line(
                 muted(
                     ui,
                     format!(
-                        "{} B received  ·  {}  ·  {} ago",
-                        number(bytes),
+                        "{} received  ·  {}  ·  {} ago",
+                        super::size(bytes),
                         time_label(at),
                         live_board::age(now.saturating_sub(at))
                     ),
                 )
                 .on_hover_text(format!(
-                    "Response bytes observed at {}\n{}",
+                    "{} bytes observed at {}\n{}",
+                    number(bytes),
                     time_label(at),
                     s(call, "id")
                 ));
@@ -192,7 +192,13 @@ fn observation_line(
         }
         Observation::UnresolvedCall(call) => {
             ui.horizontal_wrapped(|ui| {
-                theme::badge(ui, live_board::call_stage(call, now, false), theme::ACCENT);
+                design::pill_tag(
+                    ui,
+                    live_board::call_stage(call, now, false),
+                    theme::ACCENT,
+                    false,
+                    false,
+                );
             });
             if let Some(at) = call["updated"].as_i64() {
                 muted(
@@ -204,13 +210,14 @@ fn observation_line(
         }
         Observation::Tool(tool) => {
             let label = live_board::effect_stage(tool, worker);
+            let is_live = worker && s(tool, "state") == "dispatched";
             let tint = match s(tool, "state") {
                 "uncertain" => theme::ACCENT,
                 "dispatched" if worker => TEAL,
                 _ => p.muted,
             };
             ui.horizontal_wrapped(|ui| {
-                theme::badge(ui, label, tint);
+                design::pill_tag(ui, label, tint, false, is_live);
                 if let Some(reference) = tool["job"].as_str().or(tool["operation"].as_str()) {
                     if ui
                         .link(RichText::new(s(tool, "tool")).small())

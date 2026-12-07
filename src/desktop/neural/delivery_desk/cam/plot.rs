@@ -11,6 +11,8 @@ use std::{
 };
 
 pub type Bounds = [[f64; 2]; 2];
+const MAX_CAM_LAYER_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_CAM_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
 #[derive(Deserialize)]
 pub struct Info {
     pub path: String,
@@ -111,6 +113,7 @@ impl Archive {
         let mut inputs = Vec::new();
         let mut hashes = Vec::new();
         let mut buffer = [0; 32 * 1024];
+        let mut cumulative_bytes = 0u64;
         for (i, path) in paths.iter().enumerate() {
             active(cancel)?;
             // Choose only exact, regular members of the verified directory.
@@ -118,28 +121,57 @@ impl Archive {
                 return Err(failure(format!("Not a recognized CAM member: {path}")));
             }
             let mut entry = zip.by_name(path)?;
+            let declared_size = entry.size();
+            if declared_size > MAX_CAM_LAYER_BYTES {
+                return Err(failure(format!(
+                    "CAM layer exceeds 32 MiB staging limit: {path}"
+                )));
+            }
+            let remaining_total = MAX_CAM_TOTAL_BYTES.saturating_sub(cumulative_bytes);
+            if declared_size > remaining_total {
+                return Err(failure(format!(
+                    "Staged CAM layers exceed 128 MiB cumulative limit at: {path}"
+                )));
+            }
             let kind =
                 format(path).ok_or_else(|| failure(format!("Unknown layer format: {path}")))?;
             inputs.push(Input { path, format: kind });
             let mut staged = File::create(dir.join(format!("{i}.cam")))?;
             let mut hash = Sha256::new();
             let mut size = 0u64;
+            let hard_cap = declared_size.min(MAX_CAM_LAYER_BYTES).min(remaining_total);
+            // Enforce hard `.take()` cap (+1 sentinel byte) so spoofed headers or ZIP bombs
+            // can never decompress past the per-layer (32 MiB) or cumulative (128 MiB) limits.
+            let mut limited = (&mut entry).take(hard_cap.saturating_add(1));
             loop {
                 active(cancel)?;
-                let n = entry.read(&mut buffer)?;
+                let n = limited.read(&mut buffer)?;
                 if n == 0 {
                     break;
                 } // reads through EOF for CRC
                 size = size
                     .checked_add(n as u64)
-                    .filter(|n| *n <= entry.size())
                     .ok_or_else(|| failure(format!("Unexpected member length: {path}")))?;
+                if size > MAX_CAM_LAYER_BYTES {
+                    return Err(failure(format!(
+                        "CAM layer exceeds 32 MiB staging limit: {path}"
+                    )));
+                }
+                if size > remaining_total {
+                    return Err(failure(format!(
+                        "Staged CAM layers exceed 128 MiB cumulative limit at: {path}"
+                    )));
+                }
+                if size > declared_size {
+                    return Err(failure(format!("Unexpected member length: {path}")));
+                }
                 hash.update(&buffer[..n]);
                 staged.write_all(&buffer[..n])?;
             }
-            if size != entry.size() {
+            if size != declared_size {
                 return Err(failure(format!("Incomplete member: {path}")));
             }
+            cumulative_bytes = cumulative_bytes.saturating_add(size);
             hashes.push(hex::encode(hash.finalize()));
         }
         std::fs::write(dir.join("inputs.json"), serde_json::to_vec(&inputs)?)?;

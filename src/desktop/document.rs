@@ -7,7 +7,7 @@ use pulldown_cmark::{
     Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd,
 };
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 pub(crate) mod edition_links;
 mod issued_text;
@@ -15,6 +15,8 @@ pub(crate) use issued_text::Files;
 use issued_text::Runs;
 
 const MAX_CACHED_MARKDOWN_BYTES: usize = 256 * 1024;
+const MAX_LARGE_MARKDOWN_ENTRIES: usize = 2;
+const MAX_LARGE_MARKDOWN_BYTES: usize = 32 * 1024 * 1024;
 const MAX_EXCERPT_CACHE_ENTRIES: usize = 512;
 const MAX_PARSED_MARKDOWN_ENTRIES: usize = 128;
 const MAX_TRACKED_LOCAL_IMAGE_URIS: usize = 512;
@@ -103,11 +105,53 @@ fn parse_markdown_events(text: &str) -> ParsedEvents {
         .into()
 }
 
+fn large_markdown_cache() -> &'static Mutex<VecDeque<((u64, usize), Arc<str>, ParsedEvents)>> {
+    static CACHE: OnceLock<Mutex<VecDeque<((u64, usize), Arc<str>, ParsedEvents)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_LARGE_MARKDOWN_ENTRIES)))
+}
+
 fn cached_markdown_events(text: &str) -> ParsedEvents {
-    if text.len() > MAX_CACHED_MARKDOWN_BYTES {
-        return parse_markdown_events(text);
-    }
     let key = (content_digest(text), text.len());
+    if text.len() > MAX_CACHED_MARKDOWN_BYTES {
+        if text.len() > MAX_LARGE_MARKDOWN_BYTES {
+            return parse_markdown_events(text);
+        }
+        {
+            let mut guard = large_markdown_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(pos) = guard
+                .iter()
+                .position(|(k, src, _)| *k == key && src.as_ref() == text)
+            {
+                if let Some(entry) = guard.remove(pos) {
+                    let events = Arc::clone(&entry.2);
+                    guard.push_back(entry);
+                    return events;
+                }
+            }
+        }
+        let events = parse_markdown_events(text);
+        let mut guard = large_markdown_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(pos) = guard
+            .iter()
+            .position(|(k, src, _)| *k == key && src.as_ref() == text)
+        {
+            if let Some(entry) = guard.remove(pos) {
+                let existing = Arc::clone(&entry.2);
+                guard.push_back(entry);
+                return existing;
+            }
+        }
+        while guard.len() >= MAX_LARGE_MARKDOWN_ENTRIES {
+            guard.pop_front();
+        }
+        guard.push_back((key, Arc::from(text), Arc::clone(&events)));
+        return events;
+    }
     {
         let mut guard = parsed_markdown_cache()
             .lock()
@@ -146,29 +190,92 @@ fn cached_markdown_events(text: &str) -> ParsedEvents {
     events
 }
 
-fn local_image_uris() -> &'static Mutex<BTreeSet<String>> {
-    static URIS: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
-    URIS.get_or_init(|| Mutex::new(BTreeSet::new()))
+fn local_image_uris() -> &'static Mutex<VecDeque<String>> {
+    static URIS: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
+    URIS.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn has_explicit_uri_scheme(target: &str) -> bool {
+    let before_slash = target.split(['/', '\\', '?', '#']).next().unwrap_or("");
+    before_slash.contains(':') || url::Url::parse(target).is_ok()
 }
 
 fn resolve_local_image_uri(base: &std::path::Path, target: &str) -> Option<String> {
-    let path = url::Url::from_directory_path(base)
+    let trimmed = target.trim();
+    if trimmed.is_empty()
+        || trimmed.bytes().any(|b| b <= 0x1F || b == 0x7F)
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || has_explicit_uri_scheme(trimmed)
+    {
+        return None;
+    }
+    let canon_base = std::fs::canonicalize(base).ok()?;
+    let base_url = url::Url::from_directory_path(&canon_base).ok()?;
+    let resolved = base_url.join(trimmed).ok()?;
+    if resolved.scheme() != "file" {
+        return None;
+    }
+    let candidate = resolved.to_file_path().ok()?;
+    let canon_target = std::fs::canonicalize(&candidate).ok()?;
+    if !canon_target.starts_with(&canon_base) || !canon_target.is_file() {
+        return None;
+    }
+    url::Url::from_file_path(&canon_target)
         .ok()
-        .and_then(|b| b.join(target).ok())
-        .and_then(|u| u.to_file_path().ok())?;
-    Some(format!("file://{}", path.display()))
+        .map(|u| u.to_string())
 }
 
-fn record_local_image_uri(uri: &str) {
-    let mut guard = local_image_uris()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if guard.len() >= MAX_TRACKED_LOCAL_IMAGE_URIS && !guard.contains(uri) {
-        if let Some(oldest) = guard.iter().next().cloned() {
-            guard.remove(&oldest);
-        }
+fn resolve_local_image_uri_for_forget(base: &std::path::Path, target: &str) -> Option<String> {
+    if let Some(uri) = resolve_local_image_uri(base, target) {
+        return Some(uri);
     }
-    guard.insert(uri.to_owned());
+    let trimmed = target.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || has_explicit_uri_scheme(trimmed)
+    {
+        return None;
+    }
+    let canon_base = std::fs::canonicalize(base).ok()?;
+    let base_url = url::Url::from_directory_path(&canon_base).ok()?;
+    let resolved = base_url.join(trimmed).ok()?;
+    if resolved.scheme() != "file" {
+        return None;
+    }
+    let candidate = resolved.to_file_path().ok()?;
+    if !candidate.starts_with(&canon_base) {
+        return None;
+    }
+    url::Url::from_file_path(&candidate)
+        .ok()
+        .map(|u| u.to_string())
+}
+
+fn record_local_image_uri(ctx: &egui::Context, uri: &str) {
+    let evicted = {
+        let mut guard = local_image_uris()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(pos) = guard.iter().position(|u| u == uri) {
+            if let Some(existing) = guard.remove(pos) {
+                guard.push_back(existing);
+            }
+            None
+        } else {
+            let evicted = if guard.len() >= MAX_TRACKED_LOCAL_IMAGE_URIS {
+                guard.pop_front()
+            } else {
+                None
+            };
+            guard.push_back(uri.to_owned());
+            evicted
+        }
+    };
+    if let Some(evicted_uri) = evicted {
+        ctx.forget_image(&evicted_uri);
+    }
 }
 
 /// Invalidate only the local `file://` images referenced by one workspace Markdown
@@ -185,7 +292,7 @@ pub(super) fn forget_local_images_for(
     let mut uris = Vec::new();
     for (event, _) in events.iter() {
         if let Event::Start(Tag::Image { dest_url, .. }) = event {
-            if let Some(uri) = resolve_local_image_uri(base, dest_url.as_ref()) {
+            if let Some(uri) = resolve_local_image_uri_for_forget(base, dest_url.as_ref()) {
                 uris.push(uri);
             }
         }
@@ -197,9 +304,7 @@ pub(super) fn forget_local_images_for(
         let mut guard = local_image_uris()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for uri in &uris {
-            guard.remove(uri);
-        }
+        guard.retain(|tracked| !uris.iter().any(|u| u == tracked));
     }
     for uri in uris {
         ctx.forget_image(&uri);
@@ -1967,15 +2072,19 @@ impl<'a> InlineParagraph<'a> {
                             }
                         });
                         if resp.clicked_with_open_in_background() {
-                            ui.ctx().open_url(egui::OpenUrl {
-                                url: url.to_owned(),
-                                new_tab: true,
-                            });
+                            if let Some(validated) = validated_external_http_url(url) {
+                                ui.ctx().open_url(egui::OpenUrl {
+                                    url: validated,
+                                    new_tab: true,
+                                });
+                            }
                         } else if resp.clicked() {
-                            ui.ctx().open_url(egui::OpenUrl {
-                                url: url.to_owned(),
-                                new_tab: false,
-                            });
+                            if let Some(validated) = validated_external_http_url(url) {
+                                ui.ctx().open_url(egui::OpenUrl {
+                                    url: validated,
+                                    new_tab: false,
+                                });
+                            }
                         }
                         resp.on_hover_text(url);
                     }
@@ -2407,6 +2516,17 @@ fn append_with_find(
     }
 }
 
+fn validated_external_http_url(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let parsed = url::Url::parse(raw).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return None;
+    }
+    Some(parsed.into())
+}
+
 fn current_inline_target<'a>(
     bound: Option<usize>,
     active_link: Option<(&'a str, bool)>,
@@ -2418,7 +2538,7 @@ fn current_inline_target<'a>(
     }
     if let Some((url, _)) = active_link {
         if !is_issued
-            && (url.starts_with("https://") || url.starts_with("http://"))
+            && validated_external_http_url(url).is_some()
             && (!preserve_lines || edition_links::target(url).is_none())
         {
             return InlineTarget::WebLink(url);
@@ -3514,7 +3634,7 @@ fn render_markdown_inner(
             Event::End(TagEnd::Image) => {
                 if let Some((label, target)) = active_image.take() {
                     if let Some(uri) = base.and_then(|b| resolve_local_image_uri(b, target)) {
-                        record_local_image_uri(&uri);
+                        record_local_image_uri(ui.ctx(), &uri);
                         flush(ui, &mut para, quote, &mut hit_active_in_para);
                         ui.add(
                             egui::Image::new(uri)
@@ -3537,8 +3657,7 @@ fn render_markdown_inner(
                                 issued.is_some(),
                                 preserve_lines,
                             )
-                        } else if issued.is_none()
-                            && (target.starts_with("https://") || target.starts_with("http://"))
+                        } else if issued.is_none() && validated_external_http_url(target).is_some()
                         {
                             InlineTarget::WebLink(target)
                         } else {

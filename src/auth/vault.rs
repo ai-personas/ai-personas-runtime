@@ -829,8 +829,12 @@ fn read_complete(mut file: File) -> Result<Vec<u8>, AuthError> {
 
 fn read_host(directory: &DirHandle) -> Result<Option<String>, AuthError> {
     // The portable linkat publication can briefly have two links until its
-    // staging name is removed. Wait for publication to finish without accepting
-    // a multiply linked credential file or imposing a retry-count quota.
+    // staging name is removed. Wait up to ~1s (100 retries) for publication to
+    // finish without accepting a multiply linked credential file or spinning forever.
+    #[cfg(unix)]
+    const MAX_NLINK_RETRIES: u32 = 100;
+    #[cfg(unix)]
+    let mut retries = 0u32;
     loop {
         #[cfg(unix)]
         let file = match open_at(directory, HOST_FILE, READ_FLAGS, 0) {
@@ -849,6 +853,10 @@ fn read_host(directory: &DirHandle) -> Result<Option<String>, AuthError> {
         }
         #[cfg(unix)]
         if metadata.nlink() == 2 {
+            if retries >= MAX_NLINK_RETRIES {
+                return Err(AuthError::Vault);
+            }
+            retries += 1;
             std::thread::sleep(std::time::Duration::from_millis(10));
             continue;
         }

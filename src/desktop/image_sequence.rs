@@ -1,6 +1,6 @@
-use super::{design, native_preview::Cancellation, theme, Body};
-use eframe::egui::{self, RichText, Stroke, Ui};
-use image::AnimationDecoder;
+use super::{native_preview::Cancellation, theme, Body};
+use eframe::egui::{self, Color32, CornerRadius, CursorIcon, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2};
+use image::{AnimationDecoder, ImageDecoder};
 use std::{
     io::Cursor,
     sync::{
@@ -12,12 +12,37 @@ use std::{
 
 static NEXT_SEQUENCE_ID: AtomicU64 = AtomicU64::new(1);
 
+const MAX_ANIM_DIM: u32 = 16_384;
+const MAX_ANIM_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 const SPEED_OPTIONS: &[(f32, &str)] = &[
     (0.25, "0.25×"),
     (0.5, "0.5×"),
     (1.0, "1×"),
     (2.0, "2×"),
 ];
+
+fn animation_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_ANIM_DIM);
+    limits.max_image_height = Some(MAX_ANIM_DIM);
+    limits.max_alloc = Some(MAX_ANIM_ALLOC_BYTES);
+    limits
+}
+
+fn check_frame0_dimensions(w: u32, h: u32) -> Result<(), String> {
+    if w == 0 || h == 0 {
+        return Err("Animation declares empty dimensions.".into());
+    }
+    let rgba_bytes = u64::from(w)
+        .saturating_mul(u64::from(h))
+        .saturating_mul(4);
+    if w > MAX_ANIM_DIM || h > MAX_ANIM_DIM || rgba_bytes > MAX_ANIM_ALLOC_BYTES {
+        return Err(format!(
+            "Animation dimensions {w} × {h} px exceed the safe 16384px / 256 MiB decode ceiling."
+        ));
+    }
+    Ok(())
+}
 
 pub(super) struct Sequence {
     id: u64,
@@ -33,6 +58,7 @@ pub(super) struct Player {
     next: Option<Instant>,
     cached_for: u64,
     cache: Vec<Option<egui::TextureHandle>>,
+    prev_hud_rect: Option<Rect>,
 }
 
 impl Default for Player {
@@ -45,6 +71,7 @@ impl Default for Player {
             next: None,
             cached_for: 0,
             cache: Vec::new(),
+            prev_hud_rect: None,
         }
     }
 }
@@ -55,29 +82,41 @@ pub(super) fn animated(
     cancel: &Cancellation,
 ) -> Result<Option<Body>, String> {
     let read = Cursor::new(bytes);
+    let limits = animation_limits();
     let frames = match ext {
-        "gif" => image::codecs::gif::GifDecoder::new(read)
-            .map_err(|e| e.to_string())?
-            .into_frames(),
+        "gif" => {
+            let mut decoder =
+                image::codecs::gif::GifDecoder::new(read).map_err(|e| e.to_string())?;
+            let (w, h) = decoder.dimensions();
+            check_frame0_dimensions(w, h)?;
+            decoder.set_limits(limits).map_err(|e| e.to_string())?;
+            decoder.into_frames()
+        }
         "webp" => {
-            let decoder =
+            let mut decoder =
                 image::codecs::webp::WebPDecoder::new(read).map_err(|e| e.to_string())?;
             if !decoder.has_animation() {
                 return Ok(None);
             }
+            let (w, h) = decoder.dimensions();
+            check_frame0_dimensions(w, h)?;
+            decoder.set_limits(limits).map_err(|e| e.to_string())?;
             decoder.into_frames()
         }
         "png" => {
-            let decoder = image::codecs::png::PngDecoder::new(read).map_err(|e| e.to_string())?;
+            let decoder = image::codecs::png::PngDecoder::with_limits(read, limits)
+                .map_err(|e| e.to_string())?;
             if !decoder.is_apng().map_err(|e| e.to_string())? {
                 return Ok(None);
             }
+            let (w, h) = decoder.dimensions();
+            check_frame0_dimensions(w, h)?;
             decoder.apng().map_err(|e| e.to_string())?.into_frames()
         }
         _ => return Ok(None),
     };
     let mut images = Vec::new();
-    let mut memory = 0;
+    let mut memory = 0usize;
     let mut limited = false;
     for frame in frames {
         if cancel.is_cancelled() {
@@ -86,7 +125,8 @@ pub(super) fn animated(
         let frame = frame.map_err(|e| e.to_string())?;
         let (ms, denom) = frame.delay().numer_denom_ms();
         let rgba = frame.into_buffer();
-        memory += rgba.len();
+        check_frame0_dimensions(rgba.width(), rgba.height())?;
+        memory = memory.saturating_add(rgba.len());
         if !images.is_empty() && (memory > 96 * 1024 * 1024 || images.len() >= 1200) {
             limited = true;
             break;
@@ -223,202 +263,446 @@ impl Sequence {
             }
         }
 
-        // Unified Studio playback transport bar.
-        let bar = egui::Frame::new()
-            .fill(p.header)
-            .stroke(Stroke::new(1.0_f32, p.border))
-            .corner_radius(6)
-            .inner_margin(egui::Margin::symmetric(10, 5))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width().max(1.0_f32));
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("⏮").size(theme::SMALL_TEXT)).small(),
-                        )
-                        .on_hover_text("First frame")
-                        .clicked()
-                    {
-                        player.index = 0;
-                        player.playing = false;
-                        player.next = None;
-                    }
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("◀").size(theme::SMALL_TEXT)).small(),
-                        )
-                        .on_hover_text("Previous frame (←)")
-                        .clicked()
-                    {
-                        player.index = if player.index == 0 {
-                            if player.looping {
-                                total - 1
-                            } else {
-                                0
-                            }
-                        } else {
-                            player.index - 1
-                        };
-                        player.playing = false;
-                        player.next = None;
-                    }
-                    let play_label = if player.playing { "Pause" } else { "Play" };
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(play_label)
-                                    .size(theme::SMALL_TEXT)
-                                    .color(if player.playing { p.accent } else { p.text }),
-                            )
-                            .small()
-                            .selected(player.playing),
-                        )
-                        .on_hover_text("Play or pause animation (Space)")
-                        .clicked()
-                    {
-                        if !player.playing && !player.looping && player.index + 1 >= total {
-                            player.index = 0;
-                        }
-                        player.playing = !player.playing;
-                        player.next = None;
-                    }
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("▶").size(theme::SMALL_TEXT)).small(),
-                        )
-                        .on_hover_text("Next frame (→)")
-                        .clicked()
-                    {
-                        player.index = if player.index + 1 >= total {
-                            if player.looping {
-                                0
-                            } else {
-                                total - 1
-                            }
-                        } else {
-                            player.index + 1
-                        };
-                        player.playing = false;
-                        player.next = None;
-                    }
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("⏭").size(theme::SMALL_TEXT)).small(),
-                        )
-                        .on_hover_text("Last frame")
-                        .clicked()
-                    {
-                        player.index = total - 1;
-                        player.playing = false;
-                        player.next = None;
-                    }
-
-                    // Interactive frame scrubber slider.
-                    let mut frame_num = player.index + 1;
-                    let slider = ui.add(
-                        egui::Slider::new(&mut frame_num, 1..=total)
-                            .show_value(false)
-                            .clamping(egui::SliderClamping::Always),
-                    );
-                    if slider.changed() {
-                        player.index = frame_num.saturating_sub(1).min(total - 1);
-                        player.playing = false;
-                        player.next = None;
-                    }
-
-                    ui.separator();
-
-                    // Speed selector pills: 0.25× | 0.5× | 1× | 2×.
-                    for &(val, label) in SPEED_OPTIONS {
-                        let active = (player.speed - val).abs() < 0.01_f32;
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(label)
-                                        .monospace()
-                                        .size(11.5_f32)
-                                        .color(if active { p.accent } else { p.text }),
-                                )
-                                .small()
-                                .selected(active),
-                            )
-                            .on_hover_text(format!("Playback speed {label}"))
-                            .clicked()
-                        {
-                            player.speed = val;
-                            player.next = None;
-                        }
-                    }
-
-                    ui.separator();
-
-                    // Loop toggle.
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Loop")
-                                    .size(theme::SMALL_TEXT)
-                                    .color(if player.looping { p.accent } else { p.text }),
-                            )
-                            .small()
-                            .selected(player.looping),
-                        )
-                        .on_hover_text("Loop continuously at the end of the sequence")
-                        .clicked()
-                    {
-                        player.looping = !player.looping;
-                    }
-
-                    // Telemetry pill: `Frame X / Y · N ms`.
-                    let frame_ms = self.frames[player.index].1.as_millis().max(1);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        egui::Frame::new()
-                            .fill(p.plinth)
-                            .stroke(Stroke::new(0.75_f32, p.hairline))
-                            .corner_radius(5)
-                            .inner_margin(egui::Margin::symmetric(7, 2))
-                            .show(ui, |ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format!(
-                                            "Frame {} / {} · {} ms",
-                                            player.index + 1,
-                                            total,
-                                            frame_ms
-                                        ))
-                                        .monospace()
-                                        .size(11.5_f32)
-                                        .color(p.muted),
-                                    )
-                                    .wrap_mode(egui::TextWrapMode::Extend)
-                                    .selectable(false),
-                                );
-                            });
-                    });
-                });
-            });
-        design::specimen_card_chrome(ui.painter(), bar.response.rect, 6.0_f32, None, p, dark);
-        ui.add_space(5.0_f32);
-
         // Lazily upload current frame texture once (zero ColorImage deep clone via Arc<ColorImage>).
         let slot = &mut player.cache[player.index];
-        let handle = slot.get_or_insert_with(|| {
-            ui.ctx().load_texture(
-                format!("animated-preview-{}-{}", self.id, player.index),
-                Arc::clone(&self.frames[player.index].0),
-                egui::TextureOptions::LINEAR,
-            )
-        });
+        let handle = slot
+            .get_or_insert_with(|| {
+                ui.ctx().load_texture(
+                    format!("animated-preview-{}-{}", self.id, player.index),
+                    Arc::clone(&self.frames[player.index].0),
+                    egui::TextureOptions::LINEAR,
+                )
+            })
+            .clone();
         *texture = Some(handle.clone());
 
-        super::image_preview(
-            ui,
-            Some(handle),
-            zoom,
-            pan,
-            white,
-            &self.info,
-            super::Orientation::Original,
+        // Full-bleed edge-to-edge canvas (0px top toolbar chrome).
+        let (rect, mut response) = ui.allocate_exact_size(
+            ui.available_size().max(Vec2::new(64.0_f32, 64.0_f32)),
+            Sense::click_and_drag(),
+        );
+
+        let (pointer_pos, press_origin) =
+            ui.input(|i| (i.pointer.hover_pos(), i.pointer.press_origin()));
+        let interact_pos = response.interact_pointer_pos();
+        let popup_open = egui::Popup::is_any_open(ui.ctx());
+        let in_hud = |pos: Pos2| player.prev_hud_rect.is_some_and(|hr| hr.contains(pos));
+        let pointer_over_hud = popup_open || pointer_pos.is_some_and(in_hud);
+        let press_in_hud =
+            popup_open || press_origin.is_some_and(in_hud) || interact_pos.is_some_and(in_hud);
+
+        let tex_size = handle.size_vec2().max(Vec2::splat(1.0_f32));
+        let pad = (rect.width().min(rect.height()) * 0.04_f32).clamp(12.0_f32, 24.0_f32);
+        let stage = rect.shrink(pad);
+        let fit_scale = (stage.width() / tex_size.x)
+            .min(stage.height() / tex_size.y)
+            .max(0.01_f32);
+
+        if !press_in_hud {
+            if response.dragged() {
+                *pan += ui.input(|i| i.pointer.delta());
+                response = response.on_hover_cursor(CursorIcon::Grabbing);
+            } else if response.hovered() && !pointer_over_hud {
+                response = response.on_hover_cursor(CursorIcon::Grab);
+            }
+        }
+        if response.hovered() && !pointer_over_hud {
+            let (zoom_delta, scroll_y) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta.y));
+            let factor = if (zoom_delta - 1.0_f32).abs() > 1e-4_f32 {
+                zoom_delta
+            } else if scroll_y.abs() > 0.01_f32 {
+                (scroll_y * 0.003_f32).exp()
+            } else {
+                1.0_f32
+            };
+            if (factor - 1.0_f32).abs() > 1e-4_f32 {
+                let prev_zoom = *zoom;
+                let next_zoom = (prev_zoom * factor).clamp(0.15_f32, 16.0_f32);
+                if let Some(cursor) = response.hover_pos() {
+                    let anchor = cursor - rect.center();
+                    let ratio = next_zoom / prev_zoom.max(1e-4_f32);
+                    *pan = anchor * (1.0_f32 - ratio) + *pan * ratio;
+                }
+                *zoom = next_zoom;
+            }
+        }
+        if response.double_clicked() && !press_in_hud && !pointer_over_hud {
+            if (*zoom - 1.0_f32).abs() < 0.03_f32 && pan.length_sq() < 9.0_f32 {
+                *zoom = (1.0_f32 / fit_scale).clamp(0.15_f32, 16.0_f32);
+            } else {
+                *zoom = 1.0_f32;
+            }
+            *pan = Vec2::ZERO;
+        }
+        if !pan.x.is_finite() || !pan.y.is_finite() {
+            *pan = Vec2::ZERO;
+        }
+        let factor = fit_scale * (*zoom).clamp(0.15_f32, 16.0_f32);
+        let half_img = tex_size * factor * 0.5_f32;
+        let half_rect = rect.size() * 0.5_f32;
+        let max_x = (half_rect.x + half_img.x - half_img.x.min(48.0_f32)).max(0.0_f32);
+        let max_y = (half_rect.y + half_img.y - half_img.y.min(48.0_f32)).max(0.0_f32);
+        pan.x = pan.x.clamp(-max_x, max_x);
+        pan.y = pan.y.clamp(-max_y, max_y);
+
+        let light_stage = *white || !dark;
+        let surface = if *white {
+            Color32::from_rgb(237, 234, 226)
+        } else if dark {
+            Color32::from_rgb(24, 26, 29)
+        } else {
+            p.plinth
+        };
+
+        let painter = ui.painter().with_clip_rect(rect);
+        painter.rect_filled(rect, CornerRadius::ZERO, surface);
+
+        let target = Rect::from_center_size(rect.center() + *pan, tex_size * factor);
+        if *white {
+            painter.rect_filled(target, CornerRadius::ZERO, Color32::WHITE);
+        }
+        painter.image(
+            handle.id(),
+            target,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0_f32, 1.0_f32)),
+            Color32::WHITE,
+        );
+        painter.rect_stroke(
+            target,
+            CornerRadius::ZERO,
+            Stroke::new(
+                0.75_f32,
+                if light_stage {
+                    Color32::from_rgba_unmultiplied(120, 116, 108, 120)
+                } else {
+                    Color32::from_rgba_unmultiplied(245, 240, 232, 42)
+                },
+            ),
+            StrokeKind::Outside,
+        );
+
+        // Floating bottom-center translucent glass transport pill:
+        // `◀ ▶ 12fps · 4/24 · Fit` (+ inline scrubber when wide + loop & mat toggle)
+        if rect.width() >= 160.0_f32 && rect.height() >= 64.0_f32 {
+            let safe = crate::desktop::renderers::shell::hud_safe_zones(ui.ctx());
+            let inset = 10.0_f32;
+            let capsule_h = 28.0_f32;
+            let right_reserve = if safe.bottom_right_width > 0.0_f32 {
+                safe.bottom_right_width + 8.0_f32
+            } else {
+                0.0_f32
+            };
+            let show_scrubber = rect.width() >= 420.0_f32;
+            let est_w = if show_scrubber { 336.0_f32 } else { 236.0_f32 };
+            let max_avail_w = (rect.width() - inset * 2.0_f32).max(100.0_f32);
+            let prev_w = player.prev_hud_rect.map(|r| r.width());
+            let desired_w = prev_w.unwrap_or(est_w).min(max_avail_w);
+            let right_limit =
+                (rect.right() - inset - right_reserve).max(rect.left() + inset + 60.0_f32);
+            let ideal_left = rect.center().x - desired_w * 0.5_f32;
+            let left = if ideal_left + desired_w <= right_limit {
+                ideal_left.max(rect.left() + inset)
+            } else {
+                (right_limit - desired_w).max(rect.left() + inset)
+            };
+            let hud_max = Rect::from_min_max(
+                Pos2::new(left, rect.bottom() - inset - capsule_h),
+                Pos2::new(right_limit.max(left + 60.0_f32), rect.bottom() - inset),
+            );
+
+            let (hud_bg, hud_border, hud_text, hud_muted, hud_accent, hud_active_bg, hud_hover_bg) =
+                if light_stage {
+                    (
+                        Color32::from_rgba_unmultiplied(248, 246, 240, 232),
+                        Color32::from_rgba_unmultiplied(166, 162, 152, 195),
+                        Color32::from_rgb(34, 35, 32),
+                        Color32::from_rgb(92, 93, 86),
+                        Color32::from_rgb(144, 63, 41),
+                        Color32::from_rgba_unmultiplied(144, 63, 41, 28),
+                        Color32::from_rgba_unmultiplied(34, 32, 28, 18),
+                    )
+                } else {
+                    (
+                        Color32::from_rgba_unmultiplied(22, 24, 28, 218),
+                        Color32::from_rgba_unmultiplied(92, 96, 106, 180),
+                        Color32::from_rgb(236, 234, 228),
+                        Color32::from_rgb(168, 170, 176),
+                        Color32::from_rgb(244, 174, 139),
+                        Color32::from_rgba_unmultiplied(244, 174, 139, 36),
+                        Color32::from_rgba_unmultiplied(255, 252, 246, 24),
+                    )
+                };
+
+            let speed = if player.speed.is_finite() && player.speed > 0.0_f32 {
+                f64::from(player.speed)
+            } else {
+                1.0
+            };
+            let frame_secs = (self.frames[player.index].1.as_secs_f64() / speed).max(0.008);
+            let effective_fps = (1.0 / frame_secs).round().clamp(1.0, 120.0) as u32;
+            let frame_ms = (frame_secs * 1000.0).round().max(1.0) as u64;
+            let is_fit = (*zoom - 1.0_f32).abs() < 0.02_f32 && pan.length_sq() < 4.0_f32;
+            let mut hud_changed = false;
+
+            let hud_resp = ui.scope_builder(
+                UiBuilder::new()
+                    .id_salt(("anim-transport-hud", self.id))
+                    .max_rect(hud_max)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                |ui| {
+                    ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+                    {
+                        let w = &mut ui.visuals_mut().widgets;
+                        w.hovered.weak_bg_fill = hud_hover_bg;
+                        w.hovered.bg_fill = hud_hover_bg;
+                        w.hovered.bg_stroke = Stroke::NONE;
+                        w.active.weak_bg_fill = hud_active_bg;
+                        w.active.bg_fill = hud_active_bg;
+                        w.active.bg_stroke = Stroke::NONE;
+                    }
+                    egui::Frame::new()
+                        .fill(hud_bg)
+                        .stroke(Stroke::new(1.0_f32, hud_border))
+                        .corner_radius(CornerRadius::same(14))
+                        .inner_margin(Margin::symmetric(8, 3))
+                        .show(ui, |ui| {
+                            ui.set_height(22.0_f32);
+                            ui.spacing_mut().item_spacing = Vec2::new(2.0_f32, 0.0_f32);
+                            ui.spacing_mut().button_padding = Vec2::new(4.5_f32, 1.0_f32);
+                            ui.spacing_mut().interact_size = Vec2::new(18.0_f32, 20.0_f32);
+
+                            // Previous frame (`◀`)
+                            if anim_hud_btn(ui, "◀", hud_text, false, hud_active_bg, false)
+                                .on_hover_text("Previous frame (←)")
+                                .clicked()
+                            {
+                                player.index = if player.index == 0 {
+                                    if player.looping { total - 1 } else { 0 }
+                                } else {
+                                    player.index - 1
+                                };
+                                player.playing = false;
+                                player.next = None;
+                                hud_changed = true;
+                            }
+
+                            // Play / Pause (`⏸` / `▶`)
+                            let play_glyph = if player.playing { "⏸" } else { "▶" };
+                            if anim_hud_btn(
+                                ui,
+                                play_glyph,
+                                if player.playing { hud_accent } else { hud_text },
+                                player.playing,
+                                hud_active_bg,
+                                false,
+                            )
+                            .on_hover_text(if player.playing {
+                                "Pause animation (Space)"
+                            } else {
+                                "Play animation (Space)"
+                            })
+                            .clicked()
+                            {
+                                if !player.playing && !player.looping && player.index + 1 >= total {
+                                    player.index = 0;
+                                }
+                                player.playing = !player.playing;
+                                player.next = None;
+                                hud_changed = true;
+                            }
+
+                            // Next frame (`▶` / `⏭` step)
+                            if anim_hud_btn(ui, "▸", hud_text, false, hud_active_bg, false)
+                                .on_hover_text("Next frame (→)")
+                                .clicked()
+                            {
+                                player.index = if player.index + 1 >= total {
+                                    if player.looping { 0 } else { total - 1 }
+                                } else {
+                                    player.index + 1
+                                };
+                                player.playing = false;
+                                player.next = None;
+                                hud_changed = true;
+                            }
+
+                            anim_hud_sep(ui, hud_border);
+
+                            // Effective FPS readout (click cycles speed 0.25× → 0.5× → 1× → 2×)
+                            let speed_label = SPEED_OPTIONS
+                                .iter()
+                                .find(|&&(v, _)| (v - player.speed).abs() < 0.01_f32)
+                                .map_or("1×", |&(_, l)| l);
+                            let fps_label = format!("{effective_fps}fps");
+                            if anim_hud_btn(
+                                ui,
+                                &fps_label,
+                                if (player.speed - 1.0_f32).abs() > 0.01_f32 {
+                                    hud_accent
+                                } else {
+                                    hud_muted
+                                },
+                                (player.speed - 1.0_f32).abs() > 0.01_f32,
+                                hud_active_bg,
+                                true,
+                            )
+                            .on_hover_text(format!(
+                                "Speed {speed_label} ({frame_ms} ms/frame) · Click to cycle 0.25× / 0.5× / 1× / 2×"
+                            ))
+                            .clicked()
+                            {
+                                let cur_idx = SPEED_OPTIONS
+                                    .iter()
+                                    .position(|&(v, _)| (v - player.speed).abs() < 0.01_f32)
+                                    .unwrap_or(2);
+                                player.speed =
+                                    SPEED_OPTIONS[(cur_idx + 1) % SPEED_OPTIONS.len()].0;
+                                player.next = None;
+                                hud_changed = true;
+                            }
+
+                            ui.label(
+                                RichText::new("·")
+                                    .size(11.0_f32)
+                                    .color(hud_muted.gamma_multiply(0.7_f32)),
+                            );
+
+                            // Frame counter `4/24` + optional compact inline scrubber
+                            let counter_lbl = format!("{}/{}", player.index + 1, total);
+                            ui.label(
+                                RichText::new(counter_lbl)
+                                    .monospace()
+                                    .size(11.0_f32)
+                                    .color(hud_text),
+                            )
+                            .on_hover_text(format!("{} · Frame {} of {total}", self.info, player.index + 1));
+
+                            if show_scrubber {
+                                ui.add_space(2.0_f32);
+                                let mut frame_num = player.index + 1;
+                                ui.spacing_mut().slider_width = 72.0_f32;
+                                let slider = ui.add(
+                                    egui::Slider::new(&mut frame_num, 1..=total)
+                                        .show_value(false)
+                                        .clamping(egui::SliderClamping::Always),
+                                );
+                                if slider.changed() {
+                                    player.index = frame_num.saturating_sub(1).min(total - 1);
+                                    player.playing = false;
+                                    player.next = None;
+                                    hud_changed = true;
+                                }
+                            }
+
+                            anim_hud_sep(ui, hud_border);
+
+                            // Loop toggle (`↻`)
+                            if anim_hud_btn(
+                                ui,
+                                "↻",
+                                if player.looping { hud_accent } else { hud_muted },
+                                player.looping,
+                                hud_active_bg,
+                                false,
+                            )
+                            .on_hover_text(if player.looping {
+                                "Looping enabled — click to play once"
+                            } else {
+                                "Play once — click to loop continuously"
+                            })
+                            .clicked()
+                            {
+                                player.looping = !player.looping;
+                                hud_changed = true;
+                            }
+
+                            // Fit button
+                            if anim_hud_btn(
+                                ui,
+                                "Fit",
+                                if is_fit { hud_accent } else { hud_text },
+                                is_fit,
+                                hud_active_bg,
+                                false,
+                            )
+                            .on_hover_text("Reset zoom to fit canvas (double-click)")
+                            .clicked()
+                            {
+                                *zoom = 1.0_f32;
+                                *pan = Vec2::ZERO;
+                                hud_changed = true;
+                            }
+
+                            // Subtle Paper / Dark backdrop toggle
+                            let mat_label = if *white { "Paper" } else { "Dark" };
+                            if anim_hud_btn(
+                                ui,
+                                mat_label,
+                                hud_muted,
+                                false,
+                                hud_active_bg,
+                                false,
+                            )
+                            .on_hover_text("Switch canvas backdrop between Dark and Paper mat")
+                            .clicked()
+                            {
+                                *white = !*white;
+                                hud_changed = true;
+                            }
+                        })
+                        .response
+                        .rect
+                },
+            );
+
+            let actual_rect = hud_resp.inner;
+            let width_shifted = prev_w.is_none_or(|w| (w - actual_rect.width()).abs() > 0.5_f32);
+            player.prev_hud_rect = Some(actual_rect);
+            if hud_changed || width_shifted {
+                ui.ctx().request_repaint();
+            }
+        } else {
+            player.prev_hud_rect = None;
+        }
+    }
+}
+
+fn anim_hud_btn(
+    ui: &mut Ui,
+    label: &str,
+    color: Color32,
+    active: bool,
+    active_bg: Color32,
+    mono: bool,
+) -> egui::Response {
+    let mut rt = RichText::new(label).size(11.0_f32).color(color);
+    if mono {
+        rt = rt.monospace();
+    }
+    ui.add(
+        egui::Button::new(rt)
+            .fill(if active {
+                active_bg
+            } else {
+                Color32::TRANSPARENT
+            })
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(6))
+            .min_size(Vec2::new(18.0_f32, 20.0_f32)),
+    )
+    .on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn anim_hud_sep(ui: &mut Ui, border: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(5.0_f32, 16.0_f32), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let x = rect.center().x;
+        ui.painter().line_segment(
+            [
+                Pos2::new(x, rect.top() + 2.5_f32),
+                Pos2::new(x, rect.bottom() - 2.5_f32),
+            ],
+            Stroke::new(1.0_f32, border.gamma_multiply(0.75_f32)),
         );
     }
 }

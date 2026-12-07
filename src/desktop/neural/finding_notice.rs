@@ -951,7 +951,11 @@ impl App {
                                     }
                                     None => {
                                         ui.horizontal(|ui| {
-                                            ui.spinner();
+                                            design::inline_calm_spinner(
+                                                ui,
+                                                14.0_f32,
+                                                theme::palette(ui).accent,
+                                            );
                                             ui.weak(
                                                 "Checking the notice and reviewed subject…",
                                             );

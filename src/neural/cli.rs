@@ -854,8 +854,295 @@ fn create_seed(db: &rusqlite::Connection, seed: Seed, author: &str, provider: &c
     store::write(db, "persona", &persona.id, 0, &persona, None)
 }
 
+#[derive(Clone, Debug)]
+pub struct ConnectionModelOverride {
+    pub personas: Vec<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub reason: String,
+}
+
 pub async fn execute(root: &Path, operator: &str, command: Command) -> Result<Value> {
     execute_with_request(root, operator, command, None).await
+}
+
+pub async fn execute_connection_with_overrides(
+    root: &Path,
+    operator: &str,
+    command: Command,
+    request_key: Option<&str>,
+    overrides: Option<&ConnectionModelOverride>,
+) -> Result<Value> {
+    if operator.trim().is_empty() {
+        return Err(failure("An operator name is required for attribution"));
+    }
+    match command {
+        Command::ConnectCodex(route) => {
+            if request_key.is_some() {
+                return Err(failure(
+                    "--request-id applies to operator actions and portable command runs",
+                ));
+            }
+            super::connection::change_with_overrides(
+                root,
+                operator,
+                super::connection::Route::Codex(route),
+                overrides,
+            )
+            .await
+        }
+        Command::ConnectPlatform { platform_key_file } => {
+            if request_key.is_some() {
+                return Err(failure(
+                    "--request-id applies to operator actions and portable command runs",
+                ));
+            }
+            super::connection::change_with_overrides(
+                root,
+                operator,
+                super::connection::Route::PlatformKeyFile(platform_key_file),
+                overrides,
+            )
+            .await
+        }
+        Command::ConnectOpenRouter {
+            openrouter_key_file,
+        } => {
+            if request_key.is_some() {
+                return Err(failure(
+                    "--request-id applies to operator actions and portable command runs",
+                ));
+            }
+            super::connection::change_with_overrides(
+                root,
+                operator,
+                super::connection::Route::OpenRouterKeyFile(openrouter_key_file),
+                overrides,
+            )
+            .await
+        }
+        Command::ConnectLocalLlm {
+            endpoint,
+            model,
+            hf_repo,
+            hf_file,
+            auto_start,
+        } => {
+            if request_key.is_some() {
+                return Err(failure(
+                    "--request-id applies to operator actions and portable command runs",
+                ));
+            }
+            connect_local_llm(
+                root,
+                operator,
+                endpoint,
+                model,
+                hf_repo,
+                hf_file,
+                auto_start,
+                overrides,
+            )
+            .await
+        }
+        other => execute_with_request(root, operator, other, request_key).await,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connect_local_llm(
+    root: &Path,
+    operator: &str,
+    endpoint: Option<String>,
+    model: Option<String>,
+    hf_repo: Option<String>,
+    hf_file: Option<String>,
+    auto_start: bool,
+    overrides: Option<&ConnectionModelOverride>,
+) -> Result<Value> {
+    // Validate workspace ownership, settled state, existing config, and CLI flags
+    // BEFORE performing any model downloads or llama-server restarts.
+    // Drop `store` before awaiting `ensure_model_running`, while keeping `lock`
+    // (`RunnerLock`) alive so no concurrent runner can enter a TOCTOU gap.
+    let (store_root, lock, existing_cfg, first_persona) = {
+        let store = Store::open(root)?;
+        let lock = runner::RunnerLock::acquire(&store.root)?;
+        check_workspace_settled(&store.db)?;
+        let existing_cfg: Config =
+            serde_json::from_value(store::required(&store.db, "config", "runtime")?.body)?;
+        let first_persona: Persona = serde_json::from_value(
+            store::list(&store.db, "persona")?
+                .into_iter()
+                .next()
+                .ok_or_else(|| failure("This workspace has no personas"))?
+                .body,
+        )?;
+        (store.root.clone(), lock, existing_cfg, first_persona)
+    };
+    let prior_local = existing_cfg.local_llm.as_ref();
+    let req_endpoint = endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut endpoint_base = crate::local_llm::normalize_loopback_endpoint_base(
+        req_endpoint
+            .or_else(|| prior_local.map(|p| p.endpoint_base.as_str()))
+            .unwrap_or("http://127.0.0.1:18080/v1"),
+    )
+    .map_err(failure)?;
+    let req_model = model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let req_repo = hf_repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let req_file = hf_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let validated = validate_and_normalize_local_cfg(
+        crate::local_llm::WorkspaceLocalLlmConfig {
+            endpoint_base: endpoint_base.clone(),
+            hf_repo: req_repo.clone(),
+            hf_file: req_file.clone(),
+        },
+    )?;
+    let mut chosen_model = req_model;
+    let mut chosen_repo = validated.hf_repo.clone();
+    let mut chosen_file = validated.hf_file.clone();
+
+    if auto_start {
+        let hw = tokio::task::spawn_blocking(crate::local_llm::LocalHardwareProfile::detect)
+            .await
+            .map_err(|e| failure(format!("hardware detection failed: {e}")))?;
+        let (seed_model, seed_repo, seed_file) =
+            if chosen_model.is_none()
+                && chosen_repo.is_none()
+                && chosen_file.is_none()
+                && first_persona.provider.mode == crate::provider::AccessMode::LocalLlm
+            {
+                if let Some(prev) = prior_local {
+                    if prev.hf_repo.is_some() && prev.hf_file.is_some() {
+                        (
+                            Some(first_persona.provider.model.as_str()),
+                            prev.hf_repo.as_deref(),
+                            prev.hf_file.as_deref(),
+                        )
+                    } else {
+                        (None, None, None)
+                    }
+                } else {
+                    (None, None, None)
+                }
+            } else {
+                (
+                    chosen_model.as_deref(),
+                    chosen_repo.as_deref(),
+                    chosen_file.as_deref(),
+                )
+            };
+        let spec = resolve_local_model_spec(&hw, seed_model, seed_repo, seed_file).await?;
+        crate::provider::DirectSettings::local_llm(
+            &endpoint_base,
+            spec.model_id.trim(),
+            "default",
+        )?;
+        let port = endpoint_port(&endpoint_base);
+        let (cancel, cancel_guard) = SignalCancelGuard::spawn();
+        let state = crate::local_llm::ensure_model_running(
+            &spec,
+            &hw,
+            port,
+            &|p| {
+                eprintln!(
+                    "{}",
+                    json!({"event":"local_llm_setup","phase":p.phase,"message":p.message})
+                );
+            },
+            Some(cancel),
+        )
+        .await;
+        cancel_guard.finish().await;
+        let state = state.map_err(failure)?;
+        endpoint_base = state.endpoint_base;
+        chosen_model = Some(state.model_id);
+        chosen_repo = Some(state.hf_repo);
+        chosen_file = Some(state.hf_file);
+    } else if let (Some(repo), Some(file)) = (chosen_repo.as_deref(), chosen_file.as_deref()) {
+        let spec = resolve_explicit_hf_pair(chosen_model.as_deref(), repo, file);
+        chosen_model = Some(spec.model_id);
+        chosen_repo = Some(spec.hf_repo);
+        chosen_file = Some(spec.hf_file);
+    } else if let Some(sel) = chosen_model.clone() {
+        if sel.eq_ignore_ascii_case("auto") {
+            let hw =
+                tokio::task::spawn_blocking(crate::local_llm::LocalHardwareProfile::detect)
+                    .await
+                    .map_err(|e| failure(format!("hardware detection failed: {e}")))?;
+            let spec = resolve_local_model_spec(&hw, Some("auto"), None, None).await?;
+            chosen_model = Some(spec.model_id);
+            chosen_repo = Some(spec.hf_repo);
+            chosen_file = Some(spec.hf_file);
+        } else if let Some(spec) = find_curated_matching_quant(&sel) {
+            chosen_model = Some(spec.model_id);
+            chosen_repo = Some(spec.hf_repo);
+            chosen_file = Some(spec.hf_file);
+        } else if let Some(state) = crate::local_llm::load_live_server_state()
+            .filter(|s| {
+                crate::local_llm::endpoint_matches_managed(s, &endpoint_base)
+                    && s.model_id.eq_ignore_ascii_case(&sel)
+            })
+        {
+            chosen_model = Some(state.model_id);
+            chosen_repo = Some(state.hf_repo);
+            chosen_file = Some(state.hf_file);
+        } else if let Some(prev) = prior_local.filter(|p| {
+            first_persona.provider.model.eq_ignore_ascii_case(&sel)
+                && crate::local_llm::normalize_loopback_endpoint_base(&p.endpoint_base)
+                    .ok()
+                    .as_deref()
+                    == Some(endpoint_base.as_str())
+        }) {
+            chosen_repo = prev.hf_repo.clone();
+            chosen_file = prev.hf_file.clone();
+        }
+    } else if let Some(prev) = prior_local {
+        // Endpoint-only update: preserve saved HF repo/file metadata.
+        chosen_repo = prev.hf_repo.clone();
+        chosen_file = prev.hf_file.clone();
+    } else if let Some(state) = crate::local_llm::load_live_server_state()
+        .filter(|s| crate::local_llm::endpoint_matches_managed(s, &endpoint_base))
+    {
+        chosen_model = Some(state.model_id);
+        chosen_repo = Some(state.hf_repo);
+        chosen_file = Some(state.hf_file);
+    }
+
+    let cfg = validate_and_normalize_local_cfg(
+        crate::local_llm::WorkspaceLocalLlmConfig {
+            endpoint_base,
+            hf_repo: chosen_repo,
+            hf_file: chosen_file,
+        },
+    )?;
+    let mut store = Store::open(&store_root)?;
+    super::connection::change_with_lock(
+        &store_root,
+        &mut store,
+        &lock,
+        operator,
+        super::connection::Route::LocalLlm {
+            config: cfg,
+            model: chosen_model,
+        },
+        overrides,
+    )
+    .await
 }
 
 pub(super) fn operator_request_address(operator: &str, key: &str) -> Result<String> {
@@ -913,180 +1200,15 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
             hf_file,
             auto_start,
         } => {
-            // Validate workspace ownership, settled state, existing config, and CLI flags
-            // BEFORE performing any model downloads or llama-server restarts.
-            let store = Store::open(root)?;
-            let lock = runner::RunnerLock::acquire(&store.root)?;
-            check_workspace_settled(&store.db)?;
-            let existing_cfg: Config =
-                serde_json::from_value(store::required(&store.db, "config", "runtime")?.body)?;
-            let first_persona: Persona = serde_json::from_value(
-                store::list(&store.db, "persona")?
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| failure("This workspace has no personas"))?
-                    .body,
-            )?;
-            let prior_local = existing_cfg.local_llm.as_ref();
-            let req_endpoint = endpoint
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let mut endpoint_base = crate::local_llm::normalize_loopback_endpoint_base(
-                req_endpoint
-                    .or_else(|| prior_local.map(|p| p.endpoint_base.as_str()))
-                    .unwrap_or("http://127.0.0.1:18080/v1"),
-            )
-            .map_err(failure)?;
-            let req_model = model
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
-            let req_repo = hf_repo
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
-            let req_file = hf_file
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
-            let validated = validate_and_normalize_local_cfg(
-                crate::local_llm::WorkspaceLocalLlmConfig {
-                    endpoint_base: endpoint_base.clone(),
-                    hf_repo: req_repo.clone(),
-                    hf_file: req_file.clone(),
-                },
-            )?;
-            let mut chosen_model = req_model;
-            let mut chosen_repo = validated.hf_repo.clone();
-            let mut chosen_file = validated.hf_file.clone();
-
-            if auto_start {
-                let hw = tokio::task::spawn_blocking(crate::local_llm::LocalHardwareProfile::detect)
-                    .await
-                    .map_err(|e| failure(format!("hardware detection failed: {e}")))?;
-                let (seed_model, seed_repo, seed_file) =
-                    if chosen_model.is_none()
-                        && chosen_repo.is_none()
-                        && chosen_file.is_none()
-                        && first_persona.provider.mode == crate::provider::AccessMode::LocalLlm
-                    {
-                        if let Some(prev) = prior_local {
-                            if prev.hf_repo.is_some() && prev.hf_file.is_some() {
-                                (
-                                    Some(first_persona.provider.model.as_str()),
-                                    prev.hf_repo.as_deref(),
-                                    prev.hf_file.as_deref(),
-                                )
-                            } else {
-                                (None, None, None)
-                            }
-                        } else {
-                            (None, None, None)
-                        }
-                    } else {
-                        (
-                            chosen_model.as_deref(),
-                            chosen_repo.as_deref(),
-                            chosen_file.as_deref(),
-                        )
-                    };
-                let spec = resolve_local_model_spec(&hw, seed_model, seed_repo, seed_file).await?;
-                crate::provider::DirectSettings::local_llm(
-                    &endpoint_base,
-                    spec.model_id.trim(),
-                    "default",
-                )?;
-                let port = endpoint_port(&endpoint_base);
-                let (cancel, cancel_guard) = SignalCancelGuard::spawn();
-                let state = crate::local_llm::ensure_model_running(
-                    &spec,
-                    &hw,
-                    port,
-                    &|p| {
-                        eprintln!(
-                            "{}",
-                            json!({"event":"local_llm_setup","phase":p.phase,"message":p.message})
-                        );
-                    },
-                    Some(cancel),
-                )
-                .await;
-                cancel_guard.finish().await;
-                let state = state.map_err(failure)?;
-                endpoint_base = state.endpoint_base;
-                chosen_model = Some(state.model_id);
-                chosen_repo = Some(state.hf_repo);
-                chosen_file = Some(state.hf_file);
-            } else if let (Some(repo), Some(file)) = (chosen_repo.as_deref(), chosen_file.as_deref()) {
-                let spec = resolve_explicit_hf_pair(chosen_model.as_deref(), repo, file);
-                chosen_model = Some(spec.model_id);
-                chosen_repo = Some(spec.hf_repo);
-                chosen_file = Some(spec.hf_file);
-            } else if let Some(sel) = chosen_model.clone() {
-                if sel.eq_ignore_ascii_case("auto") {
-                    let hw =
-                        tokio::task::spawn_blocking(crate::local_llm::LocalHardwareProfile::detect)
-                            .await
-                            .map_err(|e| failure(format!("hardware detection failed: {e}")))?;
-                    let spec = resolve_local_model_spec(&hw, Some("auto"), None, None).await?;
-                    chosen_model = Some(spec.model_id);
-                    chosen_repo = Some(spec.hf_repo);
-                    chosen_file = Some(spec.hf_file);
-                } else if let Some(spec) = find_curated_matching_quant(&sel) {
-                    chosen_model = Some(spec.model_id);
-                    chosen_repo = Some(spec.hf_repo);
-                    chosen_file = Some(spec.hf_file);
-                } else if let Some(state) = crate::local_llm::load_live_server_state()
-                    .filter(|s| {
-                        crate::local_llm::endpoint_matches_managed(s, &endpoint_base)
-                            && s.model_id.eq_ignore_ascii_case(&sel)
-                    })
-                {
-                    chosen_model = Some(state.model_id);
-                    chosen_repo = Some(state.hf_repo);
-                    chosen_file = Some(state.hf_file);
-                } else if let Some(prev) = prior_local.filter(|p| {
-                    first_persona.provider.model.eq_ignore_ascii_case(&sel)
-                        && crate::local_llm::normalize_loopback_endpoint_base(&p.endpoint_base)
-                            .ok()
-                            .as_deref()
-                            == Some(endpoint_base.as_str())
-                }) {
-                    chosen_repo = prev.hf_repo.clone();
-                    chosen_file = prev.hf_file.clone();
-                }
-            } else if let Some(prev) = prior_local {
-                // Endpoint-only update: preserve saved HF repo/file metadata.
-                chosen_repo = prev.hf_repo.clone();
-                chosen_file = prev.hf_file.clone();
-            } else if let Some(state) = crate::local_llm::load_live_server_state()
-                .filter(|s| crate::local_llm::endpoint_matches_managed(s, &endpoint_base))
-            {
-                chosen_model = Some(state.model_id);
-                chosen_repo = Some(state.hf_repo);
-                chosen_file = Some(state.hf_file);
-            }
-
-            let cfg = validate_and_normalize_local_cfg(
-                crate::local_llm::WorkspaceLocalLlmConfig {
-                    endpoint_base,
-                    hf_repo: chosen_repo,
-                    hf_file: chosen_file,
-                },
-            )?;
-            drop(lock);
-            drop(store);
-            super::connection::change(
+            connect_local_llm(
                 root,
                 operator,
-                super::connection::Route::LocalLlm {
-                    config: cfg,
-                    model: chosen_model,
-                },
+                endpoint,
+                model,
+                hf_repo,
+                hf_file,
+                auto_start,
+                None,
             )
             .await
         }
@@ -1133,7 +1255,23 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
         Command::RecallChoice{persona,decision,event}=>super::experience::recall::read(&store::open_inspection(root)?,&persona,&decision,&event),
         Command::IntakeHistory{work,page}=>super::intake::inspect(&store::open_inspection(root)?,&work,&page),
         Command::Agreements{work,query}=>super::agreements::inspect(&store::open_inspection(root)?,&work,&super::relationships::Contact::operator(operator),&query),
-        Command::Restore{archive,sha256,working_directory}=>super::archive::restore(root,&archive,sha256.as_deref(),working_directory.as_deref(),operator),
+        Command::Restore {
+            archive,
+            sha256,
+            working_directory,
+        } => {
+            let (root, operator) = (root.to_owned(), operator.to_owned());
+            tokio::task::spawn_blocking(move || {
+                super::archive::restore(
+                    &root,
+                    &archive,
+                    sha256.as_deref(),
+                    working_directory.as_deref(),
+                    &operator,
+                )
+            })
+            .await?
+        }
         Command::Init {
             seeds,
             working_directory,
@@ -1434,9 +1572,13 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
             };
             Ok(serde_json::to_value(report)?)
         }
-        Command::Backup{archive}=>{
-            let store = Store::open(root)?;
-            super::archive::backup(&store,&archive)
+        Command::Backup { archive } => {
+            let root = root.to_owned();
+            tokio::task::spawn_blocking(move || {
+                let store = Store::open(&root)?;
+                super::archive::backup(&store, &archive)
+            })
+            .await?
         }
         command => {
             let db = store::open_inspection(root)?;

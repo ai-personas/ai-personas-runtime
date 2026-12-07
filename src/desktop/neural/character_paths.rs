@@ -3,8 +3,16 @@ mod returns;
 use ai_personas::neural::character_paths::{inspect, Query};
 use std::{
     path::Path,
-    sync::mpsc::{Receiver, TryRecvError},
+    sync::{
+        mpsc::{Receiver, TryRecvError},
+        OnceLock,
+    },
 };
+
+fn standard_contract() -> &'static FeatureContract {
+    static CONTRACT: OnceLock<FeatureContract> = OnceLock::new();
+    CONTRACT.get_or_init(FeatureContract::standard)
+}
 
 #[derive(Default)]
 pub(super) struct Window {
@@ -95,8 +103,8 @@ impl Window {
                 let mut report = inspect(&db, Some(&owner), &query)?;
                 let mut chosen_axis = query.axis.clone();
                 if chosen_axis.is_none() {
-                    let contract = FeatureContract::standard();
-                    if let Some(best) = strongest_axis(&report, &contract) {
+                    let contract = standard_contract();
+                    if let Some(best) = strongest_axis(&report, contract) {
                         let focused = Query {
                             axis: Some(best.clone()),
                             ..query.clone()
@@ -146,7 +154,7 @@ impl Window {
         let popup_open_before = egui::Popup::is_any_open(ctx);
         let mut refresh = false;
         let mut open = None;
-        let contract = FeatureContract::standard();
+        let contract = standard_contract();
         let viewport = ctx.content_rect().shrink(14.0_f32);
         let bounds =
             (viewport.size() - egui::vec2(16.0_f32, 32.0_f32)).max(egui::vec2(1.0_f32, 1.0_f32));
@@ -440,7 +448,7 @@ impl Window {
                 match &self.result {
                     None => {
                         ui.horizontal(|ui| {
-                            ui.spinner();
+                            design::inline_calm_spinner(ui, 15.0_f32, p.accent);
                             ui.label("Verifying the recorded input…");
                         });
                     }
@@ -495,7 +503,7 @@ impl Window {
                                             .show(ui, |ui| {
                                                 render_inclination_list(
                                                     ui,
-                                                    &contract,
+                                                    contract,
                                                     supplied,
                                                     alternate,
                                                     query,
@@ -515,7 +523,7 @@ impl Window {
                                             .show(ui, |ui| {
                                                 render_path_detail(
                                                     ui,
-                                                    &contract,
+                                                    contract,
                                                     report,
                                                     supplied,
                                                     alternate,
@@ -532,7 +540,7 @@ impl Window {
                         } else if compact {
                             render_inclination_list(
                                 ui,
-                                &contract,
+                                contract,
                                 supplied,
                                 alternate,
                                 query,
@@ -541,7 +549,7 @@ impl Window {
                             ui.separator();
                             render_path_detail(
                                 ui,
-                                &contract,
+                                contract,
                                 report,
                                 supplied,
                                 alternate,
@@ -557,7 +565,7 @@ impl Window {
                                 .show(ui, |ui| {
                                     render_inclination_list(
                                         ui,
-                                        &contract,
+                                        contract,
                                         supplied,
                                         alternate,
                                         query,
@@ -566,7 +574,7 @@ impl Window {
                                     ui.separator();
                                     render_path_detail(
                                         ui,
-                                        &contract,
+                                        contract,
                                         report,
                                         supplied,
                                         alternate,
@@ -1591,14 +1599,18 @@ fn paint_bezier_fiber(
     let base = if value >= 0.0_f64 { pos_ink } else { neg_ink };
     let norm = ((value.abs() / max_mag.max(1e-6_f64)) as f32).clamp(0.0_f32, 1.0_f32);
     let root = norm.sqrt();
-    let width = 1.1_f32 + 2.5_f32 * root;
-    let alpha = (0.48_f32 + 0.44_f32 * root) * dim_factor;
-    if norm > 0.35_f32 && dim_factor >= 0.9_f32 {
+    let boosted = dim_factor > 1.05_f32;
+    let width = 1.1_f32 + 2.5_f32 * root + if boosted { 0.55_f32 } else { 0.0_f32 };
+    let alpha = ((0.48_f32 + 0.44_f32 * root) * dim_factor).clamp(0.0_f32, 1.0_f32);
+    if boosted || (norm > 0.35_f32 && dim_factor >= 0.9_f32) {
         painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
             pts,
             false,
             Color32::TRANSPARENT,
-            Stroke::new(width + 2.4_f32, base.gamma_multiply(0.14_f32)),
+            Stroke::new(
+                width + if boosted { 3.0_f32 } else { 2.4_f32 },
+                base.gamma_multiply(if boosted { 0.24_f32 } else { 0.14_f32 }),
+            ),
         ));
     }
     painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
@@ -1867,8 +1879,84 @@ fn synaptic_flow_diagram(ui: &mut Ui, axis: &Value) {
         egui::pos2(cap_rect.left(), cy + offset)
     };
 
+    // Interactive node hover pathway spotlight: pre-detect hovered node so connected
+    // incoming/outgoing Bezier fibers illuminate while unrelated fibers dim to 18% opacity.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum FlowHover {
+        Input(usize),
+        OverflowInput,
+        Bias,
+        Unit(usize),
+        OverflowUnit,
+        Output,
+    }
+    let hovered_node: Option<FlowHover> = ui
+        .input(|i| i.pointer.hover_pos())
+        .filter(|pos| rect.contains(*pos))
+        .and_then(|pos| {
+            for (inp, &anchor) in shown_inputs.iter().zip(input_positions.iter()) {
+                let hit = egui::Rect::from_min_max(
+                    egui::pos2(left_x, anchor.y - 9.0_f32),
+                    egui::pos2(left_end_x, anchor.y + 9.0_f32),
+                );
+                if hit.contains(pos) {
+                    return Some(FlowHover::Input(inp.column));
+                }
+            }
+            if let Some(ov_anchor) = overflow_in_anchor {
+                let ov_rect = egui::Rect::from_min_max(
+                    egui::pos2(left_x, ov_anchor.y - 8.0_f32),
+                    egui::pos2(left_end_x, ov_anchor.y + 8.0_f32),
+                );
+                if ov_rect.contains(pos) {
+                    return Some(FlowHover::OverflowInput);
+                }
+            }
+            if bias_rect.contains(pos) {
+                return Some(FlowHover::Bias);
+            }
+            for (u, &ucenter) in shown_units.iter().zip(unit_centers.iter()) {
+                if pos.distance(ucenter) <= MEDALLION_R + 4.0_f32 {
+                    return Some(FlowHover::Unit(u.unit));
+                }
+            }
+            if let Some(ov_u_rect) = overflow_u_rect {
+                if ov_u_rect.contains(pos) {
+                    return Some(FlowHover::OverflowUnit);
+                }
+            }
+            if cap_rect.contains(pos) || pos.distance(orb_center) <= orb_r + 5.0_f32 {
+                return Some(FlowHover::Output);
+            }
+            None
+        });
+
+    let hovered_input_units: BTreeSet<usize> = match hovered_node {
+        Some(FlowHover::Input(col)) => shown_inputs
+            .iter()
+            .find(|i| i.column == col)
+            .map(|i| i.hidden_links.iter().map(|&(uid, _, _)| uid).collect())
+            .unwrap_or_default(),
+        Some(FlowHover::OverflowInput) => overflow_inputs
+            .iter()
+            .flat_map(|i| i.hidden_links.iter().map(|&(uid, _, _)| uid))
+            .collect(),
+        _ => BTreeSet::new(),
+    };
+    let spot_scale = |connected: bool, base: f32| -> f32 {
+        match hovered_node {
+            None => base,
+            Some(_) if connected => (base * 1.18_f32).max(1.12_f32),
+            Some(_) => 0.18_f32,
+        }
+    };
+
     // Pass 1: dormant / zero fibers underneath active pathways
     for (inp, &anchor) in shown_inputs.iter().zip(input_positions.iter()) {
+        let direct_conn = matches!(
+            hovered_node,
+            Some(FlowHover::Input(col)) if col == inp.column
+        ) || matches!(hovered_node, Some(FlowHover::Output));
         if inp.direct_weight.is_some() && inp.direct_product.abs() < 1e-9_f64 {
             paint_bezier_fiber(
                 &painter,
@@ -1877,7 +1965,7 @@ fn synaptic_flow_diagram(ui: &mut Ui, axis: &Value) {
                 0.0_f64,
                 max_fiber_mag,
                 false,
-                1.0_f32,
+                spot_scale(direct_conn, 1.0_f32),
                 pos_ink,
                 neg_ink,
                 p.muted,
@@ -1886,6 +1974,13 @@ fn synaptic_flow_diagram(ui: &mut Ui, axis: &Value) {
         for &(uid, _, prod) in &inp.hidden_links {
             if let Some(&(ucenter, firing)) = unit_center_map.get(&uid) {
                 if prod.abs() < 1e-9_f64 || !firing {
+                    let conn = matches!(
+                        hovered_node,
+                        Some(FlowHover::Input(col)) if col == inp.column
+                    ) || matches!(
+                        hovered_node,
+                        Some(FlowHover::Unit(u)) if u == uid
+                    );
                     paint_bezier_fiber(
                         &painter,
                         anchor,
@@ -1893,7 +1988,7 @@ fn synaptic_flow_diagram(ui: &mut Ui, axis: &Value) {
                         prod,
                         max_fiber_mag,
                         prod.abs() >= 1e-9_f64,
-                        if firing { 1.0_f32 } else { 0.45_f32 },
+                        spot_scale(conn, if firing { 1.0_f32 } else { 0.45_f32 }),
                         pos_ink,
                         neg_ink,
                         p.muted,
@@ -1902,6 +1997,7 @@ fn synaptic_flow_diagram(ui: &mut Ui, axis: &Value) {
             }
         }
     }
+    let bias_conn = matches!(hovered_node, Some(FlowHover::Bias | FlowHover::Output));
     if bias.abs() < 1e-9_f64 {
         paint_bezier_fiber(
             &painter,
@@ -1910,7 +2006,7 @@ fn synaptic_flow_diagram(ui: &mut Ui, axis: &Value) {
             0.0_f64,
             max_fiber_mag,
             false,
-            1.0_f32,
+            spot_scale(bias_conn, 1.0_f32),
             pos_ink,
             neg_ink,
             p.muted,
@@ -1918,6 +2014,9 @@ fn synaptic_flow_diagram(ui: &mut Ui, axis: &Value) {
     }
     for (u, &ucenter) in shown_units.iter().zip(unit_centers.iter()) {
         if !u.is_firing() || u.contribution.abs() < 1e-9_f64 {
+            let conn = matches!(hovered_node, Some(FlowHover::Unit(uid)) if uid == u.unit)
+                || hovered_input_units.contains(&u.unit)
+                || matches!(hovered_node, Some(FlowHover::Output));
             paint_bezier_fiber(
                 &painter,
                 ucenter + egui::vec2(MEDALLION_R, 0.0_f32),
@@ -1925,7 +2024,7 @@ fn synaptic_flow_diagram(ui: &mut Ui, axis: &Value) {
                 0.0_f64,
                 max_fiber_mag,
                 false,
-                1.0_f32,
+                spot_scale(conn, 1.0_f32),
                 pos_ink,
                 neg_ink,
                 p.muted,
@@ -1935,6 +2034,10 @@ fn synaptic_flow_diagram(ui: &mut Ui, axis: &Value) {
 
     // Pass 2: active signed Bezier fibers on top
     for (inp, &anchor) in shown_inputs.iter().zip(input_positions.iter()) {
+        let direct_conn = matches!(
+            hovered_node,
+            Some(FlowHover::Input(col)) if col == inp.column
+        ) || matches!(hovered_node, Some(FlowHover::Output));
         if inp.direct_weight.is_some() && inp.direct_product.abs() >= 1e-9_f64 {
             paint_bezier_fiber(
                 &painter,
@@ -1943,7 +2046,7 @@ fn synaptic_flow_diagram(ui: &mut Ui, axis: &Value) {
                 inp.direct_product,
                 max_fiber_mag,
                 true,
-                1.0_f32,
+                spot_scale(direct_conn, 1.0_f32),
                 pos_ink,
                 neg_ink,
                 p.muted,
@@ -1952,6 +2055,13 @@ fn synaptic_flow_diagram(ui: &mut Ui, axis: &Value) {
         for &(uid, _, prod) in &inp.hidden_links {
             if let Some(&(ucenter, firing)) = unit_center_map.get(&uid) {
                 if firing && prod.abs() >= 1e-9_f64 {
+                    let conn = matches!(
+                        hovered_node,
+                        Some(FlowHover::Input(col)) if col == inp.column
+                    ) || matches!(
+                        hovered_node,
+                        Some(FlowHover::Unit(u)) if u == uid
+                    ) || matches!(hovered_node, Some(FlowHover::Output));
                     paint_bezier_fiber(
                         &painter,
                         anchor,
@@ -1959,7 +2069,7 @@ fn synaptic_flow_diagram(ui: &mut Ui, axis: &Value) {
                         prod,
                         max_fiber_mag,
                         true,
-                        1.0_f32,
+                        spot_scale(conn, 1.0_f32),
                         pos_ink,
                         neg_ink,
                         p.muted,
@@ -1971,6 +2081,8 @@ fn synaptic_flow_diagram(ui: &mut Ui, axis: &Value) {
     if let Some(ov_anchor) = overflow_in_anchor {
         let ov_direct: f64 = overflow_inputs.iter().map(|i| i.direct_product).sum();
         let has_ov_direct = overflow_inputs.iter().any(|i| i.direct_weight.is_some());
+        let ov_direct_conn =
+            matches!(hovered_node, Some(FlowHover::OverflowInput | FlowHover::Output));
         if has_ov_direct {
             paint_bezier_fiber(
                 &painter,
@@ -1979,7 +2091,7 @@ fn synaptic_flow_diagram(ui: &mut Ui, axis: &Value) {
                 ov_direct,
                 max_fiber_mag,
                 ov_direct.abs() >= 1e-9_f64,
-                0.75_f32,
+                spot_scale(ov_direct_conn, 0.75_f32),
                 pos_ink,
                 neg_ink,
                 p.muted,
@@ -1997,6 +2109,9 @@ fn synaptic_flow_diagram(ui: &mut Ui, axis: &Value) {
                 }
             }
             if linked {
+                let conn = matches!(hovered_node, Some(FlowHover::OverflowInput))
+                    || matches!(hovered_node, Some(FlowHover::Unit(u)) if u == uid)
+                    || (firing && matches!(hovered_node, Some(FlowHover::Output)));
                 paint_bezier_fiber(
                     &painter,
                     ov_anchor,
@@ -2004,7 +2119,7 @@ fn synaptic_flow_diagram(ui: &mut Ui, axis: &Value) {
                     sum_prod,
                     max_fiber_mag,
                     firing && sum_prod.abs() >= 1e-9_f64,
-                    0.75_f32,
+                    spot_scale(conn, 0.75_f32),
                     pos_ink,
                     neg_ink,
                     p.muted,
@@ -2020,7 +2135,7 @@ fn synaptic_flow_diagram(ui: &mut Ui, axis: &Value) {
             bias,
             max_fiber_mag,
             true,
-            1.0_f32,
+            spot_scale(bias_conn, 1.0_f32),
             pos_ink,
             neg_ink,
             p.muted,
@@ -2028,6 +2143,9 @@ fn synaptic_flow_diagram(ui: &mut Ui, axis: &Value) {
     }
     for (u, &ucenter) in shown_units.iter().zip(unit_centers.iter()) {
         if u.is_firing() && u.contribution.abs() >= 1e-9_f64 {
+            let conn = matches!(hovered_node, Some(FlowHover::Unit(uid)) if uid == u.unit)
+                || hovered_input_units.contains(&u.unit)
+                || matches!(hovered_node, Some(FlowHover::Output));
             paint_bezier_fiber(
                 &painter,
                 ucenter + egui::vec2(MEDALLION_R, 0.0_f32),
@@ -2035,7 +2153,7 @@ fn synaptic_flow_diagram(ui: &mut Ui, axis: &Value) {
                 u.contribution,
                 max_fiber_mag,
                 true,
-                1.0_f32,
+                spot_scale(conn, 1.0_f32),
                 pos_ink,
                 neg_ink,
                 p.muted,
@@ -2044,6 +2162,7 @@ fn synaptic_flow_diagram(ui: &mut Ui, axis: &Value) {
     }
     if let Some(ov_u_rect) = overflow_u_rect {
         let ov_contrib: f64 = overflow_units.iter().map(|u| u.contribution).sum();
+        let conn = matches!(hovered_node, Some(FlowHover::OverflowUnit | FlowHover::Output));
         paint_bezier_fiber(
             &painter,
             egui::pos2(ov_u_rect.right(), ov_u_rect.center().y),
@@ -2051,7 +2170,7 @@ fn synaptic_flow_diagram(ui: &mut Ui, axis: &Value) {
             ov_contrib,
             max_fiber_mag,
             ov_contrib.abs() >= 1e-9_f64,
-            0.80_f32,
+            spot_scale(conn, 0.80_f32),
             pos_ink,
             neg_ink,
             p.muted,
@@ -2600,13 +2719,14 @@ fn decomposition_waterfall(
                 ui.allocate_exact_size(egui::vec2(cue_w, 22.0_f32), egui::Sense::hover());
             let cue_fill = p
                 .panel
-                .lerp_to_gamma(amber_ink, if dark { 0.16_f32 } else { 0.10_f32 });
+                .lerp_to_gamma(p.ink(p.amber), if dark { 0.16_f32 } else { 0.10_f32 });
+            let cue_ink = p.ink_on(p.amber, cue_fill);
             let cue_painter = ui.painter();
             cue_painter.rect(
                 cue_rect,
                 egui::CornerRadius::same(6),
                 cue_fill,
-                Stroke::new(0.9_f32, amber_ink.gamma_multiply(0.55_f32)),
+                Stroke::new(0.9_f32, cue_ink.gamma_multiply(0.55_f32)),
                 egui::StrokeKind::Inside,
             );
             cue_painter.text(
@@ -2618,7 +2738,7 @@ fn decomposition_waterfall(
                     "● tanh sat."
                 },
                 FontId::monospace(10.0_f32),
-                amber_ink,
+                cue_ink,
             );
             cue_resp.on_hover_text(if tanh_at_limit {
                 format!(

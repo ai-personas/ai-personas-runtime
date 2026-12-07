@@ -32,6 +32,8 @@ pub(super) fn identify(header: &[u8], ext: &str, file: &File) -> String {
         }
     } else if header.get(257..262) == Some(b"ustar") {
         "tar"
+    } else if crate::desktop::renderers::probe::is_bmp_magic(header) {
+        "bmp"
     } else if let Some((_, kind)) = [
         (&b"\x89PNG\r\n\x1a\n"[..], "png"),
         (b"\xff\xd8\xff", "jpeg"),
@@ -48,7 +50,6 @@ pub(super) fn identify(header: &[u8], ext: &str, file: &File) -> String {
         (b"DDS ", "dds"),
         (b"farbfeld", "ff"),
         (b"#?RADIANCE", "hdr"),
-        (b"BM", "bmp"),
         (b"\0asm", "wasm"),
         (b"glTF", "glb"),
         (b"MThd", "mid"),
@@ -92,7 +93,9 @@ fn sniff_text<'a>(start: &[u8], ext: &'a str) -> &'a str {
     if start.starts_with(b"{")
         && (generic(ext) || matches!(ext, "json" | "txt" | "ipynb" | "gbrjob" | "kicad_pro"))
     {
-        if raw.contains("\"nbformat\"") && raw.contains("\"cells\"") {
+        if (ext == "ipynb" && raw.contains("\"nbformat\""))
+            || crate::desktop::renderers::probe::is_top_level_notebook_json(raw.trim_start())
+        {
             return "ipynb";
         }
         if raw.contains("\"Header\"")

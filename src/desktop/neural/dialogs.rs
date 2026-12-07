@@ -291,6 +291,23 @@ impl Dialog {
             },
         }
     }
+
+    fn is_clean_for_scrim_dismiss(&self) -> bool {
+        match self {
+            Self::Settings(form) => form.is_clean(),
+            Self::Activity { text, sources, .. } => {
+                text.trim().is_empty() && sources.files.is_empty()
+            }
+            Self::Participation { text, sources, .. } => {
+                text.trim().is_empty() && sources.files.is_empty()
+            }
+            Self::Persona { name, seed, .. } => name.trim().is_empty() && seed.trim().is_empty(),
+            Self::ActivityState { reason, .. } => reason.trim().is_empty(),
+            Self::Resume(form) => form.is_clean(),
+            Self::ResumeAll(form) => form.is_clean(),
+            Self::Amendment(_) | Self::Review(_) | Self::Agreement(_) | Self::Render(_) => false,
+        }
+    }
 }
 
 // Same submission, same receipt. Changes to the terms, verdict or other
@@ -322,13 +339,13 @@ fn consume_submit_shortcut(ui: &Ui, app: &App, enabled: bool) -> bool {
         && ui.input_mut(|i| i.consume_shortcut(&SUBMIT_SHORTCUT))
 }
 
-fn multiline(ui: &mut Ui, value: &mut String, hint: &str) {
+fn multiline(ui: &mut Ui, value: &mut String, hint: &str) -> egui::Response {
     ui.add(
         egui::TextEdit::multiline(value)
             .hint_text(hint)
             .desired_rows(4)
             .desired_width(f32::INFINITY),
-    );
+    )
 }
 
 /// Human operator emblem strictly using `Icon::People` inside a studio squircle housing.
@@ -670,17 +687,32 @@ impl App {
         let dark = ctx.style().visuals.dark_mode;
         let pal = theme::Palette::new(dark);
         let chrome = draft.chrome(pal);
+        const MODAL_FRAME_MARGIN: i8 = 12;
+        let frame_pad = f32::from(MODAL_FRAME_MARGIN) * 2.0_f32 + 2.0_f32;
         let bounds = ctx.content_rect();
         let invitation = matches!(draft, Dialog::Activity { .. });
-        let max_w = (bounds.width() - 48.0_f32).max(1.0_f32);
-        let max_content_h = (bounds.height() - 104.0_f32).max(140.0_f32);
-        let footer_reserve = 56.0_f32
+        let max_w = (bounds.width() - 28.0_f32).max(1.0_f32);
+        let max_outer_h = (bounds.height() - 48.0_f32)
+            .max((bounds.height() - 16.0_f32).min(160.0_f32))
+            .max(120.0_f32);
+        let max_content_h = (max_outer_h - frame_pad).max(96.0_f32);
+        let footer_reserve = 60.0_f32
             + if invitation { 58.0_f32 } else { 0.0_f32 }
             + if self.submitting_dialog { 28.0_f32 } else { 0.0_f32 }
             + if self.error.is_some() { 52.0_f32 } else { 0.0_f32 };
-        let scroll_max_h = (max_content_h - 58.0_f32 - footer_reserve).max(96.0_f32);
+        let scroll_max_h = (max_content_h - 62.0_f32 - footer_reserve).max(72.0_f32);
         let initial_w = chrome.default_w.min(max_w);
-        let initial_h = chrome.default_h.min(max_content_h);
+        let initial_h = if matches!(draft, Dialog::Settings(_)) {
+            max_content_h
+        } else {
+            chrome.default_h.min(max_content_h)
+        };
+
+        let bounds_key = (bounds.width().round() as i32, bounds.height().round() as i32);
+        let bounds_mem_id = egui::Id::new(("studio-dialog-bounds", chrome.window_id));
+        let prev_bounds = ctx.data(|d| d.get_temp::<(i32, i32)>(bounds_mem_id));
+        let recenter = fresh || prev_bounds != Some(bounds_key);
+        ctx.data_mut(|d| d.insert_temp(bounds_mem_id, bounds_key));
 
         let title: String = if max_w < 360.0_f32 {
             match &draft {
@@ -712,7 +744,7 @@ impl App {
 
         let scrim_id = egui::Id::new("studio-dialog-scrim");
         let win_id = egui::Id::new(chrome.window_id);
-        let _scrim_resp = design::backdrop_scrim(ctx, scrim_id, egui::Order::Foreground);
+        let scrim_resp = design::backdrop_scrim(ctx, scrim_id, egui::Order::Foreground);
         ctx.set_sublayer(
             egui::LayerId::new(egui::Order::Foreground, scrim_id),
             egui::LayerId::new(egui::Order::Foreground, win_id),
@@ -725,13 +757,14 @@ impl App {
                 pal.border.lerp_to_gamma(pal.muted, 0.25_f32),
             ))
             .corner_radius(egui::CornerRadius::same(9))
-            .inner_margin(egui::Margin::same(12))
+            .inner_margin(egui::Margin::same(MODAL_FRAME_MARGIN))
             .shadow(pal.elevated_shadow());
 
         struct FooterState {
             primary_label: Option<String>,
             primary_enabled: bool,
             primary_danger: bool,
+            primary_hover: Option<String>,
             secondary_label: Option<&'static str>,
             secondary_enabled: bool,
             shortcut_hint: Option<&'static str>,
@@ -744,6 +777,7 @@ impl App {
             primary_label: None,
             primary_enabled: false,
             primary_danger: false,
+            primary_hover: None,
             secondary_label: None,
             secondary_enabled: false,
             shortcut_hint: None,
@@ -753,7 +787,15 @@ impl App {
             cancel_label: "Cancel",
         };
 
-        egui::Window::new(title.as_str())
+        let outer_w = (initial_w + frame_pad).min(bounds.width());
+        let outer_h = (initial_h + frame_pad).min(max_outer_h);
+        let centered_x = (bounds.center().x - outer_w * 0.5_f32).max(bounds.left());
+        let max_y = (bounds.bottom() - 16.0_f32 - outer_h).max(bounds.top() + 8.0_f32);
+        let centered_y = (bounds.center().y - outer_h * 0.5_f32)
+            .min(max_y)
+            .max(bounds.top() + 8.0_f32);
+        let centered_pos = egui::pos2(centered_x, centered_y);
+        let mut window = egui::Window::new(title.as_str())
             .id(win_id)
             .order(egui::Order::Foreground)
             .title_bar(false)
@@ -762,11 +804,14 @@ impl App {
             .constrain_to(bounds)
             .min_width(1.0_f32)
             .max_size(egui::vec2(max_w, max_content_h))
-            .default_pos(bounds.center() - egui::vec2(initial_w, initial_h) * 0.5_f32)
+            .default_pos(centered_pos)
             .default_width(initial_w)
             .default_height(initial_h)
-            .resizable(true)
-            .show(ctx, |ui| {
+            .resizable(true);
+        if recenter {
+            window = window.current_pos(centered_pos);
+        }
+        window.show(ctx, |ui| {
                 let p = theme::palette(ui);
                 let show_badge = ui.available_width() >= 270.0_f32;
                 let hdr = egui::Frame::new()
@@ -844,9 +889,28 @@ impl App {
                 );
                 ui.add_space(8.0_f32);
 
-                dialog_contents(ui, true, scroll_identity, fresh, scroll_max_h, |ui| {
+                let body_max_h = (ui.available_height() - footer_reserve)
+                    .min(scroll_max_h)
+                    .max(72.0_f32);
+                dialog_contents(ui, true, scroll_identity, fresh, body_max_h, |ui| {
                     if let Dialog::Settings(form) = &mut draft {
-                        command = self.workspace_settings(ui, ctx, form);
+                        let outcome = self.workspace_settings(ui, ctx, form);
+                        command = outcome.immediate_command;
+                        if let Some(archive) = outcome.backup_path {
+                            self.command(ctx, Command::Backup { archive });
+                        }
+                        let settings_shortcut = consume_submit_shortcut(
+                            ui,
+                            self,
+                            outcome.primary_label.is_some() && outcome.primary_enabled,
+                        );
+                        footer.primary_label = outcome.primary_label;
+                        footer.primary_enabled = outcome.primary_enabled;
+                        footer.primary_hover = outcome.primary_hover;
+                        if footer.primary_label.is_some() {
+                            footer.shortcut_hint = Some("to apply");
+                            footer.shortcut_submit = settings_shortcut;
+                        }
                         footer.cancel_label = "Close";
                     } else {
                         ui.add_enabled_ui(!self.busy, |ui| match &mut draft {
@@ -866,6 +930,7 @@ impl App {
                                 roster,
                                 sources,
                                 edition.as_ref(),
+                                fresh,
                             );
                             footer.primary_label = Some(inv.action.to_owned());
                             footer.primary_enabled = inv.eligible;
@@ -1026,12 +1091,16 @@ impl App {
                             }
                             ui.add_space(6.0_f32);
                             let name_label = ui.strong("Persona name");
-                            ui.add(
-                                egui::TextEdit::singleline(name)
-                                    .hint_text("Name this persona…")
-                                    .desired_width(f32::INFINITY),
-                            )
-                            .labelled_by(name_label.id);
+                            let name_resp = ui
+                                .add(
+                                    egui::TextEdit::singleline(name)
+                                        .hint_text("Name this persona…")
+                                        .desired_width(f32::INFINITY),
+                                )
+                                .labelled_by(name_label.id);
+                            if fresh {
+                                name_resp.request_focus();
+                            }
                             ui.add_space(5.0_f32);
                             let char_label = ui.strong("Starting character");
                             ui.add(
@@ -1149,7 +1218,10 @@ impl App {
                             ui.strong("Reason");
                             let shortcut_submit =
                                 consume_submit_shortcut(ui, self, !reason.trim().is_empty());
-                            multiline(ui, reason, "Reason for this change…");
+                            let reason_resp = multiline(ui, reason, "Reason for this change…");
+                            if fresh {
+                                reason_resp.request_focus();
+                            }
                             footer.primary_label = Some(
                                 if *reopen {
                                     "Reopen activity"
@@ -1288,7 +1360,10 @@ impl App {
                                 && !person.is_empty();
                             let shortcut_submit =
                                 consume_submit_shortcut(ui, self, can_submit_shortcut);
-                            multiline(ui, text, hint);
+                            let msg_resp = multiline(ui, text, hint);
+                            if fresh {
+                                msg_resp.request_focus();
+                            }
                             if *action == Action::Message {
                                 sources.picker.show(ui, &mut sources.files);
                             }
@@ -1311,7 +1386,7 @@ impl App {
                             footer.shortcut_submit = st.shortcut_submit;
                         }
                         Dialog::Resume(form) => {
-                            let st = form.show_body(ui, self);
+                            let st = form.show_body(ui, self, fresh);
                             if st.has_target {
                                 footer.primary_label = Some("Request decision".to_owned());
                                 footer.primary_enabled = st.can_submit;
@@ -1322,7 +1397,7 @@ impl App {
                             }
                         }
                         Dialog::ResumeAll(form) => {
-                            let st = form.show_body(ui, self);
+                            let st = form.show_body(ui, self, fresh);
                             if let Some(confirm) = st.confirm_label {
                                 footer.primary_label = Some(confirm);
                                 footer.primary_enabled = st.can_submit;
@@ -1355,7 +1430,7 @@ impl App {
                 if self.submitting_dialog {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 7.0_f32;
-                        ui.add(egui::Spinner::new().size(13.0_f32));
+                        design::inline_calm_spinner(ui, 13.0_f32, p.accent);
                         let submitting_text = match &draft {
                             Dialog::Render(_) => "Running compiler…",
                             Dialog::Settings(_) => ctx
@@ -1387,11 +1462,14 @@ impl App {
                         if let Some(label) = footer.primary_label.as_deref() {
                             let enabled = !self.busy && footer.primary_enabled;
                             ui.add_enabled_ui(enabled, |ui| {
-                                let resp = if footer.primary_danger {
+                                let mut resp = if footer.primary_danger {
                                     theme::danger_btn(ui, label)
                                 } else {
                                     theme::primary_btn(ui, label)
                                 };
+                                if let Some(tip) = footer.primary_hover.as_deref() {
+                                    resp = resp.on_hover_text(tip);
+                                }
                                 if resp.clicked() {
                                     primary_clicked = true;
                                 }
@@ -1441,7 +1519,7 @@ impl App {
                 });
 
                 if !self.busy && (footer.shortcut_submit || primary_clicked || secondary_clicked) {
-                    match &draft {
+                    match &mut draft {
                         Dialog::Activity {
                             social,
                             text,
@@ -1541,10 +1619,10 @@ impl App {
                             start_workspace = form.start_runner_now;
                             command = form.build_command();
                         }
-                        Dialog::Review(_)
-                        | Dialog::Agreement(_)
-                        | Dialog::Settings(_)
-                        | Dialog::Render(_) => {}
+                        Dialog::Settings(form) => {
+                            command = form.submit_primary(ctx, self);
+                        }
+                        Dialog::Review(_) | Dialog::Agreement(_) | Dialog::Render(_) => {}
                     }
                 }
             });
@@ -1554,7 +1632,8 @@ impl App {
             && !egui::Popup::is_any_open(ctx)
             && ctx.memory(|m| m.top_modal_layer().is_none())
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-        if !self.busy && (close_clicked || escape_pressed) {
+        let scrim_dismiss = scrim_resp.clicked() && draft.is_clean_for_scrim_dismiss();
+        if !self.busy && (close_clicked || escape_pressed || scrim_dismiss) {
             open = false;
         }
         if open {
@@ -1704,7 +1783,7 @@ impl App {
         ui: &mut Ui,
         ctx: &egui::Context,
         connection: &mut connection::Form,
-    ) -> Option<Command> {
+    ) -> connection::SettingsBodyOutcome {
         modal_plate(ui, Some(theme::ACCENT), |ui| {
             let p = theme::palette(ui);
             ui.horizontal(|ui| {
@@ -1739,7 +1818,7 @@ impl App {
         });
         ui.add_space(8.0_f32);
 
-        let command = connection.show(ui, self);
+        let outcome = connection.show_body(ui, self);
         ui.add_space(8.0_f32);
 
         modal_plate(ui, None, |ui| {
@@ -1803,10 +1882,6 @@ impl App {
                     theme::apply(ctx, self.layout.dark, self.layout.scale);
                     self.save_layout();
                 }
-                if ui.small_button("Save layout").clicked() {
-                    self.save_layout();
-                    self.notice = "Workspace layout saved".into();
-                }
             });
         });
         ui.add_space(8.0_f32);
@@ -1814,24 +1889,23 @@ impl App {
         modal_plate(ui, None, |ui| {
             let p = theme::palette(ui);
             let wide = ui.available_width() >= 380.0_f32;
+            let backup_label = if connection.is_picking_backup() {
+                "Choosing…"
+            } else {
+                "Back up workspace…"
+            };
             if wide {
                 ui.horizontal(|ui| {
                     ui.label(design::caption("Workspace location", p.muted));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add_enabled(
-                                !self.busy,
-                                egui::Button::new("Back up workspace…").small(),
+                                !self.busy && !connection.is_picking_backup(),
+                                egui::Button::new(backup_label).small(),
                             )
                             .clicked()
                         {
-                            if let Some(archive) = rfd::FileDialog::new()
-                                .set_title("Save workspace archive")
-                                .set_file_name("personas-workspace.sqlite")
-                                .save_file()
-                            {
-                                self.command(ctx, Command::Backup { archive });
-                            }
+                            connection.pick_backup_archive(ctx);
                         }
                         if ui.small_button("Copy location").clicked() {
                             ctx.copy_text(self.root.display().to_string());
@@ -1845,16 +1919,13 @@ impl App {
                         ctx.copy_text(self.root.display().to_string());
                     }
                     if ui
-                        .add_enabled(!self.busy, egui::Button::new("Back up workspace…").small())
+                        .add_enabled(
+                            !self.busy && !connection.is_picking_backup(),
+                            egui::Button::new(backup_label).small(),
+                        )
                         .clicked()
                     {
-                        if let Some(archive) = rfd::FileDialog::new()
-                            .set_title("Save workspace archive")
-                            .set_file_name("personas-workspace.sqlite")
-                            .save_file()
-                        {
-                            self.command(ctx, Command::Backup { archive });
-                        }
+                        connection.pick_backup_archive(ctx);
                     }
                 });
             }
@@ -1869,6 +1940,6 @@ impl App {
                 .wrap(),
             );
         });
-        command
+        outcome
     }
 }

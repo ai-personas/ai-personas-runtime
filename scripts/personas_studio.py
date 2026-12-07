@@ -56,13 +56,15 @@ def remember_workspace(root):
     recent.mkdir(mode=0o700, parents=True, exist_ok=True)
     root = root.resolve()
     key = hashlib.sha256(os.fsencode(root)).hexdigest()
-    with tempfile.NamedTemporaryFile(dir=recent, delete=False) as stage:
-        temporary = Path(stage.name)
-        try:
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=recent, delete=False) as stage:
+            temporary = Path(stage.name)
             stage.write(json.dumps(str(root)).encode("utf-8"))
             stage.flush()
-            os.replace(temporary, recent / (key + ".json"))
-        finally:
+        os.replace(temporary, recent / (key + ".json"))
+    finally:
+        if temporary is not None:
             temporary.unlink(missing_ok=True)
 
 

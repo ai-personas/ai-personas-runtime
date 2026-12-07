@@ -46,11 +46,11 @@ fn convert(schema: &mut Value) -> Option<()> {
     // Do not silently narrow a future open-ended interface. Such a contract
     // continues to use JSON-object transport and complete native validation.
     if object.keys().any(|key| !matches!(key.as_str(),
-        "$schema" | "$comment" | "$defs" | "$ref" | "title" | "description"
+        "$schema" | "$comment" | "$defs" | "definitions" | "$ref" | "title" | "description"
         | "type" | "properties" | "required" | "additionalProperties" | "items"
         | "oneOf" | "anyOf" | "const" | "enum" | "default" | "format"
-        | "minimum" | "maximum" | "minItems" | "maxItems" | "minLength"
-        | "maxLength" | "uniqueItems"))
+        | "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" | "multipleOf"
+        | "minItems" | "maxItems" | "minLength" | "maxLength" | "pattern" | "uniqueItems"))
     {
         return None;
     }
@@ -71,7 +71,23 @@ fn convert(schema: &mut Value) -> Option<()> {
         }
         object.insert("anyOf".into(), variants);
     }
-    for key in ["$schema", "$comment", "title", "default", "minLength", "maxLength", "uniqueItems"] {
+    for key in [
+        "$schema",
+        "$comment",
+        "title",
+        "default",
+        "minLength",
+        "maxLength",
+        "pattern",
+        "uniqueItems",
+        "minItems",
+        "maxItems",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+    ] {
         object.remove(key);
     }
     // The provider rejects annotations beside a reference. The prompt keeps
@@ -80,10 +96,28 @@ fn convert(schema: &mut Value) -> Option<()> {
         object.remove("description");
         if object.len() != 1 { return None; }
     }
-    // Schemars emits Rust integer-width annotations, not provider formats.
-    // The integer type, numeric bounds and native integer parsing remain.
+    // Schemars emits Rust numeric-width annotations, not provider formats.
+    // The integer/number type and native parsing/range checks remain authoritative.
     if let Some(format) = object.remove("format") {
-        if !matches!(format.as_str(), Some("uint32" | "uint64")) { return None; }
+        if !matches!(
+            format.as_str(),
+            Some(
+                "uint8"
+                    | "uint16"
+                    | "uint32"
+                    | "uint64"
+                    | "uint"
+                    | "int8"
+                    | "int16"
+                    | "int32"
+                    | "int64"
+                    | "int"
+                    | "float"
+                    | "double"
+            )
+        ) {
+            return None;
+        }
     }
     if let Some(constant) = object.remove("const") {
         if object.contains_key("enum") { return None; }
@@ -97,8 +131,10 @@ fn convert(schema: &mut Value) -> Option<()> {
         let required = properties.keys().cloned().map(Value::String).collect();
         object.insert("required".into(), Value::Array(required));
     }
-    if let Some(definitions) = object.get_mut("$defs") {
-        for value in definitions.as_object_mut()?.values_mut() { convert(value)?; }
+    for def_key in ["$defs", "definitions"] {
+        if let Some(definitions) = object.get_mut(def_key) {
+            for value in definitions.as_object_mut()?.values_mut() { convert(value)?; }
+        }
     }
     if let Some(variants) = object.get_mut("anyOf") {
         for value in variants.as_array_mut()? { convert(value)?; }

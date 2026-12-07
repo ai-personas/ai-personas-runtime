@@ -43,7 +43,10 @@ impl Store {
         let stage=tempfile::Builder::new().prefix(".personas-init-").tempdir_in(&root)?;
         let file=tempfile::NamedTempFile::new_in(stage.path())?;
         let mut db=Connection::open(file.path())?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;
+        // Initialize in DELETE mode so all pages flush directly into the main
+        // staged file without creating -wal/-shm sidecars that would be lost
+        // when persist_noclobber moves only the main file out of the tempdir.
+        db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;
             BEGIN IMMEDIATE;
             CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);
             INSERT INTO metadata VALUES('format','neural-runtime-v2');
@@ -51,14 +54,18 @@ impl Store {
             CREATE TABLE heads(kind TEXT NOT NULL,id TEXT NOT NULL,revision INTEGER NOT NULL,digest TEXT NOT NULL REFERENCES objects(digest),PRIMARY KEY(kind,id));
             CREATE TABLE versions(kind TEXT NOT NULL,id TEXT NOT NULL,revision INTEGER NOT NULL,digest TEXT NOT NULL REFERENCES objects(digest),invocation TEXT,created INTEGER NOT NULL,PRIMARY KEY(kind,id,revision));
             CREATE INDEX version_kind_invocation ON versions(kind,invocation);
+            CREATE INDEX versions_kind_created ON versions(kind,created DESC);
             CREATE TABLE events(seq INTEGER PRIMARY KEY AUTOINCREMENT,work TEXT NOT NULL,actor TEXT NOT NULL,target TEXT NOT NULL,kind TEXT NOT NULL,digest TEXT NOT NULL REFERENCES objects(digest),invocation TEXT,created INTEGER NOT NULL);
             CREATE INDEX event_delivery ON events(work,target,seq);
             CREATE INDEX event_invocation_kind ON events(invocation,kind);
+            CREATE INDEX events_kind_seq ON events(kind,seq);
             CREATE TABLE invocations(id TEXT PRIMARY KEY,work TEXT NOT NULL,actor TEXT NOT NULL,state TEXT NOT NULL,snapshot TEXT NOT NULL REFERENCES objects(digest),response TEXT REFERENCES objects(digest),receipt TEXT REFERENCES objects(digest),created INTEGER NOT NULL,updated INTEGER NOT NULL);
             CREATE UNIQUE INDEX one_decision_authority ON invocations(actor) WHERE state IN ('prepared','dispatched','responded');
             CREATE INDEX invocation_work ON invocations(work,created);
             CREATE INDEX invocation_actor_state ON invocations(actor,state,updated);
             CREATE INDEX invocation_state_updated ON invocations(state,updated);
+            CREATE INDEX invocations_updated ON invocations(updated);
+            CREATE INDEX invocations_actor_updated ON invocations(actor,updated DESC);
             CREATE TABLE outbox(id TEXT PRIMARY KEY,invocation TEXT NOT NULL REFERENCES invocations(id),ordinal INTEGER NOT NULL,work TEXT NOT NULL,actor TEXT NOT NULL,operation TEXT NOT NULL REFERENCES objects(digest),state TEXT NOT NULL,result TEXT REFERENCES objects(digest),UNIQUE(invocation,ordinal));
             CREATE INDEX pending_outbox ON outbox(state,invocation,ordinal);
             CREATE INDEX outbox_invocation ON outbox(invocation,ordinal);
@@ -79,12 +86,14 @@ impl Store {
 
     pub fn open(root: &Path) -> Result<Self> {
         let root = root.canonicalize()?;
-        let db = Connection::open_with_flags(
+        let mut db = Connection::open_with_flags(
             root.join("neural.sqlite"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
         )?;
         db.busy_timeout(std::time::Duration::from_secs(30))?;
-        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
+        db.execute_batch(
+            "PRAGMA trusted_schema = OFF; PRAGMA journal_size_limit = 67108864; PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;",
+        )?;
         let format: String =
             db.query_row("SELECT value FROM metadata WHERE key='format'", [], |r| {
                 r.get(0)
@@ -93,8 +102,15 @@ impl Store {
             return Err(failure("unsupported neural runtime format"));
         }
         let journal_mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        let journal_mode = if journal_mode.eq_ignore_ascii_case("wal") {
+            journal_mode
+        } else {
+            db.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?
+        };
         if !journal_mode.eq_ignore_ascii_case("wal") {
-            db.execute_batch("PRAGMA journal_mode=WAL;")?;
+            return Err(failure(format!(
+                "SQLite WAL journal mode is required, but database reported '{journal_mode}'"
+            )));
         }
         let indexed: i64 = db.query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN (
@@ -102,19 +118,29 @@ impl Store {
                 'event_invocation_kind',
                 'invocation_state_updated',
                 'version_kind_invocation',
-                'outbox_invocation'
+                'outbox_invocation',
+                'events_kind_seq',
+                'invocations_updated',
+                'invocations_actor_updated',
+                'versions_kind_created'
             )",
             [],
             |r| r.get(0),
         )?;
-        if indexed < 5 {
-            db.execute_batch(
+        if indexed < 9 {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute_batch(
                 "CREATE INDEX IF NOT EXISTS invocation_actor_state ON invocations(actor,state,updated);
                  CREATE INDEX IF NOT EXISTS event_invocation_kind ON events(invocation,kind);
                  CREATE INDEX IF NOT EXISTS invocation_state_updated ON invocations(state,updated);
                  CREATE INDEX IF NOT EXISTS version_kind_invocation ON versions(kind,invocation);
-                 CREATE INDEX IF NOT EXISTS outbox_invocation ON outbox(invocation,ordinal);",
+                 CREATE INDEX IF NOT EXISTS outbox_invocation ON outbox(invocation,ordinal);
+                 CREATE INDEX IF NOT EXISTS events_kind_seq ON events(kind, seq);
+                 CREATE INDEX IF NOT EXISTS invocations_updated ON invocations(updated);
+                 CREATE INDEX IF NOT EXISTS invocations_actor_updated ON invocations(actor, updated DESC);
+                 CREATE INDEX IF NOT EXISTS versions_kind_created ON versions(kind, created DESC);",
             )?;
+            tx.commit()?;
         }
         Ok(Self { root, db })
     }
@@ -144,6 +170,18 @@ impl Store {
     pub fn status(&mut self) -> Result<Value> {
         self.snapshot(|db| status(db))
     }
+
+    pub fn checkpoint_passive(&self) -> Result<()> {
+        self.db
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))?;
+        Ok(())
+    }
+
+    pub fn checkpoint_truncate(&self) -> Result<()> {
+        self.db
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        Ok(())
+    }
 }
 
 /// An operator inspection needs neither a writable database nor a runner lock.
@@ -152,7 +190,7 @@ impl Store {
 pub fn open_inspection(root: &Path) -> Result<Connection> {
     let db = Connection::open_with_flags(root.join("neural.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
-    db.execute_batch("BEGIN DEFERRED")?;
+    db.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA query_only = ON; BEGIN DEFERRED;")?;
     let format: String = db.query_row("SELECT value FROM metadata WHERE key='format'", [], |row| row.get(0))?;
     if format != "neural-runtime-v2" { return Err(failure("Unsupported workspace format")); }
     Ok(db)
@@ -767,6 +805,14 @@ fn matching_event<S: AsRef<str>>(db:&Connection, work:&str, actor:&str, after:i6
                 | "decision_rejected"
                 | "control_changed"
                 | "inference_recovery_scheduled"
+                | "provider_failure"
+                | "context_recovery_scheduled"
+                | "output_recovery_scheduled"
+                | "character_input_unverified"
+                | "recovered_invocation"
+                | "runner_failure"
+                | "activity_execution_ended"
+                | "uncertain_effect"
         );
         if (kinds.is_empty() && !runtime_bookkeeping) || kinds.iter().any(|requested| {
             let requested = requested.as_ref();

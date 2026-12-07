@@ -55,17 +55,9 @@ pub fn is_pdf(bytes: &[u8]) -> bool {
 fn executable(name: &str) -> Result<PathBuf, RenderError> {
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path).filter(|dir| dir.is_absolute()) {
-            let path = dir.join(name);
-            if let Ok(metadata) = path.metadata() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    if metadata.permissions().mode() & 0o111 == 0 {
-                        continue;
-                    }
-                }
-                if metadata.is_file() {
-                    return Ok(path);
+            for candidate in crate::platform::executable_candidates(&dir, name) {
+                if crate::platform::is_executable_file(&candidate) {
+                    return Ok(candidate);
                 }
             }
         }
@@ -102,19 +94,75 @@ fn tail(mut pipe: impl Read) -> io::Result<Vec<u8>> {
 }
 
 #[cfg(target_os = "linux")]
+const fn expected_audit_arch() -> Option<u32> {
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    {
+        Some(0xC000_003E)
+    }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        Some(0xC000_00B7)
+    }
+    #[cfg(all(target_arch = "x86", target_endian = "little"))]
+    {
+        Some(0x4000_0003)
+    }
+    #[cfg(all(target_arch = "arm", target_endian = "little"))]
+    {
+        Some(0x4000_0028)
+    }
+    #[cfg(all(target_arch = "riscv64", target_endian = "little"))]
+    {
+        Some(0xC000_00F3)
+    }
+    #[cfg(all(target_arch = "powerpc64", target_endian = "little"))]
+    {
+        Some(0xC000_0015)
+    }
+    #[cfg(all(target_arch = "s390x", target_endian = "big"))]
+    {
+        Some(0x8000_0016)
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_endian = "little"),
+        all(target_arch = "aarch64", target_endian = "little"),
+        all(target_arch = "x86", target_endian = "little"),
+        all(target_arch = "arm", target_endian = "little"),
+        all(target_arch = "riscv64", target_endian = "little"),
+        all(target_arch = "powerpc64", target_endian = "little"),
+        all(target_arch = "s390x", target_endian = "big"),
+    )))]
+    {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn deny_network(command: &mut Command) {
     use std::os::unix::process::CommandExt;
-    // The input PDF never supplies an executable or URI. Also deny outbound
-    // sockets in the renderer, including when the installer uses a PATH wrapper.
+    const SECCOMP_DATA_NR_OFFSET: u32 = 0;
+    const SECCOMP_DATA_ARCH_OFFSET: u32 = 4;
+    let Some(expected_arch) = expected_audit_arch() else {
+        return;
+    };
+    // The input PDF never supplies an executable or URI. Verify seccomp_data.arch
+    // (blocking foreign-ABI syscall confusion) and deny socket/socketpair/connect/sendto
+    // in the renderer, including when the installer uses a PATH wrapper.
     let ins = |code: u16, jt, jf, k| libc::sock_filter { code, jt, jf, k };
     let ld = (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16;
     let eq = (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16;
     let ret = (libc::BPF_RET | libc::BPF_K) as u16;
+    let eperm = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
     let filter = [
-        ins(ld, 0, 0, 0),
-        ins(eq, 1, 0, libc::SYS_socket as u32),
-        ins(eq, 0, 1, libc::SYS_connect as u32),
-        ins(ret, 0, 0, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32),
+        ins(ld, 0, 0, SECCOMP_DATA_ARCH_OFFSET),
+        ins(eq, 1, 0, expected_arch),
+        ins(ret, 0, 0, eperm),
+        ins(ld, 0, 0, SECCOMP_DATA_NR_OFFSET),
+        ins(eq, 3, 0, libc::SYS_socket as u32),
+        ins(eq, 2, 0, libc::SYS_socketpair as u32),
+        ins(eq, 1, 0, libc::SYS_connect as u32),
+        ins(eq, 0, 1, libc::SYS_sendto as u32),
+        ins(ret, 0, 0, eperm),
         ins(ret, 0, 0, libc::SECCOMP_RET_ALLOW),
     ];
     // SAFETY: only prctl and errno inspection run in the forked child. The BPF
@@ -153,16 +201,26 @@ fn run(
     let mut command = Command::new(executable(name)?);
     command
         .current_dir(folder)
-        .env_clear()
-        .env("LC_ALL", "C")
-        .env("XDG_CACHE_HOME", folder)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(path) = std::env::var_os("PATH") {
-        command.env("PATH", path);
+    #[cfg(windows)]
+    {
+        crate::platform::apply_clean_env(&mut command, folder, true);
+        command.env("LC_ALL", "C");
     }
+    #[cfg(not(windows))]
+    {
+        command
+            .env_clear()
+            .env("LC_ALL", "C")
+            .env("XDG_CACHE_HOME", folder);
+        if let Some(path) = std::env::var_os("PATH") {
+            command.env("PATH", path);
+        }
+    }
+    crate::platform::configure_no_window(&mut command);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -185,11 +243,13 @@ fn run(
                 result => {
                     // The unreaped child still owns the PID used for its group.
                     #[cfg(unix)]
-                    unsafe {
-                        libc::kill(-(child.id() as i32), libc::SIGKILL);
+                    if let Some(pid) = i32::try_from(child.id()).ok().filter(|&p| p > 1) {
+                        unsafe {
+                            libc::kill(-pid, libc::SIGKILL);
+                        }
                     }
                     #[cfg(not(unix))]
-                    let _ = child.kill();
+                    crate::platform::kill_process_tree(&mut child);
                     let _ = child.wait();
                     break Err(result.err().map_or_else(
                         || RenderError::new("PDF rendering was cancelled"),

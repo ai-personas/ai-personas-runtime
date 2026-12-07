@@ -212,6 +212,19 @@ impl RenderInput {
         })
     }
 
+    pub fn effective_max_bytes(
+        &self,
+        desc_max: Option<u64>,
+        profile: RenderProfile,
+    ) -> Option<u64> {
+        match (desc_max, profile.max_bytes()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
     pub fn read_bytes_capped(&self, max_bytes: u64) -> Result<(Vec<u8>, bool), String> {
         if let Some(buf) = &self.bytes {
             let cap = (max_bytes as usize).min(buf.len());
@@ -255,6 +268,55 @@ impl RenderInput {
     }
 }
 
+fn looks_like_text_bytes(sample: &[u8]) -> bool {
+    if sample.contains(&0) {
+        return false;
+    }
+    let ctrl = sample
+        .iter()
+        .filter(|&&b| matches!(b, 1..=7 | 14..=26 | 28..=31 | 127))
+        .count();
+    ctrl == 0 || (sample.len() >= 50 && ctrl * 50 < sample.len())
+}
+
+fn decode_latin1_fallback(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        let ch = match b {
+            0x80 => '\u{20AC}',
+            0x82 => '\u{201A}',
+            0x83 => '\u{0192}',
+            0x84 => '\u{201E}',
+            0x85 => '\u{2026}',
+            0x86 => '\u{2020}',
+            0x87 => '\u{2021}',
+            0x88 => '\u{02C6}',
+            0x89 => '\u{2030}',
+            0x8A => '\u{0160}',
+            0x8B => '\u{2039}',
+            0x8C => '\u{0152}',
+            0x8E => '\u{017D}',
+            0x91 => '\u{2018}',
+            0x92 => '\u{2019}',
+            0x93 => '\u{201C}',
+            0x94 => '\u{201D}',
+            0x95 => '\u{2022}',
+            0x96 => '\u{2013}',
+            0x97 => '\u{2014}',
+            0x98 => '\u{02DC}',
+            0x99 => '\u{2122}',
+            0x9A => '\u{0161}',
+            0x9B => '\u{203A}',
+            0x9C => '\u{0153}',
+            0x9E => '\u{017E}',
+            0x9F => '\u{0178}',
+            _ => char::from(b),
+        };
+        out.push(ch);
+    }
+    out
+}
+
 fn decode_text_vec(raw: Vec<u8>) -> Option<String> {
     if raw.starts_with(&[0xff, 0xfe])
         || raw.starts_with(&[0xfe, 0xff])
@@ -262,16 +324,13 @@ fn decode_text_vec(raw: Vec<u8>) -> Option<String> {
     {
         return decode_text_bytes(&raw);
     }
-    if raw
-        .iter()
-        .take(4096)
-        .any(|b| matches!(b, 0..=7 | 14..=26 | 28..=31 | 127))
-    {
+    let sample = &raw[..raw.len().min(4096)];
+    if !looks_like_text_bytes(sample) {
         return None;
     }
     match String::from_utf8(raw) {
         Ok(s) => Some(s),
-        Err(e) => Some(String::from_utf8_lossy(e.as_bytes()).into_owned()),
+        Err(e) => Some(decode_latin1_fallback(e.as_bytes())),
     }
 }
 
@@ -295,16 +354,13 @@ pub fn decode_text_bytes(bytes: &[u8]) -> Option<String> {
         return Some(String::from_utf16_lossy(&units));
     }
     let body = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
-    if body
-        .iter()
-        .take(4096)
-        .any(|b| matches!(b, 0..=7 | 14..=26 | 28..=31 | 127))
-    {
+    let sample = &body[..body.len().min(4096)];
+    if !looks_like_text_bytes(sample) {
         return None;
     }
     match std::str::from_utf8(body) {
         Ok(s) => Some(s.to_owned()),
-        Err(_) => Some(String::from_utf8_lossy(body).into_owned()),
+        Err(_) => Some(decode_latin1_fallback(body)),
     }
 }
 
@@ -331,6 +387,11 @@ pub trait FileRenderer: Send + Sync {
     fn descriptor(&self) -> &RendererDescriptor;
     fn score(&self, probe: &FileProbe, profile: RenderProfile) -> Option<i16>;
     fn render(&self, input: &RenderInput) -> Result<Box<dyn RenderedView>, String>;
+    /// Returns `true` for renderers that spawn external subprocesses (plugins,
+    /// `ffmpeg`, etc.) and therefore must never block the UI thread synchronously.
+    fn runs_external_process(&self) -> bool {
+        false
+    }
 }
 
 pub struct RenderOutcome {
@@ -386,12 +447,19 @@ impl RendererRegistry {
 
     pub fn match_all(&self, probe: &FileProbe, profile: RenderProfile) -> Vec<RendererOffer> {
         let mut offers = Vec::with_capacity(4);
+        let profile_cap = profile.max_bytes();
         for renderer in &self.renderers {
             let desc = renderer.descriptor();
             if matches!(profile, RenderProfile::InlineBounded { .. }) && !desc.supports_inline {
                 continue;
             }
-            if let Some(limit) = desc.max_bytes {
+            let effective_cap = match (desc.max_bytes, profile_cap) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if let Some(limit) = effective_cap {
                 if probe.size > limit && desc.group != RendererGroup::Binary {
                     continue;
                 }
@@ -408,6 +476,13 @@ impl RendererRegistry {
         }
         offers.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.label.cmp(&b.label)));
         offers
+    }
+
+    pub fn is_external_renderer(&self, id: &str) -> bool {
+        self.renderers
+            .iter()
+            .find(|r| r.descriptor().id == id)
+            .is_some_and(|r| r.runs_external_process())
     }
 
     pub(crate) fn render_by_id(

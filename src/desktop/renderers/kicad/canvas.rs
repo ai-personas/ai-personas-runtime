@@ -3315,6 +3315,13 @@ impl KicadCanvasView {
         }
 
         // 3. Bottom-center translucent floating control dock (26px tall)
+        // Respects ViewerShell's bottom-right info micro-pill safe-zone width.
+        let safe = super::super::shell::hud_safe_zones(ui.ctx());
+        let br_reserve = if safe.bottom_right_width > 0.0_f32 {
+            safe.bottom_right_width + 8.0_f32
+        } else {
+            0.0_f32
+        };
         if rect.width() >= 220.0 && rect.height() >= 84.0 {
             let dock_h = 26.0_f32;
             let active_net = self.active_net_label();
@@ -3325,16 +3332,19 @@ impl KicadCanvasView {
                 + if active_net.is_some() { 136.0 } else { 0.0 }
                 + if has_find { 84.0 } else { 0.0 }
                 + if self.flip_bottom { 56.0 } else { 0.0 };
-            let max_avail_w = (rect.width() - HUD_INSET * 2.0).max(160.0);
+            let right_limit =
+                (rect.right() - HUD_INSET - br_reserve).max(rect.left() + HUD_INSET + 120.0);
+            let max_avail_w = (right_limit - (rect.left() + HUD_INSET)).max(120.0);
             let dock_w = est_w.min(max_avail_w);
             let ideal_left = rect.center().x - dock_w * 0.5;
-            // Nudge right gently if scale bar would overlap on narrow viewports
+            // Nudge right gently if scale bar would overlap on narrow viewports,
+            // while staying strictly left of ViewerShell's bottom-right info micro-pill.
             let left = ideal_left
                 .max(scale_bar_right + 8.0)
-                .min((rect.right() - HUD_INSET - dock_w).max(rect.left() + HUD_INSET));
+                .min((right_limit - dock_w).max(rect.left() + HUD_INSET));
             let dock_rect = Rect::from_min_size(
                 Pos2::new(left, rect.bottom() - HUD_INSET - dock_h),
-                Vec2::new((rect.right() - HUD_INSET - left).max(120.0), dock_h),
+                Vec2::new((right_limit - left).max(120.0), dock_h),
             );
             let pct = (self.zoom * 100.0).round().max(1.0) as u32;
             let dock_resp = ui.scope_builder(
@@ -3540,12 +3550,15 @@ impl KicadCanvasView {
             hud_rects.push(dock_resp.inner);
         }
 
-        // 4. Top-right floating inspector card (ONLY when an entity is selected)
+        // 4. Top-right floating inspector card (ONLY when an entity is selected;
+        // offsets cleanly underneath ViewerShell's top-right Find overlay when open).
         if let Some(sel) = self.selected {
+            let top_y = rect.top() + HUD_INSET + safe.top_right_inset;
             let cw = 264.0_f32.min((rect.width() - HUD_INSET * 2.0).max(160.0));
-            let ch = 290.0_f32.min((rect.height() - HUD_INSET * 2.0 - 44.0).max(120.0));
+            let avail_h = (rect.bottom() - top_y - HUD_INSET - 38.0).max(110.0);
+            let ch = 290.0_f32.min(avail_h);
             let card_rect = Rect::from_min_size(
-                Pos2::new(rect.right() - cw - HUD_INSET, rect.top() + HUD_INSET),
+                Pos2::new(rect.right() - cw - HUD_INSET, top_y),
                 Vec2::new(cw, ch),
             );
             let actual = self.show_inspector_card(
@@ -4347,11 +4360,14 @@ impl RenderedView for KicadCanvasView {
         }
 
         let mut response = ui.allocate_rect(rect, Sense::click_and_drag());
+        let safe_zones = super::super::shell::hud_safe_zones(ui.ctx());
         let inspector_card_rect = self.selected.map(|_| {
+            let top_y = rect.top() + HUD_INSET + safe_zones.top_right_inset;
             let cw = 264.0_f32.min((rect.width() - HUD_INSET * 2.0).max(160.0));
-            let ch = 290.0_f32.min((rect.height() - HUD_INSET * 2.0 - 44.0).max(120.0));
+            let avail_h = (rect.bottom() - top_y - HUD_INSET - 38.0).max(110.0);
+            let ch = 290.0_f32.min(avail_h);
             Rect::from_min_size(
-                Pos2::new(rect.right() - cw - HUD_INSET, rect.top() + HUD_INSET),
+                Pos2::new(rect.right() - cw - HUD_INSET, top_y),
                 Vec2::new(cw, ch),
             )
         });

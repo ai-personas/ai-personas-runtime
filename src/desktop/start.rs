@@ -295,23 +295,44 @@ fn unique_workspace_folder_name(
     fallback.to_owned()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LibraryKind {
+    All,
+    Studios,
+    Archives,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PathFieldTarget {
+    OpenRouterKeyFile,
+    PlatformKey,
+    ProviderFile,
+    WorkingDirectory,
+    StateRoot,
+    OpenWorkspace,
+}
+
 enum Update {
     Opened(Result<PathBuf, String>),
     Created(Result<(PathBuf, Option<String>), String>),
-    Models(Result<Value, String>),
+    Models {
+        result: Result<Value, String>,
+        auto: bool,
+    },
     OpenRouterModels(Result<Value, String>),
     Account(Result<Value, String>),
     LoginEvent(Value),
     Codex(journal::CodexPaths),
+    ClonedEnsemble(Result<Vec<PersonaDraft>, String>),
 }
 
 pub struct App {
-    _signals: Option<tokio::runtime::Runtime>,
     signal_close: Arc<AtomicBool>,
     gl: Option<Arc<eframe::glow::Context>>,
     workspace: Option<neural::App>,
     tx: mpsc::Sender<Update>,
     rx: mpsc::Receiver<Update>,
+    file_picker: Option<(PathFieldTarget, mpsc::Receiver<Option<PathBuf>>)>,
     busy: bool,
     closing: bool,
     cancellable: bool,
@@ -333,6 +354,7 @@ pub struct App {
     codex_probed: bool,
     models: Value,
     models_auto_loaded: bool,
+    codex_models_hint: Option<String>,
     model: String,
     effort: String,
     provider_file: String,
@@ -344,6 +366,7 @@ pub struct App {
     openrouter_free_only: bool,
     openrouter_model_filter: String,
     local_llm: super::local_llm_ui::LocalLlmPanel,
+    pending_create_after_local_llm: bool,
     personas: Vec<PersonaDraft>,
     initial_brief: String,
     auto_run_brief: bool,
@@ -356,6 +379,9 @@ pub struct App {
     scroll_to_step: Option<usize>,
     restore_desk: Option<restore::Form>,
     library_filter: String,
+    library_kind: LibraryKind,
+    library_cursor: Option<usize>,
+    library_search_focus: bool,
     llm_tracker: super::llm_tracker::TrackerController,
     show_global_tracker: bool,
 }
@@ -414,31 +440,57 @@ fn field(ui: &mut egui::Ui, label: &str, value: &mut String) {
     field_with_hint(ui, label, value, "");
 }
 
+pub(super) fn spawn_file_picker(
+    ctx: &egui::Context,
+    title: String,
+    folder: bool,
+) -> mpsc::Receiver<Option<PathBuf>> {
+    let (tx, rx) = mpsc::channel();
+    let wake_ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let picker = rfd::FileDialog::new().set_title(&title);
+        let chosen = if folder {
+            picker.pick_folder()
+        } else {
+            picker.pick_file()
+        };
+        let _ = tx.send(chosen);
+        wake_ctx.request_repaint_of(egui::ViewportId::ROOT);
+    });
+    rx
+}
+
 fn path_field(
     ui: &mut egui::Ui,
+    ctx: &egui::Context,
     label: &str,
     value: &mut String,
     hint: &str,
     button_label: &str,
     folder: bool,
+    target: PathFieldTarget,
+    picker_slot: &mut Option<(PathFieldTarget, mpsc::Receiver<Option<PathBuf>>)>,
 ) -> bool {
     let p = theme::palette(ui);
     let mut changed = false;
+    let picking_this = picker_slot
+        .as_ref()
+        .is_some_and(|(active, _)| *active == target);
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 3.0_f32;
         let title = ui.label(RichText::new(label).size(13.0_f32).strong().color(p.text));
         let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
         ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button(button_label).clicked() {
-                let picker = rfd::FileDialog::new().set_title(label);
-                if let Some(path) = if folder {
-                    picker.pick_folder()
-                } else {
-                    picker.pick_file()
-                } {
-                    *value = path.display().to_string();
-                    changed = true;
-                }
+            let btn_label = if picking_this { "Choosing…" } else { button_label };
+            if ui
+                .add_enabled(picker_slot.is_none(), egui::Button::new(btn_label))
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                *picker_slot = Some((
+                    target,
+                    spawn_file_picker(ctx, label.to_owned(), folder),
+                ));
             }
             let width = ui.available_width().max(1.0_f32);
             let size = egui::vec2(width, ui.spacing().interact_size.y);
@@ -616,7 +668,7 @@ fn recent_directory() -> PathBuf {
 fn remember_workspace(root: &std::path::Path) -> std::io::Result<()> {
     let directory = recent_directory();
     ai_personas::platform::create_private_dir_all(&directory)?;
-    let path = root.canonicalize()?;
+    let path = ai_personas::platform::canonicalize(root)?;
     let id = ai_personas::store::sha256_bytes(&ai_personas::platform::os_str_bytes(
         path.as_os_str(),
     ));
@@ -626,13 +678,18 @@ fn remember_workspace(root: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
-struct SavedWorkspace {
-    path: PathBuf,
-    opened: Option<std::time::SystemTime>,
-    editable: bool,
-    people: Vec<(String, String)>,
-    tasks: usize,
-    deliveries: usize,
+pub(super) struct SavedWorkspace {
+    pub(super) path: PathBuf,
+    pub(super) opened: Option<std::time::SystemTime>,
+    pub(super) last_activity: Option<std::time::SystemTime>,
+    pub(super) editable: bool,
+    pub(super) people: Vec<(String, String, u64)>,
+    pub(super) tasks: usize,
+    pub(super) open_works: usize,
+    pub(super) deliveries: usize,
+    pub(super) needs_attention: usize,
+    pub(super) active_brief: Option<String>,
+    pub(super) route_tag: Option<String>,
 }
 
 fn read_library(ctx: &egui::Context) -> mpsc::Receiver<Vec<SavedWorkspace>> {
@@ -645,113 +702,290 @@ fn read_library(ctx: &egui::Context) -> mpsc::Receiver<Vec<SavedWorkspace>> {
     rx
 }
 
-fn saved_summary(path: &std::path::Path) -> rusqlite::Result<(Vec<(String, String)>, usize, usize)> {
-    let database = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+#[derive(Default)]
+struct SavedSummaryData {
+    people: Vec<(String, String, u64)>,
+    tasks: usize,
+    open_works: usize,
+    deliveries: usize,
+    needs_attention: usize,
+    active_brief: Option<String>,
+    route_tag: Option<String>,
+    last_activity: Option<std::time::SystemTime>,
+}
+
+fn route_tag_from_mode(mode: &str) -> Option<&'static str> {
+    match mode.trim() {
+        "local_llm" => Some("Local"),
+        "chatgpt_oauth" | "siwc_oauth" => Some("Codex"),
+        "open_router_api_key" => Some("OpenRouter"),
+        "platform_api_key" | "anthropic_api_key" | "open_code_api_key" => Some("API"),
+        other if !other.is_empty() => Some("API"),
+        _ => None,
+    }
+}
+
+fn clean_brief_preview(raw: &str) -> Option<String> {
+    let compact: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = compact.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn saved_summary(path: &std::path::Path) -> rusqlite::Result<SavedSummaryData> {
+    let database =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     database.busy_timeout(std::time::Duration::from_millis(80))?;
+    database.execute_batch("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;")?;
+
     let mut query = database.prepare(
-        "SELECT h.id, COALESCE(NULLIF(json_extract(CAST(o.bytes AS TEXT),'$.label'),''),h.id)
+        "SELECT h.id,
+                COALESCE(NULLIF(json_extract(CAST(o.bytes AS TEXT),'$.label'),''), h.id),
+                COALESCE(CAST(json_extract(CAST(o.bytes AS TEXT),'$.epoch') AS INTEGER), 0),
+                COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.provider.mode'), '')
          FROM heads h JOIN objects o ON o.digest=h.digest WHERE h.kind='persona'
          ORDER BY 2 COLLATE NOCASE, h.id",
     )?;
-    let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-    let people = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut people = Vec::new();
+    let mut route_tag: Option<String> = None;
+    let rows = query.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?.max(0) as u64,
+            row.get::<_, String>(3)?,
+        ))
+    })?;
+    for row in rows {
+        let (id, label, epoch, mode) = row?;
+        if route_tag.is_none() {
+            if let Some(tag) = route_tag_from_mode(&mode) {
+                route_tag = Some(tag.to_owned());
+            }
+        }
+        people.push((id, label, epoch));
+    }
+
     let tasks = database
         .query_row("SELECT COUNT(*) FROM heads WHERE kind='work'", [], |row| {
             row.get::<_, i64>(0)
         })
         .unwrap_or(0)
         .max(0) as usize;
-    let deliveries = database
-        .query_row("SELECT COUNT(*) FROM heads WHERE kind='delivery'", [], |row| {
-            row.get::<_, i64>(0)
-        })
+    let open_works = database
+        .query_row(
+            "SELECT COUNT(*) FROM heads h JOIN objects o ON o.digest=h.digest
+             WHERE h.kind='work'
+               AND COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.phase'),'open') != 'dissolved'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
         .unwrap_or(0)
         .max(0) as usize;
-    Ok((people, tasks, deliveries))
+    let deliveries = database
+        .query_row(
+            "SELECT COUNT(*) FROM heads WHERE kind='delivery'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        .max(0) as usize;
+
+    let open_human_requests = database
+        .query_row(
+            "SELECT COUNT(*) FROM heads h JOIN objects o ON o.digest=h.digest
+             WHERE h.kind='human_request'
+               AND COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.state'),'') IN ('open','in_progress')",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        .max(0) as usize;
+    let paused_controls = database
+        .query_row(
+            "SELECT COUNT(*) FROM controls WHERE state != 'running' AND scope NOT LIKE 'job:%'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        .max(0) as usize;
+    let needs_attention = open_human_requests.saturating_add(paused_controls);
+
+    let active_brief = database
+        .query_row(
+            "SELECT COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.original_need'), '')
+             FROM heads h
+             JOIN objects o ON o.digest=h.digest
+             LEFT JOIN versions v ON v.kind=h.kind AND v.id=h.id AND v.revision=h.revision
+             WHERE h.kind='work'
+             ORDER BY
+               CASE WHEN COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.phase'),'open') != 'dissolved' THEN 0 ELSE 1 END,
+               COALESCE(v.created, 0) DESC,
+               h.id DESC
+             LIMIT 1",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|s| clean_brief_preview(&s));
+
+    let latest_unix: Option<i64> = database
+        .query_row(
+            "SELECT MAX(ts) FROM (
+                SELECT MAX(created) AS ts FROM events
+                UNION ALL
+                SELECT MAX(created) AS ts FROM versions
+                UNION ALL
+                SELECT MAX(updated) AS ts FROM controls
+             )",
+            [],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .ok()
+        .flatten()
+        .filter(|&ts| ts > 0);
+    let last_activity = latest_unix
+        .map(|secs| std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs as u64));
+
+    Ok(SavedSummaryData {
+        people,
+        tasks,
+        open_works,
+        deliveries,
+        needs_attention,
+        active_brief,
+        route_tag,
+        last_activity,
+    })
 }
 
 fn saved_workspaces() -> Vec<SavedWorkspace> {
-    let base=base_directory("XDG_STATE_HOME",".local/state").join("ai-personas/editable-workspaces");
-    let mut paths=std::collections::BTreeMap::new();
-    for root in std::fs::read_dir(base).into_iter().flatten().flatten().map(|entry|entry.path()).chain(journal::candidates()) {
+    let base = base_directory("XDG_STATE_HOME", ".local/state").join("ai-personas/editable-workspaces");
+    let mut paths = std::collections::BTreeMap::new();
+    for root in std::fs::read_dir(base)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .chain(journal::candidates())
+    {
         if root.join("neural.sqlite").is_file() || root.join("progress.json").is_file() {
-            let modified=std::fs::metadata(&root).and_then(|m|m.modified()).ok();
-            paths.insert(std::fs::canonicalize(&root).unwrap_or(root),(modified,None));
+            let modified = std::fs::metadata(&root).and_then(|m| m.modified()).ok();
+            paths.insert(std::fs::canonicalize(&root).unwrap_or(root), (modified, None));
         }
     }
     for entry in std::fs::read_dir(recent_directory()).into_iter().flatten().flatten() {
-        if entry.path().extension().is_none_or(|ext|ext!="json") {continue;}
-        let Some(path)=std::fs::read(entry.path()).ok().and_then(|b|serde_json::from_slice::<PathBuf>(&b).ok()) else {continue;};
+        if entry.path().extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let Some(path) = std::fs::read(entry.path())
+            .ok()
+            .and_then(|b| serde_json::from_slice::<PathBuf>(&b).ok())
+        else {
+            continue;
+        };
         if path.join("neural.sqlite").is_file() {
-            let opened = entry.metadata().and_then(|m|m.modified()).ok();
-            paths.insert(path,(opened,opened));
+            let opened = entry.metadata().and_then(|m| m.modified()).ok();
+            paths.insert(path, (opened, opened));
         }
     }
-    let mut items:Vec<_>=paths.into_iter().collect();
-    items.sort_by_key(|(_,modified)|std::cmp::Reverse(*modified));
-    items.into_iter().map(|(path, (_, opened))| {
-        let database = path.join("neural.sqlite");
-        let editable = database.is_file();
-        let (people, tasks, deliveries) = if editable {
-            saved_summary(&database).unwrap_or_default()
-        } else {
-            (Vec::new(), 0, 0)
-        };
-        SavedWorkspace { path, opened, editable, people, tasks, deliveries }
-    }).collect()
+    let mut out: Vec<SavedWorkspace> = paths
+        .into_iter()
+        .map(|(path, (modified, opened))| {
+            let database = path.join("neural.sqlite");
+            let editable = database.is_file();
+            let summary = if editable {
+                saved_summary(&database).unwrap_or_default()
+            } else {
+                SavedSummaryData::default()
+            };
+            let db_mtime = editable
+                .then(|| std::fs::metadata(&database).and_then(|m| m.modified()).ok())
+                .flatten();
+            let last_activity = [summary.last_activity, opened, db_mtime, modified]
+                .into_iter()
+                .flatten()
+                .max();
+            SavedWorkspace {
+                path,
+                opened,
+                last_activity,
+                editable,
+                people: summary.people,
+                tasks: summary.tasks,
+                open_works: summary.open_works,
+                deliveries: summary.deliveries,
+                needs_attention: summary.needs_attention,
+                active_brief: summary.active_brief,
+                route_tag: summary.route_tag,
+            }
+        })
+        .collect();
+    out.sort_by_key(|ws| std::cmp::Reverse(ws.last_activity.or(ws.opened)));
+    out
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, requested: Option<PathBuf>, operator: String) -> Self {
         design::init_gl_renderer(cc.gl.as_deref());
+        // Warm Local LLM hardware detection asynchronously off the UI thread (never block startup).
+        ai_personas::local_llm::LocalHardwareProfile::spawn_background_detect();
         let ctx = &cc.egui_ctx;
         theme::install_fonts(ctx);
         egui_extras::install_image_loaders(ctx);
         theme::apply(ctx, true, 1.0_f32);
         // Terminal SIGINT/SIGTERM routes through the same graceful pause-and-close
-        // path as clicking the window close button (0Hz idle overhead).
+        // path as clicking the window close button (single current-thread runtime, 0Hz idle overhead).
         let signal_close = Arc::new(AtomicBool::new(false));
-        let signals = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .ok();
-        if let Some(runtime) = &signals {
+        {
             let signal_close = Arc::clone(&signal_close);
             let wake_ctx = ctx.clone();
-            runtime.spawn(async move {
-                #[cfg(unix)]
-                {
-                    use tokio::signal::unix::{signal, SignalKind};
-                    if let (Ok(mut interrupt), Ok(mut terminate)) = (
-                        signal(SignalKind::interrupt()),
-                        signal(SignalKind::terminate()),
-                    ) {
-                        tokio::select! {
-                            _ = interrupt.recv() => {},
-                            _ = terminate.recv() => {},
+            let _ = std::thread::Builder::new()
+                .name("studio-signals".into())
+                .spawn(move || {
+                    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    else {
+                        return;
+                    };
+                    rt.block_on(async move {
+                        #[cfg(unix)]
+                        {
+                            use tokio::signal::unix::{signal, SignalKind};
+                            if let (Ok(mut interrupt), Ok(mut terminate)) = (
+                                signal(SignalKind::interrupt()),
+                                signal(SignalKind::terminate()),
+                            ) {
+                                tokio::select! {
+                                    _ = interrupt.recv() => {},
+                                    _ = terminate.recv() => {},
+                                }
+                                signal_close.store(true, Ordering::Release);
+                                wake_ctx.request_repaint_of(egui::ViewportId::ROOT);
+                                let second = tokio::select! {
+                                    Some(()) = interrupt.recv() => 130_i32,
+                                    Some(()) = terminate.recv() => 143_i32,
+                                    else => return,
+                                };
+                                std::process::exit(second);
+                            }
                         }
-                        signal_close.store(true, Ordering::Release);
-                        wake_ctx.request_repaint_of(egui::ViewportId::ROOT);
-                        let second = tokio::select! {
-                            Some(()) = interrupt.recv() => 130_i32,
-                            Some(()) = terminate.recv() => 143_i32,
-                            else => return,
-                        };
-                        std::process::exit(second);
-                    }
-                }
-                #[cfg(not(unix))]
-                {
-                    if tokio::signal::ctrl_c().await.is_ok() {
-                        signal_close.store(true, Ordering::Release);
-                        wake_ctx.request_repaint_of(egui::ViewportId::ROOT);
-                        if tokio::signal::ctrl_c().await.is_ok() {
-                            std::process::exit(130);
+                        #[cfg(not(unix))]
+                        {
+                            if tokio::signal::ctrl_c().await.is_ok() {
+                                signal_close.store(true, Ordering::Release);
+                                wake_ctx.request_repaint_of(egui::ViewportId::ROOT);
+                                if tokio::signal::ctrl_c().await.is_ok() {
+                                    std::process::exit(130);
+                                }
+                            }
                         }
-                    }
-                }
-            });
+                    });
+                });
         }
         let (tx, rx) = mpsc::channel();
         let (state_base, data_base) = Self::workspace_base_dirs();
@@ -765,25 +999,34 @@ impl App {
             .cloned();
         let explicit_new_state = requested.is_some() && existing.is_none();
         let library_read = existing.is_none().then(|| read_library(ctx));
-        let home = std::env::var("HOME").unwrap_or_default();
+        let home_path = ai_personas::platform::home_dir();
+        let home = home_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let codex_home = std::env::var("CODEX_HOME").unwrap_or_else(|_| {
+            home_path
+                .as_ref()
+                .map(|p| p.join(".codex").to_string_lossy().into_owned())
+                .unwrap_or_else(|| ".codex".to_owned())
+        });
         let codex = journal::CodexPaths {
             executable: String::new(),
-            host_home: home.clone(),
-            codex_home: std::env::var("CODEX_HOME")
-                .unwrap_or_else(|_| format!("{home}/.codex")),
+            host_home: home,
+            codex_home,
         };
         let state_root = requested
             .clone()
             .filter(|_| existing.is_none())
             .unwrap_or_else(|| state_base.join(&default_workspace_id));
         let working = data_base.join(&default_workspace_id);
-        let mut app=Self {
-            _signals: signals,
+        let mut app = Self {
             signal_close,
             gl: cc.gl.clone(),
             workspace: None,
             tx,
             rx,
+            file_picker: None,
             busy: false,
             closing: false,
             operator,
@@ -808,6 +1051,7 @@ impl App {
             codex_probed: false,
             models: Value::Null,
             models_auto_loaded: false,
+            codex_models_hint: None,
             model: String::new(),
             effort: "high".into(),
             provider_file: String::new(),
@@ -827,10 +1071,14 @@ impl App {
             openrouter_free_only: true,
             openrouter_model_filter: String::new(),
             local_llm: super::local_llm_ui::LocalLlmPanel::new(),
+            pending_create_after_local_llm: false,
             personas: drafts_from_preset(&PRESET_FOUR_DIVERSE),
             initial_brief: String::new(),
             auto_run_brief: true,
             library_filter: String::new(),
+            library_kind: LibraryKind::All,
+            library_cursor: None,
+            library_search_focus: false,
             library_dark: true,
             open_path: false,
             open_path_focus: false,
@@ -842,7 +1090,9 @@ impl App {
             llm_tracker: super::llm_tracker::TrackerController::new(None, None),
             show_global_tracker: false,
         };
-        if let Some(root)=existing {app.open(ctx,root);}
+        if let Some(root) = existing {
+            app.open(ctx, root);
+        }
         app
     }
 
@@ -905,7 +1155,7 @@ impl App {
             let executable = journal::expand(&PathBuf::from(self.codex.executable.trim()));
             if executable.is_file() {
                 self.models_auto_loaded = true;
-                self.load_models(ctx);
+                self.load_models(ctx, true);
             }
         }
     }
@@ -946,7 +1196,7 @@ impl App {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let result = (|| -> Result<PathBuf, String> {
-                let root = root.canonicalize().map_err(|e| e.to_string())?;
+                let root = ai_personas::platform::canonicalize(&root).map_err(|e| e.to_string())?;
                 let db = rusqlite::Connection::open_with_flags(
                     root.join("neural.sqlite"),
                     rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -997,11 +1247,14 @@ impl App {
         });
     }
 
-    fn load_models(&mut self, ctx: &egui::Context) {
+    fn load_models(&mut self, ctx: &egui::Context, auto: bool) {
         self.models_auto_loaded = true;
         self.busy = true;
         self.cancellable = true;
-        self.error = None;
+        if !auto {
+            self.error = None;
+        }
+        self.codex_models_hint = None;
         self.cancellation = Cancellation::default();
         let cancel = self.cancellation.clone();
         let c = self.codex.clone();
@@ -1016,7 +1269,7 @@ impl App {
             )
             .map_err(|e| format!("Model discovery: {}", onboarding_error(e)))
             .and_then(|models| serde_json::to_value(models).map_err(|e| e.to_string()));
-            let _ = tx.send(Update::Models(result));
+            let _ = tx.send(Update::Models { result, auto });
             ctx.request_repaint();
         });
     }
@@ -1061,6 +1314,20 @@ impl App {
     }
 
     fn create(&mut self, ctx: &egui::Context) {
+        let route_is_local_llm = self.provider_route == 4;
+        if route_is_local_llm
+            && !self.local_llm.is_selected_running()
+            && self.local_llm.selected_hf_repo.is_some()
+        {
+            self.error = None;
+            self.pending_create_after_local_llm = true;
+            self.local_llm.trigger_pull_and_start(ctx);
+            return;
+        }
+        self.create_now(ctx, false);
+    }
+
+    fn create_now(&mut self, ctx: &egui::Context, local_llm_auto_setup: bool) {
         self.busy = true;
         self.cancellable = false;
         self.error = None;
@@ -1108,9 +1375,6 @@ impl App {
         let local_llm_hf_file = route_is_local_llm
             .then(|| self.local_llm.selected_hf_file.clone())
             .flatten();
-        let local_llm_auto_setup = route_is_local_llm
-            && !self.local_llm.is_selected_running()
-            && local_llm_hf_repo.is_some();
         let effective_model = if route_is_local_llm {
             self.local_llm.selected_model_id.trim().to_owned()
         } else {
@@ -1198,7 +1462,8 @@ impl App {
                         }
                     }
                 }
-                let canonical = root.canonicalize().map_err(|e| e.to_string())?;
+                let canonical =
+                    ai_personas::platform::canonicalize(&root).map_err(|e| e.to_string())?;
                 Ok((canonical, auto_work))
             })();
             let _ = tx.send(Update::Created(result));
@@ -1245,7 +1510,95 @@ impl App {
         }
     }
 
+    pub(super) fn clone_ensemble(&mut self, ctx: &egui::Context, root: PathBuf) {
+        self.busy = true;
+        self.cancellable = false;
+        self.error = None;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = (|| -> Result<Vec<PersonaDraft>, String> {
+                let db_path = root.join("neural.sqlite");
+                let db = rusqlite::Connection::open_with_flags(
+                    &db_path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .map_err(|e| format!("Could not read workspace database: {e}"))?;
+                db.busy_timeout(std::time::Duration::from_millis(250))
+                    .map_err(|e| e.to_string())?;
+                db.execute_batch("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;")
+                    .map_err(|e| e.to_string())?;
+                let mut stmt = db
+                    .prepare(
+                        "SELECT COALESCE(NULLIF(json_extract(CAST(o.bytes AS TEXT),'$.label'),''), h.id),
+                                COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.seed'), ''),
+                                COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.model'), '')
+                         FROM heads h JOIN objects o ON o.digest=h.digest
+                         WHERE h.kind='persona'
+                           AND COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.lifecycle'),'active') != 'retired'
+                         ORDER BY 1 COLLATE NOCASE, h.id",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok(PersonaDraft {
+                            name: row.get(0)?,
+                            profile: row.get(1)?,
+                            model: row.get(2)?,
+                        })
+                    })
+                    .map_err(|e| e.to_string())?;
+                let drafts = rows
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|e| e.to_string())?;
+                if drafts.is_empty() {
+                    return Err("This workspace has no active personas to clone.".into());
+                }
+                Ok(drafts)
+            })();
+            let _ = tx.send(Update::ClonedEnsemble(result));
+            ctx.request_repaint();
+        });
+    }
+
     fn drain(&mut self, ctx: &egui::Context) {
+        if let Some((target, rx)) = &self.file_picker {
+            match rx.try_recv() {
+                Ok(chosen) => {
+                    let target = *target;
+                    self.file_picker = None;
+                    if let Some(path) = chosen {
+                        match target {
+                            PathFieldTarget::OpenWorkspace => {
+                                self.open(ctx, path);
+                            }
+                            PathFieldTarget::OpenRouterKeyFile => {
+                                self.openrouter_key_file = path.display().to_string();
+                            }
+                            PathFieldTarget::PlatformKey => {
+                                self.platform_key = path.display().to_string();
+                            }
+                            PathFieldTarget::ProviderFile => {
+                                self.provider_file = path.display().to_string();
+                            }
+                            PathFieldTarget::WorkingDirectory => {
+                                self.working_directory = path.display().to_string();
+                                self.working_dir_customized =
+                                    !self.working_directory.trim().is_empty();
+                            }
+                            PathFieldTarget::StateRoot => {
+                                self.state_root = path.display().to_string();
+                                self.state_root_customized = !self.state_root.trim().is_empty();
+                            }
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.file_picker = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         while let Ok(update) = self.rx.try_recv() {
             match update {
                 Update::LoginEvent(value) => self.login_event = value,
@@ -1261,11 +1614,23 @@ impl App {
                 Update::Created(result) => {
                     self.finish_open(ctx, result, true);
                 }
-                Update::Models(result) => {
+                Update::Models { result, auto } => {
                     self.busy = false;
                     match result {
-                        Ok(value) => self.models = value,
-                        Err(error) => self.error = Some(error),
+                        Ok(value) => {
+                            self.models = value;
+                            self.codex_models_hint = None;
+                        }
+                        Err(error) => {
+                            if auto {
+                                if self.provider_route == 0 {
+                                    self.codex_models_hint = Some(error);
+                                }
+                            } else {
+                                self.codex_models_hint = None;
+                                self.error = Some(error);
+                            }
+                        }
                     }
                 }
                 Update::OpenRouterModels(result) => {
@@ -1284,7 +1649,27 @@ impl App {
                     self.busy = false;
                     self.login_event = Value::Null;
                     match result {
-                        Ok(value) => self.account = value,
+                        Ok(value) => {
+                            if value["connected"] == true {
+                                self.codex_models_hint = None;
+                            }
+                            self.account = value;
+                        }
+                        Err(error) => self.error = Some(error),
+                    }
+                }
+                Update::ClonedEnsemble(result) => {
+                    self.busy = false;
+                    match result {
+                        Ok(drafts) => {
+                            self.personas = drafts;
+                            self.create_mode = true;
+                            self.error = None;
+                            self.codex_models_hint = None;
+                            self.refresh_default_paths();
+                            self.ensure_codex_probed(ctx);
+                            self.scroll_to_step = Some(0);
+                        }
                         Err(error) => self.error = Some(error),
                     }
                 }
@@ -1324,12 +1709,15 @@ impl App {
                 if self.platform_key.trim().is_empty() {
                     missing.push("private key file".into());
                 }
-                if self.model.trim().is_empty() || self.effort.trim().is_empty() {
-                    missing.push("model and reasoning effort".into());
+                let missing_model = self.model.trim().is_empty();
+                let missing_effort = self.effort.trim().is_empty();
+                if missing_model {
+                    missing.push("model".into());
                 }
-                !self.platform_key.trim().is_empty()
-                    && !self.model.trim().is_empty()
-                    && !self.effort.trim().is_empty()
+                if missing_effort {
+                    missing.push("reasoning effort".into());
+                }
+                !self.platform_key.trim().is_empty() && !missing_model && !missing_effort
             }
             2 => {
                 if self.provider_file.trim().is_empty() {
@@ -1343,10 +1731,15 @@ impl App {
                 if !has_key {
                     missing.push("OpenRouter API key".into());
                 }
-                if self.model.trim().is_empty() || self.effort.trim().is_empty() {
-                    missing.push("model and reasoning effort".into());
+                let missing_model = self.model.trim().is_empty();
+                let missing_effort = self.effort.trim().is_empty();
+                if missing_model {
+                    missing.push("model".into());
                 }
-                has_key && !self.model.trim().is_empty() && !self.effort.trim().is_empty()
+                if missing_effort {
+                    missing.push("reasoning effort".into());
+                }
+                has_key && !missing_model && !missing_effort
             }
             4 => {
                 let has_model = !self.local_llm.selected_model_id.trim().is_empty();
@@ -1373,12 +1766,15 @@ impl App {
                 if self.codex.executable.trim().is_empty() {
                     missing.push("Codex executable".into());
                 }
-                if self.model.trim().is_empty() || self.effort.trim().is_empty() {
-                    missing.push("model and reasoning effort".into());
+                let missing_model = self.model.trim().is_empty();
+                let missing_effort = self.effort.trim().is_empty();
+                if missing_model {
+                    missing.push("model".into());
                 }
-                !self.codex.executable.trim().is_empty()
-                    && !self.model.trim().is_empty()
-                    && !self.effort.trim().is_empty()
+                if missing_effort {
+                    missing.push("reasoning effort".into());
+                }
+                !self.codex.executable.trim().is_empty() && !missing_model && !missing_effort
             }
         };
 
@@ -1626,7 +2022,7 @@ impl App {
                     columns[1].add_space(12.0_f32);
                     self.setup_first_task(&mut columns[1]);
                     columns[1].add_space(12.0_f32);
-                    self.setup_workspace(&mut columns[1], &progress);
+                    self.setup_workspace(&mut columns[1], ctx, &progress);
                 });
             });
         } else {
@@ -1636,7 +2032,7 @@ impl App {
             ui.add_space(12.0_f32);
             self.setup_first_task(ui);
             ui.add_space(12.0_f32);
-            self.setup_workspace(ui, &progress);
+            self.setup_workspace(ui, ctx, &progress);
         }
     }
 
@@ -1675,11 +2071,10 @@ impl App {
                         ui.scope(|ui| {
                             ui.spacing_mut().button_padding = egui::vec2(16.0_f32, 7.0_f32);
                             if ui
-                                .add_enabled(
-                                    !self.busy && !self.closing && valid,
-                                    theme::primary(primary_label),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .add_enabled_ui(!self.busy && !self.closing && valid, |ui| {
+                                    theme::primary_btn(ui, primary_label)
+                                })
+                                .inner
                                 .on_disabled_hover_text(if self.closing {
                                     "Closing Studio…".to_owned()
                                 } else if self.busy {
@@ -1693,7 +2088,12 @@ impl App {
                             }
                         });
                         if ui
-                            .add_enabled(!self.busy && !self.closing, egui::Button::new("Cancel"))
+                            .add_enabled(
+                                !self.busy && !self.closing,
+                                egui::Button::new("Cancel")
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .clicked()
                         {
                             back = true;
@@ -1893,6 +2293,7 @@ impl App {
 
         if back {
             self.create_mode = false;
+            self.pending_create_after_local_llm = false;
             if self.local_llm.busy_pulling {
                 self.local_llm.cancel_pull();
             }
@@ -2499,6 +2900,7 @@ impl App {
                     ui.selectable_value(&mut self.provider_route, 4, "Local LLM");
                     ui.selectable_value(&mut self.provider_route, 2, "Configuration file");
                     if self.provider_route != prev_route {
+                        self.error = None;
                         if self.busy && self.cancellable {
                             self.cancellation.cancel();
                             self.openrouter_cancel.store(true, Ordering::Release);
@@ -2548,9 +2950,13 @@ impl App {
                 .wrap(),
             );
             ui.add_space(6.0_f32);
-            let _ = self
-                .local_llm
-                .show(ui, ctx, !self.busy && !self.closing, 300.0);
+            let _ = self.local_llm.show(
+                ui,
+                ctx,
+                !self.busy && !self.closing,
+                Some(300.0_f32),
+                true,
+            );
         } else if self.provider_route == 3 {
             ui.add(
                 egui::Label::new(
@@ -2579,11 +2985,14 @@ impl App {
             ui.add_space(6.0_f32);
             path_field(
                 ui,
+                ctx,
                 "Private key file (optional / saved destination)",
                 &mut self.openrouter_key_file,
                 "~/.local/state/ai-personas/keys/openrouter.key",
                 "Choose key file…",
                 false,
+                PathFieldTarget::OpenRouterKeyFile,
+                &mut self.file_picker,
             );
             ui.add_space(8.0_f32);
             ui.horizontal_wrapped(|ui| {
@@ -2673,21 +3082,27 @@ impl App {
                     });
             }
             ui.add_space(8.0_f32);
-            if ui.available_width() >= 340.0_f32 {
-                let gap = ui.spacing().item_spacing.x;
-                ui.scope(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0_f32;
-                    ui.columns(2, |cols| {
-                        cols[0].spacing_mut().item_spacing.x = gap;
-                        cols[1].spacing_mut().item_spacing.x = gap;
+            if ui.available_width() >= 450.0_f32 {
+                let avail = ui.available_width();
+                let gap = 12.0_f32;
+                let usable = (avail - gap).max(1.0_f32);
+                let model_w = (usable * 0.58_f32).floor();
+                let effort_w = (usable - model_w).max(1.0_f32);
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    ui.vertical(|ui| {
+                        ui.set_width(model_w);
                         field_with_hint(
-                            &mut cols[0],
+                            ui,
                             "Default model slug",
                             &mut self.model,
-                            "e.g. nvidia/nemotron-3.5-super-vl:free",
+                            "e.g. anthropic/claude-sonnet-4.5",
                         );
+                    });
+                    ui.vertical(|ui| {
+                        ui.set_width(effort_w);
                         field_with_hint(
-                            &mut cols[1],
+                            ui,
                             "Reasoning effort",
                             &mut self.effort,
                             "default, low, medium, high",
@@ -2699,7 +3114,7 @@ impl App {
                     ui,
                     "Default model slug",
                     &mut self.model,
-                    "e.g. nvidia/nemotron-3.5-super-vl:free",
+                    "e.g. anthropic/claude-sonnet-4.5",
                 );
                 ui.add_space(6.0_f32);
                 field_with_hint(
@@ -2721,11 +3136,14 @@ impl App {
         } else if self.provider_route == 1 {
             path_field(
                 ui,
+                ctx,
                 "Private key file",
                 &mut self.platform_key,
                 "Path to private key or credential file",
                 "Choose key file…",
                 false,
+                PathFieldTarget::PlatformKey,
+                &mut self.file_picker,
             );
             ui.add_space(2.0_f32);
             ui.add(
@@ -2777,11 +3195,14 @@ impl App {
         } else if self.provider_route == 2 {
             path_field(
                 ui,
+                ctx,
                 "Provider configuration file",
                 &mut self.provider_file,
                 "Path to provider configuration file",
                 "Choose file…",
                 false,
+                PathFieldTarget::ProviderFile,
+                &mut self.file_picker,
             );
             ui.add_space(2.0_f32);
             ui.add(
@@ -2817,7 +3238,7 @@ impl App {
                     self.account_action(ctx, Some(true));
                 }
                 if ui.button("Load models").clicked() {
-                    self.load_models(ctx);
+                    self.load_models(ctx, false);
                 }
             });
             if !self.account.is_null() {
@@ -3048,13 +3469,14 @@ impl App {
                     }
                 });
                 ui.add_space(3.0_f32);
+                let hint_text = self.codex_models_hint.as_deref().unwrap_or(
+                    "Enter a model slug directly or click Load models above to pick from your Codex catalogue.",
+                );
                 ui.add(
                     egui::Label::new(
-                        RichText::new(
-                            "Enter a model slug directly or click Load models above to pick from your Codex catalogue.",
-                        )
-                        .size(12.0_f32)
-                        .color(p.muted),
+                        RichText::new(hint_text)
+                            .size(12.0_f32)
+                            .color(p.muted),
                     )
                     .wrap(),
                 );
@@ -3196,7 +3618,7 @@ impl App {
         );
     }
 
-    fn setup_workspace(&mut self, ui: &mut egui::Ui, progress: &SetupProgress) {
+    fn setup_workspace(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, progress: &SetupProgress) {
         let badge = if progress.missing.is_empty() {
             ("Ready to create", theme::GREEN)
         } else if progress.workspace_ready {
@@ -3211,7 +3633,7 @@ impl App {
             "Choose the project folder and where saved workspace state is stored.",
             Some(badge),
             progress.workspace_ready,
-            |ui| self.setup_workspace_body(ui),
+            |ui| self.setup_workspace_body(ui, ctx),
         );
         if self.scroll_to_step == Some(2) {
             self.scroll_to_step = None;
@@ -3219,15 +3641,18 @@ impl App {
         }
     }
 
-    fn setup_workspace_body(&mut self, ui: &mut egui::Ui) {
+    fn setup_workspace_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let p = theme::palette(ui);
         if path_field(
             ui,
+            ctx,
             "Working folder",
             &mut self.working_directory,
             "Folder containing project files",
             "Browse…",
             true,
+            PathFieldTarget::WorkingDirectory,
+            &mut self.file_picker,
         ) {
             self.working_dir_customized = !self.working_directory.trim().is_empty();
         }
@@ -3247,11 +3672,14 @@ impl App {
             ui.add_space(4.0_f32);
             if path_field(
                 ui,
+                ctx,
                 "New workspace state folder",
                 &mut self.state_root,
                 "Empty folder for saved workspace state",
                 "Browse…",
                 true,
+                PathFieldTarget::StateRoot,
+                &mut self.file_picker,
             ) {
                 self.state_root_customized = !self.state_root.trim().is_empty();
             }
@@ -3526,17 +3954,21 @@ impl eframe::App for App {
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         self.cancellation.cancel();
         self.openrouter_cancel.store(true, Ordering::Release);
+        self.pending_create_after_local_llm = false;
         if self.local_llm.busy_pulling {
             self.local_llm.cancel_pull();
         }
-        if let Some(workspace) = &mut self.workspace {
+        if let Some(mut workspace) = self.workspace.take() {
             workspace.on_exit(gl);
+            drop(workspace);
         }
+        ai_personas::local_llm::runtime::stop_if_owned_by_pid(std::process::id());
     }
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if self.signal_close.swap(false, Ordering::AcqRel) {
             self.cancellation.cancel();
             self.openrouter_cancel.store(true, Ordering::Release);
+            self.pending_create_after_local_llm = false;
             if self.local_llm.busy_pulling {
                 self.local_llm.cancel_pull();
             }
@@ -3561,20 +3993,31 @@ impl eframe::App for App {
             if workspace.show_library {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Title("Persona Studio".into()));
                 workspace.on_exit(self.gl.as_deref());
-                self.workspace=None;
-                self.library_read=Some(read_library(ctx));
-                self.create_mode=false;
-                self.was_create_mode=false;
-                self.local_llm_needs_probe=true;
-                self.local_llm.server_status=None;
-                self.error=None;
+                self.workspace = None;
+                self.library_read = Some(read_library(ctx));
+                self.create_mode = false;
+                self.was_create_mode = false;
+                self.pending_create_after_local_llm = false;
+                self.local_llm_needs_probe = true;
+                self.local_llm.server_status = None;
+                self.error = None;
+                self.codex_models_hint = None;
                 self.library_dark = ctx.style().visuals.dark_mode;
                 theme::apply(ctx, self.library_dark, ctx.zoom_factor());
             }
             return;
         }
-        if self.local_llm.busy_pulling {
-            let _ = self.local_llm.poll(ctx);
+        let _ = self.local_llm.poll(ctx);
+        if self.pending_create_after_local_llm && !self.local_llm.busy_pulling {
+            self.pending_create_after_local_llm = false;
+            if !self.closing
+                && self.create_mode
+                && self.provider_route == 4
+                && self.local_llm.error.is_none()
+                && self.local_llm.is_selected_running()
+            {
+                self.create_now(ctx, false);
+            }
         }
         if ctx.input(|i| i.viewport().close_requested())
             && (self.busy || self.local_llm.busy_pulling)
@@ -3582,6 +4025,7 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if !self.closing {
                 self.closing = true;
+                self.pending_create_after_local_llm = false;
                 self.cancellation.cancel();
                 self.openrouter_cancel.store(true, Ordering::Release);
                 if self.local_llm.busy_pulling {
@@ -3599,6 +4043,7 @@ impl eframe::App for App {
         self.library(ctx);
         if self.was_create_mode && !self.create_mode {
             self.was_create_mode = false;
+            self.pending_create_after_local_llm = false;
             if self.local_llm.busy_pulling {
                 self.local_llm.cancel_pull();
             }
@@ -3672,20 +4117,12 @@ impl App {
                             "Closing… waiting for current workspace operation to finish safely…"
                         };
                         ui.horizontal_wrapped(|ui| {
-                            let (spin_rect, _) = ui.allocate_exact_size(
-                                egui::Vec2::splat(14.0_f32),
-                                egui::Sense::hover(),
-                            );
-                            design::calm_spinner(ui, spin_rect, p.ink(theme::ACCENT));
+                            design::inline_calm_spinner(ui, 14.0_f32, p.ink(theme::ACCENT));
                             ui.label(RichText::new(msg).strong().color(p.ink(theme::ACCENT)));
                         });
                     } else if self.busy {
                         ui.horizontal_wrapped(|ui| {
-                            let (spin_rect, _) = ui.allocate_exact_size(
-                                egui::Vec2::splat(14.0_f32),
-                                egui::Sense::hover(),
-                            );
-                            design::calm_spinner(ui, spin_rect, p.accent);
+                            design::inline_calm_spinner(ui, 14.0_f32, p.accent);
                             ui.label(RichText::new("Working…").strong().color(p.text));
                             if self.cancellable && ui.button("Cancel connection").clicked() {
                                 self.cancellation.cancel();

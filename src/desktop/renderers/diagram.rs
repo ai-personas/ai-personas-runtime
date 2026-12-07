@@ -2212,6 +2212,15 @@ fn compute_graph_layout(model: &GraphModel, dir: LayoutDir) -> GraphLayout {
         }
     }
 
+    let mut node_rank_of = vec![0usize; n];
+    for (ri, layer) in ranks.iter().enumerate() {
+        for &u in layer {
+            if u < n {
+                node_rank_of[u] = ri;
+            }
+        }
+    }
+
     // 4. Coordinate placement for TB or LR with generous cluster & edge breathing room.
     const CLUSTER_PAD_X: f32 = 22.0_f32;
     const CLUSTER_PAD_TOP: f32 = 34.0_f32;
@@ -2421,6 +2430,8 @@ fn compute_graph_layout(model: &GraphModel, dir: LayoutDir) -> GraphLayout {
     }
 
     // 6. Edge curve routing (sampled cubic Beziers for clean solid/dashed/thick rendering).
+    // Bypass edges skipping intermediate ranks (`rank_diff > 1`) arc cleanly outside
+    // intermediate nodes in alternating lanes so curves and labels are never occluded.
     let mut pair_counts: HashMap<(usize, usize), usize> = HashMap::new();
     let mut pair_seen: HashMap<(usize, usize), usize> = HashMap::new();
     for e in &model.edges {
@@ -2428,6 +2439,9 @@ fn compute_graph_layout(model: &GraphModel, dir: LayoutDir) -> GraphLayout {
         *pair_counts.entry(key).or_insert(0) += 1;
     }
 
+    let mut bypass_count = 0usize;
+    let mut pos_lane_count = 0usize;
+    let mut neg_lane_count = 0usize;
     let mut placed_edges = Vec::with_capacity(model.edges.len());
     for (ei, e) in model.edges.iter().enumerate() {
         if e.from >= n || e.to >= n {
@@ -2435,6 +2449,9 @@ fn compute_graph_layout(model: &GraphModel, dir: LayoutDir) -> GraphLayout {
         }
         let r_from = rects[e.from];
         let r_to = rects[e.to];
+        let rank_from = node_rank_of[e.from];
+        let rank_to = node_rank_of[e.to];
+        let rank_diff = rank_from.abs_diff(rank_to);
         let key = (e.from.min(e.to), e.from.max(e.to));
         let total_parallel = *pair_counts.get(&key).unwrap_or(&1);
         let slot = *pair_seen.entry(key).and_modify(|v| *v += 1).or_insert(0);
@@ -2442,6 +2459,42 @@ fn compute_graph_layout(model: &GraphModel, dir: LayoutDir) -> GraphLayout {
             (slot as f32 - (total_parallel - 1) as f32 * 0.5_f32) * 24.0_f32
         } else {
             0.0_f32
+        };
+
+        let mut inter_bounds = Rect::NOTHING;
+        if rank_diff > 1 {
+            let min_r = rank_from.min(rank_to);
+            let max_r = rank_from.max(rank_to);
+            for r in (min_r + 1)..max_r {
+                if let Some(layer) = ranks.get(r) {
+                    for &u in layer {
+                        if u < n {
+                            inter_bounds = inter_bounds.union(rects[u]);
+                        }
+                    }
+                }
+            }
+        }
+        let hits_intermediate = |c0: Pos2, c1: Pos2, c2: Pos2, c3: Pos2| -> bool {
+            if rank_diff <= 1 {
+                return false;
+            }
+            let min_r = rank_from.min(rank_to);
+            let max_r = rank_from.max(rank_to);
+            for s in 1..20usize {
+                let t = s as f32 / 20.0_f32;
+                let pt = eval_cubic(c0, c1, c2, c3, t);
+                for r in (min_r + 1)..max_r {
+                    if let Some(layer) = ranks.get(r) {
+                        for &u in layer {
+                            if u < n && rects[u].expand(10.0_f32).contains(pt) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            false
         };
 
         let (p0, p1, p2, p3) = if e.from == e.to {
@@ -2459,7 +2512,64 @@ fn compute_graph_layout(model: &GraphModel, dir: LayoutDir) -> GraphLayout {
             match dir {
                 LayoutDir::TB => {
                     let forward = r_to.center().y >= r_from.center().y - 2.0_f32;
-                    if forward {
+                    if forward && rank_diff > 1 {
+                        // Forward bypass spanning intermediate ranks: curve cleanly around
+                        // intermediate nodes in alternating right/left lanes.
+                        let side = if bypass_count % 2 == 0 {
+                            1.0_f32
+                        } else {
+                            -1.0_f32
+                        };
+                        bypass_count += 1;
+                        let lane_idx = if side > 0.0_f32 {
+                            let idx = pos_lane_count;
+                            pos_lane_count += 1;
+                            idx
+                        } else {
+                            let idx = neg_lane_count;
+                            neg_lane_count += 1;
+                            idx
+                        };
+                        let clearance = 38.0_f32
+                            + ((rank_diff - 1) as f32 * 16.0_f32).min(64.0_f32)
+                            + lane_idx as f32 * 26.0_f32
+                            + parallel_offset.abs();
+                        let (start, end, apex_x) = if side > 0.0_f32 {
+                            let s = egui::pos2(r_from.right(), r_from.center().y);
+                            let t = egui::pos2(r_to.right(), r_to.center().y);
+                            let edge_x = if inter_bounds.is_positive() {
+                                inter_bounds.right().max(s.x).max(t.x)
+                            } else {
+                                s.x.max(t.x)
+                            };
+                            (s, t, edge_x + clearance)
+                        } else {
+                            let s = egui::pos2(r_from.left(), r_from.center().y);
+                            let t = egui::pos2(r_to.left(), r_to.center().y);
+                            let edge_x = if inter_bounds.is_positive() {
+                                inter_bounds.left().min(s.x).min(t.x)
+                            } else {
+                                s.x.min(t.x)
+                            };
+                            (s, t, edge_x - clearance)
+                        };
+                        let avg_x = (start.x + end.x) * 0.5_f32;
+                        let mut ctrl_x = avg_x + (apex_x - avg_x) / 0.75_f32;
+                        for _ in 0..4 {
+                            let c1 = egui::pos2(ctrl_x, start.y);
+                            let c2 = egui::pos2(ctrl_x, end.y);
+                            if !hits_intermediate(start, c1, c2, end) {
+                                break;
+                            }
+                            ctrl_x += side * 28.0_f32;
+                        }
+                        (
+                            start,
+                            egui::pos2(ctrl_x, start.y),
+                            egui::pos2(ctrl_x, end.y),
+                            end,
+                        )
+                    } else if forward {
                         let start = egui::pos2(r_from.center().x, r_from.bottom());
                         let end = egui::pos2(r_to.center().x, r_to.top());
                         let dy = ((end.y - start.y).abs() * 0.48_f32).clamp(24.0_f32, 95.0_f32);
@@ -2470,21 +2580,99 @@ fn compute_graph_layout(model: &GraphModel, dir: LayoutDir) -> GraphLayout {
                             end,
                         )
                     } else {
-                        // Back-edge curves gracefully along the side.
-                        let side_x = r_from.right().max(r_to.right()) + 38.0_f32 + parallel_offset.abs();
+                        // Back-edge curves gracefully along the right side, clearing intermediate ranks.
+                        let lane_idx = pos_lane_count;
+                        pos_lane_count += 1;
+                        let clearance = 38.0_f32
+                            + (rank_diff.saturating_sub(1) as f32 * 14.0_f32).min(56.0_f32)
+                            + lane_idx as f32 * 24.0_f32
+                            + parallel_offset.abs();
                         let start = egui::pos2(r_from.right(), r_from.center().y);
                         let end = egui::pos2(r_to.right(), r_to.center().y);
+                        let edge_x = if inter_bounds.is_positive() {
+                            inter_bounds.right().max(start.x).max(end.x)
+                        } else {
+                            start.x.max(end.x)
+                        };
+                        let apex_x = edge_x + clearance;
+                        let avg_x = (start.x + end.x) * 0.5_f32;
+                        let mut ctrl_x = avg_x + (apex_x - avg_x) / 0.75_f32;
+                        for _ in 0..4 {
+                            let c1 = egui::pos2(ctrl_x, start.y);
+                            let c2 = egui::pos2(ctrl_x, end.y);
+                            if !hits_intermediate(start, c1, c2, end) {
+                                break;
+                            }
+                            ctrl_x += 28.0_f32;
+                        }
                         (
                             start,
-                            egui::pos2(side_x, start.y),
-                            egui::pos2(side_x, end.y),
+                            egui::pos2(ctrl_x, start.y),
+                            egui::pos2(ctrl_x, end.y),
                             end,
                         )
                     }
                 }
                 LayoutDir::LR => {
                     let forward = r_to.center().x >= r_from.center().x - 2.0_f32;
-                    if forward {
+                    if forward && rank_diff > 1 {
+                        // Forward bypass spanning intermediate columns: arc cleanly below/above
+                        // intermediate nodes in alternating vertical lanes.
+                        let side = if bypass_count % 2 == 0 {
+                            1.0_f32
+                        } else {
+                            -1.0_f32
+                        };
+                        bypass_count += 1;
+                        let lane_idx = if side > 0.0_f32 {
+                            let idx = pos_lane_count;
+                            pos_lane_count += 1;
+                            idx
+                        } else {
+                            let idx = neg_lane_count;
+                            neg_lane_count += 1;
+                            idx
+                        };
+                        let clearance = 34.0_f32
+                            + ((rank_diff - 1) as f32 * 14.0_f32).min(56.0_f32)
+                            + lane_idx as f32 * 24.0_f32
+                            + parallel_offset.abs();
+                        let (start, end, apex_y) = if side > 0.0_f32 {
+                            let s = egui::pos2(r_from.center().x, r_from.bottom());
+                            let t = egui::pos2(r_to.center().x, r_to.bottom());
+                            let edge_y = if inter_bounds.is_positive() {
+                                inter_bounds.bottom().max(s.y).max(t.y)
+                            } else {
+                                s.y.max(t.y)
+                            };
+                            (s, t, edge_y + clearance)
+                        } else {
+                            let s = egui::pos2(r_from.center().x, r_from.top());
+                            let t = egui::pos2(r_to.center().x, r_to.top());
+                            let edge_y = if inter_bounds.is_positive() {
+                                inter_bounds.top().min(s.y).min(t.y)
+                            } else {
+                                s.y.min(t.y)
+                            };
+                            (s, t, edge_y - clearance)
+                        };
+                        let avg_y = (start.y + end.y) * 0.5_f32;
+                        let mut ctrl_y = avg_y + (apex_y - avg_y) / 0.75_f32;
+                        for _ in 0..4 {
+                            let c1 = egui::pos2(start.x, ctrl_y);
+                            let c2 = egui::pos2(end.x, ctrl_y);
+                            if !hits_intermediate(start, c1, c2, end) {
+                                break;
+                            }
+                            ctrl_y += side * 26.0_f32;
+                        }
+                        (
+                            start,
+                            egui::pos2(start.x, ctrl_y),
+                            egui::pos2(end.x, ctrl_y),
+                            end,
+                        )
+                    } else if forward {
                         let start = egui::pos2(r_from.right(), r_from.center().y);
                         let end = egui::pos2(r_to.left(), r_to.center().y);
                         let dx = ((end.x - start.x).abs() * 0.48_f32).clamp(24.0_f32, 95.0_f32);
@@ -2495,13 +2683,34 @@ fn compute_graph_layout(model: &GraphModel, dir: LayoutDir) -> GraphLayout {
                             end,
                         )
                     } else {
-                        let side_y = r_from.bottom().max(r_to.bottom()) + 36.0_f32 + parallel_offset.abs();
+                        let lane_idx = pos_lane_count;
+                        pos_lane_count += 1;
+                        let clearance = 36.0_f32
+                            + (rank_diff.saturating_sub(1) as f32 * 14.0_f32).min(56.0_f32)
+                            + lane_idx as f32 * 24.0_f32
+                            + parallel_offset.abs();
                         let start = egui::pos2(r_from.center().x, r_from.bottom());
                         let end = egui::pos2(r_to.center().x, r_to.bottom());
+                        let edge_y = if inter_bounds.is_positive() {
+                            inter_bounds.bottom().max(start.y).max(end.y)
+                        } else {
+                            start.y.max(end.y)
+                        };
+                        let apex_y = edge_y + clearance;
+                        let avg_y = (start.y + end.y) * 0.5_f32;
+                        let mut ctrl_y = avg_y + (apex_y - avg_y) / 0.75_f32;
+                        for _ in 0..4 {
+                            let c1 = egui::pos2(start.x, ctrl_y);
+                            let c2 = egui::pos2(end.x, ctrl_y);
+                            if !hits_intermediate(start, c1, c2, end) {
+                                break;
+                            }
+                            ctrl_y += 26.0_f32;
+                        }
                         (
                             start,
-                            egui::pos2(start.x, side_y),
-                            egui::pos2(end.x, side_y),
+                            egui::pos2(start.x, ctrl_y),
+                            egui::pos2(end.x, ctrl_y),
                             end,
                         )
                     }
@@ -2715,6 +2924,9 @@ impl FileRenderer for DiagramRenderer {
             pan: Vec2::ZERO,
             selected: None,
             search_query: String::new(),
+            search_query_lower: String::new(),
+            cached_search_hits: Vec::new(),
+            active_search_cursor: 0,
             prev_hud_rect: None,
         }))
     }
@@ -2733,6 +2945,9 @@ struct DiagramView {
     pan: Vec2,
     selected: Option<usize>,
     search_query: String,
+    search_query_lower: String,
+    cached_search_hits: Vec<usize>,
+    active_search_cursor: usize,
     prev_hud_rect: Option<Rect>,
 }
 
@@ -2760,19 +2975,42 @@ impl DiagramView {
         }
     }
 
-    fn node_matches_search(&self, idx: usize) -> bool {
-        let q = self.search_query.trim().to_ascii_lowercase();
-        if q.is_empty() {
-            return false;
+    fn set_search_query(&mut self, query: String) {
+        if self.search_query == query {
+            return;
         }
+        self.search_query = query;
+        self.search_query_lower = self.search_query.trim().to_ascii_lowercase();
+        self.cached_search_hits.clear();
+        self.active_search_cursor = 0;
+        if self.search_query_lower.is_empty() {
+            return;
+        }
+        let q = self.search_query_lower.as_str();
         match &self.model {
-            DiagramModel::Graph(g) => g.nodes.get(idx).is_some_and(|n| {
-                n.label.to_ascii_lowercase().contains(&q) || n.id.to_ascii_lowercase().contains(&q)
-            }),
-            DiagramModel::Sequence(s) => s.participants.get(idx).is_some_and(|p| {
-                p.label.to_ascii_lowercase().contains(&q) || p.id.to_ascii_lowercase().contains(&q)
-            }),
+            DiagramModel::Graph(g) => {
+                for (idx, n) in g.nodes.iter().enumerate() {
+                    if n.label.to_ascii_lowercase().contains(q)
+                        || n.id.to_ascii_lowercase().contains(q)
+                    {
+                        self.cached_search_hits.push(idx);
+                    }
+                }
+            }
+            DiagramModel::Sequence(s) => {
+                for (idx, p) in s.participants.iter().enumerate() {
+                    if p.label.to_ascii_lowercase().contains(q)
+                        || p.id.to_ascii_lowercase().contains(q)
+                    {
+                        self.cached_search_hits.push(idx);
+                    }
+                }
+            }
         }
+    }
+
+    fn node_matches_search(&self, idx: usize) -> bool {
+        !self.cached_search_hits.is_empty() && self.cached_search_hits.binary_search(&idx).is_ok()
     }
 }
 
@@ -2805,9 +3043,41 @@ impl RenderedView for DiagramView {
                 ctx.copy_text(self.source.clone());
             }
             ViewCommand::Find(query) => {
-                self.search_query = query;
+                self.set_search_query(query);
             }
             ViewCommand::ToggleWrap => {}
+        }
+    }
+
+    fn find_next(&mut self) {
+        if self.cached_search_hits.is_empty() {
+            return;
+        }
+        self.active_search_cursor = (self.active_search_cursor + 1) % self.cached_search_hits.len();
+        self.selected = Some(self.cached_search_hits[self.active_search_cursor]);
+    }
+
+    fn find_prev(&mut self) {
+        if self.cached_search_hits.is_empty() {
+            return;
+        }
+        self.active_search_cursor = if self.active_search_cursor == 0 {
+            self.cached_search_hits.len() - 1
+        } else {
+            self.active_search_cursor - 1
+        };
+        self.selected = Some(self.cached_search_hits[self.active_search_cursor]);
+    }
+
+    fn find_status(&self) -> Option<(usize, usize)> {
+        if self.search_query_lower.is_empty() {
+            return None;
+        }
+        let total = self.cached_search_hits.len();
+        if total == 0 {
+            Some((0, 0))
+        } else {
+            Some((self.active_search_cursor.min(total - 1) + 1, total))
         }
     }
 
@@ -2843,12 +3113,17 @@ impl RenderedView for DiagramView {
             Sense::click_and_drag(),
         );
 
-        // Compute floating inspector card rect up front so canvas hit-testing excludes it.
+        let safe = super::shell::hud_safe_zones(ui.ctx());
+
+        // Compute floating inspector card rect up front so canvas hit-testing excludes it
+        // (offsets cleanly below ViewerShell's top-right Find overlay when open).
         let inspector_card_rect = self.selected.map(|_| {
+            let top_y = rect.top() + 10.0_f32 + safe.top_right_inset;
             let cw = 264.0_f32.min((rect.width() - 24.0_f32).max(160.0_f32));
-            let ch = 268.0_f32.min((rect.height() - 48.0_f32).max(120.0_f32));
+            let avail_h = (rect.bottom() - top_y - 46.0_f32).max(100.0_f32);
+            let ch = 268.0_f32.min(avail_h);
             Rect::from_min_size(
-                egui::pos2(rect.right() - cw - 10.0_f32, rect.top() + 10.0_f32),
+                egui::pos2(rect.right() - cw - 10.0_f32, top_y),
                 egui::vec2(cw, ch),
             )
         });
@@ -2989,6 +3264,34 @@ impl RenderedView for DiagramView {
                     .map(|(i, _)| i)
             }),
         });
+        let hovered_edge = if hovered_node.is_none() {
+            hover_pos.and_then(|pos| match &self.model {
+                DiagramModel::Graph(_) => self.graph_layout.as_ref().and_then(|gl| {
+                    let max_dist_sq = 14.0_f32 * 14.0_f32;
+                    let mut best: Option<(usize, f32)> = None;
+                    for pe in &gl.edges {
+                        let mut min_d2 = f32::INFINITY;
+                        for seg in pe.points.windows(2) {
+                            let d2 = dist_sq_point_to_segment(
+                                pos,
+                                to_screen(seg[0]),
+                                to_screen(seg[1]),
+                            );
+                            if d2 < min_d2 {
+                                min_d2 = d2;
+                            }
+                        }
+                        if min_d2 <= max_dist_sq && best.is_none_or(|(_, bd)| min_d2 < bd) {
+                            best = Some((pe.edge_idx, min_d2));
+                        }
+                    }
+                    best.map(|(idx, _)| idx)
+                }),
+                DiagramModel::Sequence(_) => None,
+            })
+        } else {
+            None
+        };
         if hovered_node.is_some() && !response.dragged() {
             response = response.on_hover_cursor(CursorIcon::PointingHand);
         }
@@ -3034,6 +3337,7 @@ impl RenderedView for DiagramView {
                         scale,
                         focus_node,
                         hovered_node,
+                        hovered_edge,
                         p,
                         dark,
                     );
@@ -3061,18 +3365,46 @@ impl RenderedView for DiagramView {
         painter.rect_stroke(rect, 7, Stroke::new(1.0_f32, p.border), StrokeKind::Inside);
         design::specimen_card_chrome(&painter, rect, 7.0_f32, None, p, dark);
 
-        // Interactive 26px translucent floating glass HUD capsule anchored at bottom-right.
+        // Interactive 26px translucent floating glass HUD capsule anchored at bottom-center
+        // (keeping bottom-right strictly clear for ViewerShell's info micro-pill).
         if rect.width() >= 120.0_f32 && rect.height() >= 56.0_f32 {
             let inset = 10.0_f32;
             let capsule_h = 26.0_f32;
             let est_w = if is_graph { 216.0_f32 } else { 148.0_f32 };
+            let right_reserve = if safe.bottom_right_width > 0.0_f32 {
+                safe.bottom_right_width + 8.0_f32
+            } else {
+                0.0_f32
+            };
             let max_avail_w = (rect.width() - inset * 2.0_f32).max(80.0_f32);
             let prev_w = self.prev_hud_rect.map(|r| r.width());
             let target_w = prev_w.unwrap_or(est_w).min(max_avail_w);
-            let left = (rect.right() - inset - target_w).max(rect.left() + inset);
+            let right_limit =
+                (rect.right() - inset - right_reserve).max(rect.left() + inset + 40.0_f32);
+            let fits_bottom_row =
+                rect.left() + inset + target_w <= rect.right() - inset - right_reserve + 1.0_f32;
+            let ideal_left = rect.center().x - target_w * 0.5_f32;
+            let (left, hud_bottom, max_right) =
+                if fits_bottom_row || safe.bottom_right_height <= 0.0_f32 {
+                    let l = if ideal_left + target_w <= right_limit {
+                        ideal_left.max(rect.left() + inset)
+                    } else {
+                        (right_limit - target_w).max(rect.left() + inset)
+                    };
+                    (l, rect.bottom() - inset, right_limit.max(l + 40.0_f32))
+                } else {
+                    let full_right = rect.right() - inset;
+                    let l = ideal_left.clamp(
+                        rect.left() + inset,
+                        (full_right - target_w).max(rect.left() + inset),
+                    );
+                    let lifted_bottom = (rect.bottom() - inset - safe.bottom_right_height - 6.0_f32)
+                        .max(rect.top() + inset + capsule_h);
+                    (l, lifted_bottom, full_right.max(l + 40.0_f32))
+                };
             let hud_max = Rect::from_min_max(
-                egui::pos2(left, rect.bottom() - inset - capsule_h),
-                egui::pos2((rect.right() - inset).max(left + 40.0_f32), rect.bottom() - inset),
+                egui::pos2(left, hud_bottom - capsule_h),
+                egui::pos2(max_right, hud_bottom),
             );
 
             let (hud_bg, hud_border, hud_text, hud_muted, hud_accent, hud_active_bg, hud_hover_bg) =
@@ -3237,6 +3569,7 @@ impl DiagramView {
         scale: f32,
         focus_node: Option<usize>,
         hovered_node: Option<usize>,
+        hovered_edge: Option<usize>,
         p: theme::Palette,
         dark: bool,
     ) {
@@ -3304,7 +3637,7 @@ impl DiagramView {
             }
         }
 
-        // 2a. Edge curves & arrowheads
+        // 2. Edge curves & arrowheads
         let incoming_col = p.ink(theme::BLUE);
         let outgoing_col = p.ink(theme::ACCENT);
         let default_edge_col = p.muted.lerp_to_gamma(p.text, 0.25_f32);
@@ -3313,10 +3646,11 @@ impl DiagramView {
             let e = &graph.edges[pe.edge_idx];
             let is_outgoing = focus_node == Some(e.from);
             let is_incoming = focus_node == Some(e.to);
-            let is_related = is_outgoing || is_incoming;
+            let is_hovered_edge = hovered_edge == Some(pe.edge_idx);
+            let is_related = is_outgoing || is_incoming || is_hovered_edge;
             let dimmed = focus_node.is_some() && !is_related;
 
-            let col = if is_outgoing {
+            let col = if is_outgoing || is_hovered_edge {
                 outgoing_col
             } else if is_incoming {
                 incoming_col
@@ -3352,96 +3686,6 @@ impl DiagramView {
             if e.bidirectional {
                 paint_arrowhead(painter, to_screen(pe.start_tip), pe.start_dir, arrow_len, col);
             }
-        }
-
-        // 2b. Edge label pills (hidden below 0.48 zoom unless focused, placed to avoid overlaps)
-        let mut placed_pills: Vec<Rect> = Vec::new();
-        for pe in &layout.edges {
-            let e = &graph.edges[pe.edge_idx];
-            let Some(lbl) = &e.label else {
-                continue;
-            };
-            let is_outgoing = focus_node == Some(e.from);
-            let is_incoming = focus_node == Some(e.to);
-            let is_related = is_outgoing || is_incoming;
-            if scale < 0.48_f32 && !is_related {
-                continue;
-            }
-            let dimmed = focus_node.is_some() && !is_related;
-            let col = if is_outgoing {
-                outgoing_col
-            } else if is_incoming {
-                incoming_col
-            } else if dimmed {
-                default_edge_col.gamma_multiply(0.32_f32)
-            } else {
-                default_edge_col
-            };
-
-            let edge_font = (10.0_f32 * scale).clamp(7.0_f32, 15.0_f32);
-            let bg = p.panel.gamma_multiply(if dimmed { 0.65_f32 } else { 0.96_f32 });
-            let fg = p.ink_on(if is_related { col } else { p.text }, bg);
-            let display_lbl = if !is_related && scale < 0.70_f32 && lbl.chars().count() > 16 {
-                truncate_toolbar_title(lbl, 16)
-            } else {
-                lbl.clone()
-            };
-            let galley = painter.layout_no_wrap(display_lbl, FontId::proportional(edge_font), fg);
-            let pad_x = (8.0_f32 * scale).clamp(4.0_f32, 10.0_f32);
-            let pad_y = (3.5_f32 * scale).clamp(2.0_f32, 5.0_f32);
-            let pill_size = galley.size() + egui::vec2(pad_x, pad_y);
-
-            let mut candidates = Vec::with_capacity(5);
-            candidates.push(to_screen(pe.label_pos));
-            if pe.points.len() >= 16 {
-                candidates.push(to_screen(pe.points[pe.points.len() / 3]));
-                candidates.push(to_screen(pe.points[(pe.points.len() * 2) / 3]));
-                candidates.push(to_screen(pe.points[pe.points.len() / 4]));
-                candidates.push(to_screen(pe.points[(pe.points.len() * 3) / 4]));
-            }
-
-            let mut chosen_pill: Option<Rect> = None;
-            for &cand in &candidates {
-                let cand_rect = Rect::from_center_size(cand, pill_size);
-                let hits_pill = placed_pills
-                    .iter()
-                    .any(|r| r.expand(1.5_f32).intersects(cand_rect));
-                let hits_node = node_screen_rects.iter().any(|nr| {
-                    let inter = cand_rect.intersect(*nr);
-                    inter.is_positive() && inter.area() > cand_rect.area() * 0.20_f32
-                });
-                if !hits_pill && !hits_node {
-                    chosen_pill = Some(cand_rect);
-                    break;
-                }
-            }
-            let Some(pill) = chosen_pill.or_else(|| {
-                if is_related || scale >= 0.72_f32 {
-                    Some(Rect::from_center_size(candidates[0], pill_size))
-                } else {
-                    None
-                }
-            }) else {
-                continue;
-            };
-
-            placed_pills.push(pill);
-            let pill_r = (4.0_f32 * scale).clamp(2.0_f32, 5.0_f32).round() as u8;
-            painter.rect_filled(pill, CornerRadius::same(pill_r), bg);
-            painter.rect_stroke(
-                pill,
-                CornerRadius::same(pill_r),
-                Stroke::new(0.75_f32, if is_related { col } else { p.border }),
-                StrokeKind::Inside,
-            );
-            painter.galley(
-                egui::pos2(
-                    pill.center().x - galley.size().x * 0.5_f32,
-                    pill.center().y - galley.size().y * 0.5_f32,
-                ),
-                galley,
-                fg,
-            );
         }
 
         // 3. Nodes
@@ -3618,6 +3862,147 @@ impl DiagramView {
                 text_painter.galley(pos, galley, text_col);
             }
         }
+
+        // 4. Edge label pills: hidden below 0.55 zoom unless hovered/focused so fixed-size
+        // pills never collide with adjacent node boxes; smoothly faded in between 0.55..0.70,
+        // with full labels always revealed on hover/selection above nodes.
+        let mut placed_pills: Vec<Rect> = Vec::new();
+        for pass_focused in [false, true] {
+            for pe in &layout.edges {
+                let e = &graph.edges[pe.edge_idx];
+                let Some(lbl) = &e.label else {
+                    continue;
+                };
+                let is_outgoing = focus_node == Some(e.from);
+                let is_incoming = focus_node == Some(e.to);
+                let is_hovered_edge = hovered_edge == Some(pe.edge_idx);
+                let is_related = is_outgoing || is_incoming || is_hovered_edge;
+                if is_related != pass_focused {
+                    continue;
+                }
+                if scale < 0.55_f32 && !is_related {
+                    continue;
+                }
+                let dimmed = focus_node.is_some() && !is_related;
+                let zoom_fade = if is_related {
+                    1.0_f32
+                } else {
+                    ((scale - 0.55_f32) / 0.15_f32).clamp(0.55_f32, 1.0_f32)
+                };
+                let col = if is_outgoing || is_hovered_edge {
+                    outgoing_col
+                } else if is_incoming {
+                    incoming_col
+                } else if dimmed {
+                    default_edge_col.gamma_multiply(0.32_f32)
+                } else {
+                    default_edge_col
+                };
+
+                let edge_font = if is_related {
+                    (10.5_f32 * scale).clamp(9.5_f32, 15.0_f32)
+                } else {
+                    (10.0_f32 * scale).clamp(7.0_f32, 15.0_f32)
+                };
+                let bg_alpha = if dimmed {
+                    0.65_f32 * zoom_fade
+                } else {
+                    0.96_f32 * zoom_fade
+                };
+                let bg = p.panel.gamma_multiply(bg_alpha);
+                let base_fg = p.ink_on(if is_related { col } else { p.text }, p.panel);
+                let fg = if zoom_fade < 0.99_f32 {
+                    base_fg.gamma_multiply(zoom_fade)
+                } else {
+                    base_fg
+                };
+                let display_lbl = if !is_related && scale < 0.72_f32 && lbl.chars().count() > 14 {
+                    truncate_toolbar_title(lbl, 14)
+                } else {
+                    lbl.clone()
+                };
+                let galley =
+                    painter.layout_no_wrap(display_lbl, FontId::proportional(edge_font), fg);
+                let pad_x = if is_related {
+                    (8.5_f32 * scale).clamp(6.0_f32, 11.0_f32)
+                } else {
+                    (7.5_f32 * scale).clamp(4.0_f32, 10.0_f32)
+                };
+                let pad_y = if is_related {
+                    (4.0_f32 * scale).clamp(3.0_f32, 5.5_f32)
+                } else {
+                    (3.5_f32 * scale).clamp(2.0_f32, 5.0_f32)
+                };
+                let pill_size = galley.size() + egui::vec2(pad_x, pad_y);
+
+                let mid = to_screen(pe.label_pos);
+                let mut candidates = Vec::with_capacity(7);
+                candidates.push(mid);
+                if pe.points.len() >= 16 {
+                    candidates.push(to_screen(pe.points[pe.points.len() / 3]));
+                    candidates.push(to_screen(pe.points[(pe.points.len() * 2) / 3]));
+                    let mid_idx = pe.points.len() / 2;
+                    let tang = (to_screen(pe.points[mid_idx + 1])
+                        - to_screen(pe.points[mid_idx - 1]))
+                    .normalized();
+                    if tang.length_sq() > 0.25_f32 {
+                        let norm = egui::vec2(-tang.y, tang.x);
+                        let nudge = pill_size.y * 0.75_f32 + 5.0_f32;
+                        candidates.push(mid + norm * nudge);
+                        candidates.push(mid - norm * nudge);
+                    }
+                    candidates.push(to_screen(pe.points[pe.points.len() / 4]));
+                    candidates.push(to_screen(pe.points[(pe.points.len() * 3) / 4]));
+                }
+
+                let mut chosen_pill: Option<Rect> = None;
+                for &cand in &candidates {
+                    let cand_rect = Rect::from_center_size(cand, pill_size);
+                    let hits_pill = placed_pills
+                        .iter()
+                        .any(|r| r.expand(2.0_f32).intersects(cand_rect));
+                    let hits_node = node_screen_rects
+                        .iter()
+                        .any(|nr| nr.expand(2.0_f32).intersects(cand_rect));
+                    if !hits_pill && !hits_node {
+                        chosen_pill = Some(cand_rect);
+                        break;
+                    }
+                }
+                let Some(pill) = chosen_pill.or_else(|| {
+                    if is_related || scale >= 0.85_f32 {
+                        Some(Rect::from_center_size(candidates[0], pill_size))
+                    } else {
+                        None
+                    }
+                }) else {
+                    continue;
+                };
+
+                placed_pills.push(pill);
+                let pill_r = (4.0_f32 * scale).clamp(2.0_f32, 5.0_f32).round() as u8;
+                let border_col = if is_related {
+                    col
+                } else {
+                    p.border.gamma_multiply(zoom_fade)
+                };
+                painter.rect_filled(pill, CornerRadius::same(pill_r), bg);
+                painter.rect_stroke(
+                    pill,
+                    CornerRadius::same(pill_r),
+                    Stroke::new(if is_related { 1.0_f32 } else { 0.75_f32 }, border_col),
+                    StrokeKind::Inside,
+                );
+                painter.galley(
+                    egui::pos2(
+                        pill.center().x - galley.size().x * 0.5_f32,
+                        pill.center().y - galley.size().y * 0.5_f32,
+                    ),
+                    galley,
+                    fg,
+                );
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3771,7 +4156,7 @@ impl DiagramView {
             } else {
                 msg.label.clone()
             };
-            if !display_msg.trim().is_empty() && (scale >= 0.42_f32 || related) {
+            if !display_msg.trim().is_empty() && (scale >= 0.55_f32 || related) {
                 let font_sz = (10.0_f32 * scale).clamp(7.0_f32, 15.0_f32);
                 let pill_bg = p.panel.gamma_multiply(if dimmed { 0.65_f32 } else { 0.94_f32 });
                 let fg = p.ink_on(if related { col } else { p.text }, pill_bg);
@@ -4172,6 +4557,18 @@ fn fit_single_line_galley(
         }
     }
     best
+}
+
+fn dist_sq_point_to_segment(pt: Pos2, a: Pos2, b: Pos2) -> f32 {
+    let ab = b - a;
+    let len_sq = ab.length_sq();
+    if len_sq <= 1e-6_f32 {
+        return (pt - a).length_sq();
+    }
+    let ap = pt - a;
+    let t = ((ap.x * ab.x + ap.y * ab.y) / len_sq).clamp(0.0_f32, 1.0_f32);
+    let proj = a + ab * t;
+    (pt - proj).length_sq()
 }
 
 fn paint_arrowhead(

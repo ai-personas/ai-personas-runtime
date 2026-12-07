@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const TOOL: &str = "submit_decision";
 
+const MAX_CACHE_BREAKPOINTS: usize = 4;
+
 fn validate_boundary(prompt: &str, boundary: Option<usize>) -> Result<(), Failure> {
     if boundary.is_some_and(|n| n == 0 || n >= prompt.len() || !prompt.is_char_boundary(n)) {
         return Err(Failure::Configuration);
@@ -12,13 +14,71 @@ fn validate_boundary(prompt: &str, boundary: Option<usize>) -> Result<(), Failur
     Ok(())
 }
 
+fn is_cacheable_block(block: &Value) -> bool {
+    let Some(obj) = block.as_object() else {
+        return false;
+    };
+    match obj.get("type").and_then(Value::as_str) {
+        Some("thinking" | "redacted_thinking") => false,
+        Some("text") => obj
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|t| !t.is_empty()),
+        Some("tool_use" | "tool_result" | "image" | "document") => true,
+        _ => false,
+    }
+}
+
+fn push_or_merge_message(messages: &mut Vec<Value>, msg: Value) {
+    if msg.get("role").and_then(Value::as_str) == Some("user") {
+        if let Some(last) = messages
+            .last_mut()
+            .filter(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        {
+            let mut new_blocks = match msg.get("content") {
+                Some(Value::Array(arr)) => arr.clone(),
+                Some(Value::String(s)) if !s.is_empty() => {
+                    vec![json!({"type": "text", "text": s})]
+                }
+                _ => Vec::new(),
+            };
+            match last.get_mut("content") {
+                Some(Value::Array(existing)) => {
+                    existing.append(&mut new_blocks);
+                    return;
+                }
+                Some(Value::String(existing_text)) => {
+                    let mut combined = Vec::new();
+                    if !existing_text.is_empty() {
+                        combined.push(json!({"type": "text", "text": existing_text.clone()}));
+                    }
+                    combined.append(&mut new_blocks);
+                    last["content"] = Value::Array(combined);
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+    messages.push(msg);
+}
+
+fn image_blocks(images: &[ImageInput]) -> Result<Vec<Value>, Failure> {
+    let mut blocks = Vec::with_capacity(images.len());
+    for image in images {
+        let (media_type, data) = image
+            .image_url
+            .strip_prefix("data:")
+            .and_then(|url| url.split_once(";base64,"))
+            .ok_or(Failure::Configuration)?;
+        blocks.push(json!({"type":"image", "source":{"type":"base64","media_type":media_type,"data":data}}));
+    }
+    Ok(blocks)
+}
+
 fn user_message(text: &str, images: &[ImageInput]) -> Result<Value, Failure> {
     let mut content = vec![json!({"type":"text", "text":text})];
-    for image in images {
-        let (media_type, data) = image.image_url.strip_prefix("data:")
-            .and_then(|url| url.split_once(";base64,")).ok_or(Failure::Configuration)?;
-        content.push(json!({"type":"image", "source":{"type":"base64","media_type":media_type,"data":data}}));
-    }
+    content.extend(image_blocks(images)?);
     Ok(json!({"role":"user","content":content}))
 }
 
@@ -28,32 +88,89 @@ pub(super) fn current(prompt: &str, boundary: Option<usize>, images: &[ImageInpu
     user_message(changing, images)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn body(profile: &WireProfile, model: &str, effort: &str, prompt: &str,
-    boundary: Option<usize>, images: &[ImageInput], history: Option<&InputHistory>,
-    schema: &Value, max_output_tokens: Option<u64>) -> Result<Value, Failure> {
+    boundary: Option<usize>, stable_user_prefix_bytes: Option<usize>, images: &[ImageInput],
+    history: Option<&InputHistory>, schema: &Value, max_output_tokens: Option<u64>) -> Result<Value, Failure> {
     let max = max_output_tokens.filter(|n| *n > 0).ok_or(Failure::Configuration)?;
     validate_boundary(prompt, boundary)?;
+    let mut breakpoints: usize = 0;
     let system = if let Some(n) = boundary {
+        breakpoints += 1;
         json!([
             {"type": "text", "text": profile.instructions},
             {"type": "text", "text": &prompt[..n], "cache_control": {"type": "ephemeral"}},
         ])
     } else {
+        breakpoints += 1;
         json!([
             {"type": "text", "text": profile.instructions, "cache_control": {"type": "ephemeral"}},
         ])
     };
-    let mut messages = history.map(|h| h.items(model, profile)).transpose()?.unwrap_or_default();
-    if let Some(last_block) = messages
-        .last_mut()
-        .and_then(|msg| msg.get_mut("content"))
-        .and_then(Value::as_array_mut)
-        .and_then(|blocks| blocks.last_mut())
-        .and_then(Value::as_object_mut)
-    {
-        last_block.insert("cache_control".into(), json!({"type": "ephemeral"}));
+    let raw_history = history.map(|h| h.items(model, profile)).transpose()?.unwrap_or_default();
+    let mut messages: Vec<Value> = Vec::with_capacity(raw_history.len() + 1);
+    for msg in raw_history {
+        push_or_merge_message(&mut messages, msg);
     }
-    messages.push(current(prompt, boundary, images)?);
+    // Count any existing cache_control blocks in history so we strictly stay <= 4 breakpoints.
+    for msg in &messages {
+        if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+            for block in blocks {
+                if block.get("cache_control").is_some() {
+                    breakpoints += 1;
+                }
+            }
+        }
+    }
+    // Attach a cache breakpoint to the last cacheable history block (never thinking,
+    // redacted_thinking, or empty text blocks).
+    if breakpoints < MAX_CACHE_BREAKPOINTS {
+        'history_bp: for msg in messages.iter_mut().rev() {
+            if let Some(blocks) = msg.get_mut("content").and_then(Value::as_array_mut) {
+                for block in blocks.iter_mut().rev() {
+                    if is_cacheable_block(block) {
+                        if let Some(obj) = block.as_object_mut() {
+                            if !obj.contains_key("cache_control") {
+                                obj.insert("cache_control".into(), json!({"type": "ephemeral"}));
+                                breakpoints += 1;
+                            }
+                        }
+                        break 'history_bp;
+                    }
+                }
+            }
+        }
+    }
+    let prefix_offset = boundary.unwrap_or(0);
+    let changing = &prompt[prefix_offset..];
+    let mut current_content = Vec::with_capacity(2 + images.len());
+    let mut split_applied = false;
+    if let Some(split) = stable_user_prefix_bytes {
+        if split > prefix_offset && split < prompt.len() && prompt.is_char_boundary(split) {
+            let rel = split - prefix_offset;
+            let (stable_part, volatile_part) = changing.split_at(rel);
+            if !stable_part.is_empty() && !volatile_part.is_empty() {
+                if breakpoints < MAX_CACHE_BREAKPOINTS {
+                    current_content.push(json!({
+                        "type": "text",
+                        "text": stable_part,
+                        "cache_control": {"type": "ephemeral"},
+                    }));
+                    breakpoints += 1;
+                } else {
+                    current_content.push(json!({"type": "text", "text": stable_part}));
+                }
+                current_content.push(json!({"type": "text", "text": volatile_part}));
+                split_applied = true;
+            }
+        }
+    }
+    if !split_applied {
+        current_content.push(json!({"type": "text", "text": changing}));
+    }
+    current_content.extend(image_blocks(images)?);
+    let _ = breakpoints;
+    push_or_merge_message(&mut messages, json!({"role": "user", "content": current_content}));
     let mut body = json!({"model":model,"stream":true,"max_tokens":max,
         "system":system,"messages":messages,
         "tools":[{"name":TOOL,"description":"Return the complete decision JSON. This response carrier executes no operation.","input_schema":schema}],
@@ -149,6 +266,13 @@ impl Stream {
             Self::ChatCompletions(c) => c.error_event(),
         }
     }
+    pub fn substantive_progress(&self) -> u64 {
+        match self {
+            Self::Responses { collector, .. } => collector.substantive_progress(),
+            Self::Messages(c) => c.substantive_events,
+            Self::ChatCompletions(c) => c.substantive_progress(),
+        }
+    }
     pub fn receipt(&self, r: &mut AttemptReceipt, failed: bool) {
         match self {
             Self::Responses { collector:c, model } => {
@@ -163,7 +287,7 @@ impl Stream {
                 r.web_search = c.web_search_receipt();
                 r.reported_effort = c.reported_effort.clone();
                 r.previous_reported_effort = c.previous_reported_effort.clone();
-                r.reported_model = c.completed.then(|| model.clone());
+                r.reported_model = c.reported_model.clone().or_else(|| c.completed.then(|| model.clone()));
                 r.usage = c.usage.clone();
                 r.stream_progress = Some(c.progress_receipt());
             }
@@ -227,9 +351,13 @@ pub(super) struct Messages {
     event: Option<String>,
     observed: u64,
     events: u64,
+    substantive_events: u64,
     frame_bytes: usize,
     blocks: BTreeMap<u64, Value>,
     partial: BTreeMap<u64, String>,
+    text_buffers: BTreeMap<u64, String>,
+    thinking_buffers: BTreeMap<u64, String>,
+    signature_buffers: BTreeMap<u64, String>,
     raw_inputs: BTreeMap<u64, String>,
     closed: BTreeSet<u64>,
     stop_reason: Option<String>,
@@ -238,6 +366,8 @@ pub(super) struct Messages {
     raw_output_tokens: Option<u64>,
     raw_cache_read_tokens: Option<u64>,
     raw_cache_write_tokens: Option<u64>,
+    raw_cache_write_5m_tokens: Option<u64>,
+    raw_cache_write_1h_tokens: Option<u64>,
     usage: Usage,
     diagnostic: Option<StreamDiagnostic>,
     remote_error_event: Option<Vec<u8>>,
@@ -256,7 +386,12 @@ impl Messages {
                 item["partial_input_bytes"] = json!(self.partial.get(index).map(String::len));
                 item["complete_input_bytes"] = json!(self.raw_inputs.get(index).map(String::len));
             } else if kind == "message" {
-                item["text_bytes"] = json!(block["text"].as_str().map(str::len));
+                let text_len = self
+                    .text_buffers
+                    .get(index)
+                    .map(String::len)
+                    .or_else(|| block["text"].as_str().map(str::len));
+                item["text_bytes"] = json!(text_len);
             }
             item
         }).collect();
@@ -266,9 +401,12 @@ impl Messages {
 
     fn new(model: &str) -> Self {
         Self { model:model.into(), reported_model:None, id:None, line:vec![], data:vec![], event:None,
-            observed:0, events:0, frame_bytes:0, blocks:BTreeMap::new(), partial:BTreeMap::new(), raw_inputs:BTreeMap::new(), closed:BTreeSet::new(),
+            observed:0, events:0, substantive_events:0, frame_bytes:0, blocks:BTreeMap::new(),
+            partial:BTreeMap::new(), text_buffers:BTreeMap::new(), thinking_buffers:BTreeMap::new(),
+            signature_buffers:BTreeMap::new(), raw_inputs:BTreeMap::new(), closed:BTreeSet::new(),
             stop_reason:None, stopped:false,
             raw_input_tokens:None, raw_output_tokens:None, raw_cache_read_tokens:None, raw_cache_write_tokens:None,
+            raw_cache_write_5m_tokens:None, raw_cache_write_1h_tokens:None,
             usage:Usage::default(),
             diagnostic:None, remote_error_event:None }
     }
@@ -367,8 +505,11 @@ impl Messages {
                 self.id = Some(v["message"]["id"].as_str().filter(|s| RetainedResponseId::from_wire(s).is_some()).ok_or(Failure::Protocol)?.into());
                 let model = v["message"]["model"].as_str().filter(|s| identifier(s)).ok_or(Failure::Protocol)?;
                 self.reported_model = Some(model.into());
-                if model != self.model { return Err(Failure::ReportedModelMismatch); }
+                if !model_matches_requested(AccessMode::AnthropicApiKey, &self.model, model) {
+                    return Err(Failure::ReportedModelMismatch);
+                }
                 self.observe_usage(&v["message"]["usage"])?;
+                self.substantive_events = self.substantive_events.saturating_add(1);
             }
             "content_block_start" => {
                 if self.id.is_none() || self.stop_reason.is_some() { return Err(Failure::Protocol); }
@@ -378,70 +519,117 @@ impl Messages {
                 match block["type"].as_str() {
                     Some("tool_use") if block["name"] == TOOL && block["id"].as_str().is_some_and(identifier)
                         && block["input"].as_object().is_some_and(serde_json::Map::is_empty) => { self.partial.insert(index, String::new()); }
-                    Some("text" | "thinking" | "redacted_thinking") => {
+                    Some(kind @ ("text" | "thinking" | "redacted_thinking")) => {
                         if ["text", "thinking", "signature"]
                             .into_iter()
                             .any(|field| block[field].as_str().is_some_and(|s| s.len() > sse::MAX_CARRIER_TEXT_BYTES))
                         {
                             return Err(self.limit("event", Some("content_block_start"), "carrier_text_bytes"));
                         }
+                        if kind == "text" {
+                            self.text_buffers.insert(
+                                index,
+                                block["text"].as_str().unwrap_or_default().to_owned(),
+                            );
+                        } else if kind == "thinking" {
+                            self.thinking_buffers.insert(
+                                index,
+                                block["thinking"].as_str().unwrap_or_default().to_owned(),
+                            );
+                            self.signature_buffers.insert(
+                                index,
+                                block["signature"].as_str().unwrap_or_default().to_owned(),
+                            );
+                        }
                     }
                     _ => return Err(Failure::RemoteFailure),
                 }
                 self.blocks.insert(index, block.clone());
+                self.substantive_events = self.substantive_events.saturating_add(1);
             }
             "content_block_delta" => {
                 let index = v["index"].as_u64().ok_or(Failure::Protocol)?;
                 if self.closed.contains(&index) { return Err(Failure::Protocol); }
-                let (field, part) = match (
+                let (target, part) = match (
                     self.blocks.get(&index).ok_or(Failure::Protocol)?["type"].as_str(),
                     v["delta"]["type"].as_str(),
                 ) {
-                    (Some("tool_use"), Some("input_json_delta")) => ("", "partial_json"),
-                    (Some("text"), Some("text_delta")) => ("text", "text"),
-                    (Some("thinking"), Some("thinking_delta")) => ("thinking", "thinking"),
-                    (Some("thinking"), Some("signature_delta")) => ("signature", "signature"),
+                    (Some("tool_use"), Some("input_json_delta")) => (0u8, "partial_json"),
+                    (Some("text"), Some("text_delta")) => (1u8, "text"),
+                    (Some("thinking"), Some("thinking_delta")) => (2u8, "thinking"),
+                    (Some("thinking"), Some("signature_delta")) => (3u8, "signature"),
                     _ => return Err(Failure::Protocol),
                 };
                 let piece = v["delta"][part].as_str().ok_or(Failure::Protocol)?;
-                if field.is_empty() {
-                    let current_len = self.partial.get(&index).ok_or(Failure::Protocol)?.len();
-                    if current_len.checked_add(piece.len()).is_none_or(|len| len > sse::MAX_CARRIER_TEXT_BYTES) {
-                        return Err(self.limit("event", Some("content_block_delta"), "carrier_text_bytes"));
-                    }
-                    self.partial.get_mut(&index).ok_or(Failure::Protocol)?.push_str(piece);
-                    return Ok(());
-                }
-                let current_len = self.blocks.get(&index).ok_or(Failure::Protocol)?[field]
-                    .as_str()
-                    .unwrap_or_default()
-                    .len();
+                let current_len = match target {
+                    0 => self.partial.get(&index).ok_or(Failure::Protocol)?.len(),
+                    1 => self.text_buffers.get(&index).map_or(0, String::len),
+                    2 => self.thinking_buffers.get(&index).map_or(0, String::len),
+                    _ => self.signature_buffers.get(&index).map_or(0, String::len),
+                };
                 if current_len.checked_add(piece.len()).is_none_or(|len| len > sse::MAX_CARRIER_TEXT_BYTES) {
                     return Err(self.limit("event", Some("content_block_delta"), "carrier_text_bytes"));
                 }
-                let block = self.blocks.get_mut(&index).ok_or(Failure::Protocol)?;
-                let mut text = block[field].as_str().unwrap_or_default().to_owned();
-                text.push_str(piece);
-                block[field] = text.into();
+                match target {
+                    0 => self.partial.get_mut(&index).ok_or(Failure::Protocol)?.push_str(piece),
+                    1 => self.text_buffers.entry(index).or_default().push_str(piece),
+                    2 => self.thinking_buffers.entry(index).or_default().push_str(piece),
+                    _ => self.signature_buffers.entry(index).or_default().push_str(piece),
+                }
+                if !piece.is_empty() {
+                    self.substantive_events = self.substantive_events.saturating_add(1);
+                }
             }
             "content_block_stop" => {
                 let index = v["index"].as_u64().ok_or(Failure::Protocol)?;
                 let block = self.blocks.get_mut(&index).ok_or(Failure::Protocol)?;
                 if !self.closed.insert(index) { return Err(Failure::Protocol); }
-                if let Some(text) = self.partial.remove(&index) {
-                    block["input"] = crate::files::parse_json_unique(text.as_bytes()).map_err(|_| Failure::Protocol)?;
-                    if !block["input"].is_object() { return Err(Failure::Protocol); }
-                    self.raw_inputs.insert(index, text);
+                if let Some(text) = self.text_buffers.remove(&index) {
+                    block["text"] = Value::String(text);
                 }
+                if let Some(thinking) = self.thinking_buffers.remove(&index) {
+                    block["thinking"] = Value::String(thinking);
+                }
+                if let Some(signature) = self.signature_buffers.remove(&index) {
+                    if !signature.is_empty() || block.get("signature").is_some() {
+                        block["signature"] = Value::String(signature);
+                    }
+                }
+                if let Some(text) = self.partial.remove(&index) {
+                    let effective = if text.is_empty()
+                        && block["input"]
+                            .as_object()
+                            .is_some_and(serde_json::Map::is_empty)
+                    {
+                        "{}".to_owned()
+                    } else {
+                        text
+                    };
+                    block["input"] = crate::files::parse_json_unique(effective.as_bytes()).map_err(|_| Failure::Protocol)?;
+                    if !block["input"].is_object() { return Err(Failure::Protocol); }
+                    self.raw_inputs.insert(index, effective);
+                }
+                self.substantive_events = self.substantive_events.saturating_add(1);
             }
             "message_delta" => {
-                if self.id.is_none() || self.blocks.len() != self.closed.len() || self.stop_reason.is_some() { return Err(Failure::Protocol); }
-                self.stop_reason = Some(v["delta"]["stop_reason"].as_str().ok_or(Failure::Protocol)?.into());
+                if self.id.is_none() || self.blocks.len() != self.closed.len() { return Err(Failure::Protocol); }
+                if let Some(reason_val) = v
+                    .get("delta")
+                    .and_then(|d| d.get("stop_reason"))
+                    .filter(|val| !val.is_null())
+                {
+                    let reason = reason_val.as_str().ok_or(Failure::Protocol)?;
+                    if self.stop_reason.is_none() {
+                        self.stop_reason = Some(reason.into());
+                    }
+                }
                 self.observe_usage(&v["usage"])?;
+                self.substantive_events = self.substantive_events.saturating_add(1);
             }
             "message_stop" => {
                 if self.stop_reason.is_none() || self.blocks.len() != self.closed.len() { return Err(Failure::Protocol); }
                 self.stopped = true;
+                self.substantive_events = self.substantive_events.saturating_add(1);
             }
             _ => return Err(Failure::Protocol),
         }
@@ -464,21 +652,43 @@ impl Messages {
                 *slot = Some(value.as_u64().ok_or(Failure::Protocol)?);
             }
         }
+        if let Some(creation) = usage.get("cache_creation").filter(|v| !v.is_null()) {
+            if !creation.is_object() {
+                return Err(Failure::Protocol);
+            }
+            for (name, slot) in [
+                ("ephemeral_5m_input_tokens", &mut self.raw_cache_write_5m_tokens),
+                ("ephemeral_1h_input_tokens", &mut self.raw_cache_write_1h_tokens),
+            ] {
+                if let Some(value) = creation.get(name).filter(|v| !v.is_null()) {
+                    *slot = Some(value.as_u64().ok_or(Failure::Protocol)?);
+                }
+            }
+        }
+        let derived_cache_write = match (self.raw_cache_write_5m_tokens, self.raw_cache_write_1h_tokens) {
+            (Some(a), Some(b)) => Some(a.checked_add(b).ok_or(Failure::Unrepresentable)?),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let effective_cache_write = self.raw_cache_write_tokens.or(derived_cache_write);
         // Normalize Anthropic's disjoint input/cache counters into the canonical
         // provider invariant: input_tokens includes cached and cache-write tokens,
         // and total_tokens = input_tokens + output_tokens.
         self.usage.cached_input_tokens = self.raw_cache_read_tokens;
-        self.usage.cache_write_input_tokens = self.raw_cache_write_tokens;
+        self.usage.cache_write_input_tokens = effective_cache_write;
+        self.usage.cache_write_5m_input_tokens = self.raw_cache_write_5m_tokens;
+        self.usage.cache_write_1h_input_tokens = self.raw_cache_write_1h_tokens;
         self.usage.output_tokens = self.raw_output_tokens;
         self.usage.input_tokens = if self.raw_input_tokens.is_some()
             || self.raw_cache_read_tokens.is_some()
-            || self.raw_cache_write_tokens.is_some()
+            || effective_cache_write.is_some()
         {
             let total_input = self
                 .raw_input_tokens
                 .unwrap_or(0)
                 .checked_add(self.raw_cache_read_tokens.unwrap_or(0))
-                .and_then(|sum| sum.checked_add(self.raw_cache_write_tokens.unwrap_or(0)))
+                .and_then(|sum| sum.checked_add(effective_cache_write.unwrap_or(0)))
                 .ok_or(Failure::Unrepresentable)?;
             Some(total_input)
         } else {

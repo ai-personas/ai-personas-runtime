@@ -21,12 +21,10 @@ pub struct CharacterStance {
     #[serde(default)]
     #[schemars(extend("items" = {"type": "string", "minLength": 1}))]
     pub restrained_axes: Vec<String>,
-    /// One concise, concrete sentence naming how your active leading drives (including
-    /// `exploration`, `persistence`, `initiative`, `challenge`) and restrained axes genuinely
-    /// steer both this turn's concrete actions/operations AND your continuation (`ready` vs
-    /// `wait` vs `stop`), not merely reply tone — never boilerplate, a verbatim copy of
-    /// work.reason, or citing a high forward drive like `persistence` merely to rationalize
-    /// stopping after a partial subtask.
+    /// One concise, concrete sentence naming how your active leading drives and restrained
+    /// axes genuinely shape this turn's discretionary actions, communication, and
+    /// continuation (`ready` vs `wait` vs `stop`) — not empty or a verbatim copy of
+    /// work.reason.
     #[schemars(length(min = 1))]
     pub discretionary_effect: String,
 }
@@ -522,7 +520,6 @@ pub struct LocalLlmSchemaContext<'a> {
     pub has_persona_maint_tools: bool,
     pub legal_leading_axes: &'a [String],
     pub legal_restrained_axes: &'a [String],
-    pub forward_stop_guard_active: bool,
     pub eligible_settled_refs: &'a [String],
     pub eligible_pub_peers: &'a [String],
     pub open_human_request_refs: &'a [String],
@@ -1599,7 +1596,7 @@ pub fn local_llm_decision_schema(ctx: &LocalLlmSchemaContext<'_>) -> Value {
             }
             stance_props.insert(
                 "discretionary_effect".into(),
-                json!({"type": "string", "minLength": 10}),
+                json!({"type": "string", "minLength": 1}),
             );
         }
 
@@ -1723,7 +1720,6 @@ pub fn local_llm_decision_schema(ctx: &LocalLlmSchemaContext<'_>) -> Value {
                     wait_event_tokens.push(r.clone());
                 }
             }
-            let stop_min_len: usize = if ctx.forward_stop_guard_active { 40 } else { 1 };
             for branch_key in ["oneOf", "anyOf"] {
                 if let Some(variants) = cont.get_mut(branch_key).and_then(Value::as_array_mut) {
                     for variant in variants.iter_mut() {
@@ -1742,7 +1738,7 @@ pub fn local_llm_decision_schema(ctx: &LocalLlmSchemaContext<'_>) -> Value {
                             } else if is_stop {
                                 props.insert(
                                     "reason".into(),
-                                    json!({"type": "string", "minLength": stop_min_len}),
+                                    json!({"type": "string", "minLength": 1}),
                                 );
                             } else if is_wait {
                                 props.insert(
@@ -1944,7 +1940,7 @@ pub enum IndependentWork {
     Pursue { action: String },
     /// A specific avenue you see but choose not to pursue now. This is not a claim that it is blocked or exhausted.
     Defer { action: String, reason: String },
-    /// No worthwhile independent step or exploratory pivot identified right now. When original_need remains unresolved, explain concretely why stopping or waiting fits better than pivoting to a genuinely different hypothesis, formulation, method, or prototype.
+    /// No worthwhile independent step identified right now.
     NoneIdentified { reason: String },
 }
 
@@ -1959,7 +1955,7 @@ pub enum Judgment {
     Blocked,
     /// Meaningful partial progress exists, but essential parts of your committed scope or the brief remain incomplete.
     Partial,
-    /// Your current committed slice is complete and ready for peers, while peers' parts or broader unsolved aspects of original_need may still remain (a partial checkpoint, not by itself a reason to stop when your character favors further exploration, invention, or pivoting to a new approach).
+    /// Your current committed slice is complete and ready for peers, while peers' parts or broader aspects of original_need may still remain.
     IndividualSufficient,
     /// The collective work and converged delivery satisfy the brief as a whole, not merely your own slice.
     SharedSufficient,
@@ -2169,9 +2165,8 @@ impl PublicationKind {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Continuation {
     /// Immediately invoke your next autonomous turn without pausing for the human. Use when
-    /// purposeful exploration, invention, experimentation, verification, refinement, or peer
-    /// coordination remains (especially when `original_need` is unresolved and your character
-    /// drives pull further effort) — never use `ready` when you are waiting for a user reply.
+    /// purposeful autonomous work runs right now — never use `ready` when waiting for a user
+    /// reply.
     Ready {
         purpose: String,
     },
@@ -2197,10 +2192,8 @@ pub enum Continuation {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         on_peer_publication: Vec<PeerPublication>,
     },
-    /// Conclude participation only when your character and judgment genuinely determine no
-    /// further worthwhile exploration, pivot, or refinement should be taken right now — never
-    /// as an automatic post-review or post-subtask sign-off while original_need remains
-    /// unsolved and your active character drives pull toward further discovery.
+    /// Conclude participation when your character and judgment determine that no further
+    /// contribution is warranted right now.
     Stop {
         reason: String,
     },

@@ -31,9 +31,6 @@ fn fetch(
     trace_reference: Option<&str>,
 ) -> neural::Result<View> {
     let db = data::open(root)?;
-    let _ = db.execute_batch(
-        "PRAGMA query_only=ON; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16384;",
-    );
     let contacts = match cached {
         Some(items) => items,
         None => {
@@ -207,7 +204,7 @@ impl Panel {
             }
             None => {
                 ui.horizontal(|ui| {
-                    ui.spinner();
+                    design::inline_calm_spinner(ui, 15.0_f32, theme::palette(ui).accent);
                     ui.label("Reading relationship history…");
                 });
                 return None;
@@ -971,6 +968,7 @@ impl App {
                     &self.persona,
                     &view.contacts,
                     &self.events,
+                    &self.flow_ledger,
                     page_scrolls,
                     &|ui, rect, id| self.paint_persona_sigil(ui, rect, id, work_filter),
                 ),
@@ -979,7 +977,10 @@ impl App {
                     ui.button("Retry").clicked().then_some(Action::Refresh)
                 }
                 None => {
-                    ui.spinner();
+                    ui.horizontal(|ui| {
+                        design::inline_calm_spinner(ui, 15.0_f32, theme::palette(ui).accent);
+                        ui.weak("Loading contacts…");
+                    });
                     None
                 }
             }

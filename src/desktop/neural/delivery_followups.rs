@@ -331,7 +331,7 @@ impl App {
         let panel = &self.delivery_followups;
         let Some(result) = &panel.report else {
             ui.horizontal(|ui| {
-                ui.spinner();
+                design::inline_calm_spinner(ui, 14.0_f32, theme::palette(ui).accent);
                 ui.weak("Loading follow-ups…");
             });
             return;

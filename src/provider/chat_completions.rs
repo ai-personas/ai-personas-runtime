@@ -27,15 +27,27 @@ fn user_message(text: &str, images: &[ImageInput]) -> Value {
 }
 
 /// Whether the local model's Jinja chat template supports consecutive `role: "user"`
-/// messages without throwing a strict-alternation error. Templates like Mistral/Mixtral
-/// and Gemma enforce strict user/assistant alternation, whereas Qwen/ChatML/Llama-3/Phi/GPT-OSS
-/// accept consecutive user messages so `llama.cpp` hybrid/recurrent KV checkpoints can
-/// preserve the stable persona/workspace prefix across turns.
+/// messages without throwing a strict-alternation error. Templates like Mistral/Mixtral/
+/// Ministral/Devstral/Codestral/Pixtral/Mathstral, Gemma, Granite, and Command-R enforce
+/// strict user/assistant alternation, whereas Qwen/ChatML/Llama-3/Phi/GPT-OSS accept
+/// consecutive user messages so `llama.cpp` hybrid/recurrent KV checkpoints can preserve
+/// the stable persona/workspace prefix across turns.
 fn supports_consecutive_user_messages(model: &str) -> bool {
     let lower = model.to_ascii_lowercase();
-    !["mistral", "mixtral", "gemma"]
-        .iter()
-        .any(|strict| lower.contains(strict))
+    ![
+        "mistral",
+        "mixtral",
+        "ministral",
+        "devstral",
+        "codestral",
+        "pixtral",
+        "mathstral",
+        "gemma",
+        "granite",
+        "command-r",
+    ]
+    .iter()
+    .any(|strict| lower.contains(strict))
 }
 
 pub(super) fn current_messages(
@@ -77,16 +89,6 @@ pub(super) fn current_messages(
 }
 
 pub(super) fn append_turn(
-    messages: &mut Vec<Value>,
-    profile: &WireProfile,
-    prompt: &str,
-    reusable_prefix_bytes: Option<usize>,
-    images: &[ImageInput],
-) -> Result<(), Failure> {
-    append_turn_with_split(messages, profile, "", prompt, reusable_prefix_bytes, None, images)
-}
-
-fn append_turn_with_split(
     messages: &mut Vec<Value>,
     profile: &WireProfile,
     model: &str,
@@ -133,12 +135,31 @@ fn append_turn_with_split(
 /// generation.
 fn sanitize_schema_node(node: &mut Value) {
     if matches!(node, Value::Bool(true)) {
-        *node = json!({"type": "object"});
+        *node = json!({});
         return;
     }
     let Some(object) = node.as_object_mut() else {
         return;
     };
+    // Unwrap schemars-style single-element `allOf: [{"$ref": "..."}]` (which may also
+    // carry annotation metadata like description/title) before stripping `allOf`.
+    if !object.contains_key("$ref") {
+        if let Some(ref_val) = object
+            .get("allOf")
+            .and_then(Value::as_array)
+            .filter(|arr| arr.len() == 1)
+            .and_then(|arr| arr[0].as_object())
+            .filter(|obj| {
+                obj.keys()
+                    .all(|k| matches!(k.as_str(), "$ref" | "description" | "title" | "$comment"))
+            })
+            .and_then(|obj| obj.get("$ref"))
+            .filter(|v| v.is_string())
+            .cloned()
+        {
+            object.insert("$ref".into(), ref_val);
+        }
+    }
     for key in [
         "if",
         "then",
@@ -154,7 +175,23 @@ fn sanitize_schema_node(node: &mut Value) {
     if object
         .get("format")
         .and_then(Value::as_str)
-        .is_some_and(|fmt| matches!(fmt, "uint32" | "uint64" | "int64" | "uint"))
+        .is_some_and(|fmt| {
+            matches!(
+                fmt,
+                "uint8"
+                    | "uint16"
+                    | "uint32"
+                    | "uint64"
+                    | "uint"
+                    | "int8"
+                    | "int16"
+                    | "int32"
+                    | "int64"
+                    | "int"
+                    | "float"
+                    | "double"
+            )
+        })
     {
         object.remove("format");
     }
@@ -403,6 +440,7 @@ pub(super) fn body(
     input_history: Option<&InputHistory>,
     schema: &Value,
     max_output_tokens: Option<u64>,
+    include_llama_cpp_extensions: bool,
 ) -> Result<Value, Failure> {
     if max_output_tokens == Some(0) {
         return Err(Failure::Configuration);
@@ -411,7 +449,7 @@ pub(super) fn body(
         .map(|h| h.items(model, profile))
         .transpose()?
         .unwrap_or_default();
-    append_turn_with_split(
+    append_turn(
         &mut messages,
         profile,
         model,
@@ -447,12 +485,14 @@ pub(super) fn body(
         "model": model,
         "stream": true,
         "stream_options": {"include_usage": true},
-        "cache_prompt": true,
         "temperature": 0.3,
-        "chat_template_kwargs": {"enable_thinking": enable_thinking},
         "messages": messages,
         "response_format": response_format,
     });
+    if include_llama_cpp_extensions {
+        body["cache_prompt"] = json!(true);
+        body["chat_template_kwargs"] = json!({"enable_thinking": enable_thinking});
+    }
     if let Some(max) = max_output_tokens {
         body["max_tokens"] = json!(max);
     }
@@ -507,32 +547,50 @@ fn normalize_carrier_json(raw: &str) -> String {
             }
         }
     }
-    let is_fence_tag = |tag: &str| {
-        tag.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    };
-    if let Some(after_open) = s.strip_prefix("```") {
-        if let Some(inner_raw) = after_open.strip_suffix("```") {
-            if let Some((first_line, rest)) = inner_raw.split_once('\n') {
-                let tag = first_line.trim();
-                if tag.is_empty() || is_fence_tag(tag) {
-                    s = rest.trim();
+    fn strip_fence_inner(inner_raw: &str) -> &str {
+        let is_fence_tag = |tag: &str| {
+            tag.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        };
+        if let Some((first_line, rest)) = inner_raw.split_once('\n') {
+            let tag = first_line.trim();
+            if tag.is_empty() || is_fence_tag(tag) {
+                rest.trim()
+            } else {
+                inner_raw.trim()
+            }
+        } else {
+            let trimmed = inner_raw.trim();
+            if trimmed.starts_with('{') {
+                trimmed
+            } else if let Some((tag, rest)) = trimmed.split_once(char::is_whitespace) {
+                if !tag.is_empty() && is_fence_tag(tag) {
+                    rest.trim()
                 } else {
-                    s = inner_raw.trim();
+                    trimmed
                 }
             } else {
-                let trimmed = inner_raw.trim();
-                if trimmed.starts_with('{') {
-                    s = trimmed;
-                } else if let Some((tag, rest)) = trimmed.split_once(char::is_whitespace) {
-                    if !tag.is_empty() && is_fence_tag(tag) {
-                        s = rest.trim();
-                    } else {
-                        s = trimmed;
-                    }
-                } else {
-                    s = trimmed;
-                }
+                trimmed
+            }
+        }
+    }
+    if let Some(after_open) = s.strip_prefix("```") {
+        if let Some(inner_raw) = after_open.strip_suffix("```") {
+            s = strip_fence_inner(inner_raw);
+        }
+    }
+    if s.starts_with('{') && serde_json::from_str::<Value>(s).is_ok_and(|v| v.is_object()) {
+        return s.to_owned();
+    }
+    // Handle prose surrounding a single fenced JSON block (even if JSON string
+    // values inside contain escaped markdown code fences).
+    if let (Some(open), Some(close)) = (s.find("```"), s.rfind("```")) {
+        if open + 3 < close {
+            let candidate = strip_fence_inner(&s[open + 3..close]);
+            if candidate.starts_with('{')
+                && serde_json::from_str::<Value>(candidate).is_ok_and(|v| v.is_object())
+            {
+                return candidate.to_owned();
             }
         }
     }
@@ -646,6 +704,7 @@ pub(super) struct ChatCompletions {
     frame_bytes: usize,
     observed: u64,
     events: u64,
+    substantive_events: u64,
     content: String,
     reasoning: String,
     finish_reason: Option<String>,
@@ -678,6 +737,7 @@ impl ChatCompletions {
             frame_bytes: 0,
             observed: 0,
             events: 0,
+            substantive_events: 0,
             content: String::new(),
             reasoning: String::new(),
             finish_reason: None,
@@ -692,6 +752,10 @@ impl ChatCompletions {
 
     pub(super) fn error_event(&self) -> Option<&[u8]> {
         self.remote_error_event.as_deref()
+    }
+
+    pub(super) fn substantive_progress(&self) -> u64 {
+        self.substantive_events
     }
 
     fn limit(&mut self, stage: &'static str, field: &'static str) -> Failure {
@@ -832,6 +896,8 @@ impl ChatCompletions {
             self.reported_model = Some(m.to_owned());
         }
 
+        let mut made_progress = false;
+
         if let Some(choices) = v["choices"].as_array() {
             if let Some(choice) = choices.first() {
                 if let Some(delta) = choice.get("delta").filter(|v| v.is_object()) {
@@ -858,15 +924,18 @@ impl ChatCompletions {
                         return Err(Failure::RemoteFailure);
                     }
                     if let Some(piece) = delta["reasoning_content"].as_str() {
-                        if !piece.is_empty()
-                            && self.reasoning.len().saturating_add(piece.len())
+                        if !piece.is_empty() {
+                            made_progress = true;
+                            if self.reasoning.len().saturating_add(piece.len())
                                 <= sse::MAX_CARRIER_TEXT_BYTES
-                        {
-                            self.reasoning.push_str(piece);
+                            {
+                                self.reasoning.push_str(piece);
+                            }
                         }
                     }
                     if let Some(piece) = delta["content"].as_str() {
                         if !piece.is_empty() {
+                            made_progress = true;
                             if self
                                 .content
                                 .len()
@@ -905,29 +974,36 @@ impl ChatCompletions {
                         return Err(Failure::RemoteFailure);
                     }
                     if let Some(piece) = msg["reasoning_content"].as_str() {
-                        if !piece.is_empty()
-                            && self.reasoning.is_empty()
-                            && piece.len() <= sse::MAX_CARRIER_TEXT_BYTES
-                        {
-                            self.reasoning.push_str(piece);
+                        if !piece.is_empty() {
+                            made_progress = true;
+                            if self.reasoning.is_empty()
+                                && piece.len() <= sse::MAX_CARRIER_TEXT_BYTES
+                            {
+                                self.reasoning.push_str(piece);
+                            }
                         }
                     }
                     if let Some(piece) = msg["content"].as_str() {
-                        if !piece.is_empty() && self.content.is_empty() {
-                            if piece.len() > sse::MAX_CARRIER_TEXT_BYTES {
-                                return Err(self.limit("event", "carrier_text_bytes"));
+                        if !piece.is_empty() {
+                            made_progress = true;
+                            if self.content.is_empty() {
+                                if piece.len() > sse::MAX_CARRIER_TEXT_BYTES {
+                                    return Err(self.limit("event", "carrier_text_bytes"));
+                                }
+                                self.content.push_str(piece);
                             }
-                            self.content.push_str(piece);
                         }
                     }
                 }
                 if let Some(reason) = choice["finish_reason"].as_str().filter(|s| !s.is_empty()) {
+                    made_progress = true;
                     self.finish_reason = Some(reason.to_owned());
                 }
             }
         }
 
         if let Some(usage) = v.get("usage").filter(|u| u.is_object()) {
+            made_progress = true;
             if let Some(n) = usage["prompt_tokens"].as_u64() {
                 self.usage.input_tokens = Some(n);
             }
@@ -948,6 +1024,7 @@ impl ChatCompletions {
         // Capture llama-server native timings for real tok/s telemetry, KV cache count,
         // and token-count fallback when `usage` is omitted.
         if let Some(timings) = v.get("timings").filter(|t| t.is_object()) {
+            made_progress = true;
             let cache_n = timings["cache_n"].as_u64();
             if let Some(c) = cache_n {
                 merge_max(&mut self.usage.cached_input_tokens, c);
@@ -970,6 +1047,10 @@ impl ChatCompletions {
                     self.measured_tok_s = Some(tps);
                 }
             }
+        }
+
+        if made_progress {
+            self.substantive_events = self.substantive_events.saturating_add(1);
         }
 
         Ok(())

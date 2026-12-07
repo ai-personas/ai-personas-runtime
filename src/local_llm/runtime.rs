@@ -4,13 +4,17 @@
 //! validation, and manages an authenticated loopback OpenAI-compatible HTTP
 //! server lifecycle.
 use super::{
-    catalog::{add_hf_auth, LocalModelSpec},
-    hardware::{AcceleratorKind, ExecutionFit, LocalHardwareProfile, ModelHardwareEstimate},
+    catalog::{add_hf_auth, hf_http_error, LocalModelSpec},
+    hardware::{
+        run_cmd_with_timeout, AcceleratorKind, ExecutionFit, LocalHardwareProfile,
+        ModelHardwareEstimate,
+    },
 };
 use futures_util::StreamExt;
 use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_RANGE, RANGE};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
@@ -69,6 +73,8 @@ pub struct ManagedServerState {
     pub auth_enabled: bool,
     #[serde(default)]
     pub status: String,
+    #[serde(default)]
+    pub owner_pid: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -281,8 +287,19 @@ fn write_file_atomic_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     drop(file);
 
     if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Failed saving {}: {e}", path.display()));
+        #[cfg(windows)]
+        {
+            let _ = fs::remove_file(path);
+            if let Err(e2) = fs::rename(&tmp, path) {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("Failed saving {}: {e2}", path.display()));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("Failed saving {}: {e}", path.display()));
+        }
     }
     Ok(())
 }
@@ -368,15 +385,10 @@ pub fn load_server_state() -> Option<ManagedServerState> {
     serde_json::from_slice(&bytes).ok()
 }
 
+/// Read-only liveness check for managed server state (never mutates/unlinks files without lock).
 pub fn load_live_server_state() -> Option<ManagedServerState> {
     let state = load_server_state()?;
-    if process_alive(state.pid) {
-        Some(state)
-    } else {
-        remove_server_state();
-        remove_server_key();
-        None
-    }
+    process_alive(state.pid).then_some(state)
 }
 
 fn save_server_state(state: &ManagedServerState) -> Result<(), String> {
@@ -457,12 +469,10 @@ fn process_alive(pid: u32) -> bool {
         if rc != 0 {
             return false;
         }
-        if let Ok(state_out) = Command::new("ps")
-            .args(["-p", &pid.to_string(), "-o", "state="])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-        {
+        let pid_str = pid.to_string();
+        let mut state_cmd = Command::new("ps");
+        state_cmd.args(["-p", &pid_str, "-o", "state="]);
+        if let Some(state_out) = run_cmd_with_timeout(&mut state_cmd, Duration::from_secs(5)) {
             if state_out.status.success() {
                 let st = String::from_utf8_lossy(&state_out.stdout);
                 if st.trim().starts_with('Z') {
@@ -470,12 +480,9 @@ fn process_alive(pid: u32) -> bool {
                 }
             }
         }
-        let Ok(comm_out) = Command::new("ps")
-            .args(["-p", &pid.to_string(), "-o", "comm="])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-        else {
+        let mut comm_cmd = Command::new("ps");
+        comm_cmd.args(["-p", &pid_str, "-o", "comm="]);
+        let Some(comm_out) = run_cmd_with_timeout(&mut comm_cmd, Duration::from_secs(5)) else {
             return false;
         };
         if !comm_out.status.success() {
@@ -492,12 +499,9 @@ fn process_alive(pid: u32) -> bool {
 
     #[cfg(target_os = "windows")]
     {
-        let Ok(out) = Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-        else {
+        let mut cmd = Command::new("tasklist");
+        cmd.args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"]);
+        let Some(out) = run_cmd_with_timeout(&mut cmd, Duration::from_secs(5)) else {
             return false;
         };
         if !out.status.success() {
@@ -539,8 +543,7 @@ fn kill_and_reap_child(child: &mut Child) {
     let _ = child.wait();
 }
 
-/// Stop any managed `llama-server` process cleanly.
-pub fn stop_managed_server() -> Result<bool, String> {
+fn stop_managed_server_locked() -> Result<bool, String> {
     let Some(state) = load_server_state() else {
         remove_server_key();
         return Ok(false);
@@ -570,12 +573,10 @@ pub fn stop_managed_server() -> Result<bool, String> {
         }
         #[cfg(target_os = "windows")]
         {
-            let _ = Command::new("taskkill")
-                .args(["/PID", &state.pid.to_string(), "/T", "/F"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            let pid_str = state.pid.to_string();
+            let mut cmd = Command::new("taskkill");
+            cmd.args(["/PID", &pid_str, "/T", "/F"]);
+            let _ = run_cmd_with_timeout(&mut cmd, Duration::from_secs(5));
             let deadline = Instant::now() + Duration::from_secs(3);
             while Instant::now() < deadline && process_alive(state.pid) {
                 std::thread::sleep(Duration::from_millis(100));
@@ -587,6 +588,29 @@ pub fn stop_managed_server() -> Result<bool, String> {
     remove_server_state();
     remove_server_key();
     Ok(stopped)
+}
+
+/// Stop any managed `llama-server` process cleanly while holding the cross-process lock.
+pub fn stop_managed_server() -> Result<bool, String> {
+    let _lock = CrossProcessLock::acquire_blocking(Some(Duration::from_secs(10)))?;
+    stop_managed_server_locked()
+}
+
+/// Stop the managed `llama-server` ONLY if `server.json` records `owner_pid == Some(pid)`,
+/// preserving CLI background daemons launched by another process.
+pub fn stop_if_owned_by_pid(pid: u32) {
+    let Some(state) = load_server_state() else {
+        return;
+    };
+    if state.owner_pid != Some(pid) {
+        return;
+    }
+    let Ok(_lock) = CrossProcessLock::acquire_blocking(Some(Duration::from_secs(3))) else {
+        return;
+    };
+    if load_server_state().is_some_and(|current| current.owner_pid == Some(pid)) {
+        let _ = stop_managed_server_locked();
+    }
 }
 
 /// Query `/health` and `/v1/models` on a loopback endpoint.
@@ -676,10 +700,16 @@ pub async fn probe_server(endpoint_base: &str) -> LocalServerStatus {
                                 served_models.push(id.to_owned());
                             }
                         }
+                        true
+                    } else {
+                        false
                     }
+                } else {
+                    false
                 }
+            } else {
+                false
             }
-            true
         }
         Ok(resp) if matches!(resp.status().as_u16(), 401 | 403) => {
             models_unauthorized = true;
@@ -691,7 +721,8 @@ pub async fn probe_server(endpoint_base: &str) -> LocalServerStatus {
     let healthy = !models_unauthorized
         && !managed_key_missing
         && !invalid_env_key
-        && (health_ok || (models_ok && !served_models.is_empty()));
+        && models_ok
+        && (health_ok || !served_models.is_empty());
     let active_model = saved
         .as_ref()
         .filter(|_| managed)
@@ -819,23 +850,20 @@ fn llama_server_exe_name() -> &'static str {
 
 fn verify_llama_binary(bin: &Path, lib_dir: Option<&Path>) -> bool {
     let mut cmd = Command::new(bin);
-    cmd.arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    cmd.arg("--version");
     if let Some(dir) = lib_dir {
         apply_library_path(&mut cmd, dir);
     }
-    cmd.status().is_ok_and(|s| s.success())
+    run_cmd_with_timeout(&mut cmd, Duration::from_secs(5)).is_some_and(|out| out.status.success())
 }
 
 fn binary_help_text(bin: &Path, lib_dir: Option<&Path>) -> String {
     let mut cmd = Command::new(bin);
-    cmd.arg("--help").stdin(Stdio::null());
+    cmd.arg("--help");
     if let Some(dir) = lib_dir {
         apply_library_path(&mut cmd, dir);
     }
-    let Ok(out) = cmd.output() else {
+    let Some(out) = run_cmd_with_timeout(&mut cmd, Duration::from_secs(5)) else {
         return String::new();
     };
     format!(
@@ -845,31 +873,23 @@ fn binary_help_text(bin: &Path, lib_dir: Option<&Path>) -> String {
     )
 }
 
-fn probe_llama_gpu_devices_checked(bin: &Path, lib_dir: Option<&Path>) -> Option<Vec<String>> {
-    let mut cmd = Command::new(bin);
-    cmd.arg("--list-devices").stdin(Stdio::null());
-    if let Some(dir) = lib_dir {
-        apply_library_path(&mut cmd, dir);
-    }
-    let out = cmd.output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+fn parse_llama_gpu_devices_stream(text: &str) -> Vec<String> {
     let mut in_section = false;
     let mut devices = Vec::new();
-    for line in combined.lines() {
+    for line in text.lines() {
         let trimmed = line.trim();
-        if trimmed.to_ascii_lowercase().starts_with("available devices:") {
-            in_section = true;
+        if !in_section {
+            if trimmed.to_ascii_lowercase().starts_with("available devices:") {
+                in_section = true;
+            }
             continue;
         }
-        if !in_section || trimmed.is_empty() {
-            continue;
+        if trimmed.is_empty() {
+            break;
+        }
+        // Device lines under "Available devices:" are indented; a non-indented line ends the section.
+        if !line.starts_with(' ') && !line.starts_with('\t') {
+            break;
         }
         let lower = trimmed.to_ascii_lowercase();
         if lower == "(none)"
@@ -882,11 +902,36 @@ fn probe_llama_gpu_devices_checked(bin: &Path, lib_dir: Option<&Path>) -> Option
         {
             continue;
         }
-        if lower.starts_with("cpu:") || lower.starts_with("blas:") {
+        let Some((prefix, _rest)) = lower.split_once(':') else {
             continue;
-        }
-        if trimmed.contains(':') {
+        };
+        let prefix = prefix.trim();
+        let is_gpu_backend = [
+            "cuda", "rocm", "hip", "vulkan", "metal", "mtl", "sycl", "opencl",
+        ]
+        .iter()
+        .any(|b| prefix.starts_with(b));
+        if is_gpu_backend {
             devices.push(trimmed.to_owned());
+        }
+    }
+    devices
+}
+
+fn probe_llama_gpu_devices_checked(bin: &Path, lib_dir: Option<&Path>) -> Option<Vec<String>> {
+    let mut cmd = Command::new(bin);
+    cmd.arg("--list-devices");
+    if let Some(dir) = lib_dir {
+        apply_library_path(&mut cmd, dir);
+    }
+    let out = run_cmd_with_timeout(&mut cmd, Duration::from_secs(5))?;
+    if !out.status.success() {
+        return None;
+    }
+    let mut devices = parse_llama_gpu_devices_stream(&String::from_utf8_lossy(&out.stdout));
+    for dev in parse_llama_gpu_devices_stream(&String::from_utf8_lossy(&out.stderr)) {
+        if !devices.contains(&dev) {
+            devices.push(dev);
         }
     }
     Some(devices)
@@ -1006,7 +1051,9 @@ fn release_asset_candidates(hw: &LocalHardwareProfile, tag: &str) -> Vec<Release
                 if cuda_version_at_least(cuda_version.as_deref(), 13, 5) {
                     push(cuda_135.0, true, Some(cuda_135.1));
                     push(cuda_128.0, true, Some(cuda_128.1));
-                } else {
+                } else if cuda_version.is_none()
+                    || cuda_version_at_least(cuda_version.as_deref(), 12, 8)
+                {
                     push(cuda_128.0, true, Some(cuda_128.1));
                     if cuda_version.is_none() {
                         push(cuda_135.0, true, Some(cuda_135.1));
@@ -1029,12 +1076,14 @@ fn release_asset_candidates(hw: &LocalHardwareProfile, tag: &str) -> Vec<Release
             }
         }
     } else if os == "linux" && arch == "aarch64" {
-        if matches!(hw.accelerator, AcceleratorKind::Cuda { .. }) {
-            push(
-                format!("llama-{tag}-bin-ubuntu-cuda-13.5-arm64.tar.gz"),
-                true,
-                Some(format!("cudart-llama-{tag}-bin-ubuntu-cuda-13.5-arm64.tar.gz")),
-            );
+        if let AcceleratorKind::Cuda { cuda_version } = &hw.accelerator {
+            if cuda_version.is_none() || cuda_version_at_least(cuda_version.as_deref(), 13, 5) {
+                push(
+                    format!("llama-{tag}-bin-ubuntu-cuda-13.5-arm64.tar.gz"),
+                    true,
+                    Some(format!("cudart-llama-{tag}-bin-ubuntu-cuda-13.5-arm64.tar.gz")),
+                );
+            }
         }
         if hw.has_gpu() {
             push(format!("llama-{tag}-bin-ubuntu-vulkan-arm64.tar.gz"), true, None);
@@ -1063,7 +1112,9 @@ fn release_asset_candidates(hw: &LocalHardwareProfile, tag: &str) -> Vec<Release
                 if cuda_version_at_least(cuda_version.as_deref(), 13, 5) {
                     push(cuda_135.0, true, Some(cuda_135.1));
                     push(cuda_124.0, true, Some(cuda_124.1));
-                } else {
+                } else if cuda_version.is_none()
+                    || cuda_version_at_least(cuda_version.as_deref(), 12, 4)
+                {
                     push(cuda_124.0, true, Some(cuda_124.1));
                     if cuda_version.is_none() {
                         push(cuda_135.0, true, Some(cuda_135.1));
@@ -1086,12 +1137,14 @@ fn release_asset_candidates(hw: &LocalHardwareProfile, tag: &str) -> Vec<Release
             }
         }
     } else if os == "windows" && arch == "aarch64" {
-        if matches!(hw.accelerator, AcceleratorKind::Cuda { .. }) {
-            push(
-                format!("llama-{tag}-bin-win-cuda-13.5-arm64.zip"),
-                true,
-                Some("cudart-llama-bin-win-cuda-13.5-arm64.zip".to_owned()),
-            );
+        if let AcceleratorKind::Cuda { cuda_version } = &hw.accelerator {
+            if cuda_version.is_none() || cuda_version_at_least(cuda_version.as_deref(), 13, 5) {
+                push(
+                    format!("llama-{tag}-bin-win-cuda-13.5-arm64.zip"),
+                    true,
+                    Some("cudart-llama-bin-win-cuda-13.5-arm64.zip".to_owned()),
+                );
+            }
         }
         if hw.has_gpu() {
             push(format!("llama-{tag}-bin-win-vulkan-arm64.zip"), true, None);
@@ -1123,14 +1176,13 @@ fn extract_archive(archive_path: &Path, asset_name: &str, extract_dir: &Path) ->
     let _ = fs::remove_dir_all(extract_dir);
     fs::create_dir_all(extract_dir).map_err(|e| format!("Failed creating extract dir: {e}"))?;
     if asset_name.ends_with(".tar.gz") {
-        let out = Command::new("tar")
-            .args(["-xzf"])
+        let mut cmd = Command::new("tar");
+        cmd.args(["--no-same-owner", "-xzf"])
             .arg(archive_path)
             .arg("-C")
-            .arg(extract_dir)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("Failed executing tar: {e}"))?;
+            .arg(extract_dir);
+        let out = run_cmd_with_timeout(&mut cmd, Duration::from_secs(120))
+            .ok_or_else(|| "Failed executing tar (or extraction timed out).".to_owned())?;
         if out.status.success() {
             Ok(())
         } else {
@@ -1179,12 +1231,18 @@ fn copy_shared_libs_recursive(src_dir: &Path, dst_dir: &Path) -> Result<usize, S
         #[cfg(unix)]
         if meta.file_type().is_symlink() {
             if let Ok(target) = fs::read_link(&path) {
-                if target.components().count() == 1 {
-                    std::os::unix::fs::symlink(&target, &dst).map_err(|e| {
-                        format!("Failed creating symlink {}: {e}", dst.display())
-                    })?;
-                    copied += 1;
-                    continue;
+                let norm: Vec<_> = target
+                    .components()
+                    .filter(|c| !matches!(c, std::path::Component::CurDir))
+                    .collect();
+                if norm.len() == 1 {
+                    if let std::path::Component::Normal(name) = norm[0] {
+                        std::os::unix::fs::symlink(name, &dst).map_err(|e| {
+                            format!("Failed creating symlink {}: {e}", dst.display())
+                        })?;
+                        copied += 1;
+                        continue;
+                    }
                 }
             }
         }
@@ -1216,10 +1274,25 @@ pub async fn ensure_llama_server(
     on_progress: &(dyn Fn(PullProgress) + Send + Sync),
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<(PathBuf, Option<PathBuf>), String> {
+    let _lock = CrossProcessLock::acquire(cancel.as_ref()).await?;
+    ensure_llama_server_locked(hw, on_progress, cancel).await
+}
+
+async fn ensure_llama_server_locked(
+    hw: &LocalHardwareProfile,
+    on_progress: &(dyn Fn(PullProgress) + Send + Sync),
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<(PathBuf, Option<PathBuf>), String> {
     // 1. Honor explicit user override immediately.
     if let Ok(custom) = std::env::var("AI_PERSONAS_LLAMA_SERVER") {
         let p = PathBuf::from(custom.trim());
-        if p.is_file() && verify_llama_binary(&p, p.parent()) {
+        let p_check = p.clone();
+        let ok = tokio::task::spawn_blocking(move || {
+            p_check.is_file() && verify_llama_binary(&p_check, p_check.parent())
+        })
+        .await
+        .unwrap_or(false);
+        if ok {
             let parent = p.parent().map(Path::to_path_buf);
             return Ok((p, parent));
         }
@@ -1232,12 +1305,25 @@ pub async fn ensure_llama_server(
 
     let mut existing_usable_fallback: Option<(PathBuf, Option<PathBuf>)> = None;
 
-    // 2. Inspect cached managed `bin/current/` installation.
-    if current_bin.is_file() && verify_llama_binary(&current_bin, Some(&current_dir)) {
+    // 2. Inspect cached managed `bin/current/` installation off the async worker thread.
+    let cb = current_bin.clone();
+    let cd = current_dir.clone();
+    let current_ok = tokio::task::spawn_blocking(move || {
+        cb.is_file() && verify_llama_binary(&cb, Some(&cd))
+    })
+    .await
+    .unwrap_or(false);
+
+    if current_ok {
         let meta = load_install_meta(&current_dir);
         let tag_matches = meta.as_ref().is_some_and(|m| m.tag == tag);
         if hw.has_gpu() {
-            let gpu_devs = probe_llama_gpu_devices(&current_bin, Some(&current_dir));
+            let cb = current_bin.clone();
+            let cd = current_dir.clone();
+            let gpu_devs =
+                tokio::task::spawn_blocking(move || probe_llama_gpu_devices(&cb, Some(&cd)))
+                    .await
+                    .unwrap_or_default();
             if !gpu_devs.is_empty() && tag_matches {
                 return Ok((current_bin, Some(current_dir)));
             }
@@ -1251,7 +1337,7 @@ pub async fn ensure_llama_server(
                 total_bytes: None,
                 speed_bytes_per_sec: 0.0,
             });
-            let _ = stop_managed_server();
+            let _ = tokio::task::spawn_blocking(stop_managed_server_locked).await;
             existing_usable_fallback = Some((current_bin.clone(), Some(current_dir.clone())));
         } else if meta.as_ref().is_none_or(|m| m.tag == tag) {
             return Ok((current_bin, Some(current_dir)));
@@ -1263,11 +1349,26 @@ pub async fn ensure_llama_server(
                 total_bytes: None,
                 speed_bytes_per_sec: 0.0,
             });
-            let _ = stop_managed_server();
+            let _ = tokio::task::spawn_blocking(stop_managed_server_locked).await;
             existing_usable_fallback = Some((current_bin.clone(), Some(current_dir.clone())));
         }
-    } else if let Some((found_bin, found_lib)) = find_installed_llama_server() {
-        if !hw.has_gpu() || !probe_llama_gpu_devices(&found_bin, found_lib.as_deref()).is_empty() {
+    } else if let Some((found_bin, found_lib)) =
+        tokio::task::spawn_blocking(find_installed_llama_server)
+            .await
+            .ok()
+            .flatten()
+    {
+        let usable = if !hw.has_gpu() {
+            true
+        } else {
+            let fb = found_bin.clone();
+            let fl = found_lib.clone();
+            !tokio::task::spawn_blocking(move || probe_llama_gpu_devices(&fb, fl.as_deref()))
+                .await
+                .unwrap_or_default()
+                .is_empty()
+        };
+        if usable {
             return Ok((found_bin, found_lib));
         }
         existing_usable_fallback = Some((found_bin, found_lib));
@@ -1331,7 +1432,13 @@ pub async fn ensure_llama_server(
         });
 
         let extract_dir = bin_root.join(format!("extract-{tag}"));
-        let extracted = extract_archive(&archive_path, &asset_name, &extract_dir);
+        let ap_clone = archive_path.clone();
+        let an_clone = asset_name.clone();
+        let ed_clone = extract_dir.clone();
+        let extracted =
+            tokio::task::spawn_blocking(move || extract_archive(&ap_clone, &an_clone, &ed_clone))
+                .await
+                .map_err(|e| format!("Archive extraction task failed: {e}"))?;
         cleanup_download_artifacts(&archive_path);
         if let Err(e) = extracted {
             last_err = e;
@@ -1352,12 +1459,19 @@ pub async fn ensure_llama_server(
             let _ = fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755));
         }
 
-        let mut runnable = verify_llama_binary(&bin_path, Some(&lib_dir));
-        let mut gpu_devs = if runnable {
-            probe_llama_gpu_devices(&bin_path, Some(&lib_dir))
-        } else {
-            Vec::new()
-        };
+        let bp_probe = bin_path.clone();
+        let ld_probe = lib_dir.clone();
+        let (mut runnable, mut gpu_devs) = tokio::task::spawn_blocking(move || {
+            let ok = verify_llama_binary(&bp_probe, Some(&ld_probe));
+            let devs = if ok {
+                probe_llama_gpu_devices(&bp_probe, Some(&ld_probe))
+            } else {
+                Vec::new()
+            };
+            (ok, devs)
+        })
+        .await
+        .unwrap_or((false, Vec::new()));
 
         // For CUDA archives, only download companion `cudart` runtime libraries if
         // `llama-server --list-devices` did not expose any GPU devices with host libraries.
@@ -1387,19 +1501,35 @@ pub async fn ensure_llama_server(
                 )
                 .await;
                 if dl_res.is_ok() {
-                    if extract_archive(&cudart_archive, &cudart_name, &cudart_extract).is_ok() {
-                        let _ = copy_shared_libs_recursive(&cudart_extract, &lib_dir);
-                    }
+                    let ca = cudart_archive.clone();
+                    let cn = cudart_name.clone();
+                    let ce = cudart_extract.clone();
+                    let ld = lib_dir.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if extract_archive(&ca, &cn, &ce).is_ok() {
+                            let _ = copy_shared_libs_recursive(&ce, &ld);
+                        }
+                    })
+                    .await;
                 }
                 cleanup_download_artifacts(&cudart_archive);
                 let _ = fs::remove_dir_all(&cudart_extract);
 
-                runnable = verify_llama_binary(&bin_path, Some(&lib_dir));
-                gpu_devs = if runnable {
-                    probe_llama_gpu_devices(&bin_path, Some(&lib_dir))
-                } else {
-                    Vec::new()
-                };
+                let bp_probe = bin_path.clone();
+                let ld_probe = lib_dir.clone();
+                let (ok2, devs2) = tokio::task::spawn_blocking(move || {
+                    let ok = verify_llama_binary(&bp_probe, Some(&ld_probe));
+                    let devs = if ok {
+                        probe_llama_gpu_devices(&bp_probe, Some(&ld_probe))
+                    } else {
+                        Vec::new()
+                    };
+                    (ok, devs)
+                })
+                .await
+                .unwrap_or((false, Vec::new()));
+                runnable = ok2;
+                gpu_devs = devs2;
             }
         }
 
@@ -1419,7 +1549,7 @@ pub async fn ensure_llama_server(
             continue;
         }
 
-        let _ = stop_managed_server();
+        let _ = tokio::task::spawn_blocking(stop_managed_server_locked).await;
         let target_dir = bin_root.join("current");
         let _ = fs::remove_dir_all(&target_dir);
         fs::rename(&lib_dir, &target_dir)
@@ -1513,7 +1643,36 @@ fn available_disk_bytes(dir: &Path) -> Option<u64> {
             None
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        extern "system" {
+            fn GetDiskFreeSpaceExW(
+                lp_directory_name: *const u16,
+                lp_free_bytes_available_to_caller: *mut u64,
+                lp_total_number_of_bytes: *mut u64,
+                lp_total_number_of_free_bytes: *mut u64,
+            ) -> i32;
+        }
+        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut free_avail: u64 = 0;
+        let mut total_bytes: u64 = 0;
+        let mut total_free: u64 = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free_avail,
+                &mut total_bytes,
+                &mut total_free,
+            )
+        };
+        if ok != 0 {
+            Some(free_avail)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
     {
         let _ = dir;
         None
@@ -1538,9 +1697,44 @@ fn http_error_hint(use_hf_auth: bool) -> &'static str {
     }
 }
 
-/// Pull a GGUF model from Hugging Face into the local models directory
-/// with HTTP Range/ETag resume, disk-space check, live progress updates, and GGUF magic validation.
+fn verify_file_sha256_blocking(path: &Path, expected_hex: &str) -> Result<(), String> {
+    let mut file = File::open(path)
+        .map_err(|e| format!("Failed opening {} for SHA-256 verification: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("Failed reading {} for SHA-256 verification: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual = hex::encode(hasher.finalize());
+    if actual.eq_ignore_ascii_case(expected_hex) {
+        Ok(())
+    } else {
+        Err(format!(
+            "SHA-256 mismatch for {}: expected {expected_hex}, got {actual}",
+            path.display()
+        ))
+    }
+}
+
+/// Pull a GGUF model (including all shards for split GGUFs) from Hugging Face into the
+/// local models directory with cross-process locking, HTTP Range/strong-ETag resume,
+/// disk-space check, live progress updates, GGUF magic check, and SHA-256 verification.
 pub async fn pull_model(
+    spec: &LocalModelSpec,
+    on_progress: &(dyn Fn(PullProgress) + Send + Sync),
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<PathBuf, String> {
+    let _lock = CrossProcessLock::acquire(cancel.as_ref()).await?;
+    pull_model_locked(spec, on_progress, cancel).await
+}
+
+async fn pull_model_locked(
     spec: &LocalModelSpec,
     on_progress: &(dyn Fn(PullProgress) + Send + Sync),
     cancel: Option<Arc<AtomicBool>>,
@@ -1548,11 +1742,29 @@ pub async fn pull_model(
     let models_dir = super::models_dir().ok_or("Could not resolve local-llm models directory.")?;
     fs::create_dir_all(&models_dir).map_err(|e| format!("Failed creating models dir: {e}"))?;
 
-    let target = models_dir.join(spec.local_filename());
-    if is_valid_gguf(&target) {
-        let size = fs::metadata(&target)
+    let mut files: Vec<(&str, Option<&str>)> = Vec::with_capacity(1 + spec.hf_extra_files.len());
+    files.push((spec.hf_file.as_str(), spec.sha256.as_deref()));
+    for (idx, extra) in spec.hf_extra_files.iter().enumerate() {
+        let shard_sha = spec
+            .hf_extra_sha256s
+            .get(idx)
+            .and_then(|opt| opt.as_deref());
+        files.push((extra.as_str(), shard_sha));
+    }
+    let total_shards = files.len();
+
+    let primary_target = models_dir.join(spec.local_filename());
+    let all_present = files.iter().all(|(file, _)| {
+        let p = models_dir.join(spec.local_filename_for(file));
+        is_valid_gguf(&p)
+    });
+    if all_present {
+        let total_size: u64 = files
+            .iter()
+            .filter_map(|(file, _)| fs::metadata(models_dir.join(spec.local_filename_for(file))).ok())
             .map(|m| m.len())
-            .unwrap_or(spec.size_bytes);
+            .sum();
+        let size = if total_size > 0 { total_size } else { spec.size_bytes };
         on_progress(PullProgress {
             phase: "model_pull".into(),
             message: format!("Model {} already downloaded.", spec.display_name),
@@ -1560,18 +1772,25 @@ pub async fn pull_model(
             total_bytes: Some(size),
             speed_bytes_per_sec: 0.0,
         });
-        return Ok(target);
-    }
-    if target.exists() {
-        let _ = fs::remove_file(&target);
+        return Ok(primary_target);
     }
 
     if spec.size_bytes > 0 {
-        let part = PathBuf::from(format!("{}.part", target.display()));
-        let existing_part = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        let already_on_disk: u64 = files
+            .iter()
+            .map(|(file, _)| {
+                let p = models_dir.join(spec.local_filename_for(file));
+                if is_valid_gguf(&p) {
+                    fs::metadata(&p).map(|m| m.len()).unwrap_or(0)
+                } else {
+                    let part = PathBuf::from(format!("{}.part", p.display()));
+                    fs::metadata(&part).map(|m| m.len()).unwrap_or(0)
+                }
+            })
+            .sum();
         let needed = spec
             .size_bytes
-            .saturating_sub(existing_part)
+            .saturating_sub(already_on_disk)
             .saturating_add(256 * 1024 * 1024);
         if let Some(avail) = available_disk_bytes(&models_dir) {
             if avail < needed {
@@ -1586,26 +1805,73 @@ pub async fn pull_model(
         }
     }
 
-    let url = spec.hf_download_url();
-    download_file_resumable(
-        &url,
-        &target,
-        true,
-        "model_pull",
-        &spec.display_name,
-        on_progress,
-        cancel,
-    )
-    .await?;
+    for (shard_idx, (hf_file, expected_spec_sha)) in files.iter().enumerate() {
+        if cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(format!("Download cancelled for {}.", spec.display_name));
+        }
+        let target = models_dir.join(spec.local_filename_for(hf_file));
+        if is_valid_gguf(&target) {
+            continue;
+        }
+        if target.exists() {
+            let _ = fs::remove_file(&target);
+        }
+        let url = spec.hf_download_url_for_file(hf_file)?;
+        let label = if total_shards > 1 {
+            format!("{} (part {}/{})", spec.display_name, shard_idx + 1, total_shards)
+        } else {
+            spec.display_name.clone()
+        };
+        let linked_sha = download_file_resumable(
+            &url,
+            &target,
+            true,
+            "model_pull",
+            &label,
+            on_progress,
+            cancel.clone(),
+        )
+        .await?;
 
-    if !is_valid_gguf(&target) {
-        let _ = fs::remove_file(&target);
-        return Err(format!(
-            "Downloaded file for {} is not a valid GGUF model (missing GGUF header).",
-            spec.model_id
-        ));
+        if !is_valid_gguf(&target) {
+            let _ = fs::remove_file(&target);
+            return Err(format!(
+                "Downloaded file for {} ({hf_file}) is not a valid GGUF model (missing GGUF header).",
+                spec.model_id
+            ));
+        }
+
+        let expected_sha = expected_spec_sha
+            .map(ToOwned::to_owned)
+            .or(linked_sha);
+        if let Some(sha) = expected_sha {
+            on_progress(PullProgress {
+                phase: "model_pull".into(),
+                message: format!("Verifying SHA-256 for {label}…"),
+                downloaded_bytes: fs::metadata(&target).map(|m| m.len()).unwrap_or(0),
+                total_bytes: fs::metadata(&target).ok().map(|m| m.len()),
+                speed_bytes_per_sec: 0.0,
+            });
+            let verify_path = target.clone();
+            let verify_sha = sha.clone();
+            let verified = tokio::task::spawn_blocking(move || {
+                verify_file_sha256_blocking(&verify_path, &verify_sha)
+            })
+            .await
+            .map_err(|e| format!("SHA-256 verification task failed: {e}"))?;
+            if let Err(err) = verified {
+                let _ = fs::remove_file(&target);
+                return Err(err);
+            }
+        }
     }
-    Ok(target)
+
+    Ok(primary_target)
+}
+
+fn is_strong_etag(etag: &str) -> bool {
+    let trimmed = etag.trim();
+    !trimmed.is_empty() && !trimmed.starts_with("W/") && !trimmed.starts_with("w/")
 }
 
 fn extract_etag(headers: &reqwest::header::HeaderMap) -> Option<String> {
@@ -1613,8 +1879,25 @@ fn extract_etag(headers: &reqwest::header::HeaderMap) -> Option<String> {
         .get(ETAG)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| is_strong_etag(s))
         .map(ToOwned::to_owned)
+}
+
+fn extract_hf_linked_sha256(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let raw = headers
+        .get("x-linked-etag")
+        .and_then(|v| v.to_str().ok())?
+        .trim();
+    if raw.starts_with("W/") || raw.starts_with("w/") {
+        return None;
+    }
+    let stripped = raw.trim_matches('"').trim();
+    let stripped = stripped.strip_prefix("sha256:").unwrap_or(stripped).trim();
+    if stripped.len() == 64 && stripped.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(stripped.to_ascii_lowercase())
+    } else {
+        None
+    }
 }
 
 fn parse_content_range(header: &str) -> Option<(u64, u64, Option<u64>)> {
@@ -1672,7 +1955,7 @@ async fn download_file_resumable(
     label: &str,
     on_progress: &(dyn Fn(PullProgress) + Send + Sync),
     cancel: Option<Arc<AtomicBool>>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let part = PathBuf::from(format!("{}.part", dest.display()));
     let etag_path = PathBuf::from(format!("{}.etag", dest.display()));
 
@@ -1689,7 +1972,7 @@ async fn download_file_resumable(
         let saved_etag = fs::read_to_string(&etag_path)
             .ok()
             .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
+            .filter(|s| is_strong_etag(s));
 
         let mut req = client.get(url);
         if use_hf_auth {
@@ -1721,12 +2004,13 @@ async fn download_file_resumable(
                             .and_then(|s| s.trim().parse::<u64>().ok())
                     });
                     let head_etag = extract_etag(head_resp.headers());
+                    let head_linked_sha = extract_hf_linked_sha256(head_resp.headers());
                     let etag_ok = match (&saved_etag, &head_etag) {
                         (Some(a), Some(b)) => a == b,
                         _ => true,
                     };
                     if head_len == Some(existing_bytes) && etag_ok {
-                        fs::rename(&part, dest)
+                        rename_replace(&part, dest)
                             .map_err(|e| format!("Failed finalizing {}: {e}", dest.display()))?;
                         let _ = fs::remove_file(&etag_path);
                         on_progress(PullProgress {
@@ -1739,7 +2023,7 @@ async fn download_file_resumable(
                             total_bytes: Some(existing_bytes),
                             speed_bytes_per_sec: 0.0,
                         });
-                        return Ok(());
+                        return Ok(head_linked_sha);
                     }
                 }
             }
@@ -1755,6 +2039,12 @@ async fn download_file_resumable(
         }
 
         if !status.is_success() {
+            if use_hf_auth {
+                return Err(hf_http_error(
+                    &format!("Download for {label} failed"),
+                    status.as_u16(),
+                ));
+            }
             return Err(format!(
                 "Download for {label} returned HTTP {}{}",
                 status.as_u16(),
@@ -1763,6 +2053,7 @@ async fn download_file_resumable(
         }
 
         let resp_etag = extract_etag(resp.headers());
+        let linked_sha = extract_hf_linked_sha256(resp.headers());
 
         if status.as_u16() == 206 && existing_bytes > 0 {
             let etag_changed = match (&saved_etag, &resp_etag) {
@@ -1801,7 +2092,7 @@ async fn download_file_resumable(
                     resp.content_length()
                         .map(|len| len.saturating_add(existing_bytes))
                 });
-            return stream_response_to_part(
+            stream_response_to_part(
                 resp,
                 &part,
                 &etag_path,
@@ -1813,7 +2104,8 @@ async fn download_file_resumable(
                 on_progress,
                 cancel,
             )
-            .await;
+            .await?;
+            return Ok(linked_sha);
         }
 
         // Full 200 OK body from byte 0.
@@ -1823,7 +2115,7 @@ async fn download_file_resumable(
             let _ = fs::remove_file(&etag_path);
         }
         let expected_total = resp.content_length();
-        return stream_response_to_part(
+        stream_response_to_part(
             resp,
             &part,
             &etag_path,
@@ -1835,10 +2127,28 @@ async fn download_file_resumable(
             on_progress,
             cancel,
         )
-        .await;
+        .await?;
+        return Ok(linked_sha);
     }
 
     Err(format!("Failed downloading {label} after resume retry."))
+}
+
+fn rename_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    match fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            #[cfg(windows)]
+            {
+                let _ = fs::remove_file(dst);
+                fs::rename(src, dst).map_err(|_| err)
+            }
+            #[cfg(not(windows))]
+            {
+                Err(err)
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1970,7 +2280,7 @@ async fn stream_response_to_part(
         }
     }
 
-    fs::rename(part, dest).map_err(|e| format!("Failed finalizing {}: {e}", dest.display()))?;
+    rename_replace(part, dest).map_err(|e| format!("Failed finalizing {}: {e}", dest.display()))?;
     let _ = fs::remove_file(etag_path);
     on_progress(PullProgress {
         phase: phase.into(),
@@ -1983,55 +2293,108 @@ async fn stream_response_to_part(
 }
 
 struct CrossProcessLock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for CrossProcessLock {
+    fn drop(&mut self) {
+        crate::platform::unlock_file(&self.file);
+    }
 }
 
 impl CrossProcessLock {
-    async fn acquire(cancel: Option<&Arc<AtomicBool>>) -> Result<Option<Self>, String> {
+    fn open_lock_file() -> Result<Option<(PathBuf, File)>, String> {
         let Some(dir) = super::state_dir() else {
             return Ok(None);
         };
         ensure_private_state_dir(&dir)?;
         let lock_path = dir.join("server.lock");
+        let mut opts = OpenOptions::new();
+        opts.create(true).read(true).write(true);
         #[cfg(unix)]
         {
-            use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
-            let file = OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .mode(0o600)
-                .open(&lock_path)
-                .map_err(|e| format!("Failed opening local-llm lock file: {e}"))?;
-            loop {
-                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-                    return Err("Cancelled waiting for local LLM runtime lock.".into());
-                }
-                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-                if rc == 0 {
-                    return Ok(Some(Self { _file: file }));
-                }
-                let err = std::io::Error::last_os_error();
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                ) {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts
+            .open(&lock_path)
+            .map_err(|e| format!("Failed opening local-llm lock file: {e}"))?;
+        Ok(Some((lock_path, file)))
+    }
+
+    async fn acquire(cancel: Option<&Arc<AtomicBool>>) -> Result<Option<Self>, String> {
+        let Some((lock_path, file)) = Self::open_lock_file()? else {
+            return Ok(None);
+        };
+        loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err("Cancelled waiting for local LLM runtime lock.".into());
+            }
+            match crate::platform::try_lock_exclusive(&file) {
+                Ok(true) => return Ok(Some(Self { file })),
+                Ok(false) => {
                     tokio::time::sleep(Duration::from_millis(100)).await;
-                    continue;
                 }
-                return Err(format!("Failed locking {}: {err}", lock_path.display()));
+                Err(err) => {
+                    return Err(format!("Failed locking {}: {err}", lock_path.display()));
+                }
             }
         }
-        #[cfg(not(unix))]
-        {
-            let _ = cancel;
-            let file = OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .open(&lock_path)
-                .map_err(|e| format!("Failed opening local-llm lock file: {e}"))?;
-            Ok(Some(Self { _file: file }))
+    }
+
+    fn acquire_blocking(timeout: Option<Duration>) -> Result<Option<Self>, String> {
+        let Some((lock_path, file)) = Self::open_lock_file()? else {
+            return Ok(None);
+        };
+        let deadline = timeout.map(|t| Instant::now() + t);
+        loop {
+            match crate::platform::try_lock_exclusive(&file) {
+                Ok(true) => return Ok(Some(Self { file })),
+                Ok(false) => {
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        return Err(format!(
+                            "Timed out waiting for local LLM runtime lock ({}).",
+                            lock_path.display()
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(err) => {
+                    return Err(format!("Failed locking {}: {err}", lock_path.display()));
+                }
+            }
+        }
+    }
+}
+
+struct ChildGuard {
+    child: Option<Child>,
+}
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn child_mut(&mut self) -> &mut Child {
+        self.child
+            .as_mut()
+            .expect("ChildGuard accessed after disarm")
+    }
+
+    fn disarm(mut self) -> Child {
+        self.child
+            .take()
+            .expect("ChildGuard disarmed twice")
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            kill_and_reap_child(&mut child);
+            remove_server_state();
+            remove_server_key();
         }
     }
 }
@@ -2117,17 +2480,58 @@ fn has_multi_numa_nodes() -> bool {
     cfg!(target_os = "linux") && Path::new("/sys/devices/system/node/node1").exists()
 }
 
+fn total_model_weights_gb(spec: &LocalModelSpec, model_path: &Path) -> f64 {
+    let mut total_bytes: u64 = fs::metadata(model_path).map(|m| m.len()).unwrap_or(0);
+    if !spec.hf_extra_files.is_empty() {
+        if let Some(dir) = model_path.parent() {
+            for extra in &spec.hf_extra_files {
+                let p = dir.join(spec.local_filename_for(extra));
+                if let Ok(m) = fs::metadata(&p) {
+                    total_bytes = total_bytes.saturating_add(m.len());
+                }
+            }
+        }
+    }
+    if total_bytes > 0 {
+        total_bytes as f64 / 1_073_741_824.0
+    } else {
+        spec.size_gb()
+    }
+}
+
+fn detect_runtime_accelerator(
+    hw: &LocalHardwareProfile,
+    probed_devs: &[String],
+) -> AcceleratorKind {
+    let first_lower = probed_devs
+        .first()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if first_lower.starts_with("cuda") {
+        match &hw.accelerator {
+            AcceleratorKind::Cuda { cuda_version } => AcceleratorKind::Cuda {
+                cuda_version: cuda_version.clone(),
+            },
+            _ => AcceleratorKind::Cuda { cuda_version: None },
+        }
+    } else if first_lower.starts_with("rocm") || first_lower.starts_with("hip") {
+        AcceleratorKind::Rocm
+    } else if first_lower.starts_with("vulkan") {
+        AcceleratorKind::Vulkan
+    } else if first_lower.starts_with("metal") || first_lower.starts_with("mtl") {
+        AcceleratorKind::Metal
+    } else {
+        hw.accelerator.clone()
+    }
+}
+
 fn build_cpu_launch_config(
     spec: &LocalModelSpec,
     model_path: &Path,
     hw: &LocalHardwareProfile,
     est: &ModelHardwareEstimate,
 ) -> LaunchConfig {
-    let weights_gb = fs::metadata(model_path)
-        .ok()
-        .filter(|m| m.len() > 0)
-        .map(|m| m.len() as f64 / 1_073_741_824.0)
-        .unwrap_or_else(|| spec.size_gb());
+    let weights_gb = total_model_weights_gb(spec, model_path);
     let fit_ctx = est.recommended_ctx_size.clamp(4096, spec.context_length.max(4096));
     let f16_bpt = estimate_f16_kv_bytes_per_token(spec);
     let f16_kv_gb = compute_kv_gb(f16_bpt, fit_ctx, false);
@@ -2174,13 +2578,10 @@ fn build_gpu_optimal_launch_config(
     model_path: &Path,
     hw: &LocalHardwareProfile,
     est: &ModelHardwareEstimate,
+    active_accel: &AcceleratorKind,
     use_f16_retry: bool,
 ) -> LaunchConfig {
-    let weights_gb = fs::metadata(model_path)
-        .ok()
-        .filter(|m| m.len() > 0)
-        .map(|m| m.len() as f64 / 1_073_741_824.0)
-        .unwrap_or_else(|| spec.size_gb());
+    let weights_gb = total_model_weights_gb(spec, model_path);
     let f16_bpt = estimate_f16_kv_bytes_per_token(spec);
     let is_q8 = !use_f16_retry;
     let bytes_per_tok = f16_bpt * if is_q8 { 34.0 / 64.0 } else { 1.0 };
@@ -2213,19 +2614,11 @@ fn build_gpu_optimal_launch_config(
         if verified_pool >= min_two_slot_pool && verified_pool >= 32_768 {
             (2, verified_pool, Some(per_slot_ctx.min(verified_pool)))
         } else {
-            let single_ctx = if max_pool_ctx >= 16_384 {
-                per_slot_ctx.min(max_pool_ctx)
-            } else {
-                per_slot_ctx
-            };
+            let single_ctx = per_slot_ctx.min(max_pool_ctx.max(4096));
             (1, single_ctx, None)
         }
     } else {
-        let single_ctx = if max_pool_ctx >= 16_384 {
-            per_slot_ctx.min(max_pool_ctx)
-        } else {
-            per_slot_ctx
-        };
+        let single_ctx = per_slot_ctx.min(max_pool_ctx.max(4096));
         (1, single_ctx, None)
     };
 
@@ -2258,7 +2651,7 @@ fn build_gpu_optimal_launch_config(
         ubatch_size,
         cache_ram_mib,
         use_numa_distribute: false,
-        accel_label: hw.accelerator.label(),
+        accel_label: active_accel.label(),
     }
 }
 
@@ -2266,6 +2659,7 @@ fn build_gpu_partial_launch_config(
     spec: &LocalModelSpec,
     hw: &LocalHardwareProfile,
     est: &ModelHardwareEstimate,
+    active_accel: &AcceleratorKind,
 ) -> LaunchConfig {
     // Leave 2 cores of headroom on >=8-core CPUs so OS + Persona Studio UI never
     // stall ggml thread barriers during local CPU inference.
@@ -2302,7 +2696,7 @@ fn build_gpu_partial_launch_config(
         ubatch_size,
         cache_ram_mib,
         use_numa_distribute: false,
-        accel_label: format!("Hybrid {} + CPU", hw.accelerator.short_tag()),
+        accel_label: format!("Hybrid {} + CPU", active_accel.short_tag()),
     }
 }
 
@@ -2344,8 +2738,8 @@ pub async fn ensure_model_running(
         }
     }
 
-    let (bin_path, lib_dir) = ensure_llama_server(hw, on_progress, cancel.clone()).await?;
-    let model_path = pull_model(spec, on_progress, cancel.clone()).await?;
+    let (bin_path, lib_dir) = ensure_llama_server_locked(hw, on_progress, cancel.clone()).await?;
+    let model_path = pull_model_locked(spec, on_progress, cancel.clone()).await?;
 
     if cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
         return Err("Cancelled starting local LLM server.".into());
@@ -2359,26 +2753,40 @@ pub async fn ensure_model_running(
             total_bytes: None,
             speed_bytes_per_sec: 0.0,
         });
-        let _ = stop_managed_server();
+        let _ = tokio::task::spawn_blocking(stop_managed_server_locked).await;
     }
 
     let est = hw.estimate_spec(spec);
 
-    let runtime_has_gpu = if hw.has_gpu() {
-        match probe_llama_gpu_devices_checked(&bin_path, lib_dir.as_deref()) {
-            Some(devs) => !devs.is_empty(),
-            None => true,
+    let (runtime_has_gpu, probed_devs) = if hw.has_gpu() {
+        let bp = bin_path.clone();
+        let ld = lib_dir.clone();
+        match tokio::task::spawn_blocking(move || probe_llama_gpu_devices_checked(&bp, ld.as_deref()))
+            .await
+            .ok()
+            .flatten()
+        {
+            Some(devs) => (!devs.is_empty(), devs),
+            None => (true, Vec::new()),
         }
     } else {
-        false
+        (false, Vec::new())
     };
+    let active_accel = detect_runtime_accelerator(hw, &probed_devs);
 
     let primary = if runtime_has_gpu {
         match est.fit {
-            ExecutionFit::GpuOptimal => {
-                build_gpu_optimal_launch_config(spec, &model_path, hw, &est, false)
+            ExecutionFit::GpuOptimal => build_gpu_optimal_launch_config(
+                spec,
+                &model_path,
+                hw,
+                &est,
+                &active_accel,
+                false,
+            ),
+            ExecutionFit::GpuPartial => {
+                build_gpu_partial_launch_config(spec, hw, &est, &active_accel)
             }
-            ExecutionFit::GpuPartial => build_gpu_partial_launch_config(spec, hw, &est),
             ExecutionFit::CpuOptimal | ExecutionFit::CpuTight | ExecutionFit::TooLarge => {
                 build_cpu_launch_config(spec, &model_path, hw, &est)
             }
@@ -2411,23 +2819,30 @@ pub async fn ensure_model_running(
         return Err(last_err);
     }
 
-    // On Vulkan / ROCm full-GPU launches, retry once with conservative f16 KV + flash-attn auto
-    // before falling all the way back to CPU.
+    // On Vulkan / ROCm full-GPU launches (determined from actual probed backend), retry once
+    // with conservative f16 KV + flash-attn auto before falling all the way back to CPU.
     if matches!(est.fit, ExecutionFit::GpuOptimal)
-        && matches!(hw.accelerator, AcceleratorKind::Vulkan | AcceleratorKind::Rocm)
+        && matches!(active_accel, AcceleratorKind::Vulkan | AcceleratorKind::Rocm)
     {
         on_progress(PullProgress {
             phase: "server_start".into(),
             message: format!(
                 "{} startup failed ({last_err}); retrying GPU with f16 KV + --flash-attn auto…",
-                hw.accelerator.short_tag()
+                active_accel.short_tag()
             ),
             downloaded_bytes: 0,
             total_bytes: None,
             speed_bytes_per_sec: 0.0,
         });
-        let _ = stop_managed_server();
-        let retry_cfg = build_gpu_optimal_launch_config(spec, &model_path, hw, &est, true);
+        let _ = tokio::task::spawn_blocking(stop_managed_server_locked).await;
+        let retry_cfg = build_gpu_optimal_launch_config(
+            spec,
+            &model_path,
+            hw,
+            &est,
+            &active_accel,
+            true,
+        );
         match launch_llama_server(
             &bin_path,
             lib_dir.as_deref(),
@@ -2459,7 +2874,7 @@ pub async fn ensure_model_running(
         total_bytes: None,
         speed_bytes_per_sec: 0.0,
     });
-    let _ = stop_managed_server();
+    let _ = tokio::task::spawn_blocking(stop_managed_server_locked).await;
     let cpu_cfg = build_cpu_launch_config(spec, &model_path, hw, &est);
     launch_llama_server(
         &bin_path,
@@ -2567,6 +2982,17 @@ async fn launch_llama_server(
         speed_bytes_per_sec: 0.0,
     });
 
+    // Fetch `--help` off the async worker thread BEFORE building CLI flags so
+    // b13033-specific options are gated cleanly on custom/older user binaries.
+    let help_bin = bin_path.to_path_buf();
+    let help_lib = lib_dir.map(Path::to_path_buf);
+    let help_text = tokio::task::spawn_blocking(move || {
+        binary_help_text(&help_bin, help_lib.as_deref())
+    })
+    .await
+    .unwrap_or_default();
+    let supports_flag = |flag: &str| help_text.is_empty() || help_text.contains(flag);
+
     let mut cmd = Command::new(bin_path);
     cmd.env_remove("LLAMA_API_KEY")
         .env_remove("LLAMA_ARG_API_KEY_FILE")
@@ -2596,56 +3022,76 @@ async fn launch_llama_server(
         .arg(cfg.cache_type_v)
         .arg("--flash-attn")
         .arg(cfg.flash_attn)
-        .arg("--cache-ram")
-        .arg(cfg.cache_ram_mib.to_string())
-        .arg("--cache-prompt")
-        .arg("--cache-reuse")
-        .arg("256")
-        .arg("--slot-prompt-similarity")
-        .arg("0.10")
-        .arg("--checkpoint-min-step")
-        .arg("1024")
-        .arg("--ctx-checkpoints")
-        .arg("16")
-        .arg("--jinja")
-        .arg("--no-webui")
-        .arg("--reasoning-format")
-        .arg("auto")
         .arg("--api-key-file")
         .arg(&key_path);
 
-    if cfg.recorded_gpu_layers == 0 {
+    if supports_flag("--cache-ram") {
+        cmd.arg("--cache-ram").arg(cfg.cache_ram_mib.to_string());
+    }
+    if supports_flag("--cache-prompt") {
+        cmd.arg("--cache-prompt");
+    }
+    if supports_flag("--cache-reuse") {
+        cmd.arg("--cache-reuse").arg("256");
+    }
+    if supports_flag("--slot-prompt-similarity") {
+        cmd.arg("--slot-prompt-similarity").arg("0.50");
+    }
+    if supports_flag("--checkpoint-min-step") {
+        cmd.arg("--checkpoint-min-step").arg("1024");
+    }
+    if supports_flag("--ctx-checkpoints") {
+        cmd.arg("--ctx-checkpoints").arg("16");
+    }
+    if supports_flag("--jinja") {
+        cmd.arg("--jinja");
+    }
+    if supports_flag("--no-webui") || help_text.contains("--[no-]webui") {
+        cmd.arg("--no-webui");
+    }
+    if supports_flag("--reasoning-format") {
+        cmd.arg("--reasoning-format").arg("auto");
+    }
+
+    if cfg.recorded_gpu_layers == 0 && supports_flag("--poll") {
         cmd.arg("--poll").arg("0");
     }
     match cfg.gpu_layers_arg {
         GpuLayersArg::Zero => {
-            cmd.arg("--n-gpu-layers")
-                .arg("0")
-                .arg("--device")
-                .arg("none");
+            cmd.arg("--n-gpu-layers").arg("0");
+            if supports_flag("--device") {
+                cmd.arg("--device").arg("none");
+            }
         }
         GpuLayersArg::All => {
             cmd.arg("--n-gpu-layers").arg("all");
         }
         GpuLayersArg::AutoFit => {
-            cmd.arg("--n-gpu-layers")
-                .arg("auto")
-                .arg("--fit")
-                .arg("on");
+            if supports_flag("--fit") {
+                cmd.arg("--n-gpu-layers")
+                    .arg("auto")
+                    .arg("--fit")
+                    .arg("on");
+            } else {
+                cmd.arg("--n-gpu-layers")
+                    .arg(cfg.recorded_gpu_layers.max(1).to_string());
+            }
         }
     }
 
     if let Some(per_slot) = cfg.kv_unified_per_slot {
-        cmd.arg("--kv-unified")
-            .arg("--kv-unified-per-slot")
-            .arg(per_slot.to_string());
+        if supports_flag("--kv-unified") {
+            cmd.arg("--kv-unified");
+            if supports_flag("--kv-unified-per-slot") {
+                cmd.arg("--kv-unified-per-slot").arg(per_slot.to_string());
+            }
+        }
     }
 
-    if cfg.use_numa_distribute {
+    if cfg.use_numa_distribute && supports_flag("--numa") {
         cmd.arg("--numa").arg("distribute");
     }
 
-    let help_text = binary_help_text(bin_path, lib_dir);
     let kv_unified_oversubscribed = cfg
         .kv_unified_per_slot
         .is_some_and(|p| cfg.ctx_size < p.saturating_mul(cfg.parallel_slots));
@@ -2663,7 +3109,8 @@ async fn launch_llama_server(
     }
 
     // Cap runaway thinking traces on CPU for thinking-capable models so structured persona turns stay fast.
-    if spec.supports_thinking && cfg.recorded_gpu_layers == 0 {
+    if spec.supports_thinking && cfg.recorded_gpu_layers == 0 && supports_flag("--reasoning-budget")
+    {
         cmd.arg("--reasoning-budget").arg("512");
     }
 
@@ -2685,8 +3132,15 @@ async fn launch_llama_server(
             });
         }
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    }
 
-    let mut child = match cmd.spawn() {
+    let child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             remove_server_key();
@@ -2694,6 +3148,9 @@ async fn launch_llama_server(
         }
     };
     let pid = child.id();
+    // RAII guard ensures any error, timeout, or async cancellation kills & reaps `child`
+    // and cleans up state files until `status == "running"` is durably persisted.
+    let mut child_guard = ChildGuard::new(child);
 
     let endpoint_base = default_endpoint_base(port);
     let started_unix = SystemTime::now()
@@ -2719,44 +3176,27 @@ async fn launch_llama_server(
         log_path: log_path.clone(),
         auth_enabled: true,
         status: "starting".into(),
+        owner_pid: Some(std::process::id()),
     };
 
     // Persist `server.json` immediately after spawn so crashes/restarts can always clean up the PID.
-    if let Err(e) = save_server_state(&state) {
-        kill_and_reap_child(&mut child);
-        remove_server_state();
-        remove_server_key();
-        return Err(e);
-    }
+    save_server_state(&state)?;
 
     let health_url = format!("http://127.0.0.1:{port}/health");
     let models_url = format!("http://127.0.0.1:{port}/v1/models");
-    let client = match reqwest::Client::builder()
+    let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(2))
         .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            kill_and_reap_child(&mut child);
-            remove_server_state();
-            remove_server_key();
-            return Err(format!("Failed initializing health check client: {e}"));
-        }
-    };
+        .map_err(|e| format!("Failed initializing health check client: {e}"))?;
 
     // Wait up to 180 seconds for large models to finish loading weights into RAM/VRAM.
     let deadline = Instant::now() + Duration::from_secs(180);
     loop {
         if cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
-            kill_and_reap_child(&mut child);
-            remove_server_state();
-            remove_server_key();
             return Err("Cancelled starting local LLM server.".into());
         }
-        if let Ok(Some(exit)) = child.try_wait() {
-            remove_server_state();
-            remove_server_key();
+        if let Ok(Some(exit)) = child_guard.child_mut().try_wait() {
             let tail = read_log_tail(&log_path, 25);
             return Err(format!(
                 "llama-server exited prematurely ({exit}). Log tail:\n{tail}"
@@ -2768,9 +3208,6 @@ async fn launch_llama_server(
             }
         }
         if Instant::now() >= deadline {
-            kill_and_reap_child(&mut child);
-            remove_server_state();
-            remove_server_key();
             let tail = read_log_tail(&log_path, 25);
             return Err(format!(
                 "Timed out waiting for llama-server to load {}. Log tail:\n{tail}",
@@ -2781,9 +3218,7 @@ async fn launch_llama_server(
     }
 
     // Verify our spawned child is STILL alive after /health returned 200.
-    if let Ok(Some(exit)) = child.try_wait() {
-        remove_server_state();
-        remove_server_key();
+    if let Ok(Some(exit)) = child_guard.child_mut().try_wait() {
         let tail = read_log_tail(&log_path, 25);
         return Err(format!(
             "llama-server exited during readiness check ({exit}); another process may have answered /health. Log tail:\n{tail}"
@@ -2794,9 +3229,10 @@ async fn launch_llama_server(
     let mut verified_model = false;
     let mut verify_err = String::new();
     for _ in 0..5 {
-        if let Ok(Some(exit)) = child.try_wait() {
-            remove_server_state();
-            remove_server_key();
+        if cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err("Cancelled starting local LLM server.".into());
+        }
+        if let Ok(Some(exit)) = child_guard.child_mut().try_wait() {
             let tail = read_log_tail(&log_path, 25);
             return Err(format!(
                 "llama-server exited before /v1/models verification ({exit}). Log tail:\n{tail}"
@@ -2847,13 +3283,13 @@ async fn launch_llama_server(
                 verify_err = format!("/v1/models request failed: {e}");
             }
         }
+        if cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err("Cancelled starting local LLM server.".into());
+        }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
     if !verified_model {
-        kill_and_reap_child(&mut child);
-        remove_server_state();
-        remove_server_key();
         let tail = read_log_tail(&log_path, 25);
         return Err(format!(
             "Failed verifying authenticated llama-server readiness ({verify_err}). Log tail:\n{tail}"
@@ -2861,12 +3297,8 @@ async fn launch_llama_server(
     }
 
     state.status = "running".into();
-    if let Err(e) = save_server_state(&state) {
-        kill_and_reap_child(&mut child);
-        remove_server_state();
-        remove_server_key();
-        return Err(e);
-    }
+    save_server_state(&state)?;
+    let mut child = child_guard.disarm();
 
     // Reap the detached child when it eventually exits so it never becomes a zombie inside Studio.
     let _ = std::thread::Builder::new()

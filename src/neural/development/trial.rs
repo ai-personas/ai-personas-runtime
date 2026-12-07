@@ -271,17 +271,20 @@ fn choice_on_desk(
                         )
                         .optional()?;
                     if let Some((digest, kind, created)) = row {
-                        let expected = json!({
-                            "event": seq,
-                            "experience": format!("experience:event-{seq}@1"),
-                            "author": current.actor,
-                            "reference": format!("object:{digest}"),
-                            "kind": kind,
-                            "created": created,
-                            "record": store::object::<Value>(db, &digest)?,
-                            "decision": reference,
-                        });
-                        if comm == &expected {
+                        let expected_fields = [
+                            ("event", json!(seq)),
+                            ("experience", json!(format!("experience:event-{seq}@1"))),
+                            ("author", json!(current.actor)),
+                            ("reference", json!(format!("object:{digest}"))),
+                            ("kind", json!(kind)),
+                            ("created", json!(created)),
+                            ("record", store::object::<Value>(db, &digest)?),
+                            ("decision", json!(reference)),
+                        ];
+                        if expected_fields
+                            .iter()
+                            .all(|(field, val)| comm.get(*field) == Some(val))
+                        {
                             return Ok("latest_user_communication_card");
                         }
                     }

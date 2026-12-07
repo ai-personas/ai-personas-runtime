@@ -13,7 +13,9 @@ use std::{
 };
 
 const MAX_3MF_XML_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_3MF_TRIANGLES: usize = 2_000_000;
+const MAX_TRIANGLES: usize = 2_000_000;
+const MAX_GLTF_NODE_VISITS: usize = 64_000;
+const MAX_GLTF_NODE_DEPTH: usize = 64;
 
 pub struct Mesh {
     vertices: Vec<f32>, // position, normal, material color
@@ -25,6 +27,9 @@ pub struct Mesh {
 
 impl Mesh {
     fn triangle(&mut self, p: [Vec3; 3], color: [f32; 3]) -> Result<(), String> {
+        if self.triangles >= MAX_TRIANGLES {
+            return Err("This 3D model exceeds the 2,000,000-triangle preview limit.".into());
+        }
         if p.iter().any(|p| !p.is_finite()) {
             return Err("The model contains non-finite coordinates.".into());
         }
@@ -63,7 +68,7 @@ impl Mesh {
 
 fn parse_3mf_hex_color(value: &str) -> Option<[f32; 3]> {
     let hex = value.trim().strip_prefix('#')?;
-    if hex.len() != 6 && hex.len() != 8 {
+    if !hex.is_ascii() || (hex.len() != 6 && hex.len() != 8) {
         return None;
     }
     let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -123,7 +128,7 @@ fn emit_3mf_object(
     };
     let obj_color = resolve_color(obj.default_pid, obj.default_pindex);
     for &(ids, mat_override) in &obj.triangles {
-        if mesh.triangles >= MAX_3MF_TRIANGLES {
+        if mesh.triangles >= MAX_TRIANGLES {
             return Err("This 3MF model exceeds the 2,000,000-triangle preview limit.".into());
         }
         let mut p = [Vec3::ZERO; 3];
@@ -192,7 +197,14 @@ fn load_3mf(bytes: &[u8], mesh: &mut Mesh, solid: [f32; 3]) -> Result<(), String
     }
     let xml = std::str::from_utf8(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw))
         .map_err(|_| "Could not decode 3MF model XML as UTF-8.".to_owned())?;
-    let doc = roxmltree::Document::parse(xml).map_err(|e| format!("Invalid 3MF XML: {e}"))?;
+    let doc = roxmltree::Document::parse_with_options(
+        xml,
+        roxmltree::ParsingOptions {
+            allow_dtd: false,
+            nodes_limit: 500_000,
+        },
+    )
+    .map_err(|e| format!("Invalid 3MF XML: {e}"))?;
     let root = doc.root_element();
     mesh.units = match root
         .attribute("unit")
@@ -395,11 +407,19 @@ pub fn load(bytes: &[u8], extension: &str, path: Option<&Path>) -> Result<Arc<Me
     match ext.as_str() {
         "stl" => {
             let stl = stl_io::read_stl(&mut Cursor::new(bytes)).map_err(|e| e.to_string())?;
+            if stl.faces.len() > MAX_TRIANGLES {
+                return Err("This STL model exceeds the 2,000,000-triangle preview limit.".into());
+            }
             for f in stl.faces {
-                mesh.triangle(
-                    f.vertices.map(|i| Vec3::from_array(stl.vertices[i].into())),
-                    solid,
-                )?;
+                let mut p = [Vec3::ZERO; 3];
+                for (slot, idx) in f.vertices.iter().enumerate() {
+                    let v = *stl
+                        .vertices
+                        .get(*idx)
+                        .ok_or("Invalid STL vertex index.")?;
+                    p[slot] = Vec3::from_array(v.into());
+                }
+                mesh.triangle(p, solid)?;
             }
         }
         "obj" => {
@@ -415,12 +435,21 @@ pub fn load(bytes: &[u8], extension: &str, path: Option<&Path>) -> Result<Arc<Me
             .map_err(|e| e.to_string())?;
             for object in objects {
                 for f in object.mesh.indices.chunks_exact(3) {
+                    if mesh.triangles >= MAX_TRIANGLES {
+                        return Err(
+                            "This OBJ model exceeds the 2,000,000-triangle preview limit.".into(),
+                        );
+                    }
                     let mut p = [Vec3::ZERO; 3];
                     for (n, i) in f.iter().enumerate() {
+                        let start = (*i as usize)
+                            .checked_mul(3)
+                            .ok_or("Invalid OBJ vertex index")?;
+                        let end = start.checked_add(3).ok_or("Invalid OBJ vertex index")?;
                         let v = object
                             .mesh
                             .positions
-                            .get(*i as usize * 3..*i as usize * 3 + 3)
+                            .get(start..end)
                             .ok_or("Invalid OBJ vertex index")?;
                         p[n] = Vec3::new(v[0], v[1], v[2]);
                     }
@@ -491,9 +520,14 @@ pub fn load(bytes: &[u8], extension: &str, path: Option<&Path>) -> Result<Arc<Me
                 buffers: &[Vec<u8>],
                 out: &mut Mesh,
                 depth: usize,
+                visits: &mut usize,
             ) -> Result<(), String> {
-                if depth > 128 {
+                if depth > MAX_GLTF_NODE_DEPTH {
                     return Err("The glTF scene hierarchy is too deep to preview.".into());
+                }
+                *visits = visits.saturating_add(1);
+                if *visits > MAX_GLTF_NODE_VISITS {
+                    return Err("The glTF scene contains too many nodes to preview.".into());
                 }
                 let transform = parent * Mat4::from_cols_array_2d(&n.transform().matrix());
                 if let Some(m) = n.mesh() {
@@ -514,6 +548,12 @@ pub fn load(bytes: &[u8], extension: &str, path: Option<&Path>) -> Result<Arc<Me
                             .pbr_metallic_roughness()
                             .base_color_factor();
                         let mut add = |ids: [u32; 3]| -> Result<(), String> {
+                            if out.triangles >= MAX_TRIANGLES {
+                                return Err(
+                                    "This glTF model exceeds the 2,000,000-triangle preview limit."
+                                        .into(),
+                                );
+                            }
                             let mut p = [Vec3::ZERO; 3];
                             for (n, i) in ids.iter().enumerate() {
                                 p[n] = *positions
@@ -547,7 +587,7 @@ pub fn load(bytes: &[u8], extension: &str, path: Option<&Path>) -> Result<Arc<Me
                     }
                 }
                 for child in n.children() {
-                    node(child, transform, buffers, out, depth + 1)?;
+                    node(child, transform, buffers, out, depth + 1, visits)?;
                 }
                 Ok(())
             }
@@ -557,8 +597,9 @@ pub fn load(bytes: &[u8], extension: &str, path: Option<&Path>) -> Result<Arc<Me
                 .default_scene()
                 .or_else(|| gltf.scenes().next())
                 .ok_or("No glTF scene")?;
+            let mut visits = 0_usize;
             for n in scene.nodes() {
-                node(n, orientation, &buffers, &mut mesh, 0)?;
+                node(n, orientation, &buffers, &mut mesh, 0, &mut visits)?;
             }
         }
         _ => return Err("Unsupported mesh format".into()),
@@ -861,8 +902,11 @@ impl Viewport {
             egui::StrokeKind::Inside,
         );
 
-        // Crisp top-right orientation triad with circular backdrop and offset labels.
-        let center = rect.right_top() + egui::vec2(-44.0_f32, 44.0_f32);
+        let safe = super::renderers::shell::hud_safe_zones(ui.ctx());
+
+        // Crisp top-right orientation triad with circular backdrop and offset labels
+        // (respects ViewerShell top-right Find overlay safe-zone inset).
+        let center = rect.right_top() + egui::vec2(-44.0_f32, 44.0_f32 + safe.top_right_inset);
         let (triad_bg, triad_ring) = if dark_stage {
             (
                 egui::Color32::from_rgba_unmultiplied(20, 22, 26, 210),
@@ -954,65 +998,58 @@ impl Viewport {
                 };
 
             let max_avail_w = (rect.width() - inset * 2.0_f32).max(80.0_f32);
+            let right_reserve = if safe.bottom_right_width > 0.0_f32 {
+                safe.bottom_right_width + gap
+            } else {
+                0.0_f32
+            };
+            let compact_views = rect.width() < 460.0_f32;
             let prev_ctrl_w = self.prev_ctrl_rect.map(|r| r.width());
             let prev_stats_w = self.prev_stats_rect.map(|r| r.width());
-            let ctrl_w = prev_ctrl_w.unwrap_or(364.0_f32).min(max_avail_w);
-            let stats_w = prev_stats_w
-                .unwrap_or_else(|| {
-                    let label = if show_copied {
-                        "Copied dimensions ✓"
-                    } else {
-                        self.cached_stats
-                            .as_ref()
-                            .map_or("", |c| c.stats_label.as_str())
-                    };
-                    painter
-                        .layout_no_wrap(
-                            label.to_owned(),
-                            egui::FontId::monospace(11.0_f32),
-                            hud_text,
-                        )
-                        .size()
-                        .x
-                        + 24.0_f32
-                })
-                .min(max_avail_w);
+            let default_ctrl_w = if compact_views { 242.0_f32 } else { 364.0_f32 };
+            let ctrl_w = prev_ctrl_w.unwrap_or(default_ctrl_w).min(max_avail_w);
+            let max_stats_w = (rect.width() - inset * 2.0_f32 - 88.0_f32).max(80.0_f32);
 
-            let bottom_y = rect.bottom() - inset;
-            let stats_left = (rect.right() - inset - stats_w).max(rect.left() + inset);
+            // 4-zone HUD contract:
+            // - Top-Left: clickable stats pill (`X×Y×Z · N tri`) — zero collision with bottom-right ViewerShell info pill.
+            // - Top-Right: 3D orientation triad (offset cleanly below Find overlay if open).
+            // - Bottom-Center: camera / projection / shading / grid / stage capsule, clamped left of ViewerShell info pill
+            //   or lifted cleanly onto row 2 on narrow viewports so it never overlaps the bottom-right info pill.
+            // - Bottom-Right: reserved exclusively for ViewerShell's info micro-pill.
+            let ctrl_right_limit =
+                (rect.right() - inset - right_reserve).max(rect.left() + inset + 40.0_f32);
+            let fits_bottom_row =
+                rect.left() + inset + ctrl_w <= rect.right() - inset - right_reserve + 1.0_f32;
             let ideal_ctrl_left = rect.center().x - ctrl_w * 0.5_f32;
-            let same_row = ctrl_w + gap + stats_w <= max_avail_w;
-            let ctrl_left = if same_row {
-                if ideal_ctrl_left + ctrl_w + gap <= stats_left
-                    && ideal_ctrl_left >= rect.left() + inset
-                {
-                    ideal_ctrl_left
+            let (ctrl_left, bottom_y, ctrl_max_right) =
+                if fits_bottom_row || safe.bottom_right_height <= 0.0_f32 {
+                    let l = if ideal_ctrl_left + ctrl_w <= ctrl_right_limit {
+                        ideal_ctrl_left.max(rect.left() + inset)
+                    } else {
+                        (ctrl_right_limit - ctrl_w).max(rect.left() + inset)
+                    };
+                    (l, rect.bottom() - inset, ctrl_right_limit.max(l + 40.0_f32))
                 } else {
-                    (stats_left - gap - ctrl_w).max(rect.left() + inset)
-                }
-            } else {
-                ideal_ctrl_left.clamp(
-                    rect.left() + inset,
-                    (rect.right() - inset - ctrl_w).max(rect.left() + inset),
-                )
-            };
+                    let full_right = rect.right() - inset;
+                    let l = ideal_ctrl_left.clamp(
+                        rect.left() + inset,
+                        (full_right - ctrl_w).max(rect.left() + inset),
+                    );
+                    let lifted_y = (rect.bottom() - inset - safe.bottom_right_height - 6.0_f32)
+                        .max(rect.top() + inset + hud_h);
+                    (l, lifted_y, full_right.max(l + 40.0_f32))
+                };
             let ctrl_max = egui::Rect::from_min_max(
                 egui::pos2(ctrl_left, bottom_y - hud_h),
-                egui::pos2(
-                    (rect.right() - inset).max(ctrl_left + 40.0_f32),
-                    bottom_y,
-                ),
+                egui::pos2(ctrl_max_right, bottom_y),
             );
-            let stats_bottom = if same_row {
-                bottom_y
-            } else {
-                bottom_y - hud_h - 6.0_f32
-            };
+            let stats_left = rect.left() + inset;
+            let stats_top = rect.top() + inset;
             let stats_max = egui::Rect::from_min_max(
-                egui::pos2(stats_left, stats_bottom - hud_h),
+                egui::pos2(stats_left, stats_top),
                 egui::pos2(
-                    (rect.right() - inset).max(stats_left + 40.0_f32),
-                    stats_bottom,
+                    (stats_left + max_stats_w).min(rect.right() - inset),
+                    stats_top + hud_h,
                 ),
             );
 
@@ -1057,69 +1094,108 @@ impl Viewport {
                                 && self.pitch.abs() < 0.04_f32;
                             let is_right = self.yaw.abs() < 0.04_f32 && self.pitch.abs() < 0.04_f32;
 
-                            if mesh_hud_btn(
-                                ui,
-                                "Iso",
-                                if is_iso { hud_accent } else { hud_text },
-                                is_iso,
-                                hud_active_bg,
-                                false,
-                            )
-                            .on_hover_text("Isometric camera preset")
-                            .clicked()
-                            {
-                                self.yaw = -0.8_f32;
-                                self.pitch = 0.55_f32;
-                                self.target = Vec3::ZERO;
-                                hud_changed = true;
-                            }
-                            if mesh_hud_btn(
-                                ui,
-                                "Top",
-                                if is_top { hud_accent } else { hud_text },
-                                is_top,
-                                hud_active_bg,
-                                false,
-                            )
-                            .on_hover_text("Top camera preset")
-                            .clicked()
-                            {
-                                self.yaw = -std::f32::consts::FRAC_PI_2;
-                                self.pitch = 1.565_f32;
-                                self.target = Vec3::ZERO;
-                                hud_changed = true;
-                            }
-                            if mesh_hud_btn(
-                                ui,
-                                "Front",
-                                if is_front { hud_accent } else { hud_text },
-                                is_front,
-                                hud_active_bg,
-                                false,
-                            )
-                            .on_hover_text("Front camera preset")
-                            .clicked()
-                            {
-                                self.yaw = -std::f32::consts::FRAC_PI_2;
-                                self.pitch = 0.0_f32;
-                                self.target = Vec3::ZERO;
-                                hud_changed = true;
-                            }
-                            if mesh_hud_btn(
-                                ui,
-                                "Right",
-                                if is_right { hud_accent } else { hud_text },
-                                is_right,
-                                hud_active_bg,
-                                false,
-                            )
-                            .on_hover_text("Right side camera preset")
-                            .clicked()
-                            {
-                                self.yaw = 0.0_f32;
-                                self.pitch = 0.0_f32;
-                                self.target = Vec3::ZERO;
-                                hud_changed = true;
+                            if compact_views {
+                                let (view_label, view_active) = if is_top {
+                                    ("Top", true)
+                                } else if is_front {
+                                    ("Front", true)
+                                } else if is_right {
+                                    ("Right", true)
+                                } else {
+                                    ("Iso", is_iso)
+                                };
+                                if mesh_hud_btn(
+                                    ui,
+                                    view_label,
+                                    if view_active { hud_accent } else { hud_text },
+                                    view_active,
+                                    hud_active_bg,
+                                    false,
+                                )
+                                .on_hover_text("Cycle camera preset: Iso → Top → Front → Right")
+                                .clicked()
+                                {
+                                    if is_iso {
+                                        self.yaw = -std::f32::consts::FRAC_PI_2;
+                                        self.pitch = 1.565_f32;
+                                    } else if is_top {
+                                        self.yaw = -std::f32::consts::FRAC_PI_2;
+                                        self.pitch = 0.0_f32;
+                                    } else if is_front {
+                                        self.yaw = 0.0_f32;
+                                        self.pitch = 0.0_f32;
+                                    } else {
+                                        self.yaw = -0.8_f32;
+                                        self.pitch = 0.55_f32;
+                                    }
+                                    self.target = Vec3::ZERO;
+                                    hud_changed = true;
+                                }
+                            } else {
+                                if mesh_hud_btn(
+                                    ui,
+                                    "Iso",
+                                    if is_iso { hud_accent } else { hud_text },
+                                    is_iso,
+                                    hud_active_bg,
+                                    false,
+                                )
+                                .on_hover_text("Isometric camera preset")
+                                .clicked()
+                                {
+                                    self.yaw = -0.8_f32;
+                                    self.pitch = 0.55_f32;
+                                    self.target = Vec3::ZERO;
+                                    hud_changed = true;
+                                }
+                                if mesh_hud_btn(
+                                    ui,
+                                    "Top",
+                                    if is_top { hud_accent } else { hud_text },
+                                    is_top,
+                                    hud_active_bg,
+                                    false,
+                                )
+                                .on_hover_text("Top camera preset")
+                                .clicked()
+                                {
+                                    self.yaw = -std::f32::consts::FRAC_PI_2;
+                                    self.pitch = 1.565_f32;
+                                    self.target = Vec3::ZERO;
+                                    hud_changed = true;
+                                }
+                                if mesh_hud_btn(
+                                    ui,
+                                    "Front",
+                                    if is_front { hud_accent } else { hud_text },
+                                    is_front,
+                                    hud_active_bg,
+                                    false,
+                                )
+                                .on_hover_text("Front camera preset")
+                                .clicked()
+                                {
+                                    self.yaw = -std::f32::consts::FRAC_PI_2;
+                                    self.pitch = 0.0_f32;
+                                    self.target = Vec3::ZERO;
+                                    hud_changed = true;
+                                }
+                                if mesh_hud_btn(
+                                    ui,
+                                    "Right",
+                                    if is_right { hud_accent } else { hud_text },
+                                    is_right,
+                                    hud_active_bg,
+                                    false,
+                                )
+                                .on_hover_text("Right side camera preset")
+                                .clicked()
+                                {
+                                    self.yaw = 0.0_f32;
+                                    self.pitch = 0.0_f32;
+                                    self.target = Vec3::ZERO;
+                                    hud_changed = true;
+                                }
                             }
                             if mesh_hud_btn(ui, "Fit", hud_text, false, hud_active_bg, false)
                                 .on_hover_text("Reset camera and fit model to viewport (double-click)")
@@ -1218,8 +1294,8 @@ impl Viewport {
                 prev_ctrl_w.is_none_or(|w| (w - actual_ctrl.width()).abs() > 0.5_f32);
             self.prev_ctrl_rect = Some(actual_ctrl);
 
-            // 2. Bottom-right compact clickable stats pill (`X×Y×Z · N tri`).
-            let show_stats = same_row || stats_bottom - hud_h > rect.top() + 86.0_f32;
+            // 2. Top-left compact clickable stats pill (`X×Y×Z · N tri`) — keeps bottom-right clear for ViewerShell info pill.
+            let show_stats = rect.width() >= 210.0_f32 && rect.height() >= 86.0_f32;
             let mut stats_shifted = false;
             if show_stats {
                 let stats_label = if show_copied {

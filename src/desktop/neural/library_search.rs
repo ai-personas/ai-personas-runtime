@@ -315,7 +315,7 @@ impl Window {
                 if self.pending.is_some() {
                     ui.add_space(6.0_f32);
                     ui.horizontal(|ui| {
-                        ui.add(egui::Spinner::new().size(14.0_f32));
+                        design::inline_calm_spinner(ui, 14.0_f32, p.accent);
                         ui.label(RichText::new("Searching retained library…").color(p.muted));
                     });
                 }

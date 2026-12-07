@@ -2026,8 +2026,14 @@ impl ExecutionOwner {
         // flock is associated with this open file description, including between
         // independent connections in one process. CLOEXEC closes inherited
         // descriptors on successful exec, not during the pre-exec interval.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        loop {
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                break;
+            }
             let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
             if error.kind() == std::io::ErrorKind::WouldBlock {
                 return Ok(None);
             }
@@ -2133,18 +2139,72 @@ impl RuntimeControlMonitor {
     }
 }
 
-fn wait_for_database(_attempt: i32) -> bool {
-    // A busy database is a lock wait, not an application duration quota.
-    std::thread::sleep(Duration::from_millis(10));
-    true
+fn install_busy_handler(connection: &Connection, timeout_ms: u64) -> Result<()> {
+    use std::cell::Cell;
+    use std::ffi::{c_int, c_void};
+    use std::time::Instant;
+
+    thread_local! {
+        static BUSY_START: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+
+    unsafe extern "C" fn bounded_busy_handler(p_arg: *mut c_void, attempt: c_int) -> c_int {
+        let timeout_ms = p_arg.addr() as u64;
+        let should_retry = std::panic::catch_unwind(|| {
+            if crate::process_control::signal().is_some() {
+                return false;
+            }
+            let timeout = Duration::from_millis(timeout_ms);
+            if timeout.is_zero() {
+                return false;
+            }
+            let now = Instant::now();
+            let start = if attempt <= 0 {
+                BUSY_START.with(|cell| cell.set(Some(now)));
+                now
+            } else {
+                BUSY_START.with(|cell| cell.get().unwrap_or(now))
+            };
+            let elapsed = now.saturating_duration_since(start);
+            if elapsed >= timeout {
+                return false;
+            }
+            let remaining = timeout.saturating_sub(elapsed);
+            std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            crate::process_control::signal().is_none()
+        })
+        .unwrap_or(false);
+        if should_retry { 1 } else { 0 }
+    }
+
+    let encoded_ms = std::ptr::without_provenance_mut(timeout_ms.min(usize::MAX as u64) as usize);
+    let rc = unsafe {
+        rusqlite::ffi::sqlite3_busy_handler(
+            connection.handle(),
+            Some(bounded_busy_handler),
+            encoded_ms,
+        )
+    };
+    if rc != rusqlite::ffi::SQLITE_OK {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rc),
+            None,
+        )
+        .into());
+    }
+    Ok(())
 }
 
 impl Store {
     pub(crate) fn runtime_control_monitor(&self) -> Result<RuntimeControlMonitor> {
         let connection = Connection::open_with_flags(
-            canonical_database_path(&self.path)?, OpenFlags::SQLITE_OPEN_READ_ONLY,
+            canonical_existing_database_path(&self.path)?,
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
-        connection.busy_handler(Some(wait_for_database))?;
+        install_busy_handler(&connection, self.limits.busy_timeout_ms)?;
+        connection.execute_batch(
+            "PRAGMA trusted_schema = OFF; PRAGMA journal_size_limit = 67108864; PRAGMA query_only = ON;",
+        )?;
         Ok(RuntimeControlMonitor {
             connection, epoch: None,
         })
@@ -2175,7 +2235,10 @@ impl Store {
             &path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
         )?;
-        connection.busy_handler(Some(wait_for_database))?;
+        install_busy_handler(&connection, limits.busy_timeout_ms)?;
+        connection.execute_batch(
+            "PRAGMA trusted_schema = OFF; PRAGMA journal_size_limit = 67108864;",
+        )?;
         let journal: String =
             connection.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
         if !journal.eq_ignore_ascii_case("wal") {
@@ -2183,7 +2246,6 @@ impl Store {
         }
         connection.pragma_update(None, "synchronous", "FULL")?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
-        connection.pragma_update(None, "trusted_schema", "OFF")?;
         let synchronous: i64 = connection.query_row("PRAGMA synchronous", [], |row| row.get(0))?;
         let foreign_keys: i64 =
             connection.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
@@ -5144,6 +5206,13 @@ fn canonical_database_path(path: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+fn canonical_existing_database_path(path: &Path) -> Result<PathBuf> {
+    // Resolve an existing database symlink without creating an empty file on miss.
+    let path = fs::canonicalize(path)?;
+    check_database_files(&path)?;
+    Ok(path)
+}
+
 fn check_database_files(path: &Path) -> Result<()> {
     for candidate in [
         path.to_path_buf(),
@@ -5153,7 +5222,7 @@ fn check_database_files(path: &Path) -> Result<()> {
     ] {
         match fs::symlink_metadata(&candidate) {
             Ok(metadata) => {
-                if !metadata.is_file() || metadata.file_type().is_symlink() {
+                if !metadata.is_file() || crate::platform::is_reparse_or_symlink(&metadata) {
                     return Err(StoreError::InsecurePath(candidate));
                 }
                 #[cfg(unix)]

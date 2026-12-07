@@ -140,6 +140,12 @@ impl Worker {
     }
 }
 
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 struct Task {
     stop: Arc<AtomicBool>,
     result: mpsc::Receiver<Result<Output, String>>,
@@ -407,7 +413,11 @@ impl Preview {
                             State::Working(_) if self.document.is_some() => self.pages.loading(ui),
                             State::Working(_) => {
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.spinner();
+                                    design::inline_calm_spinner(
+                                        ui,
+                                        14.0_f32,
+                                        theme::palette(ui).accent,
+                                    );
                                     ui.label("Laying out print pages…");
                                 });
                             }

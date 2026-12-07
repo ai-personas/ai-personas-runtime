@@ -1343,7 +1343,7 @@ impl Board {
                         );
                         design::pill_tag(ui, phase_label, phase_color, false, true);
                         if loading {
-                            ui.spinner();
+                            design::inline_calm_spinner(ui, 14.0_f32, p.accent);
                         }
                     });
                 };

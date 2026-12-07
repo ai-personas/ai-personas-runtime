@@ -136,8 +136,6 @@ fn regex_pill_toggle(ui: &mut Ui, enabled: &mut bool) -> bool {
     }
 }
 
-const SHIFT_REVERSAL_GOLD: Color32 = Color32::from_rgb(238, 178, 88);
-
 enum HighlightAction {
     OpenDecision(String),
     OpenEpoch(String),
@@ -155,6 +153,7 @@ struct ContextualShiftAxis {
 struct DossierEval {
     live_eval: Option<ai_personas::persona_model::Evaluation>,
     base_eval: Option<ai_personas::persona_model::Evaluation>,
+    epoch1_eval: Option<ai_personas::persona_model::Evaluation>,
     basis_code: &'static str,
     basis_label: &'static str,
     eval_work: Option<String>,
@@ -308,12 +307,18 @@ fn fast_contract() -> &'static FeatureContract {
     CONTRACT.get_or_init(FeatureContract::standard)
 }
 
-fn epoch_model_stats_cache(
-) -> &'static std::sync::Mutex<std::collections::HashMap<String, EpochModelStats>> {
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, EpochModelStats>>,
-    > = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+const EPOCH_MODEL_STATS_CACHE_MAX: usize = 128;
+
+#[derive(Default)]
+struct BoundedModelStatsCache {
+    map: std::collections::HashMap<String, EpochModelStats>,
+    order: std::collections::VecDeque<String>,
+}
+
+fn epoch_model_stats_cache() -> &'static std::sync::Mutex<BoundedModelStatsCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<BoundedModelStatsCache>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(BoundedModelStatsCache::default()))
 }
 
 fn read_json_object(stmt: &mut rusqlite::Statement<'_>, digest: &str) -> Option<Value> {
@@ -334,7 +339,7 @@ fn read_epoch_model_stats(
     contract: &FeatureContract,
 ) -> Option<EpochModelStats> {
     if let Ok(guard) = epoch_model_stats_cache().lock() {
-        if let Some(cached) = guard.get(model_digest) {
+        if let Some(cached) = guard.map.get(model_digest) {
             return Some(cached.clone());
         }
     }
@@ -359,7 +364,15 @@ fn read_epoch_model_stats(
         intent: pkg.intent.trim().to_owned(),
     };
     if let Ok(mut guard) = epoch_model_stats_cache().lock() {
-        guard.insert(model_digest.to_owned(), stats.clone());
+        if !guard.map.contains_key(model_digest) {
+            if guard.map.len() >= EPOCH_MODEL_STATS_CACHE_MAX {
+                if let Some(evicted) = guard.order.pop_front() {
+                    guard.map.remove(&evicted);
+                }
+            }
+            guard.order.push_back(model_digest.to_owned());
+        }
+        guard.map.insert(model_digest.to_owned(), stats.clone());
     }
     Some(stats)
 }
@@ -521,9 +534,6 @@ fn load_persona_intel(
     let Ok(db) = data::open(root) else {
         return intel;
     };
-    let _ = db.execute_batch(
-        "PRAGMA query_only=ON; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16384;",
-    );
     let Ok(mut obj_stmt) = db.prepare("SELECT bytes FROM objects WHERE digest = ?1") else {
         return intel;
     };
@@ -1062,9 +1072,17 @@ impl App {
             _ => Vec::new(),
         };
 
+        let epoch1_eval = self
+            .snapshot
+            .characters
+            .get(pid)
+            .and_then(|ch| ch.epoch1_baseline.clone())
+            .filter(|e1| base_eval.is_none_or(|b| b.model != e1.model));
+
         DossierEval {
             live_eval: live_eval.cloned(),
             base_eval: base_eval.cloned(),
+            epoch1_eval,
             basis_code,
             basis_label,
             eval_work,
@@ -1159,6 +1177,10 @@ impl App {
 
                     // Compact single-row inline telemetry ribbon (replaces 4-box SaaS KPI wall)
                     self.profile_telemetry_ribbon(ui, &person);
+                    if let Some(peer_clicked) = self.profile_active_collaborators_strip(ui, id) {
+                        self.show_person(&peer_clicked);
+                        return;
+                    }
                     ui.add_space(5.0_f32);
 
                     let avail = view_w.min(ui.available_width());
@@ -1267,6 +1289,184 @@ impl App {
         } else {
             scroll_section(ui, ("persona-portrait", id, view), page_scrolls, contents);
         }
+    }
+
+    /// Sleek `FlowLedger`-driven "Active Collaborators" micro-strip showing top 4 peers as
+    /// clickable 22px trait-seeded sigils with `↑N / ↓M` flow counts.
+    fn profile_active_collaborators_strip(&self, ui: &mut Ui, pid: &str) -> Option<String> {
+        let summary = self.flow_ledger.persona(pid)?;
+        let mut peers: BTreeMap<&str, (u32, u32)> = BTreeMap::new();
+        for (peer, &sent) in &summary.sent_by_peer {
+            if peer != pid && sent > 0 {
+                peers.entry(peer.as_str()).or_default().0 = sent;
+            }
+        }
+        for (peer, &recv) in &summary.recv_by_peer {
+            if peer != pid && recv > 0 {
+                peers.entry(peer.as_str()).or_default().1 = recv;
+            }
+        }
+        if peers.is_empty() {
+            return None;
+        }
+        let mut ranked: Vec<(&str, u32, u32)> = peers
+            .into_iter()
+            .map(|(peer, (s, r))| (peer, s, r))
+            .collect();
+        ranked.sort_by(|a, b| {
+            (b.1 + b.2)
+                .cmp(&(a.1 + a.2))
+                .then_with(|| a.0.cmp(b.0))
+        });
+        ranked.truncate(4);
+
+        let p = theme::palette(ui);
+        let dark = p.dark;
+        let owner_ink = p.ink(self.color(pid));
+        let work_filter = (!self.work.is_empty()).then_some(self.work.as_str());
+        let mut clicked_peer: Option<String> = None;
+
+        ui.add_space(4.0_f32);
+        egui::Frame::new()
+            .fill(p.field)
+            .stroke(Stroke::new(1.0_f32, p.hairline))
+            .corner_radius(7)
+            .inner_margin(egui::Margin::symmetric(10, 5))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(7.0_f32, 4.0_f32);
+                    ui.label(design::caption("Active collaborators", p.muted));
+                    for (peer_id, sent, recv) in ranked {
+                        let peer_name = self.label(peer_id).to_owned();
+                        let peer_raw = self.color(peer_id);
+                        let (out_edge, in_edge) = self.flow_ledger.pair_summary(pid, peer_id);
+                        let problems = out_edge.map_or(0, |e| e.problem_count)
+                            + in_edge.map_or(0, |e| e.problem_count);
+                        let files = out_edge.map_or(0, |e| e.file_count)
+                            + in_edge.map_or(0, |e| e.file_count);
+                        let latest_hl = match (out_edge, in_edge) {
+                            (Some(a), Some(b)) => {
+                                if a.latest_created >= b.latest_created {
+                                    a.latest_headline.as_deref().or(b.latest_headline.as_deref())
+                                } else {
+                                    b.latest_headline.as_deref().or(a.latest_headline.as_deref())
+                                }
+                            }
+                            (Some(a), None) => a.latest_headline.as_deref(),
+                            (None, Some(b)) => b.latest_headline.as_deref(),
+                            (None, None) => None,
+                        };
+
+                        let chip_id = ui.id().with(("collab-chip", pid, peer_id));
+                        let was_hov = ui.data(|d| d.get_temp::<bool>(chip_id).unwrap_or(false));
+                        let chip_fill = if was_hov {
+                            p.panel
+                                .lerp_to_gamma(peer_raw, if dark { 0.16_f32 } else { 0.09_f32 })
+                        } else {
+                            p.panel
+                        };
+                        let peer_ink = p.ink_on(peer_raw, chip_fill);
+                        let chip_border = if was_hov {
+                            peer_ink.gamma_multiply(0.75_f32)
+                        } else {
+                            p.border
+                        };
+
+                        let frame_resp = egui::Frame::new()
+                            .fill(chip_fill)
+                            .stroke(Stroke::new(if was_hov { 1.15_f32 } else { 0.9_f32 }, chip_border))
+                            .corner_radius(6)
+                            .inner_margin(egui::Margin::symmetric(6, 3))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                    let (sig_rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(22.0_f32, 22.0_f32),
+                                        egui::Sense::hover(),
+                                    );
+                                    self.paint_persona_sigil(ui, sig_rect, peer_id, work_filter);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(widgets::short_text(&peer_name, 18))
+                                                .size(12.0_f32)
+                                                .strong()
+                                                .color(p.ink_on(p.text, chip_fill)),
+                                        )
+                                        .selectable(false),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("↑{sent}"))
+                                                .monospace()
+                                                .size(10.5_f32)
+                                                .strong()
+                                                .color(p.ink_on(owner_ink, chip_fill)),
+                                        )
+                                        .selectable(false),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new("/")
+                                                .monospace()
+                                                .size(10.0_f32)
+                                                .color(p.muted),
+                                        )
+                                        .selectable(false),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("↓{recv}"))
+                                                .monospace()
+                                                .size(10.5_f32)
+                                                .strong()
+                                                .color(peer_ink),
+                                        )
+                                        .selectable(false),
+                                    );
+                                    if problems > 0 {
+                                        let (pip_rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(6.0_f32, 6.0_f32),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().circle_filled(
+                                            pip_rect.center(),
+                                            2.8_f32,
+                                            p.ink_on(p.amber, chip_fill),
+                                        );
+                                    }
+                                });
+                            })
+                            .response;
+
+                        let mut tip = format!("{peer_name}\n↑ {sent} sent · ↓ {recv} received");
+                        if files > 0 {
+                            tip.push_str(&format!(" · {files} files"));
+                        }
+                        if problems > 0 {
+                            tip.push_str(&format!(" · ⚠ {problems} problem(s)"));
+                        }
+                        if let Some(hl) = latest_hl {
+                            tip.push_str(&format!("\nLatest: {hl}"));
+                        }
+                        tip.push_str("\nClick to open profile");
+
+                        let click_resp = ui
+                            .interact(frame_resp.rect, chip_id, egui::Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(tip);
+                        let is_hov = click_resp.hovered() || click_resp.has_focus();
+                        if is_hov != was_hov {
+                            ui.data_mut(|d| d.insert_temp(chip_id, is_hov));
+                            ui.ctx().request_repaint();
+                        }
+                        if click_resp.clicked() {
+                            clicked_peer = Some(peer_id.to_owned());
+                        }
+                    }
+                });
+            });
+        clicked_peer
     }
 
     fn profile_heading(&mut self, ui: &mut Ui, dossier: &DossierEval) -> bool {
@@ -1737,23 +1937,23 @@ impl App {
                         ui.vertical(|ui| {
                             ui.set_width(right_panel_w);
                             ui.set_max_width(right_panel_w);
-                            ui.spacing_mut().item_spacing.y = 2.0_f32;
-                            let (radar_rect, _) = ui.allocate_exact_size(
-                                egui::vec2(right_panel_w, 118.0_f32),
-                                egui::Sense::hover(),
-                            );
-                            let painter = ui.painter_at(radar_rect);
-                            widgets::paint_radar(
-                                &painter,
-                                radar_rect.center(),
-                                40.0_f32,
-                                contract,
-                                dossier.live_eval.as_ref(),
-                                dossier.base_eval.as_ref(),
-                                color,
-                                p,
-                                true,
-                            );
+                            ui.spacing_mut().item_spacing.y = 3.0_f32;
+                            ui.horizontal(|ui| {
+                                let pad = ((right_panel_w - 152.0_f32) * 0.5_f32).max(0.0_f32);
+                                if pad > 0.0_f32 {
+                                    ui.add_space(pad);
+                                }
+                                paint_hero_mini_compass(
+                                    ui,
+                                    contract,
+                                    dossier.live_eval.as_ref(),
+                                    dossier.base_eval.as_ref(),
+                                    dossier.epoch1_eval.as_ref(),
+                                    dossier.basis_code == "contextual",
+                                    color,
+                                    p,
+                                );
+                            });
                             if dossier.basis_code == "contextual" && !dossier.shifts.is_empty() {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 3.0_f32);
@@ -1778,7 +1978,7 @@ impl App {
                                             }
                                         );
                                         let tone = if sh.reversed {
-                                            SHIFT_REVERSAL_GOLD
+                                            p.amber
                                         } else if sh.delta >= 0.0_f64 {
                                             TEAL
                                         } else {
@@ -2078,11 +2278,7 @@ impl App {
         let p = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
         let reversals = dossier.shifts.iter().filter(|sh| sh.reversed).count();
-        let accent = if reversals > 0 {
-            SHIFT_REVERSAL_GOLD
-        } else {
-            TEAL
-        };
+        let accent = if reversals > 0 { p.amber } else { TEAL };
         let card_fill = p
             .panel
             .lerp_to_gamma(accent, if dark { 0.055_f32 } else { 0.04_f32 });
@@ -2114,7 +2310,7 @@ impl App {
                                 "↔ {}",
                                 counted(reversals as u64, "reversal", "reversals")
                             ),
-                            SHIFT_REVERSAL_GOLD,
+                            p.amber,
                             true,
                             Some("Inclination axes that flipped sign relative to active model baseline"),
                         );
@@ -2142,7 +2338,7 @@ impl App {
                         .map(|a| a.meaning.as_str())
                         .unwrap_or("");
                     let tone = if sh.reversed {
-                        SHIFT_REVERSAL_GOLD
+                        p.amber
                     } else if sh.delta >= 0.0_f64 {
                         TEAL
                     } else {
@@ -2871,7 +3067,7 @@ impl App {
                                 "↔ {}",
                                 counted(total_reversals as u64, "reversal", "reversals")
                             ),
-                            SHIFT_REVERSAL_GOLD,
+                            p.amber,
                             true,
                             Some(&format!(
                                 "{total_reversals} baseline→contextual polarity reversals across the latest {} recorded decisions",
@@ -3092,7 +3288,7 @@ fn paint_epoch_polarity_timeline_ribbon(
     let dial_well = p.field;
     let person_ink = p.ink_on(color, plate_fill);
     let teal_ink = p.ink_on(TEAL, plate_fill);
-    let gold_ink = p.ink_on(SHIFT_REVERSAL_GOLD, plate_fill);
+    let gold_ink = p.ink_on(p.amber, plate_fill);
     let purple_ink = p.ink_on(PURPLE, plate_fill);
     let accent_ink = p.ink_on(theme::ACCENT, plate_fill);
     let plate_border = if dark {
@@ -3118,12 +3314,12 @@ fn paint_epoch_polarity_timeline_ribbon(
         .show(ui, |ui| {
             let inner_w = (ui.available_width() - 2.0_f32).max(160.0_f32);
             let (rect, resp) =
-                ui.allocate_exact_size(egui::vec2(inner_w, 50.0_f32), egui::Sense::click());
+                ui.allocate_exact_size(egui::vec2(inner_w, 60.0_f32), egui::Sense::click());
             let painter = ui.painter_at(rect);
 
             let x_start = rect.left() + 50.0_f32;
             let x_end = (rect.right() - 8.0_f32).max(x_start + 36.0_f32);
-            let y_ep = rect.top() + 12.5_f32;
+            let y_ep = rect.top() + 18.0_f32;
             let y_base = rect.bottom() - 8.5_f32;
 
             // Left track captions
@@ -3143,30 +3339,33 @@ fn paint_epoch_polarity_timeline_ribbon(
             );
 
             // Subtle divider between Epoch track and Decision Shift track
-            let y_mid = rect.top() + 23.5_f32;
+            let y_mid = rect.top() + 33.5_f32;
             painter.line_segment(
                 [egui::pos2(x_start, y_mid), egui::pos2(x_end, y_mid)],
                 Stroke::new(0.6_f32, p.border.gamma_multiply(0.45_f32)),
             );
 
-            // Compute Epoch node positions
+            // Compute Epoch node positions with generous side padding for centered E{n} labels
             let ep_count = shown_epochs.len();
-            let ep_right = (x_end - 54.0_f32).max(x_start + 12.0_f32);
+            let ep_left = (x_start + 18.0_f32).min(x_end - 8.0_f32);
+            let ep_right = (x_end - 22.0_f32).max(ep_left + 12.0_f32);
             let epoch_positions: Vec<(f32, &EpochEntry)> = shown_epochs
                 .iter()
                 .enumerate()
                 .map(|(i, &ep)| {
                     let x = if ep_count <= 1 {
-                        x_start + 8.0_f32
+                        ep_left
                     } else {
-                        egui::lerp(
-                            (x_start + 10.0_f32)..=ep_right,
-                            i as f32 / (ep_count - 1) as f32,
-                        )
+                        egui::lerp(ep_left..=ep_right, i as f32 / (ep_count - 1) as f32)
                     };
                     (x, ep)
                 })
                 .collect();
+            let ep_spacing = if ep_count > 1 {
+                (ep_right - ep_left) / (ep_count - 1) as f32
+            } else {
+                x_end - x_start
+            };
 
             // Compute Decision beacon positions
             let k = timeline.len();
@@ -3193,18 +3392,30 @@ fn paint_epoch_polarity_timeline_ribbon(
                 })
                 .collect();
 
-            // Hit-testing: check Epoch nodes first, then Decision beacons
+            // Midpoint-partitioned hit-testing for Epoch nodes (zero overlap!), then Decision beacons
             let hit_epoch = |pos: egui::Pos2| -> Option<usize> {
-                if pos.y > y_mid + 1.0_f32 {
+                if pos.y > y_mid + 1.0_f32 || epoch_positions.is_empty() {
                     return None;
                 }
-                epoch_positions.iter().enumerate().find_map(|(i, &(x, _))| {
-                    let r = egui::Rect::from_min_max(
-                        egui::pos2(x - 8.0_f32, rect.top()),
-                        egui::pos2(x + 48.0_f32, y_mid + 1.0_f32),
-                    );
-                    r.contains(pos).then_some(i)
-                })
+                if pos.x < x_start - 4.0_f32 || pos.x > x_end + 4.0_f32 {
+                    return None;
+                }
+                for (i, &(x, _)) in epoch_positions.iter().enumerate() {
+                    let left_bound = if i == 0 {
+                        x_start - 4.0_f32
+                    } else {
+                        (epoch_positions[i - 1].0 + x) * 0.5_f32
+                    };
+                    let right_bound = if i + 1 == epoch_positions.len() {
+                        x_end + 4.0_f32
+                    } else {
+                        (x + epoch_positions[i + 1].0) * 0.5_f32
+                    };
+                    if pos.x >= left_bound && pos.x <= right_bound {
+                        return Some(i);
+                    }
+                }
+                None
             };
             let hit_decision = |pos: egui::Pos2| -> Option<usize> {
                 if pos.y < y_mid - 1.0_f32 || decision_positions.is_empty() {
@@ -3240,84 +3451,9 @@ fn paint_epoch_polarity_timeline_ribbon(
                 }
             }
 
-            // ── Paint Upper Track: Epoch Evolution Rail ──
-            let mut epoch_right_edges: Vec<f32> = Vec::with_capacity(epoch_positions.len());
-            for (i, &(x, ep)) in epoch_positions.iter().enumerate() {
-                let is_cur = ep.epoch.is_some_and(|n| n == active_epoch && n > 0);
-                let is_rb = ep.kind == "rollback";
-                let is_hov = hovered_ep == Some(i);
-                let node_ink = if is_cur {
-                    person_ink
-                } else if is_rb {
-                    purple_ink
-                } else {
-                    teal_ink
-                };
-                let center = egui::pos2(x, y_ep);
-
-                if is_cur {
-                    painter.circle_filled(
-                        center,
-                        6.0_f32,
-                        node_ink.gamma_multiply(if dark { 0.24_f32 } else { 0.16_f32 }),
-                    );
-                    painter.circle_filled(center, 4.1_f32, dial_well);
-                    painter.circle_filled(center, 3.0_f32, node_ink);
-                } else {
-                    painter.circle_filled(center, 3.4_f32, dial_well);
-                    painter.circle_stroke(center, 3.4_f32, Stroke::new(1.25_f32, node_ink));
-                    painter.circle_filled(center, 1.5_f32, node_ink);
-                }
-                if is_hov {
-                    painter.circle_stroke(center, 6.2_f32, Stroke::new(1.2_f32, accent_ink));
-                }
-
-                // Numbered `E{n}` ONLY when the `model_changed` event records an explicit epoch;
-                // otherwise render an unnumbered change tick (zero row-order fabrication).
-                let mut tag = match (ep.epoch, is_rb) {
-                    (Some(n), true) => format!("E{n}←"),
-                    (Some(n), false) => format!("E{n}"),
-                    (None, true) => "←".to_owned(),
-                    (None, false) => String::new(),
-                };
-                if ep.distinct_from_prev {
-                    if let Some(d) = ep.param_delta.filter(|&d| d != 0) {
-                        if !tag.is_empty() {
-                            tag.push(' ');
-                        }
-                        tag.push_str(&format!("{d:+}p"));
-                    } else if ep.baseline_reversals > 0 {
-                        if !tag.is_empty() {
-                            tag.push(' ');
-                        }
-                        tag.push_str(&format!("↔{}", ep.baseline_reversals));
-                    }
-                } else if ep_count == 1 {
-                    if let (Some(h), Some(params)) = (ep.hidden_units, ep.param_count) {
-                        if !tag.is_empty() {
-                            tag.push(' ');
-                        }
-                        tag.push_str(&format!("H{h}·{params}p"));
-                    }
-                }
-                let right_edge = if tag.is_empty() {
-                    x + 4.5_f32
-                } else {
-                    painter
-                        .text(
-                            egui::pos2(x + 7.0_f32, y_ep),
-                            egui::Align2::LEFT_CENTER,
-                            tag,
-                            FontId::monospace(10.0_f32),
-                            if is_hov { accent_ink } else { node_ink },
-                        )
-                        .right()
-                };
-                epoch_right_edges.push(right_edge);
-            }
-
+            // ── Paint Upper Track: Epoch Evolution Rail (connectors underneath, centered E{n} above) ──
             if ep_count == 1 {
-                let seg_start = epoch_right_edges[0] + 6.0_f32;
+                let seg_start = epoch_positions[0].0 + 8.0_f32;
                 if x_end > seg_start + 8.0_f32 {
                     painter.line_segment(
                         [egui::pos2(seg_start, y_ep), egui::pos2(x_end, y_ep)],
@@ -3331,6 +3467,7 @@ fn paint_epoch_polarity_timeline_ribbon(
                 }
             } else if ep_count >= 2 {
                 for i in 0..(ep_count - 1) {
+                    let (xa, _) = epoch_positions[i];
                     let (xb, ep_b) = epoch_positions[i + 1];
                     let seg_col = if ep_b.kind == "rollback" {
                         purple_ink
@@ -3339,9 +3476,9 @@ fn paint_epoch_polarity_timeline_ribbon(
                     } else {
                         teal_ink
                     };
-                    let seg_start = epoch_right_edges[i] + 5.0_f32;
+                    let seg_start = xa + 5.5_f32;
                     let seg_end = xb - 6.0_f32;
-                    if seg_end > seg_start + 6.0_f32 {
+                    if seg_end > seg_start + 4.0_f32 {
                         painter.line_segment(
                             [egui::pos2(seg_start, y_ep), egui::pos2(seg_end, y_ep)],
                             Stroke::new(1.3_f32, seg_col.gamma_multiply(0.55_f32)),
@@ -3372,6 +3509,89 @@ fn paint_epoch_polarity_timeline_ribbon(
                         [egui::pos2(seg_start, y_ep), egui::pos2(x_end, y_ep)],
                         Stroke::new(1.0_f32, p.border.gamma_multiply(0.50_f32)),
                     );
+                }
+            }
+
+            for (i, &(x, ep)) in epoch_positions.iter().enumerate() {
+                let is_cur = ep.epoch.is_some_and(|n| n == active_epoch && n > 0);
+                let is_rb = ep.kind == "rollback";
+                let is_hov = hovered_ep == Some(i);
+                let node_ink = if is_cur {
+                    person_ink
+                } else if is_rb {
+                    purple_ink
+                } else {
+                    teal_ink
+                };
+                let center = egui::pos2(x, y_ep);
+
+                if is_cur {
+                    painter.circle_filled(
+                        center,
+                        6.0_f32,
+                        node_ink.gamma_multiply(if dark { 0.24_f32 } else { 0.16_f32 }),
+                    );
+                    painter.circle_filled(center, 4.1_f32, dial_well);
+                    painter.circle_filled(center, 3.0_f32, node_ink);
+                } else {
+                    painter.circle_filled(center, 3.4_f32, dial_well);
+                    painter.circle_stroke(center, 3.4_f32, Stroke::new(1.25_f32, node_ink));
+                    painter.circle_filled(center, 1.5_f32, node_ink);
+                }
+                if is_hov {
+                    painter.circle_stroke(center, 6.2_f32, Stroke::new(1.2_f32, accent_ink));
+                }
+
+                // Centered non-overlapping `E{n}` tag cleanly above the node
+                let ep_tag = match (ep.epoch, is_rb) {
+                    (Some(n), true) => format!("E{n}←"),
+                    (Some(n), false) => format!("E{n}"),
+                    (None, true) => "←".to_owned(),
+                    (None, false) => String::new(),
+                };
+                if !ep_tag.is_empty() {
+                    let lbl_x = x.clamp(x_start + 12.0_f32, x_end - 12.0_f32);
+                    painter.text(
+                        egui::pos2(lbl_x, y_ep - 9.5_f32),
+                        egui::Align2::CENTER_CENTER,
+                        ep_tag,
+                        FontId::monospace(9.5_f32),
+                        if is_hov { accent_ink } else { node_ink },
+                    );
+                }
+
+                // `+Δp` / `↔N` sub-tag below node: always shown when spacing >= 58px;
+                // when tighter (< 58px), show strictly on hover or active epoch (never overlapping!).
+                let delta_tag: Option<String> = if ep.distinct_from_prev {
+                    if let Some(d) = ep.param_delta.filter(|&d| d != 0) {
+                        Some(format!("{d:+}p"))
+                    } else if ep.baseline_reversals > 0 {
+                        Some(format!("↔{}", ep.baseline_reversals))
+                    } else {
+                        None
+                    }
+                } else if ep_count == 1 {
+                    match (ep.hidden_units, ep.param_count) {
+                        (Some(h), Some(params)) => Some(format!("H{h}·{params}p")),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let show_delta = ep_spacing >= 58.0_f32
+                    || is_hov
+                    || (hovered_ep.is_none() && is_cur);
+                if show_delta {
+                    if let Some(dtag) = delta_tag {
+                        let dx = x.clamp(x_start + 18.0_f32, x_end - 18.0_f32);
+                        painter.text(
+                            egui::pos2(dx, y_ep + 9.5_f32),
+                            egui::Align2::CENTER_CENTER,
+                            dtag,
+                            FontId::monospace(9.0_f32),
+                            if is_hov { accent_ink } else { p.muted },
+                        );
+                    }
                 }
             }
 
@@ -3707,13 +3927,315 @@ fn paint_epoch_polarity_timeline_ribbon(
             (String::new(), p.muted)
         };
         if !summary_text.is_empty() {
-            lp.text(
-                egui::pos2(leg_rect.right() - 2.0_f32, ly),
-                egui::Align2::RIGHT_CENTER,
+            let summary_galley = lp.layout_no_wrap(
                 summary_text,
                 FontId::monospace(10.0_f32),
                 summary_col,
             );
+            let avail_right = leg_rect.right() - 2.0_f32 - (r3.right() + 10.0_f32);
+            if summary_galley.size().x <= avail_right {
+                let gsz = summary_galley.size();
+                lp.galley(
+                    egui::pos2(
+                        leg_rect.right() - 2.0_f32 - gsz.x,
+                        ly - gsz.y * 0.5_f32,
+                    ),
+                    summary_galley,
+                    summary_col,
+                );
+            }
+        }
+    }
+}
+
+/// Spacious 152×152 interactive single-Mesh Hero Mini-Compass with generous label gutter
+/// (zero clipping!), spoke hover HUD readout, and optional Epoch 1 ghost contour.
+#[allow(clippy::too_many_arguments)]
+fn paint_hero_mini_compass(
+    ui: &mut Ui,
+    contract: &FeatureContract,
+    live_eval: Option<&ai_personas::persona_model::Evaluation>,
+    base_eval: Option<&ai_personas::persona_model::Evaluation>,
+    e1_eval: Option<&ai_personas::persona_model::Evaluation>,
+    contextual: bool,
+    hue: Color32,
+    p: theme::Palette,
+) {
+    let n = contract.outputs.len();
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(152.0_f32, 152.0_f32), egui::Sense::hover());
+    if n == 0 {
+        return;
+    }
+    let dark = p.dark;
+    let painter = ui.painter_at(rect);
+    let center = rect.center();
+    let radius = 44.0_f32;
+    let ink = p.ink(hue);
+    let accent_ink = p.ink(theme::ACCENT);
+    let amber_ink = p.ink(p.amber);
+
+    let dir_for = |i: usize| -> egui::Vec2 {
+        let a = std::f32::consts::TAU * (i as f32) / (n as f32) - std::f32::consts::FRAC_PI_2;
+        egui::vec2(a.cos(), a.sin())
+    };
+    let point_for = |i: usize, val: f64| -> egui::Pos2 {
+        let norm = ((val as f32).clamp(-1.0_f32, 1.0_f32) + 1.0_f32) * 0.5_f32;
+        let r = radius * (0.14_f32 + 0.86_f32 * norm);
+        center + dir_for(i) * r
+    };
+
+    let hovered_spoke = resp.hover_pos().and_then(|pos| {
+        let delta = pos - center;
+        let d = delta.length();
+        if d < 5.0_f32 || d > radius + 24.0_f32 {
+            return None;
+        }
+        let raw = delta.y.atan2(delta.x) + std::f32::consts::FRAC_PI_2;
+        let norm = raw.rem_euclid(std::f32::consts::TAU);
+        Some(((norm / std::f32::consts::TAU) * (n as f32)).round() as usize % n)
+    });
+
+    // Recessed optical dial well + concentric rings + dashed 0.0 meridian
+    let disc_fill = if dark { p.plinth } else { p.field };
+    painter.circle_filled(center, radius + 2.0_f32, disc_fill);
+    painter.circle_stroke(
+        center,
+        radius + 2.0_f32,
+        Stroke::new(
+            1.0_f32,
+            if dark {
+                p.border
+            } else {
+                p.border.lerp_to_gamma(p.muted, 0.30_f32)
+            },
+        ),
+    );
+    painter.circle_stroke(
+        center,
+        radius * 0.14_f32,
+        Stroke::new(0.6_f32, p.border.gamma_multiply(0.45_f32)),
+    );
+    widgets::paint_dashed_circle(
+        &painter,
+        center,
+        radius * 0.57_f32,
+        Stroke::new(
+            0.95_f32,
+            p.muted.gamma_multiply(if dark { 0.52_f32 } else { 0.66_f32 }),
+        ),
+        24,
+    );
+    let spoke_stroke = Stroke::new(
+        0.6_f32,
+        p.hairline.gamma_multiply(if dark { 0.85_f32 } else { 0.90_f32 }),
+    );
+    for i in 0..n {
+        let dir = dir_for(i);
+        painter.line_segment([center + dir * (radius * 0.14_f32), center + dir * radius], spoke_stroke);
+    }
+
+    let read_vals = |ev: Option<&ai_personas::persona_model::Evaluation>| -> Vec<Option<f64>> {
+        contract
+            .outputs
+            .iter()
+            .map(|a| {
+                ev.and_then(|e| e.outputs.get(&a.id))
+                    .map(|o| o.value)
+                    .filter(|v| v.is_finite())
+            })
+            .collect()
+    };
+    let live_vals = read_vals(live_eval);
+    let base_vals = read_vals(base_eval);
+    let e1_vals = read_vals(e1_eval);
+
+    // Optional E1 Ghost dashed contour
+    if e1_eval.is_some() {
+        let e1_pts: Vec<Option<egui::Pos2>> = e1_vals
+            .iter()
+            .enumerate()
+            .map(|(i, v)| v.map(|val| point_for(i, val)))
+            .collect();
+        let e1_stroke = Stroke::new(1.15_f32, p.muted.lerp_to_gamma(amber_ink, 0.45_f32));
+        for i in 0..n {
+            let next = (i + 1) % n;
+            if let (Some(pa), Some(pb)) = (e1_pts[i], e1_pts[next]) {
+                painter.extend(egui::Shape::dashed_line(&[pa, pb], e1_stroke, 3.2_f32, 2.2_f32));
+            }
+        }
+    }
+
+    // Optional faint baseline outline when contextual
+    if contextual && base_eval.is_some() {
+        let base_pts: Vec<Option<egui::Pos2>> = base_vals
+            .iter()
+            .enumerate()
+            .map(|(i, v)| v.map(|val| point_for(i, val)))
+            .collect();
+        let bstroke = Stroke::new(0.95_f32, p.muted.gamma_multiply(0.55_f32));
+        for i in 0..n {
+            let next = (i + 1) % n;
+            if let (Some(pa), Some(pb)) = (base_pts[i], base_pts[next]) {
+                painter.line_segment([pa, pb], bstroke);
+            }
+        }
+    }
+
+    // Single-Mesh GPU active radial-gradient polygon (honest gaps on missing axes)
+    let live_pts: Vec<Option<egui::Pos2>> = live_vals
+        .iter()
+        .enumerate()
+        .map(|(i, v)| v.map(|val| point_for(i, val)))
+        .collect();
+    let valid_live: Vec<usize> = live_pts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, pt)| pt.map(|_| i))
+        .collect();
+    if valid_live.len() >= 2 {
+        let mut mesh = egui::Mesh::default();
+        mesh.colored_vertex(center, ink.gamma_multiply(0.05_f32));
+        let rim_col = ink.gamma_multiply(if dark { 0.28_f32 } else { 0.21_f32 });
+        let mut vmap = vec![0u32; n];
+        for &idx in &valid_live {
+            if let Some(pt) = live_pts[idx] {
+                vmap[idx] = mesh.vertices.len() as u32;
+                mesh.colored_vertex(pt, rim_col);
+            }
+        }
+        for i in 0..n {
+            let next = (i + 1) % n;
+            if live_pts[i].is_some() && live_pts[next].is_some() {
+                mesh.add_triangle(0, vmap[i], vmap[next]);
+            }
+        }
+        if !mesh.indices.is_empty() {
+            painter.add(mesh);
+        }
+        let contour_stroke = Stroke::new(1.85_f32, ink);
+        let gap_stroke = Stroke::new(0.95_f32, ink.gamma_multiply(0.32_f32));
+        for k in 0..valid_live.len() {
+            let i0 = valid_live[k];
+            let i1 = valid_live[(k + 1) % valid_live.len()];
+            if let (Some(p0), Some(p1)) = (live_pts[i0], live_pts[i1]) {
+                if (i0 + 1) % n == i1 {
+                    painter.line_segment([p0, p1], contour_stroke);
+                } else {
+                    painter.extend(egui::Shape::dashed_line(&[p0, p1], gap_stroke, 2.5_f32, 3.0_f32));
+                }
+            }
+        }
+        for (i, pt_opt) in live_pts.iter().enumerate() {
+            if let Some(pt) = pt_opt {
+                let hi = hovered_spoke == Some(i);
+                painter.circle_filled(
+                    *pt,
+                    if hi { 4.2_f32 } else { 3.0_f32 },
+                    ink.gamma_multiply(if hi { 0.34_f32 } else { 0.22_f32 }),
+                );
+                painter.circle_filled(*pt, if hi { 2.6_f32 } else { 1.9_f32 }, ink);
+                if hi {
+                    painter.circle_stroke(*pt, 4.4_f32, Stroke::new(1.2_f32, accent_ink));
+                }
+            }
+        }
+    }
+
+    // Hover ray
+    if let Some(hi) = hovered_spoke {
+        let dir = dir_for(hi);
+        painter.line_segment(
+            [center, center + dir * (radius + 2.0_f32)],
+            Stroke::new(1.3_f32, accent_ink.gamma_multiply(0.75_f32)),
+        );
+    }
+
+    // Generous-gutter 4 cardinal perimeter labels (zero clipping inside 152×152!)
+    if n >= 4 {
+        let cardinals = [
+            (0usize, egui::Align2::CENTER_BOTTOM, 6.0_f32),
+            (n / 4, egui::Align2::LEFT_CENTER, 5.5_f32),
+            (n / 2, egui::Align2::CENTER_TOP, 6.0_f32),
+            ((3 * n) / 4, egui::Align2::RIGHT_CENTER, 5.5_f32),
+        ];
+        for (idx, align, pad) in cardinals {
+            if let Some(ax) = contract.outputs.get(idx) {
+                let dir = dir_for(idx);
+                let is_hi = hovered_spoke == Some(idx);
+                painter.line_segment(
+                    [center + dir * (radius + 2.0_f32), center + dir * (radius + 4.5_f32)],
+                    Stroke::new(0.9_f32, if is_hi { accent_ink } else { p.muted }),
+                );
+                painter.text(
+                    center + dir * (radius + 2.0_f32 + pad),
+                    align,
+                    widgets::short_axis_label(&ax.id),
+                    FontId::monospace(9.5_f32),
+                    if is_hi { accent_ink } else { p.muted },
+                );
+            }
+        }
+    }
+
+    // Inline spoke hover readout pill + rich tooltip
+    if let Some(hi) = hovered_spoke {
+        if let Some(ax) = contract.outputs.get(hi) {
+            let short = widgets::short_axis_label(&ax.id);
+            let live_v = live_vals[hi];
+            let base_v = base_vals[hi];
+            let e1_v = e1_vals[hi];
+            let pill_txt = match (e1_v, live_v) {
+                (Some(v1), Some(vn)) if (vn - v1).abs() >= 0.02_f64 => {
+                    format!("{short} {v1:+.1}→{vn:+.1}")
+                }
+                (_, Some(vn)) => format!("{short} {vn:+.2}"),
+                (_, None) => format!("{short} —"),
+            };
+            let reversed = e1_v
+                .zip(live_v)
+                .is_some_and(|(a, b)| a * b < 0.0_f64 && (b - a).abs() >= 1e-4_f64);
+            let pill_col = if reversed { amber_ink } else { accent_ink };
+            let g = painter.layout_no_wrap(pill_txt, FontId::monospace(9.5_f32), pill_col);
+            let gsz = g.size();
+            let pw = (gsz.x + 10.0_f32).min(rect.width() - 4.0_f32);
+            let ph = (gsz.y + 4.0_f32).max(14.0_f32);
+            let hdir = dir_for(hi);
+            let py = if hdir.y > 0.0_f32 {
+                rect.top() + ph * 0.5_f32 + 1.0_f32
+            } else {
+                rect.bottom() - ph * 0.5_f32 - 1.0_f32
+            };
+            let prect =
+                egui::Rect::from_center_size(egui::pos2(rect.center().x, py), egui::vec2(pw, ph));
+            painter.rect(
+                prect,
+                4.0_f32,
+                p.panel,
+                Stroke::new(1.0_f32, pill_col.gamma_multiply(0.75_f32)),
+                egui::StrokeKind::Inside,
+            );
+            painter.galley(
+                egui::pos2(prect.center().x - gsz.x * 0.5_f32, prect.center().y - gsz.y * 0.5_f32),
+                g,
+                pill_col,
+            );
+
+            let mut tip = vec![format!(
+                "{}   {}",
+                title(&ax.id),
+                live_v.map(|v| format!("{v:+.3}")).unwrap_or_else(|| "—".to_owned())
+            )];
+            tip.push(ax.meaning.clone());
+            if contextual {
+                if let (Some(lv), Some(bv)) = (live_v, base_v) {
+                    tip.push(format!("Baseline: {bv:+.3} (Δ {:+.3})", lv - bv));
+                }
+            }
+            if let (Some(lv), Some(ev1)) = (live_v, e1_v) {
+                tip.push(format!("Epoch 1 ghost: {ev1:+.3} (drift {:+.3})", lv - ev1));
+            }
+            resp.on_hover_text(tip.join("\n"));
         }
     }
 }

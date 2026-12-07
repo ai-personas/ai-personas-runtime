@@ -429,6 +429,45 @@ pub(super) fn deferred_peer_messages<'a>(state: &'a State, prepared: &Prepared) 
         .collect()
 }
 
+/// Requester observations (`received_local_operator_feedback` and
+/// `shared_question_requester_reply`) deposited after admission so a newly
+/// registered `RegisterMessageWait { from: requester }` never misses concurrent
+/// replies.
+pub(super) fn deferred_requester_observations<'a>(
+    state: &'a State,
+    prepared: &Prepared,
+) -> Vec<(&'a str, &'a str)> {
+    let Some(baseline) = &prepared.pending_observations_at_admission else {
+        return Vec::new();
+    };
+    let actor = &prepared.request.persona;
+    let work = &prepared.request.work;
+    let Some(requester) = state
+        .work_meta
+        .get(work)
+        .map(|meta| meta.intake_operator.as_str())
+    else {
+        return Vec::new();
+    };
+    let Some(focus) = state
+        .personas
+        .get(actor)
+        .and_then(|persona| persona.focus.get(work))
+    else {
+        return Vec::new();
+    };
+    focus
+        .pending_observations
+        .iter()
+        .filter(|id| !baseline.contains(*id) && !prepared.supplied_observations.contains(id))
+        .filter_map(|id| {
+            let obs = state.observations.get(id)?;
+            requester_wait::matches(obs, work, actor, requester)
+                .then_some((id.as_str(), requester))
+        })
+        .collect()
+}
+
 fn saved_source_hash(state: &State, source: &str) -> Result<String> {
     let saved = state
         .sources

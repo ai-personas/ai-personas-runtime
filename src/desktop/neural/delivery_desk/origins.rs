@@ -91,7 +91,7 @@ impl App {
                     .clone();
                 match result.get() {
                     None => {
-                        ui.spinner();
+                        design::inline_calm_spinner(ui, 14.0, pal.accent);
                     }
                     Some(Err(issue)) => {
                         ui.colored_label(ui.visuals().error_fg_color, issue);

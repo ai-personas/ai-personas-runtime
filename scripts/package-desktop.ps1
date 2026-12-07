@@ -55,7 +55,6 @@ if (Test-Path -LiteralPath $printerSrc -PathType Container) {
     Copy-Item -LiteralPath $printerSrc -Destination (Join-Path $binDir "document-printer") -Recurse
 }
 
-Copy-Item -LiteralPath (Join-Path $checkout "scripts\personas_dialogue.py") -Destination $scriptsOut
 Copy-Item -LiteralPath (Join-Path $checkout "scripts\personas_studio.py") -Destination $scriptsOut
 Copy-Item -LiteralPath (Join-Path $checkout "LICENSE") -Destination (Join-Path $OutputDir "LICENSE")
 
@@ -63,18 +62,18 @@ foreach ($licenseFile in @("InstrumentSerif-OFL.txt", "Inter-OFL.txt", "DejaVu-L
     Copy-Item -LiteralPath (Join-Path $checkout "src\desktop\fonts\$licenseFile") -Destination $fontLicensesOut
 }
 
-$launcher = @"
+$launcher = @'
 @echo off
 setlocal
 start "" "%~dp0bin\personas-desktop.exe" %*
-"@
+'@
 [System.IO.File]::WriteAllText(
     (Join-Path $OutputDir "Personas.cmd"),
     ($launcher -replace "`r?`n", "`r`n"),
     [System.Text.UTF8Encoding]::new($false)
 )
 
-$readme = @"
+$readme = @'
 # Persona Studio (Windows)
 
 Run `Personas.cmd` (or `bin\personas-desktop.exe`) to launch Persona Studio.
@@ -83,7 +82,7 @@ The bundle includes all four runtime helper executables (`ai-personas.exe`, `per
 For CLI usage, run `bin\ai-personas.exe --help` or `bin\ai-personas.exe neural --help`.
 
 [Desktop guide](https://github.com/ai-personas/ai-personas-runtime/blob/main/docs/desktop.md)
-"@
+'@
 [System.IO.File]::WriteAllText(
     (Join-Path $OutputDir "README.md"),
     ($readme -replace "`r?`n", "`r`n"),

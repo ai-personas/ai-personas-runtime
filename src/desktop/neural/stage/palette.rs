@@ -6,7 +6,7 @@ use super::{
     stream::DockMode,
     Action, Actions, Focus, Tool, View,
 };
-use crate::desktop::theme;
+use crate::desktop::{design, theme};
 use eframe::egui::{
     self, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Shape, Stroke, StrokeKind,
 };
@@ -141,69 +141,140 @@ struct Row {
     pick: Pick,
 }
 
-const COMMANDS: &[(&str, &str, &str)] = &[
-    ("New brief…", "brief task work create start", "Start a new work brief"),
-    ("Amend active brief…", "amend edit update brief revise", "Revise the current brief"),
-    ("New conversation…", "social chat talk room", "Open a social room"),
-    ("New persona…", "add create person character", "Create a new persona"),
-    ("Search workspace text…", "find grep search text", "Full-text search"),
-    ("Run workspace", "start follow play go", "Follow live workspace activity"),
-    ("Finish run", "stop end finish", "Ask active run to settle"),
-    ("Pause scheduling", "hold pause stop", "Hold global scheduling"),
-    ("Wake / Resume personas…", "wake resume stopped continue", "Request fresh decisions"),
-    ("Live & Changes dock", "live minds stream changes dock bottom", "Open Live & Changes dock"),
-    ("Flow & Outputs dock", "flow outputs relay terminal command", "Open Flow & Outputs live relay dock"),
-    ("Expand Flow & Outputs", "expand flow outputs relay stage", "Expand Flow & Outputs visual relay diagram in-place"),
-    ("Visual Delta Sequence", "delta diff visual sequence filmstrip changes", "Open Visual Delta Sequence dock"),
-    ("Expand Visual Delta Stage", "expand visual delta diff stage canvas compare", "Toggle full visual delta on Stage"),
-    ("Raw Activity Log", "raw activity log timeline events history", "Open Raw Activity Log dock"),
-    ("Files & artifacts", "artifacts library assets files", "Browse workspace files"),
-    ("File viewer…", "open file preview viewer", "Open a file preview"),
-    ("Agreement book", "agreement consensus terms endorse", "Inspect shared work agreements"),
-    ("Responsibilities", "outcomes commitments handoff duties", "Inspect work outcomes and ownership"),
-    ("Character Atlas", "map characters atlas", "Explore persona characters"),
+#[derive(Clone, Copy)]
+enum CommandKind {
+    NewBrief,
+    AmendBrief,
+    NewConversation,
+    NewPersona,
+    Find,
+    Run,
+    FinishRun,
+    Pause,
+    ResumeAll,
+    DockLiveAndChanges,
+    DockFlowAndOutputs,
+    ToggleFlowStage,
+    DockDeltaSequence,
+    ToggleDeltaStage,
+    DockRawLog,
+    Inbox,
+    CommandBench,
+    Artifacts,
+    FileViewer,
+    Agreements,
+    Responsibilities,
+    PersonaProfile,
+    Relationships,
+    CharacterLab,
+    CharacterAtlas,
+    Usage,
+    Settings,
+    Library,
+    OperatorDesk,
+    ToggleTheme,
+}
+
+const COMMANDS: &[(&str, &str, &str, CommandKind)] = &[
+    ("New brief…", "brief task work create start", "Start a new work brief", CommandKind::NewBrief),
+    ("Amend active brief…", "amend edit update brief revise", "Revise the current brief", CommandKind::AmendBrief),
+    ("New conversation…", "social chat talk room", "Open a social room", CommandKind::NewConversation),
+    ("New persona…", "add create person character", "Create a new persona", CommandKind::NewPersona),
+    ("Search workspace text…", "find grep search text", "Full-text search", CommandKind::Find),
+    ("Run workspace", "start follow play go", "Follow live workspace activity", CommandKind::Run),
+    ("Finish run", "stop end finish", "Ask active run to settle", CommandKind::FinishRun),
+    ("Pause scheduling", "hold pause stop", "Hold global scheduling", CommandKind::Pause),
+    ("Wake / Resume personas…", "wake resume stopped continue", "Request fresh decisions", CommandKind::ResumeAll),
+    ("Live & Changes dock", "live minds stream changes dock bottom", "Open Live & Changes dock", CommandKind::DockLiveAndChanges),
+    ("Flow & Outputs dock", "flow outputs relay terminal command", "Open Flow & Outputs live relay dock", CommandKind::DockFlowAndOutputs),
+    ("Expand Flow & Outputs", "expand flow outputs relay stage", "Expand Flow & Outputs visual relay diagram in-place", CommandKind::ToggleFlowStage),
+    ("Visual Delta Sequence", "delta diff visual sequence filmstrip changes", "Open Visual Delta Sequence dock", CommandKind::DockDeltaSequence),
+    ("Expand Visual Delta Stage", "expand visual delta diff stage canvas compare", "Toggle full visual delta on Stage", CommandKind::ToggleDeltaStage),
+    ("Raw Activity Log", "raw activity log timeline events history", "Open Raw Activity Log dock", CommandKind::DockRawLog),
+    (
+        "Inbox / Needs you",
+        "inbox needs you requests replies human messages",
+        "Review open requests, messages, and items needing you",
+        CommandKind::Inbox,
+    ),
+    (
+        "Command bench",
+        "command bench terminal shell run install receipts",
+        "Run commands, install tools, and inspect command receipts",
+        CommandKind::CommandBench,
+    ),
+    ("Files & artifacts", "artifacts library assets files", "Browse workspace files", CommandKind::Artifacts),
+    ("File viewer…", "open file preview viewer", "Open a file preview", CommandKind::FileViewer),
+    ("Agreement book", "agreement consensus terms endorse", "Inspect shared work agreements", CommandKind::Agreements),
+    ("Responsibilities", "outcomes commitments handoff duties", "Inspect work outcomes and ownership", CommandKind::Responsibilities),
+    (
+        "Persona Profile",
+        "persona profile identity summary briefs packages files origin",
+        "Inspect a persona's profile, briefs, deliveries, and files",
+        CommandKind::PersonaProfile,
+    ),
+    (
+        "Relationships / Inter-Persona Flow",
+        "relationships inter-persona flow connections correspondence map peers",
+        "Inspect inter-persona correspondence, handoffs, and relationship map",
+        CommandKind::Relationships,
+    ),
+    (
+        "Character Lab",
+        "character lab personality traits voice psychology evaluation",
+        "Inspect and shape persona character, traits, and evolution",
+        CommandKind::CharacterLab,
+    ),
+    ("Character Atlas", "map characters atlas", "Explore persona characters", CommandKind::CharacterAtlas),
     (
         "LLM API Tracker & Economics",
         "tokens cost usage spend quota 429 cache cloud gpu credits oauth",
         "Live per-task & global tokens, cache hits, quotas, and hypothetical API/hosting economics",
+        CommandKind::Usage,
     ),
     (
         "Settings…",
         "provider model preferences config local llm connection openrouter huggingface",
         "Workspace & model settings",
+        CommandKind::Settings,
     ),
-    ("Switch workspace…", "library workspace switch open", "Open workspace library"),
-    ("Operator desk…", "another desk operator window", "Open another operator desk"),
-    ("Toggle theme", "dark light graphite paper appearance", "Switch Graphite / Paper"),
+    ("Switch workspace…", "library workspace switch open", "Open workspace library", CommandKind::Library),
+    ("Operator desk…", "another desk operator window", "Open another operator desk", CommandKind::OperatorDesk),
+    ("Toggle theme", "dark light graphite paper appearance", "Switch Graphite / Paper", CommandKind::ToggleTheme),
 ];
 
-fn command(index: usize) -> Action {
-    match index {
-        0 => Action::NewBrief,
-        1 => Action::AmendBrief,
-        2 => Action::NewConversation,
-        3 => Action::NewPersona,
-        4 => Action::Find,
-        5 => Action::Run,
-        6 => Action::FinishRun,
-        7 => Action::Pause,
-        8 => Action::ResumeAll,
-        9 => Action::OpenDockMode(DockMode::LiveAndChanges),
-        10 => Action::OpenDockMode(DockMode::FlowAndOutputs),
-        11 => Action::ToggleFlowStage,
-        12 => Action::OpenDockMode(DockMode::DeltaSequence),
-        13 => Action::ToggleDeltaStage,
-        14 => Action::OpenDockMode(DockMode::RawLog),
-        15 => Action::OpenTool(Tool::Artifacts),
-        16 => Action::FileViewer,
-        17 => Action::OpenTool(Tool::Agreements),
-        18 => Action::OpenTool(Tool::Responsibilities),
-        19 => Action::OpenTool(Tool::Atlas),
-        20 => Action::OpenTool(Tool::Usage),
-        21 => Action::Settings,
-        22 => Action::Library,
-        23 => Action::OperatorDesk,
-        _ => Action::ToggleTheme,
+fn command_action(kind: CommandKind) -> Action {
+    match kind {
+        CommandKind::NewBrief => Action::NewBrief,
+        CommandKind::AmendBrief => Action::AmendBrief,
+        CommandKind::NewConversation => Action::NewConversation,
+        CommandKind::NewPersona => Action::NewPersona,
+        CommandKind::Find => Action::Find,
+        CommandKind::Run => Action::Run,
+        CommandKind::FinishRun => Action::FinishRun,
+        CommandKind::Pause => Action::Pause,
+        CommandKind::ResumeAll => Action::ResumeAll,
+        CommandKind::DockLiveAndChanges => Action::OpenDockMode(DockMode::LiveAndChanges),
+        CommandKind::DockFlowAndOutputs => Action::OpenDockMode(DockMode::FlowAndOutputs),
+        CommandKind::ToggleFlowStage => Action::ToggleFlowStage,
+        CommandKind::DockDeltaSequence => Action::OpenDockMode(DockMode::DeltaSequence),
+        CommandKind::ToggleDeltaStage => Action::ToggleDeltaStage,
+        CommandKind::DockRawLog => Action::OpenDockMode(DockMode::RawLog),
+        CommandKind::Inbox => Action::OpenTool(Tool::Inbox),
+        CommandKind::CommandBench => Action::CommandBench,
+        CommandKind::Artifacts => Action::OpenTool(Tool::Artifacts),
+        CommandKind::FileViewer => Action::FileViewer,
+        CommandKind::Agreements => Action::OpenTool(Tool::Agreements),
+        CommandKind::Responsibilities => Action::OpenTool(Tool::Responsibilities),
+        CommandKind::PersonaProfile => Action::OpenTool(Tool::Profile),
+        CommandKind::Relationships => Action::OpenRelationships,
+        CommandKind::CharacterLab => Action::OpenTool(Tool::Character),
+        CommandKind::CharacterAtlas => Action::OpenTool(Tool::Atlas),
+        CommandKind::Usage => Action::OpenTool(Tool::Usage),
+        CommandKind::Settings => Action::Settings,
+        CommandKind::Library => Action::Library,
+        CommandKind::OperatorDesk => Action::OperatorDesk,
+        CommandKind::ToggleTheme => Action::ToggleTheme,
     }
 }
 
@@ -279,8 +350,11 @@ fn build_results(view: &View, query: &str) -> (Vec<Row>, usize) {
 
     let has_open_work = model.works.iter().any(|w| w.is_open());
     let is_running = model.pulse.runner;
-    let available_commands = (0..COMMANDS.len())
-        .filter(|&i| command_available(&command(i), has_open_work, is_running))
+    let available_commands = COMMANDS
+        .iter()
+        .filter(|&&(_, _, _, kind)| {
+            command_available(&command_action(kind), has_open_work, is_running)
+        })
         .count();
 
     let mut total_matches = if empty_query {
@@ -615,8 +689,8 @@ fn build_results(view: &View, query: &str) -> (Vec<Row>, usize) {
 
     // 6. Commands (available commands included in unfiltered overview inside MAX_RESULTS).
     if !empty_query || rows.len() < MAX_RESULTS {
-        for (i, (label, keys, desc)) in COMMANDS.iter().enumerate() {
-            let action = command(i);
+        for &(label, keys, desc, kind) in COMMANDS {
+            let action = command_action(kind);
             if !command_available(&action, has_open_work, is_running) {
                 continue;
             }
@@ -632,9 +706,9 @@ fn build_results(view: &View, query: &str) -> (Vec<Row>, usize) {
                         category: Category::Command,
                         persona_id: None,
                         dot: None,
-                        title: (*label).to_owned(),
+                        title: label.to_owned(),
                         status: None,
-                        detail: (*desc).to_owned(),
+                        detail: desc.to_owned(),
                         pick: Pick::Act(action),
                     });
                 }
@@ -662,12 +736,14 @@ pub(super) fn show(
         return false;
     }
 
-    let (enter, up, down, escape) = ctx.input_mut(|i| {
+    let find_shortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::F);
+    let (enter, up, down, escape, switch_find_shortcut) = ctx.input_mut(|i| {
         (
             i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
             i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
             i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
             i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+            i.consume_shortcut(&find_shortcut),
         )
     });
     if escape {
@@ -676,6 +752,7 @@ pub(super) fn show(
         ctx.request_repaint();
         return false;
     }
+    let mut switch_to_find = switch_find_shortcut;
 
     let dark = ctx.style().visuals.dark_mode;
     let p = theme::Palette::new(dark);
@@ -694,82 +771,193 @@ pub(super) fn show(
     state.cursor = state.cursor.min(row_count.saturating_sub(1));
     let mut chosen: Option<usize> = enter.then_some(state.cursor).filter(|_| row_count > 0);
     let mut hovered_cursor: Option<usize> = None;
+    let mut close_clicked = false;
 
     let screen = ctx.content_rect();
+    let tight = screen.width() < 420.0_f32 || screen.height() < 340.0_f32;
+    let margin: i8 = if tight { 8 } else { 14 };
     let modal = egui::Modal::new(egui::Id::new("stage-palette"))
         .area(
-            egui::Modal::default_area(egui::Id::new("stage-palette-area"))
-                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, screen.height() * 0.10_f32)),
+            egui::Modal::default_area(egui::Id::new("stage-palette-area")).anchor(
+                egui::Align2::CENTER_TOP,
+                egui::vec2(
+                    0.0_f32,
+                    if tight {
+                        6.0_f32
+                    } else {
+                        (screen.height() * 0.09_f32).clamp(10.0_f32, 84.0_f32)
+                    },
+                ),
+            ),
         )
         .frame(
             egui::Frame::popup(&ctx.style())
                 .fill(p.panel)
                 .stroke(Stroke::new(1.0_f32, p.border))
                 .corner_radius(CornerRadius::same(10))
-                .inner_margin(egui::Margin::same(12)),
+                .inner_margin(egui::Margin::same(margin))
+                .shadow(p.elevated_shadow()),
         )
+        .backdrop_color(p.backdrop_scrim())
         .show(ctx, |ui| {
-            ui.set_width(620.0_f32.min((screen.width() - 32.0_f32).max(260.0_f32)));
-            let mut query_changed = false;
+            let modal_w = (screen.width() - 2.0_f32 * f32::from(margin) - 16.0_f32)
+                .clamp(240.0_f32, 650.0_f32);
+            ui.set_width(modal_w);
+            ui.spacing_mut().item_spacing.y = if tight { 5.0_f32 } else { 7.0_f32 };
+
+            // Precision Studio Palette Header (visual twin of workspace_find)
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0_f32;
-                theme::glyph(ui, theme::Icon::Search, p.muted);
-                let has_query = !state.query.is_empty();
-                let clear_reserve = if has_query { 28.0_f32 } else { 4.0_f32 };
-                let input_w = (ui.available_width() - clear_reserve).max(100.0_f32);
-                let input = ui.add(
-                    egui::TextEdit::singleline(&mut state.query)
-                        .id(input_id)
-                        .frame(false)
-                        .font(FontId::proportional(15.0_f32))
-                        .hint_text("Jump to persona, work, outcome, delivery — or run a command…")
-                        .desired_width(input_w),
+                ui.spacing_mut().item_spacing.x = 7.0_f32;
+                let (emblem_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(22.0_f32, 22.0_f32), egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(emblem_rect, CornerRadius::same(5), p.plinth);
+                ui.painter().rect_stroke(
+                    emblem_rect,
+                    CornerRadius::same(5),
+                    Stroke::new(0.85_f32, p.border_for(p.accent)),
+                    StrokeKind::Inside,
                 );
-                if input.changed() {
-                    query_changed = true;
+                // Crisp vector compass-chevron emblem
+                let ec = emblem_rect.center();
+                let r = 4.6_f32;
+                let diamond = vec![
+                    Pos2::new(ec.x, ec.y - r),
+                    Pos2::new(ec.x + r, ec.y),
+                    Pos2::new(ec.x, ec.y + r),
+                    Pos2::new(ec.x - r, ec.y),
+                ];
+                ui.painter()
+                    .add(Shape::closed_line(diamond, Stroke::new(1.25_f32, p.accent)));
+                ui.painter().circle_filled(ec, 1.35_f32, p.accent);
+
+                if tight {
+                    ui.label(
+                        RichText::new("Commands")
+                            .strong()
+                            .size(15.0_f32)
+                            .color(p.text),
+                    );
+                } else {
+                    ui.label(design::safe_display("Command & Jump", 23.0_f32, p.text));
                 }
-                if chosen.is_none() {
-                    input.request_focus();
-                }
-                if has_query {
-                    let clear_btn = egui::Button::new(
-                        RichText::new("×").size(14.0_f32).strong().color(p.muted),
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                    let esc_btn = egui::Button::new(
+                        RichText::new("Esc")
+                            .monospace()
+                            .size(10.5_f32)
+                            .color(p.muted),
                     )
                     .fill(p.field)
-                    .stroke(Stroke::new(0.75_f32, p.hairline))
-                    .corner_radius(CornerRadius::same(5))
-                    .min_size(egui::vec2(22.0_f32, 22.0_f32));
+                    .stroke(Stroke::new(0.75_f32, p.border))
+                    .corner_radius(CornerRadius::same(4))
+                    .small();
                     if ui
-                        .add(clear_btn)
+                        .add(esc_btn)
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Clear search")
+                        .on_hover_text("Close command palette (Esc)")
                         .clicked()
                     {
-                        state.query.clear();
-                        query_changed = true;
+                        close_clicked = true;
                     }
-                }
+                    if !tight {
+                        let find_key = if cfg!(target_os = "macos") {
+                            "⌘F"
+                        } else {
+                            "Ctrl+F"
+                        };
+                        let find_btn = egui::Button::new(
+                            RichText::new(format!("{find_key} Find"))
+                                .size(11.0_f32)
+                                .color(p.muted),
+                        )
+                        .fill(p.field)
+                        .stroke(Stroke::new(0.75_f32, p.hairline))
+                        .corner_radius(CornerRadius::same(4))
+                        .small();
+                        if ui
+                            .add(find_btn)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!("Switch to Find in workspace ({find_key})"))
+                            .clicked()
+                        {
+                            switch_to_find = true;
+                        }
+                    }
+                });
             });
+
+            // Framed Precision Search Plate
+            let mut query_changed = false;
+            let input_has_focus = ctx.memory(|m| m.has_focus(input_id));
+            let has_query = !state.query.is_empty();
+            egui::Frame::new()
+                .fill(p.field)
+                .stroke(Stroke::new(
+                    if input_has_focus { 1.25_f32 } else { 0.85_f32 },
+                    if input_has_focus { p.accent } else { p.border },
+                ))
+                .corner_radius(CornerRadius::same(7))
+                .inner_margin(egui::Margin::symmetric(9, 5))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 7.0_f32;
+                        let (icon_r, _) = ui.allocate_exact_size(
+                            egui::vec2(14.0_f32, 14.0_f32),
+                            egui::Sense::hover(),
+                        );
+                        theme::paint_icon(
+                            ui.painter(),
+                            icon_r,
+                            theme::Icon::Search,
+                            if input_has_focus { p.accent } else { p.muted },
+                        );
+                        let clear_reserve = if has_query { 24.0_f32 } else { 0.0_f32 };
+                        let input_w = (ui.available_width() - clear_reserve).max(80.0_f32);
+                        let input = ui.add(
+                            egui::TextEdit::singleline(&mut state.query)
+                                .id(input_id)
+                                .frame(false)
+                                .font(FontId::proportional(14.0_f32))
+                                .hint_text(
+                                    "Jump to persona, work, outcome, delivery — or run a command…",
+                                )
+                                .desired_width(input_w),
+                        );
+                        if input.changed() {
+                            query_changed = true;
+                        }
+                        if chosen.is_none() && !close_clicked && !switch_to_find {
+                            input.request_focus();
+                        }
+                        if has_query
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("×")
+                                            .monospace()
+                                            .size(13.0_f32)
+                                            .color(p.muted),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Clear search")
+                                .clicked()
+                        {
+                            state.query.clear();
+                            query_changed = true;
+                        }
+                    });
+                });
             if query_changed {
                 state.cursor = 0;
                 state.ensure_cache(view);
                 let updated_len = state.cache.as_ref().map_or(0, |c| c.rows.len());
                 chosen = enter.then_some(state.cursor).filter(|_| updated_len > 0);
             }
-
-            ui.add_space(6.0_f32);
-            let (line_rect, _) = ui.allocate_exact_size(
-                egui::vec2(ui.available_width(), 1.0_f32),
-                egui::Sense::hover(),
-            );
-            ui.painter().line_segment(
-                [
-                    Pos2::new(line_rect.left(), line_rect.center().y),
-                    Pos2::new(line_rect.right(), line_rect.center().y),
-                ],
-                Stroke::new(1.0_f32, p.hairline),
-            );
-            ui.add_space(6.0_f32);
 
             let (rows, total_matches): (&[Row], usize) = match state.cache.as_ref() {
                 Some(c) => (c.rows.as_slice(), c.total_matches),
@@ -778,7 +966,7 @@ pub(super) fn show(
 
             egui::ScrollArea::vertical()
                 .id_salt("stage-palette-rows")
-                .max_height(380.0_f32.min((screen.height() - 180.0_f32).max(160.0_f32)))
+                .max_height(380.0_f32.min((screen.height() - 210.0_f32).max(140.0_f32)))
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0_f32;
@@ -816,16 +1004,17 @@ pub(super) fn show(
                         ui.horizontal(|ui| {
                             ui.add_space(6.0_f32);
                             ui.label(
-                                RichText::new("No matching personas, works, outcomes, deliveries, or commands.")
-                                    .size(12.5_f32)
-                                    .color(p.muted),
+                                RichText::new(
+                                    "No matching personas, works, outcomes, deliveries, or commands.",
+                                )
+                                .size(12.5_f32)
+                                .color(p.muted),
                             );
                         });
                         ui.add_space(10.0_f32);
                     }
                 });
 
-            ui.add_space(6.0_f32);
             let (foot_line, _) = ui.allocate_exact_size(
                 egui::vec2(ui.available_width(), 1.0_f32),
                 egui::Sense::hover(),
@@ -837,14 +1026,18 @@ pub(super) fn show(
                 ],
                 Stroke::new(0.75_f32, p.hairline),
             );
-            ui.add_space(4.0_f32);
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("↑↓ navigate   ↵ select   esc close")
-                        .monospace()
-                        .size(10.0_f32)
-                        .color(p.muted),
-                );
+                ui.spacing_mut().item_spacing.x = 5.0_f32;
+                design::paint_keycap(ui, "↑↓", p);
+                ui.label(RichText::new("navigate").size(10.5_f32).color(p.muted));
+                ui.add_space(4.0_f32);
+                design::paint_keycap(ui, "↵", p);
+                ui.label(RichText::new("select").size(10.5_f32).color(p.muted));
+                if modal_w >= 360.0_f32 {
+                    ui.add_space(4.0_f32);
+                    design::paint_keycap(ui, "Esc", p);
+                    ui.label(RichText::new("close").size(10.5_f32).color(p.muted));
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let count_str = if total_matches > rows.len() {
                         format!("showing {} of {}", rows.len(), total_matches)
@@ -863,6 +1056,16 @@ pub(super) fn show(
             });
         });
 
+    let modal_painter = ctx.layer_painter(modal.response.layer_id);
+    design::specimen_card_chrome(
+        &modal_painter,
+        modal.response.rect,
+        10.0_f32,
+        Some(p.accent),
+        p,
+        dark,
+    );
+
     if let Some(idx) = hovered_cursor {
         if state.cursor != idx {
             state.cursor = idx;
@@ -870,25 +1073,31 @@ pub(super) fn show(
         }
     }
 
-    let mut should_close = modal.backdrop_response.clicked() || modal.should_close();
+    let mut should_close =
+        close_clicked || modal.backdrop_response.clicked() || modal.should_close();
     let mut picked_focus = false;
-    let picked = chosen
-        .and_then(|i| state.cache.as_ref().and_then(|c| c.rows.get(i)))
-        .map(|row| row.pick.clone());
-    if let Some(pick) = picked {
-        match pick {
-            Pick::Focus(f) => {
-                *focus = f;
-                picked_focus = true;
-            }
-            Pick::Act(a) => actions.push(a),
-            Pick::FocusAndAct(f, a) => {
-                *focus = f;
-                actions.push(a);
-                picked_focus = true;
-            }
-        }
+    if switch_to_find {
+        actions.push(Action::Find);
         should_close = true;
+    } else {
+        let picked = chosen
+            .and_then(|i| state.cache.as_ref().and_then(|c| c.rows.get(i)))
+            .map(|row| row.pick.clone());
+        if let Some(pick) = picked {
+            match pick {
+                Pick::Focus(f) => {
+                    *focus = f;
+                    picked_focus = true;
+                }
+                Pick::Act(a) => actions.push(a),
+                Pick::FocusAndAct(f, a) => {
+                    *focus = f;
+                    actions.push(a);
+                    picked_focus = true;
+                }
+            }
+            should_close = true;
+        }
     }
     if should_close {
         state.open = false;

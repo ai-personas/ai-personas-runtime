@@ -4,19 +4,12 @@ use super::{failure, now, store, Result};
 use crate::provider::{Failure, ProviderError, ReportedTerminalStatus};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    sync::{Mutex, OnceLock},
+};
 
 fn temporary_overload(d: &crate::provider::StreamDiagnostic) -> bool {
-    if d.rule == "local_llm_error" {
-        return d.stage == "event"
-            && d.event_type == Some("error")
-            && d.remote_error_type == Some("server_error")
-            && d.remote_error_code.is_none_or(|code| {
-                matches!(
-                    code,
-                    "server_is_overloaded" | "server_error" | "rate_limit_exceeded" | "slow_down"
-                )
-            });
-    }
     d.stage == "event"
         && matches!(
             d.event_type,
@@ -48,32 +41,236 @@ fn premature_stream_eof(d: &crate::provider::StreamDiagnostic) -> bool {
 }
 
 fn non_retryable_http_error(d: &crate::provider::HttpErrorDiagnostic) -> bool {
-    matches!(
-        d.error_type,
-        Some(
-            "insufficient_quota"
-                | "authentication_error"
-                | "permission_error"
-                | "invalid_request_error"
-                | "billing_error"
-                | "request_too_large"
-                | "not_found_error"
-                | "exceed_context_size_error"
+    let daily_or_credit_limit = d.message.as_deref().is_some_and(|msg| {
+        let lower = msg.to_ascii_lowercase();
+        lower.contains("free-models-per-day")
+            || lower.contains("per-day")
+            || lower.contains("insufficient credits")
+    });
+    daily_or_credit_limit
+        || matches!(
+            d.error_type,
+            Some(
+                "insufficient_quota"
+                    | "authentication_error"
+                    | "permission_error"
+                    | "invalid_request_error"
+                    | "billing_error"
+                    | "request_too_large"
+                    | "not_found_error"
+                    | "exceed_context_size_error"
+            )
         )
-    ) || matches!(
-        d.error_code,
-        Some(
-            "insufficient_quota"
-                | "invalid_api_key"
-                | "model_not_found"
-                | "context_length_exceeded"
-                | "exceed_context_size_error"
-                | "unsupported_parameter"
-                | "unknown_parameter"
-                | "invalid_value"
-                | "invalid_encrypted_content"
+        || matches!(
+            d.error_code,
+            Some(
+                "insufficient_quota"
+                    | "invalid_api_key"
+                    | "model_not_found"
+                    | "context_length_exceeded"
+                    | "exceed_context_size_error"
+                    | "unsupported_parameter"
+                    | "unknown_parameter"
+                    | "invalid_value"
+                    | "invalid_encrypted_content"
+            )
         )
-    )
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn parse_http_date_unix(raw: &str) -> Option<i64> {
+    // RFC 7231 IMF-fixdate: "Wed, 21 Oct 2015 07:28:00 GMT"
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    if parts.len() != 6 {
+        return None;
+    }
+    if !parts[5].eq_ignore_ascii_case("GMT") && !parts[5].eq_ignore_ascii_case("UTC") {
+        return None;
+    }
+    let day: i64 = parts[1].parse().ok()?;
+    let month: i64 = match parts[2].to_ascii_lowercase().as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[3].parse().ok()?;
+    if !(1970..=9999).contains(&year) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let mut hms = parts[4].split(':');
+    let hour: i64 = hms.next()?.parse().ok()?;
+    let min: i64 = hms.next()?.parse().ok()?;
+    let sec: i64 = hms.next()?.parse().ok()?;
+    if hms.next().is_some() || !(0..=23).contains(&hour) || !(0..=59).contains(&min) || !(0..=60).contains(&sec) {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    days.checked_mul(86_400)?
+        .checked_add(hour * 3600 + min * 60 + sec)
+}
+
+fn parse_retry_after_ms_value(v: &Value) -> Option<i64> {
+    if let Some(ms) = v.as_u64() {
+        return Some(i64::try_from(ms.saturating_add(999) / 1000).unwrap_or(3600).max(1));
+    }
+    if let Some(ms) = v.as_f64().filter(|x| x.is_finite() && *x >= 0.0) {
+        return Some((ms / 1000.0).ceil().clamp(1.0, 3600.0) as i64);
+    }
+    let s = v.as_str()?.trim();
+    let numeric = s
+        .strip_suffix("ms")
+        .or_else(|| s.strip_suffix("MS"))
+        .unwrap_or(s)
+        .trim();
+    let ms: f64 = numeric.parse().ok()?;
+    if !ms.is_finite() || ms < 0.0 {
+        return None;
+    }
+    Some((ms / 1000.0).ceil().clamp(1.0, 3600.0) as i64)
+}
+
+fn parse_retry_after_header(raw: &str, current_unix: i64) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(ms_str) = lower.strip_suffix("ms") {
+        let ms: f64 = ms_str.trim().parse().ok()?;
+        if ms.is_finite() && ms >= 0.0 {
+            return Some((ms / 1000.0).ceil().clamp(1.0, 3600.0) as i64);
+        }
+        return None;
+    }
+    if let Some(s_str) = lower.strip_suffix('s') {
+        if let Ok(secs) = s_str.trim().parse::<f64>() {
+            if secs.is_finite() && secs >= 0.0 {
+                return Some(secs.ceil().clamp(1.0, 3600.0) as i64);
+            }
+        }
+    }
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Some(i64::try_from(secs).unwrap_or(3600).clamp(1, 3600));
+    }
+    if let Ok(secs) = trimmed.parse::<f64>() {
+        if secs.is_finite() && secs >= 0.0 {
+            return Some(secs.ceil().clamp(1.0, 3600.0) as i64);
+        }
+    }
+    let target_unix = parse_http_date_unix(trimmed)?;
+    let delta = target_unix.saturating_sub(current_unix);
+    (delta > 0).then(|| delta.clamp(1, 3600))
+}
+
+fn rate_limit_retry_after_seconds(
+    rate_limit: &crate::provider::RateLimitDiagnostic,
+    current_unix: i64,
+) -> Option<i64> {
+    let mut best: Option<i64> = None;
+    let mut consider = |candidate: Option<i64>| {
+        if let Some(secs) = candidate {
+            let clamped = secs.clamp(1, 3600);
+            best = Some(best.map_or(clamped, |prev| prev.max(clamped)));
+        }
+    };
+    if let Some(raw) = rate_limit.retry_after.as_deref() {
+        consider(parse_retry_after_header(raw, current_unix));
+    }
+    if let Ok(val) = serde_json::to_value(rate_limit) {
+        if let Some(secs) = val.get("retry_after_seconds").and_then(Value::as_u64) {
+            consider(Some(i64::try_from(secs).unwrap_or(3600)));
+        }
+        if let Some(ms_val) = val.get("retry_after_ms") {
+            consider(parse_retry_after_ms_value(ms_val));
+        }
+    }
+    best
+}
+
+fn apply_deterministic_jitter(
+    base_delay: i64,
+    actor: &str,
+    invocation: &str,
+    failures: u64,
+) -> i64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(actor.as_bytes());
+    mix(invocation.as_bytes());
+    mix(&failures.to_le_bytes());
+    let max_extra = base_delay.saturating_mul(20) / 100;
+    let extra = if max_extra > 0 {
+        let span = u64::try_from(max_extra).unwrap_or(0).saturating_add(1);
+        i64::try_from(hash % span).unwrap_or(0)
+    } else {
+        0
+    };
+    base_delay.saturating_add(extra)
+}
+
+/// If the host wall clock stepped backward after `stored_not_before` was written
+/// (`stored_not_before - current_unix > delay_seconds`), anchor a clamped deadline
+/// at `current_unix + delay_seconds` in memory so retries wait at most `delay_seconds`
+/// without endlessly sliding forward on subsequent polls.
+fn clamp_backward_clock_deadline(
+    invocation: &str,
+    stored_not_before: i64,
+    delay_seconds: i64,
+    current_unix: i64,
+) -> i64 {
+    static CLOCK_CLAMP_DEADLINES: OnceLock<Mutex<BTreeMap<(String, i64), i64>>> = OnceLock::new();
+    let max_wait = delay_seconds.max(0);
+    let key = (invocation.to_string(), stored_not_before);
+    let map = CLOCK_CLAMP_DEADLINES.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let mut guard = match map.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(&anchored) = guard.get(&key) {
+        if anchored.saturating_sub(current_unix) > max_wait {
+            let tightened = current_unix.saturating_add(max_wait);
+            guard.insert(key, tightened);
+            return tightened;
+        }
+        return anchored;
+    }
+    if stored_not_before.saturating_sub(current_unix) > max_wait {
+        let clamped = current_unix.saturating_add(max_wait);
+        if guard.len() >= 1024 {
+            if let Some(oldest_key) = guard.keys().next().cloned() {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(key, clamped);
+        return clamped;
+    }
+    stored_not_before
 }
 
 
@@ -93,7 +290,26 @@ pub fn pending(db: &Connection, actor: &str) -> Result<Option<Value>> {
         [actor], |row| Ok((row.get(0)?, row.get(1)?)),
     ).optional()?;
     match latest {
-        Some((invocation, state)) if state == "provider_failed" => scheduled(db, &invocation),
+        Some((invocation, state)) if state == "provider_failed" => {
+            let Some(mut rec) = scheduled(db, &invocation)? else {
+                return Ok(None);
+            };
+            if let (Some(stored_not_before), Some(delay_seconds)) = (
+                rec["not_before_unix"].as_i64(),
+                rec["delay_seconds"].as_i64(),
+            ) {
+                let effective = clamp_backward_clock_deadline(
+                    &invocation,
+                    stored_not_before,
+                    delay_seconds,
+                    now(),
+                );
+                if effective != stored_not_before {
+                    rec["not_before_unix"] = json!(effective);
+                }
+            }
+            Ok(Some(rec))
+        }
         _ => Ok(None),
     }
 }
@@ -166,10 +382,14 @@ pub(in crate::neural) fn pending_rejection(
         return Ok(None);
     };
     let body: Value = store::object(db, &digest)?;
-    let Some(not_before) = body["not_before_unix"].as_i64() else {
+    let Some(stored_not_before) = body["not_before_unix"].as_i64() else {
         return Ok(None);
     };
-    if now() >= not_before {
+    let delay_seconds = body["delay_seconds"].as_i64().unwrap_or(60).max(0);
+    let current = now();
+    let not_before =
+        clamp_backward_clock_deadline(&invocation, stored_not_before, delay_seconds, current);
+    if current >= not_before {
         return Ok(None);
     }
     if operator_reset_seq(db, work, actor)? > seq {
@@ -265,7 +485,7 @@ pub fn schedule(
                 && receipt
                     .http_diagnostic
                     .as_ref()
-                    .is_none_or(|d| d.body_complete && !non_retryable_http_error(d)) =>
+                    .is_none_or(|d| !d.body_complete || !non_retryable_http_error(d)) =>
         {
             "gateway_http"
         }
@@ -298,8 +518,15 @@ pub fn schedule(
     let idx = usize::try_from(failures - 1)
         .unwrap_or(BACKOFF_SECONDS.len() - 1)
         .min(BACKOFF_SECONDS.len() - 1);
-    let delay_seconds = BACKOFF_SECONDS[idx];
-    let not_before_unix = now().checked_add(delay_seconds)
+    let current_unix = now();
+    let server_retry_after = receipt
+        .rate_limit
+        .as_ref()
+        .and_then(|rl| rate_limit_retry_after_seconds(rl, current_unix));
+    let base_delay = BACKOFF_SECONDS[idx].max(server_retry_after.unwrap_or(0));
+    let delay_seconds = apply_deterministic_jitter(base_delay, actor, invocation, failures);
+    let not_before_unix = current_unix
+        .checked_add(delay_seconds)
         .ok_or_else(|| failure("inference recovery time overflow"))?;
     store::event(db, work, "runtime", actor, "inference_recovery_scheduled", &json!({
         "failed_invocation":invocation,

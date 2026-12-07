@@ -996,20 +996,25 @@ impl Page {
                         );
 
                         let cy = rrect.center().y;
-                        // Offset label
-                        rp.text(
-                            Pos2::new(rrect.left() + x_off, cy),
-                            egui::Align2::LEFT_CENTER,
-                            format!("{row_abs:08X}"),
-                            mono.clone(),
-                            if selected_col.is_some() {
-                                p.accent
-                            } else {
-                                p.muted
-                            },
-                        );
+                        const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+                        let mut row_job = egui::text::LayoutJob::default();
+                        row_job.wrap.max_width = f32::INFINITY;
 
-                        // Byte cells (Hex + ASCII synchronized)
+                        let off_color = if selected_col.is_some() {
+                            p.accent
+                        } else {
+                            p.muted
+                        };
+                        let off_str = format!("{row_abs:08X}");
+                        row_job.append(
+                            &off_str,
+                            0.0_f32,
+                            egui::TextFormat::simple(mono.clone(), off_color),
+                        );
+                        let mut cur_x = x_off + 8.0_f32 * char_w;
+
+                        // Pass 1: cell highlight backgrounds + append hex pairs to single row LayoutJob
+                        let mut asc_entries: [(char, Color32); 16] = [('·', p.muted); 16];
                         for (col, &byte) in chunk.iter().enumerate() {
                             let local_idx = start.saturating_add(col);
                             let is_sel = selected_col == Some(col);
@@ -1066,21 +1071,45 @@ impl Page {
                                 (high_col, p.muted.gamma_multiply(0.45_f32), '·')
                             };
 
-                            rp.text(
-                                hcell.center(),
-                                egui::Align2::CENTER_CENTER,
-                                format!("{byte:02X}"),
-                                mono.clone(),
-                                if is_sel { p.accent } else { hex_color },
+                            let hex_buf = [
+                                HEX_DIGITS[(byte >> 4) as usize],
+                                HEX_DIGITS[(byte & 0x0f) as usize],
+                            ];
+                            let hex_str = std::str::from_utf8(&hex_buf).unwrap_or("00");
+                            let target_hx = hex_col_x(col) + (hex_cell_w - 3.5_f32) * 0.5_f32 - char_w;
+                            let lead_h = (target_hx - cur_x).max(0.0_f32);
+                            row_job.append(
+                                hex_str,
+                                lead_h,
+                                egui::TextFormat::simple(
+                                    mono.clone(),
+                                    if is_sel { p.accent } else { hex_color },
+                                ),
                             );
-                            rp.text(
-                                acell.center(),
-                                egui::Align2::CENTER_CENTER,
-                                asc_ch.to_string(),
-                                mono.clone(),
-                                if is_sel { p.accent } else { asc_color },
-                            );
+                            cur_x += lead_h + 2.0_f32 * char_w;
+                            asc_entries[col] = (asc_ch, if is_sel { p.accent } else { asc_color });
                         }
+
+                        // Pass 2: append ASCII glyphs into the same single row LayoutJob
+                        let mut char_buf = [0u8; 4];
+                        for (col, &(asc_ch, asc_col)) in asc_entries.iter().take(chunk.len()).enumerate() {
+                            let target_ax = asc_col_x(col) + (asc_cell_w - char_w) * 0.5_f32;
+                            let lead_a = (target_ax - cur_x).max(0.0_f32);
+                            let asc_str = asc_ch.encode_utf8(&mut char_buf);
+                            row_job.append(
+                                asc_str,
+                                lead_a,
+                                egui::TextFormat::simple(mono.clone(), asc_col),
+                            );
+                            cur_x += lead_a + char_w;
+                        }
+
+                        let galley = ui.fonts_mut(|f| f.layout_job(row_job));
+                        rp.galley(
+                            Pos2::new(rrect.left() + x_off, cy - galley.size().y * 0.5_f32),
+                            galley,
+                            p.text,
+                        );
                     }
                 });
             });

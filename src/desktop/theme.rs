@@ -607,6 +607,37 @@ pub fn primary(label: &str) -> egui::Button<'_> {
 #[allow(dead_code)]
 pub fn primary_btn(ui: &mut Ui, label: &str) -> egui::Response {
     let p = palette(ui);
+    if !ui.is_enabled() {
+        let fill = if p.dark { p.field } else { p.header };
+        let stroke = Stroke::new(1.0_f32, p.border);
+        let ink = p.muted;
+        return ui
+            .scope(|ui| {
+                // Keep interaction/AccessKit disabled while painting the calibrated neutral
+                // disabled palette at full opacity so ink meets >= 4.5:1 WCAG AA in both
+                // Paper Light and Graphite Dark instead of washing out under `disabled_alpha`.
+                if ui.is_visible() {
+                    ui.set_opacity(1.0_f32);
+                }
+                let w = &mut ui.visuals_mut().widgets;
+                for widget in [
+                    &mut w.noninteractive,
+                    &mut w.inactive,
+                    &mut w.hovered,
+                    &mut w.active,
+                ] {
+                    widget.weak_bg_fill = fill;
+                    widget.bg_fill = fill;
+                    widget.bg_stroke = stroke;
+                    widget.fg_stroke = Stroke::new(1.0_f32, ink);
+                }
+                ui.add(
+                    egui::Button::new(RichText::new(label).color(ink).strong())
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                )
+            })
+            .inner;
+    }
     let (fill, hover_fill, active_fill, ink) = if p.dark {
         (
             Color32::from_rgb(235, 155, 111),

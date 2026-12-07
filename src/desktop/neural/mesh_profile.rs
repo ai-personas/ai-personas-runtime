@@ -1,5 +1,5 @@
 //! Interactive view of measured crossings in original STL coordinates.
-use super::{operator_call, s, theme, TEAL};
+use super::{design, operator_call, s, theme, TEAL};
 use ai_personas::neural::{
     cli::Command,
     geometry::profile::{Axis, Profile},
@@ -129,7 +129,7 @@ impl Window {
                     ui.colored_label(ui.visuals().error_fg_color, error);
                 }
                 if self.pending.is_some() {
-                    ui.spinner();
+                    design::inline_calm_spinner(ui, 14.0_f32, theme::palette(ui).accent);
                 }
                 let Some(bounds) = &self.bounds else { return };
                 let geometry = &bounds["geometry"];

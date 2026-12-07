@@ -696,7 +696,13 @@ impl Runtime {
         // not only hidden lineage. The program body itself remains selectable.
         let qualifications = qualifications(&state, job.qualification_sources.as_deref().unwrap_or(&job.exposure.sources));
         let observation_id = observation_id(&job.invocation, "computation_result", &job.operation);
-        if let Some(existing) = state.computation_jobs[id].observation.as_ref() {
+        let existing_observation = state
+            .computation_jobs
+            .get(id)
+            .ok_or_else(|| held("computation admission absent after reload"))?
+            .observation
+            .clone();
+        if let Some(existing) = existing_observation.as_ref() {
             let observation = state.observations.get(existing)
                 .ok_or_else(|| held("retained computation observation absent"))?;
             require(existing == &observation_id && observation.payload == payload,
@@ -712,14 +718,22 @@ impl Runtime {
                 qualifications,
                 now,
             )?;
-            state.observations.get_mut(&observation_id).unwrap().qualification_sources = job.qualification_sources.clone();
-            extend_exposure(
-                state.observations.get_mut(&observation_id).unwrap().exposure.as_mut().unwrap(),
-                &job.exposure,
-            );
+            let observation = state
+                .observations
+                .get_mut(&observation_id)
+                .ok_or_else(|| held("computation observation absent after recording"))?;
+            observation.qualification_sources = job.qualification_sources.clone();
+            let exposure = observation
+                .exposure
+                .as_mut()
+                .ok_or_else(|| held("computation observation exposure absent"))?;
+            extend_exposure(exposure, &job.exposure);
         }
         let result_source = retain_result(&mut state, id, &job, &payload)?;
-        let marker = state.computation_jobs.get_mut(id).unwrap();
+        let marker = state
+            .computation_jobs
+            .get_mut(id)
+            .ok_or_else(|| held("computation admission absent after reload"))?;
         marker.state = retained.state;
         marker.observation = Some(observation_id);
         marker.result_source = Some(result_source);

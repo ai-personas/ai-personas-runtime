@@ -1,8 +1,11 @@
 """Read TAR metadata or one regular member, without filesystem extraction."""
 import json
-import shutil
 import sys
 import tarfile
+
+MAX_MEMBER_BYTES = 64 * 1024 * 1024
+MAX_ARCHIVE_ENTRIES = 100_000
+CHUNK_SIZE = 65536
 
 
 def main():
@@ -18,11 +21,27 @@ def main():
                     raise ValueError("The package changed since it was opened. Return to the file list and select it again.")
                 if not entry.isfile():
                     raise ValueError("Only regular archive members have a file preview; links are not followed.")
+                if entry.size > MAX_MEMBER_BYTES:
+                    raise ValueError(
+                        f"Archive member exceeds the {MAX_MEMBER_BYTES // (1024 * 1024)} MiB preview extraction limit."
+                    )
+                extracted = 0
                 with archive.extractfile(entry) as member, open(destination, "wb") as output:
-                    shutil.copyfileobj(member, output)
+                    while True:
+                        chunk = member.read(CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        extracted += len(chunk)
+                        if extracted > MAX_MEMBER_BYTES:
+                            raise ValueError(
+                                f"Archive member exceeds the {MAX_MEMBER_BYTES // (1024 * 1024)} MiB preview extraction limit."
+                            )
+                        output.write(chunk)
                 return
             if entry.isdir():
                 continue
+            if len(entries) >= MAX_ARCHIVE_ENTRIES:
+                raise ValueError("Archive exceeds the maximum preview entry limit.")
             note = None
             if entry.issym():
                 note = f"Symbolic link to {entry.linkname} (not followed)"

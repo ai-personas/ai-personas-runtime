@@ -1,4 +1,5 @@
 //! Native foreground UI. The existing Rust helpers own all runtime operations.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #[path = "../desktop/mod.rs"]
 mod desktop;
 

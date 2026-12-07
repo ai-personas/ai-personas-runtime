@@ -278,12 +278,19 @@ pub fn triangulate_polygon(pts: &[[f64; 2]]) -> Vec<[u32; 3]> {
         indices.reverse();
     }
 
+    const MAX_TRIANGULATE_OPS: usize = 500_000;
     let mut tris = Vec::with_capacity(indices.len().saturating_sub(2));
     let mut cursor = 0usize;
     let mut no_progress = 0usize;
     let mut relaxed = false;
+    let mut op_budget = MAX_TRIANGULATE_OPS;
 
     while indices.len() > 3 {
+        if op_budget == 0 {
+            // Budget exhausted on a huge or pathological copper pour: degrade
+            // gracefully to empty triangle list so callers render crisp outlines.
+            return Vec::new();
+        }
         let n = indices.len();
         if cursor >= n {
             cursor = 0;
@@ -295,7 +302,7 @@ pub fn triangulate_polygon(pts: &[[f64; 2]]) -> Vec<[u32; 3]> {
         let ib = indices[cursor];
         let ic = indices[next];
 
-        if is_ear(pts, &indices, prev, cursor, next, relaxed) {
+        if is_ear(pts, &indices, prev, cursor, next, relaxed, &mut op_budget) {
             tris.push([ia as u32, ib as u32, ic as u32]);
             indices.remove(cursor);
             no_progress = 0;
@@ -304,6 +311,9 @@ pub fn triangulate_polygon(pts: &[[f64; 2]]) -> Vec<[u32; 3]> {
                 cursor -= 1;
             }
             continue;
+        }
+        if op_budget == 0 {
+            return Vec::new();
         }
 
         cursor = (cursor + 1) % n;
@@ -346,12 +356,14 @@ fn is_ear(
     curr: usize,
     next: usize,
     relaxed: bool,
+    op_budget: &mut usize,
 ) -> bool {
     let a = pts[indices[prev]];
     let b = pts[indices[curr]];
     let c = pts[indices[next]];
     let area = cross2(a, b, c);
     if area <= 1e-12 {
+        *op_budget = op_budget.saturating_sub(1);
         return false;
     }
 
@@ -362,6 +374,10 @@ fn is_ear(
     let eps = if relaxed { 1e-9 } else { -1e-12 };
 
     for (k, &idx) in indices.iter().enumerate() {
+        if *op_budget == 0 {
+            return false;
+        }
+        *op_budget -= 1;
         if k == prev || k == curr || k == next {
             continue;
         }

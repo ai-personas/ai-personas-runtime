@@ -100,7 +100,7 @@ impl Pages {
             ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Center), |ui| {
                 ui.set_min_size(size);
                 ui.add_space((size.y * 0.40).max(0.));
-                ui.spinner();
+                design::inline_calm_spinner(ui, 16.0_f32, theme::palette(ui).accent);
                 ui.weak(format!("Loading page {}…", self.page));
             });
         });

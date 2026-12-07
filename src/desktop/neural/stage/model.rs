@@ -15,7 +15,7 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, OnceLock},
 };
 
@@ -66,6 +66,205 @@ impl<'a, T> IntoIterator for &'a SharedVec<T> {
     type IntoIter = std::slice::Iter<'a, T>;
     fn into_iter(self) -> Self::IntoIter {
         self.0.iter()
+    }
+}
+
+const TIMELINE_COALESCE_CHUNK_MAX: usize = 256;
+
+/// Persistent chunked timeline storing `Arc<Entry>` oldest-first in immutable
+/// chunk buffers (`VecDeque<Arc<Vec<Arc<Entry>>>>`). Prepending backfill chunks
+/// or appending live batches copies only the small chunk directory (`O(chunks)`)
+/// rather than reallocating all `N` entries (`O(N²)` across sequential chunks),
+/// even while the UI thread holds an `Arc<StageModel>` snapshot.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Timeline {
+    chunks: VecDeque<Arc<Vec<Arc<Entry>>>>,
+    offsets: Vec<usize>,
+}
+
+impl Timeline {
+    pub(crate) fn len(&self) -> usize {
+        self.offsets.last().copied().unwrap_or(0)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub(crate) fn first(&self) -> Option<&Arc<Entry>> {
+        self.chunks.front().and_then(|c| c.first())
+    }
+
+    pub(crate) fn last(&self) -> Option<&Arc<Entry>> {
+        self.chunks.back().and_then(|c| c.last())
+    }
+
+    pub(crate) fn get(&self, idx: usize) -> Option<&Arc<Entry>> {
+        if idx >= self.len() {
+            return None;
+        }
+        let c_idx = self
+            .offsets
+            .partition_point(|&off| off <= idx)
+            .saturating_sub(1);
+        let local = idx.checked_sub(*self.offsets.get(c_idx)?)?;
+        self.chunks.get(c_idx).and_then(|c| c.get(local))
+    }
+
+    pub(crate) fn binary_search_by_seq(&self, seq: i64) -> Result<usize, usize> {
+        if self.chunks.is_empty() {
+            return Err(0);
+        }
+        let mut lo = 0usize;
+        let mut hi = self.chunks.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.chunks[mid].last().is_some_and(|e| e.seq < seq) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo >= self.chunks.len() {
+            return Err(self.len());
+        }
+        let base = self.offsets[lo];
+        match self.chunks[lo].binary_search_by_key(&seq, |e| e.seq) {
+            Ok(local) => Ok(base + local),
+            Err(local) => Err(base + local),
+        }
+    }
+
+    pub(crate) fn iter(&self) -> TimelineIter<'_> {
+        let remaining = self.len();
+        if remaining == 0 {
+            TimelineIter {
+                chunks: &self.chunks,
+                front_chunk: 0,
+                front_idx: 0,
+                back_chunk: 0,
+                back_idx: 0,
+                remaining: 0,
+            }
+        } else {
+            let last_c = self.chunks.len() - 1;
+            TimelineIter {
+                chunks: &self.chunks,
+                front_chunk: 0,
+                front_idx: 0,
+                back_chunk: last_c,
+                back_idx: self.chunks[last_c].len(),
+                remaining,
+            }
+        }
+    }
+
+    fn prepend_and_append(&mut self, prepended: Vec<Arc<Entry>>, appended: Vec<Arc<Entry>>) {
+        if !prepended.is_empty() {
+            let coalesce_front = self.chunks.front().is_some_and(|front| {
+                front.len().saturating_add(prepended.len()) <= TIMELINE_COALESCE_CHUNK_MAX
+            });
+            if coalesce_front {
+                if let Some(front) = self.chunks.front_mut() {
+                    let mut merged = Vec::with_capacity(prepended.len() + front.len());
+                    merged.extend(prepended);
+                    merged.extend(front.iter().map(Arc::clone));
+                    *front = Arc::new(merged);
+                }
+            } else {
+                self.chunks.push_front(Arc::new(prepended));
+            }
+        }
+        if !appended.is_empty() {
+            let coalesce_back = self.chunks.back().is_some_and(|back| {
+                back.len().saturating_add(appended.len()) <= TIMELINE_COALESCE_CHUNK_MAX
+            });
+            if coalesce_back {
+                if let Some(back) = self.chunks.back_mut() {
+                    if let Some(back_mut) = Arc::get_mut(back) {
+                        back_mut.extend(appended);
+                    } else {
+                        let mut merged = Vec::with_capacity(back.len() + appended.len());
+                        merged.extend(back.iter().map(Arc::clone));
+                        merged.extend(appended);
+                        *back = Arc::new(merged);
+                    }
+                }
+            } else {
+                self.chunks.push_back(Arc::new(appended));
+            }
+        }
+        self.rebuild_offsets();
+    }
+
+    fn rebuild_offsets(&mut self) {
+        self.offsets.clear();
+        self.offsets.reserve(self.chunks.len() + 1);
+        let mut acc = 0usize;
+        self.offsets.push(0);
+        for chunk in &self.chunks {
+            acc += chunk.len();
+            self.offsets.push(acc);
+        }
+    }
+}
+
+impl std::ops::Index<usize> for Timeline {
+    type Output = Arc<Entry>;
+    fn index(&self, index: usize) -> &Self::Output {
+        self.get(index).expect("timeline index out of bounds")
+    }
+}
+
+pub(crate) struct TimelineIter<'a> {
+    chunks: &'a VecDeque<Arc<Vec<Arc<Entry>>>>,
+    front_chunk: usize,
+    front_idx: usize,
+    back_chunk: usize,
+    back_idx: usize,
+    remaining: usize,
+}
+
+impl<'a> Iterator for TimelineIter<'a> {
+    type Item = &'a Arc<Entry>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let item = &self.chunks[self.front_chunk][self.front_idx];
+        self.remaining -= 1;
+        self.front_idx += 1;
+        if self.remaining > 0 && self.front_idx >= self.chunks[self.front_chunk].len() {
+            self.front_chunk += 1;
+            self.front_idx = 0;
+        }
+        Some(item)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl DoubleEndedIterator for TimelineIter<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        if self.back_idx == 0 {
+            self.back_chunk -= 1;
+            self.back_idx = self.chunks[self.back_chunk].len();
+        }
+        self.back_idx -= 1;
+        self.remaining -= 1;
+        Some(&self.chunks[self.back_chunk][self.back_idx])
+    }
+}
+
+impl ExactSizeIterator for TimelineIter<'_> {
+    fn len(&self) -> usize {
+        self.remaining
     }
 }
 
@@ -573,7 +772,7 @@ pub(crate) struct StageModel {
     pub urgent_need_count: usize,
     pub unreviewed_partial_count: usize,
     /// Whole workspace timeline, oldest first.
-    pub timeline: Arc<Vec<Arc<Entry>>>,
+    pub timeline: Arc<Timeline>,
     /// Seqs of newest 6 non-quiet `EntryKind::Dialogue` entries (newest first).
     #[allow(dead_code)]
     pub recent_dialogue: Arc<Vec<i64>>,
@@ -619,7 +818,7 @@ impl StageModel {
     }
     pub(crate) fn entry(&self, seq: i64) -> Option<&Entry> {
         self.timeline
-            .binary_search_by_key(&seq, |e| e.seq)
+            .binary_search_by_seq(seq)
             .ok()
             .map(|i| self.timeline[i].as_ref())
     }
@@ -1869,7 +2068,7 @@ pub(crate) struct Builder {
     cursor: i64,
     hydration: HydrationState,
     seed_cursor: Option<i64>,
-    timeline: Arc<Vec<Arc<Entry>>>,
+    timeline: Arc<Timeline>,
     authored: BTreeMap<String, AuthoredAcc>,
     work_events: BTreeMap<String, WorkEventAcc>,
     talk: BTreeMap<(Node, Node), (u32, i64)>,
@@ -2633,33 +2832,7 @@ impl Builder {
             self.rebuild_recent_by_outcome();
         }
 
-        if self.timeline.is_empty() {
-            if prepended.is_empty() {
-                self.timeline = Arc::new(appended);
-            } else if appended.is_empty() {
-                self.timeline = Arc::new(prepended);
-            } else {
-                prepended.extend(appended);
-                self.timeline = Arc::new(prepended);
-            }
-        } else if prepended.is_empty() {
-            if let Some(timeline) = Arc::get_mut(&mut self.timeline) {
-                timeline.reserve(appended.len());
-                timeline.extend(appended);
-            } else {
-                let mut next = Vec::with_capacity(self.timeline.len() + appended.len());
-                next.extend(self.timeline.iter().map(Arc::clone));
-                next.extend(appended);
-                self.timeline = Arc::new(next);
-            }
-        } else {
-            let mut next =
-                Vec::with_capacity(prepended.len() + self.timeline.len() + appended.len());
-            next.extend(prepended);
-            next.extend(self.timeline.iter().map(Arc::clone));
-            next.extend(appended);
-            self.timeline = Arc::new(next);
-        }
+        Arc::make_mut(&mut self.timeline).prepend_and_append(prepended, appended);
         count
     }
 

@@ -2,11 +2,11 @@
 use serde::Deserialize;
 use std::{
     collections::BTreeSet,
-    env, fs,
+    env,
     io::{self, BufRead, BufReader, Read, Seek, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub struct Resource {
@@ -24,6 +24,8 @@ pub struct Printed {
 const WORKER: &str = include_str!("document_print.py");
 const CANCELLED: &str = "Document printing was cancelled";
 const INSTALL: &str = "Use the packaged document printer or set PERSONAS_PRINT_PYTHON to an absolute Python interpreter with WeasyPrint 70 and its Pango libraries installed.";
+const PRINT_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_PDF_BYTES: u64 = 100 * 1024 * 1024;
 
 /// File and directory names share one virtual tree, like members of a delivery.
 pub fn validate_resource_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
@@ -57,24 +59,10 @@ pub fn validate_resource_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> 
     Ok(())
 }
 
-fn executable(path: &Path) -> bool {
-    let Ok(metadata) = fs::metadata(path) else {
-        return false;
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o111 == 0 {
-            return false;
-        }
-    }
-    metadata.is_file()
-}
-
 fn interpreter() -> Result<PathBuf, String> {
     if let Some(value) = env::var_os("PERSONAS_PRINT_PYTHON") {
         let path = PathBuf::from(value);
-        return if path.is_absolute() && executable(&path) {
+        return if path.is_absolute() && crate::platform::is_executable_file(&path) {
             Ok(path)
         } else {
             Err(format!(
@@ -83,16 +71,47 @@ fn interpreter() -> Result<PathBuf, String> {
         };
     }
     if let Some(parent) = env::current_exe().ok().as_deref().and_then(Path::parent) {
-        let path = parent.join("document-printer/bin/python3");
-        if executable(&path) {
-            return Ok(path);
+        let packaged_dirs: &[&str] = if cfg!(windows) {
+            &[
+                "document-printer/bin",
+                "document-printer/Scripts",
+                "document-printer",
+            ]
+        } else {
+            &["document-printer/bin"]
+        };
+        let packaged_names: &[&str] = if cfg!(windows) {
+            &["python3", "python"]
+        } else {
+            &["python3"]
+        };
+        for sub in packaged_dirs {
+            let dir = parent.join(sub);
+            for name in packaged_names {
+                for candidate in crate::platform::executable_candidates(&dir, name) {
+                    if crate::platform::is_executable_file(&candidate) {
+                        return Ok(candidate);
+                    }
+                }
+            }
         }
     }
-    env::split_paths(&env::var_os("PATH").unwrap_or_default())
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join("python3"))
-        .find(|path| executable(path))
-        .ok_or_else(|| format!("No local print interpreter was found. {INSTALL}"))
+    let names: &[&str] = if cfg!(windows) {
+        &["python3", "python"]
+    } else {
+        &["python3"]
+    };
+    let path_env = env::var_os("PATH").unwrap_or_default();
+    for name in names {
+        if let Some(found) = env::split_paths(&path_env)
+            .filter(|dir| dir.is_absolute())
+            .flat_map(|dir| crate::platform::executable_candidates(&dir, name))
+            .find(|path| crate::platform::is_executable_file(path))
+        {
+            return Ok(found);
+        }
+    }
+    Err(format!("No local print interpreter was found. {INSTALL}"))
 }
 
 fn io_error(error: io::Error) -> String {
@@ -156,19 +175,26 @@ fn print(
     command
         .args(["-I", "-B", "-X", "utf8", "-c", WORKER])
         .current_dir(&stage)
-        .env_clear()
-        .env("HOME", stage.path())
-        .env("TMPDIR", stage.path())
-        .env("XDG_CACHE_HOME", stage.path())
         .stdin(input)
         .stdout(output.try_clone().map_err(io_error)?)
         .stderr(Stdio::null());
-    // Homebrew installs its libraries outside the macOS loader's default path.
-    #[cfg(target_os = "macos")]
-    command.env(
-        "DYLD_FALLBACK_LIBRARY_PATH",
-        "/opt/homebrew/lib:/usr/local/lib:/usr/lib",
-    );
+    #[cfg(windows)]
+    crate::platform::apply_clean_env(&mut command, stage.path(), true);
+    #[cfg(not(windows))]
+    {
+        command
+            .env_clear()
+            .env("HOME", stage.path())
+            .env("TMPDIR", stage.path())
+            .env("XDG_CACHE_HOME", stage.path());
+        // Homebrew installs its libraries outside the macOS loader's default path.
+        #[cfg(target_os = "macos")]
+        command.env(
+            "DYLD_FALLBACK_LIBRARY_PATH",
+            "/opt/homebrew/lib:/usr/local/lib:/usr/lib",
+        );
+    }
+    crate::platform::configure_no_window(&mut command);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -179,20 +205,34 @@ fn print(
     let mut child = command
         .spawn()
         .map_err(|e| format!("Could not start the local print engine: {e}. {INSTALL}"))?;
+    let started = Instant::now();
     let status = loop {
         let stopped = cancelled();
-        match if stopped { Ok(None) } else { child.try_wait() } {
+        let timed_out = started.elapsed() >= PRINT_TIMEOUT;
+        match if stopped || timed_out {
+            Ok(None)
+        } else {
+            child.try_wait()
+        } {
             Ok(Some(status)) => break status,
-            Ok(None) if !stopped => std::thread::sleep(Duration::from_millis(60)),
+            Ok(None) if !stopped && !timed_out => std::thread::sleep(Duration::from_millis(60)),
             result => {
                 // The leader has not been reaped. Stop its whole renderer group.
                 #[cfg(unix)]
-                unsafe {
-                    libc::kill(-(child.id() as i32), libc::SIGKILL);
+                if let Some(pid) = i32::try_from(child.id()).ok().filter(|&p| p > 1) {
+                    unsafe {
+                        libc::kill(-pid, libc::SIGKILL);
+                    }
                 }
                 #[cfg(not(unix))]
-                let _ = child.kill();
+                crate::platform::kill_process_tree(&mut child);
                 let _ = child.wait();
+                if timed_out {
+                    return Err(format!(
+                        "Document printing timed out after {}s",
+                        PRINT_TIMEOUT.as_secs()
+                    ));
+                }
                 return Err(result
                     .err()
                     .map(io_error)
@@ -203,6 +243,13 @@ fn print(
     if status.code() == Some(69) {
         return Err(format!(
             "The local WeasyPrint runtime is unavailable. {INSTALL}"
+        ));
+    }
+    let output_len = output.metadata().map_err(io_error)?.len();
+    if output_len > MAX_PDF_BYTES.saturating_add(64 * 1024) {
+        return Err(format!(
+            "The print engine output ({output_len} bytes) exceeded the {} MiB PDF size cap",
+            MAX_PDF_BYTES / (1024 * 1024)
         ));
     }
     output.rewind().map_err(io_error)?;
@@ -224,7 +271,16 @@ fn print(
             if status.success() && pages > 0 && renderer.starts_with("WeasyPrint ") =>
         {
             let mut pdf = Vec::new();
-            stream.read_to_end(&mut pdf).map_err(io_error)?;
+            stream
+                .take(MAX_PDF_BYTES + 1)
+                .read_to_end(&mut pdf)
+                .map_err(io_error)?;
+            if (pdf.len() as u64) > MAX_PDF_BYTES {
+                return Err(format!(
+                    "The print engine returned a PDF exceeding the {} MiB size cap",
+                    MAX_PDF_BYTES / (1024 * 1024)
+                ));
+            }
             if cancelled() {
                 return Err(CANCELLED.into());
             }

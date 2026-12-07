@@ -1,6 +1,7 @@
 //! Browse what participants actually decided. Selecting an edition pins it
 //! while new work arrives; this projection never schedules a persona.
 use super::*;
+use crate::desktop::design::safe_display;
 use ai_personas::neural::store;
 use std::{path::Path, sync::OnceLock};
 
@@ -11,11 +12,14 @@ struct CharacterStance {
     discretionary_effect: String,
 }
 
+const MAX_STANCES_CACHE: usize = 512;
+
 #[derive(Default)]
 pub(super) struct Journal {
     person: Option<String>,
     pinned: Option<String>,
     stances: BTreeMap<(PathBuf, String), Arc<OnceLock<Option<CharacterStance>>>>,
+    stance_order: VecDeque<(PathBuf, String)>,
 }
 
 impl Journal {
@@ -37,25 +41,32 @@ impl Journal {
         } else {
             return None;
         };
-        let slot = self
-            .stances
-            .entry((root.to_path_buf(), id_key))
-            .or_insert_with(|| {
-                let slot = Arc::new(OnceLock::new());
-                let target = Arc::clone(&slot);
-                let root = root.to_path_buf();
-                let response_ref = response_ref.map(str::to_owned);
-                let invocation = invocation.to_owned();
-                let ctx = ctx.clone();
-                std::thread::spawn(move || {
-                    let loaded =
-                        load_character_stance(&root, response_ref.as_deref(), &invocation);
-                    let _ = target.set(loaded);
-                    ctx.request_repaint();
-                });
-                slot
-            });
-        slot.get().and_then(|cached| cached.clone())
+        let key = (root.to_path_buf(), id_key);
+        if let Some(slot) = self.stances.get(&key) {
+            return slot.get().and_then(|cached| cached.clone());
+        }
+        while self.stances.len() >= MAX_STANCES_CACHE {
+            if let Some(oldest) = self.stance_order.pop_front() {
+                self.stances.remove(&oldest);
+            } else {
+                self.stances.clear();
+                break;
+            }
+        }
+        let slot = Arc::new(OnceLock::new());
+        let target = Arc::clone(&slot);
+        let root = root.to_path_buf();
+        let response_ref = response_ref.map(str::to_owned);
+        let invocation = invocation.to_owned();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let loaded = load_character_stance(&root, response_ref.as_deref(), &invocation);
+            let _ = target.set(loaded);
+            ctx.request_repaint();
+        });
+        self.stance_order.push_back(key.clone());
+        self.stances.insert(key, slot);
+        None
     }
 }
 

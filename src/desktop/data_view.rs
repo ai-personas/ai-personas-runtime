@@ -82,6 +82,31 @@ pub fn json_datasets(value: &serde_json::Value) -> Vec<Dataset> {
     datasets
 }
 
+const MAX_JSON_COLS: usize = 256;
+const MAX_JSON_CELLS: usize = 2_000_000;
+
+fn json_truncation_notice_row(
+    cols: usize,
+    shown_rows: usize,
+    total_rows: usize,
+    cols_truncated: bool,
+    rows_truncated: bool,
+) -> Vec<String> {
+    let mut parts = Vec::new();
+    if cols_truncated {
+        parts.push(format!("columns capped at {MAX_JSON_COLS}"));
+    }
+    if rows_truncated {
+        parts.push(format!(
+            "showing {shown_rows} of {total_rows} rows (2,000,000-cell cap)"
+        ));
+    }
+    let notice = format!("[Truncated: {}]", parts.join(" · "));
+    let mut row = vec![String::new(); cols.max(1)];
+    row[0] = notice;
+    row
+}
+
 /// Project JSON records or column arrays without guessing a domain schema.
 pub fn json_rows(value: &serde_json::Value) -> Option<Vec<Vec<String>>> {
     let cell = |v: &serde_json::Value| {
@@ -94,57 +119,137 @@ pub fn json_rows(value: &serde_json::Value) -> Option<Vec<Vec<String>>> {
             return None;
         }
         if items.iter().all(serde_json::Value::is_object) {
-            let keys_set: BTreeSet<&str> = items
-                .iter()
-                .flat_map(|v| v.as_object().unwrap().keys().map(String::as_str))
-                .collect();
+            let mut keys_set: BTreeSet<&str> = BTreeSet::new();
+            let mut cols_truncated = false;
+            for v in items {
+                for key in v.as_object().unwrap().keys() {
+                    let k = key.as_str();
+                    if keys_set.contains(k) {
+                        continue;
+                    }
+                    if keys_set.len() < MAX_JSON_COLS {
+                        keys_set.insert(k);
+                    } else {
+                        cols_truncated = true;
+                    }
+                }
+            }
             let keys: Vec<String> = keys_set.into_iter().map(str::to_owned).collect();
-            let mut rows = Vec::with_capacity(items.len() + 1);
+            let col_count = keys.len().max(1);
+            let max_rows = (MAX_JSON_CELLS / col_count).max(1);
+            let take_rows = items.len().min(max_rows);
+            let rows_truncated = items.len() > take_rows;
+            let extra = usize::from(cols_truncated || rows_truncated);
+            let mut rows = Vec::with_capacity(take_rows + 1 + extra);
             rows.push(keys.clone());
-            rows.extend(items.iter().map(|v| {
+            rows.extend(items.iter().take(take_rows).map(|v| {
                 let obj = v.as_object().unwrap();
                 keys.iter()
                     .map(|k| obj.get(k).map(cell).unwrap_or_default())
                     .collect()
             }));
+            if cols_truncated || rows_truncated {
+                rows.push(json_truncation_notice_row(
+                    keys.len(),
+                    take_rows,
+                    items.len(),
+                    cols_truncated,
+                    rows_truncated,
+                ));
+            }
             return Some(rows);
         }
         if items.iter().all(serde_json::Value::is_array) {
-            return Some(
-                items
-                    .iter()
-                    .map(|v| v.as_array().unwrap().iter().map(cell).collect())
-                    .collect(),
-            );
+            let mut rows = Vec::new();
+            let mut emitted_cells = 0_usize;
+            let mut cols_truncated = false;
+            let mut rows_truncated = false;
+            let mut max_cols = 1_usize;
+            for item in items {
+                let arr = item.as_array().unwrap();
+                if arr.len() > MAX_JSON_COLS {
+                    cols_truncated = true;
+                }
+                let take_cols = arr.len().min(MAX_JSON_COLS);
+                let row_cells = take_cols.max(1);
+                if emitted_cells.saturating_add(row_cells) > MAX_JSON_CELLS && !rows.is_empty() {
+                    rows_truncated = true;
+                    break;
+                }
+                max_cols = max_cols.max(take_cols);
+                emitted_cells = emitted_cells.saturating_add(row_cells);
+                rows.push(arr.iter().take(take_cols).map(cell).collect());
+            }
+            if cols_truncated || rows_truncated {
+                let shown = rows.len();
+                rows.push(json_truncation_notice_row(
+                    max_cols,
+                    shown,
+                    items.len(),
+                    cols_truncated,
+                    rows_truncated,
+                ));
+            }
+            return Some(rows);
         }
         if items.iter().all(|v| !v.is_object() && !v.is_array()) {
-            let mut rows = Vec::with_capacity(items.len() + 1);
+            let take_rows = items.len().min(MAX_JSON_CELLS);
+            let rows_truncated = items.len() > take_rows;
+            let mut rows = Vec::with_capacity(take_rows + 1 + usize::from(rows_truncated));
             rows.push(vec!["Value".to_owned()]);
-            rows.extend(items.iter().map(|v| vec![cell(v)]));
+            rows.extend(items.iter().take(take_rows).map(|v| vec![cell(v)]));
+            if rows_truncated {
+                rows.push(json_truncation_notice_row(
+                    1,
+                    take_rows,
+                    items.len(),
+                    false,
+                    true,
+                ));
+            }
             return Some(rows);
         }
     }
     if let Some(map) = value.as_object() {
-        if map.is_empty() || !map.values().all(|column| {
-            column.as_array().is_some_and(|items| {
-                items.iter().all(|v| !v.is_object() && !v.is_array())
+        if map.is_empty()
+            || !map.values().all(|column| {
+                column
+                    .as_array()
+                    .is_some_and(|items| items.iter().all(|v| !v.is_object() && !v.is_array()))
             })
-        }) {
+        {
             return None;
         }
+        let cols_truncated = map.len() > MAX_JSON_COLS;
+        let header: Vec<String> = map.keys().take(MAX_JSON_COLS).cloned().collect();
         let cols: Vec<&[serde_json::Value]> = map
             .values()
+            .take(MAX_JSON_COLS)
             .map(|v| v.as_array().unwrap().as_slice())
             .collect();
-        let len = cols.iter().map(|c| c.len()).max().unwrap_or(0);
-        let mut rows = Vec::with_capacity(len + 1);
-        rows.push(map.keys().cloned().collect());
-        for i in 0..len {
+        let total_rows = cols.iter().map(|c| c.len()).max().unwrap_or(0);
+        let col_count = cols.len().max(1);
+        let max_rows = (MAX_JSON_CELLS / col_count).max(1);
+        let take_rows = total_rows.min(max_rows);
+        let rows_truncated = total_rows > take_rows;
+        let extra = usize::from(cols_truncated || rows_truncated);
+        let mut rows = Vec::with_capacity(take_rows + 1 + extra);
+        rows.push(header);
+        for i in 0..take_rows {
             rows.push(
                 cols.iter()
                     .map(|col| col.get(i).map(cell).unwrap_or_default())
                     .collect(),
             );
+        }
+        if cols_truncated || rows_truncated {
+            rows.push(json_truncation_notice_row(
+                cols.len(),
+                take_rows,
+                total_rows,
+                cols_truncated,
+                rows_truncated,
+            ));
         }
         return Some(rows);
     }

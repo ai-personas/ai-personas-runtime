@@ -6,7 +6,37 @@ import os
 import stat
 import sys
 
-lib = c.CDLL(ctypes.util.find_library("archive") or "libarchive.so")
+MAX_MEMBER_BYTES = 64 * 1024 * 1024
+MAX_ARCHIVE_ENTRIES = 100_000
+
+
+def _load_libarchive():
+    candidates = []
+    found = ctypes.util.find_library("archive")
+    if found:
+        candidates.append(found)
+    if sys.platform == "win32":
+        candidates.extend(["archive.dll", "libarchive.dll", "libarchive-13.dll"])
+    elif sys.platform == "darwin":
+        candidates.extend([
+            "libarchive.dylib",
+            "/opt/homebrew/opt/libarchive/lib/libarchive.dylib",
+            "/usr/local/opt/libarchive/lib/libarchive.dylib",
+            "/usr/lib/libarchive.2.dylib",
+            "/usr/lib/libarchive.dylib",
+        ])
+    else:
+        candidates.extend(["libarchive.so.13", "libarchive.so"])
+    last_error = None
+    for candidate in candidates:
+        try:
+            return c.CDLL(candidate)
+        except OSError as exc:
+            last_error = exc
+    raise OSError(f"libarchive could not be loaded: {last_error}")
+
+
+lib = _load_libarchive()
 
 
 def bind(name, result, *arguments):
@@ -22,6 +52,11 @@ filters = bind("archive_read_support_filter_all", c.c_int, ptr)
 formats = bind("archive_read_support_format_all", c.c_int, ptr)
 raw = bind("archive_read_support_format_raw", c.c_int, ptr)
 open_file = bind("archive_read_open_filename", c.c_int, ptr, c.c_char_p, c.c_size_t)
+open_file_w = (
+    bind("archive_read_open_filename_w", c.c_int, ptr, c.c_wchar_p, c.c_size_t)
+    if sys.platform == "win32" and hasattr(lib, "archive_read_open_filename_w")
+    else None
+)
 archive_format = bind("archive_format", c.c_int, ptr)
 filter_count = bind("archive_filter_count", c.c_int, ptr)
 next_entry = bind("archive_read_next_header", c.c_int, ptr, c.POINTER(ptr))
@@ -49,7 +84,10 @@ def inspect(source, destination, wanted=None, expected=None):
         filters(archive)
         formats(archive)
         raw(archive)
-        check(open_file(archive, os.fsencode(source), 65536))
+        if open_file_w is not None:
+            check(open_file_w(archive, os.fspath(source), 65536))
+        else:
+            check(open_file(archive, os.fsencode(source), 65536))
         entries = []
         entry = ptr()
         index = 0
@@ -70,12 +108,24 @@ def inspect(source, destination, wanted=None, expected=None):
             if wanted == index:
                 if expected != name or note is not None:
                     raise ValueError("This entry is unavailable or has changed")
+                if size_of(entry) > MAX_MEMBER_BYTES:
+                    raise ValueError(
+                        f"Archive member exceeds the {MAX_MEMBER_BYTES // (1024 * 1024)} MiB preview extraction limit"
+                    )
                 buffer = c.create_string_buffer(65536)
+                extracted = 0
                 with open(destination, "wb") as output:
                     while count := check(read(archive, buffer, len(buffer))):
+                        extracted += count
+                        if extracted > MAX_MEMBER_BYTES:
+                            raise ValueError(
+                                f"Archive member exceeds the {MAX_MEMBER_BYTES // (1024 * 1024)} MiB preview extraction limit"
+                            )
                         output.write(buffer.raw[:count])
                 return
             if wanted is None and not stat.S_ISDIR(kind):
+                if len(entries) >= MAX_ARCHIVE_ENTRIES:
+                    raise ValueError("Archive exceeds the maximum preview entry limit")
                 entries.append(dict(index=index, name=name, size=max(size_of(entry), 0), note=note))
             index += 1
         if wanted is not None:

@@ -5,8 +5,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    ffi::OsString,
     io::{Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
@@ -14,6 +15,7 @@ use std::{
 const WORKER: &str = include_str!("../web_search.py");
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(45);
 const INLINE_MAX_RESULTS: usize = 10;
+const MAX_WORKER_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 
 fn default_max_results() -> usize {
     10
@@ -57,6 +59,103 @@ pub(super) struct Output {
     pub results_json: Vec<u8>,
 }
 
+fn allowed_worker_env_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_uppercase().as_str(),
+        "PATH"
+            | "HOME"
+            | "USERPROFILE"
+            | "LANG"
+            | "LC_ALL"
+            | "TMPDIR"
+            | "TEMP"
+            | "TMP"
+            | "HTTP_PROXY"
+            | "HTTPS_PROXY"
+            | "NO_PROXY"
+            | "SSL_CERT_FILE"
+            | "SSL_CERT_DIR"
+            | "SYSTEMROOT"
+            | "WINDIR"
+            | "PLAYWRIGHT_BROWSERS_PATH"
+            | "PERSONAS_CHROME_NO_SANDBOX"
+            | "PERSONAS_BROWSER_PATH"
+            | "PROGRAMFILES"
+            | "PROGRAMFILES(X86)"
+            | "LOCALAPPDATA"
+    )
+}
+
+fn trusted_system_path_dirs(workspace_dir: Option<&Path>) -> Vec<PathBuf> {
+    let ws_canon = workspace_dir.and_then(|ws| crate::platform::canonicalize(ws).ok());
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return Vec::new();
+    };
+    std::env::split_paths(&path_var)
+        .filter(|dir| {
+            if !dir.is_absolute() {
+                return false;
+            }
+            if let Some(ref ws) = ws_canon {
+                if let Ok(dir_canon) = crate::platform::canonicalize(dir) {
+                    if dir_canon.starts_with(ws) {
+                        return false;
+                    }
+                }
+            }
+            true
+        })
+        .collect()
+}
+
+fn resolve_host_python(trusted_dirs: &[PathBuf]) -> Option<PathBuf> {
+    let names: &[&str] = if cfg!(windows) {
+        &["python", "python3"]
+    } else {
+        &["python3", "python"]
+    };
+    for name in names {
+        for dir in trusted_dirs {
+            for candidate in crate::platform::executable_candidates(dir, name) {
+                if crate::platform::is_executable_file(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn safe_worker_env(trusted_dirs: &[PathBuf]) -> Vec<(OsString, OsString)> {
+    let mut env = Vec::new();
+    let sanitized_path = (!trusted_dirs.is_empty())
+        .then(|| std::env::join_paths(trusted_dirs).ok())
+        .flatten();
+    let mut path_added = false;
+    for (k, v) in std::env::vars_os() {
+        let Some(key_str) = k.to_str() else {
+            continue;
+        };
+        if !allowed_worker_env_key(key_str) {
+            continue;
+        }
+        if key_str.eq_ignore_ascii_case("PATH") {
+            if let Some(ref clean_path) = sanitized_path {
+                env.push((k, clean_path.clone()));
+                path_added = true;
+            }
+            continue;
+        }
+        env.push((k, v));
+    }
+    if !path_added {
+        if let Some(clean_path) = sanitized_path {
+            env.push((OsString::from("PATH"), clean_path));
+        }
+    }
+    env
+}
+
 pub(super) fn run_python_worker(
     script: &str,
     stdin_payload: &[u8],
@@ -64,96 +163,30 @@ pub(super) fn run_python_worker(
     timeout: Duration,
     mut stopped: impl FnMut() -> bool,
 ) -> Result<std::result::Result<Vec<u8>, String>> {
-    let mut env = crate::host_command::command_environment();
-    // Preserve host user site-packages and optional workspace-installed Python packages/browsers.
-    if let Some(ws) = workspace_dir {
-        let usable_venv = ws.join(".venv").is_dir()
-            && crate::neural::commands::local::is_usable_venv(&ws.join(".venv"));
-        let mut extra = Vec::new();
-        for rel in [".venv/bin", ".local/bin", ".bin"] {
-            if rel == ".venv/bin" && !usable_venv {
-                continue;
-            }
-            let p = ws.join(rel);
-            if p.is_dir() {
-                extra.push(p);
-            }
-        }
-        if !extra.is_empty() {
-            let existing = env
-                .iter()
-                .find(|(k, _)| k == "PATH")
-                .map(|(_, v)| v.clone());
-            let mut merged = extra;
-            if let Some(old) = existing {
-                merged.extend(std::env::split_paths(&old));
-            }
-            if let Ok(joined) = std::env::join_paths(merged) {
-                if let Some((_, v)) = env.iter_mut().find(|(k, _)| k == "PATH") {
-                    *v = joined;
-                } else {
-                    env.push(("PATH".into(), joined));
-                }
-            }
-        }
-        // Prepend workspace site-packages/dist-packages dirs to PYTHONPATH if present.
-        let mut py_paths = Vec::new();
-        let bases: &[&str] = if usable_venv {
-            &[".venv/lib", ".venv/lib64", ".local/lib", ".local/lib64"]
-        } else {
-            &[".local/lib", ".local/lib64"]
-        };
-        for base in bases {
-            let dir = ws.join(base);
-            if let Ok(entries) = std::fs::read_dir(&dir) {
-                for entry in entries.filter_map(|e| e.ok()) {
-                    for pkg_sub in ["site-packages", "dist-packages"] {
-                        let sp = entry.path().join(pkg_sub);
-                        if sp.is_dir() {
-                            py_paths.push(sp);
-                        }
-                    }
-                }
-            }
-        }
-        if !py_paths.is_empty() {
-            if let Some((_, old)) = env.iter().find(|(k, _)| k == "PYTHONPATH") {
-                py_paths.extend(std::env::split_paths(old));
-            }
-            if let Ok(joined) = std::env::join_paths(py_paths) {
-                if let Some((_, v)) = env.iter_mut().find(|(k, _)| k == "PYTHONPATH") {
-                    *v = joined;
-                } else {
-                    env.push(("PYTHONPATH".into(), joined));
-                }
-            }
-        }
-        // If a persona autonomously installed Playwright browsers in the workspace, expose them.
-        if !env.iter().any(|(k, _)| k == "PLAYWRIGHT_BROWSERS_PATH") {
-            let ws_pw = ws.join(".cache/ms-playwright");
-            if std::fs::read_dir(&ws_pw)
-                .ok()
-                .and_then(|mut entries| entries.next())
-                .is_some()
-            {
-                env.push(("PLAYWRIGHT_BROWSERS_PATH".into(), ws_pw.into_os_string()));
-            }
-        }
-    }
+    // Resolve host Python strictly from trusted system PATH entries outside the workspace.
+    // Never prepend workspace `.bin`/`.local/bin`/`.venv/bin` or inject workspace `PYTHONPATH`.
+    let trusted_dirs = trusted_system_path_dirs(workspace_dir);
+    let Some(python) = resolve_host_python(&trusted_dirs) else {
+        return Ok(Err(
+            "Could not locate a host Python interpreter on system PATH".to_owned(),
+        ));
+    };
+    let env = safe_worker_env(&trusted_dirs);
 
     let mut temp = tempfile::NamedTempFile::new()?;
     temp.write_all(script.as_bytes())?;
     temp.flush()?;
-    let script_path = temp.path().to_path_buf();
+    let script_path = temp.into_temp_path();
 
-    let mut cmd = Command::new(if cfg!(windows) { "python" } else { "python3" });
-    cmd.arg("-B")
-        .arg(&script_path)
+    let mut cmd = Command::new(&python);
+    cmd.args(["-I", "-B"])
+        .arg(&*script_path)
         .env_clear()
         .envs(env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    crate::platform::configure_no_window(&mut cmd);
     crate::platform::configure_process_group(&mut cmd);
 
     let mut child = match cmd.spawn() {
@@ -171,15 +204,20 @@ pub(super) fn run_python_worker(
     let stderr_pipe = child.stderr.take();
     let stdout_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        if let Some(mut pipe) = stdout_pipe {
-            let _ = pipe.read_to_end(&mut buf);
+        let mut truncated = false;
+        if let Some(pipe) = stdout_pipe {
+            let _ = pipe.take(MAX_WORKER_OUTPUT_BYTES + 1).read_to_end(&mut buf);
+            if buf.len() as u64 > MAX_WORKER_OUTPUT_BYTES {
+                buf.truncate(MAX_WORKER_OUTPUT_BYTES as usize);
+                truncated = true;
+            }
         }
-        buf
+        (buf, truncated)
     });
     let stderr_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        if let Some(mut pipe) = stderr_pipe {
-            let _ = pipe.read_to_end(&mut buf);
+        if let Some(pipe) = stderr_pipe {
+            let _ = pipe.take(MAX_WORKER_OUTPUT_BYTES).read_to_end(&mut buf);
         }
         buf
     });
@@ -202,12 +240,18 @@ pub(super) fn run_python_worker(
         std::thread::sleep(Duration::from_millis(80));
     };
 
-    let stdout_bytes = stdout_handle.join().unwrap_or_default();
+    let (stdout_bytes, stdout_truncated) = stdout_handle.join().unwrap_or_default();
     let stderr_bytes = stderr_handle.join().unwrap_or_default();
 
     match status {
         Err(reason) => Ok(Err(reason)),
         Ok(exit) => {
+            if stdout_truncated {
+                return Ok(Err(format!(
+                    "Worker stdout exceeded {} MiB cap",
+                    MAX_WORKER_OUTPUT_BYTES / (1024 * 1024)
+                )));
+            }
             if !stdout_bytes.is_empty() {
                 Ok(Ok(stdout_bytes))
             } else {
