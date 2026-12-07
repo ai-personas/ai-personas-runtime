@@ -1902,14 +1902,51 @@ pub(super) fn prepare_when(
                 .as_str()
                 .or_else(|| latest_ev["invocation"].as_str())
                 .map(str::to_owned);
+            let rejected_attempt: Option<Value> = latest_ev["body"]["rejected_response"]
+                .as_str()
+                .and_then(|r| r.strip_prefix("object:"))
+                .and_then(|digest| store::object::<Value>(db, digest).ok())
+                .map(|resp| {
+                    let ops: Vec<Value> = resp["operations"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .take(8)
+                        .map(|op| {
+                            let keys: Vec<&str> = op["input"]
+                                .as_object()
+                                .map(|m| m.keys().map(String::as_str).collect())
+                                .unwrap_or_default();
+                            json!({
+                                "id": op["id"],
+                                "tool": op["tool"],
+                                "input_keys": keys,
+                            })
+                        })
+                        .collect();
+                    json!({
+                        "operations": ops,
+                        "asset_maintenance": {
+                            "kind": resp["asset_maintenance"]["kind"],
+                            "operations": resp["asset_maintenance"]["operations"],
+                        },
+                        "persona_maintenance": {
+                            "kind": resp["persona_maintenance"]["kind"],
+                            "operations": resp["persona_maintenance"]["operations"],
+                        },
+                        "continuation_kind": resp["continuation"]["kind"],
+                        "had_reply": resp["reply"].as_str().is_some_and(|s| !s.trim().is_empty()),
+                    })
+                });
             Some(json!({
                 "consecutive_rejections": active_rejection_indices.len(),
                 "same_reason_streak": same_reason_streak,
                 "latest_invocation": latest_invocation,
                 "latest_event": latest_event,
                 "exact_reason": exact_reason,
+                "rejected_attempt": rejected_attempt,
                 "omitted_earlier_rejections": omitted_earlier_rejections,
-                "guidance": "Your previous response was rejected with zero effects adopted. Fix exact_reason before responding; repeating the same rejection will pause scheduling.",
+                "guidance": "Your previous response was rejected with zero effects adopted. Compare rejected_attempt against exact_reason and fix the violation before responding; repeating the same rejection will pause scheduling.",
             }))
         } else {
             None

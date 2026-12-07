@@ -250,10 +250,11 @@ fn schema_property_rank(key: &str) -> usize {
         "next_model" => 19,
         // Operations BEFORE maintenance so operation IDs exist before being cited
         "operations" => 20,
-        // Operation & anchor fields: id -> tool -> input; decision -> outcome -> base -> question
-        "id" => 21,
+        // Operation & anchor fields: tool FIRST so oneOf Operation branches discriminate
+        // on the very first key without GBNF stack fan-out, then id -> input.
+        "tool" => 21,
         "decision" => 21,
-        "tool" => 22,
+        "id" => 22,
         "outcome" => 22,
         // peer.respond input: accept -> commitment -> reason
         // persona.initialize input: package -> named_parameters

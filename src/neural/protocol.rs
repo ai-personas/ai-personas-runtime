@@ -307,6 +307,73 @@ fn collect_def_refs(value: &Value, ref_prefix: &str, out: &mut std::collections:
     }
 }
 
+fn rewrite_tool_schema_refs(value: &mut Value, defs_key: &str, prefix: &str) {
+    match value {
+        Value::Object(map) => {
+            if let Some(Value::String(r)) = map.get_mut("$ref") {
+                for base in ["#/$defs/", "#/definitions/"] {
+                    if let Some(name) = r.strip_prefix(base) {
+                        *r = format!("#/{defs_key}/{prefix}__{name}");
+                        break;
+                    }
+                }
+            }
+            for child in map.values_mut() {
+                rewrite_tool_schema_refs(child, defs_key, prefix);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                rewrite_tool_schema_refs(item, defs_key, prefix);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn typed_tool_operation_branches(
+    tools: &[String],
+    defs_key: &str,
+    hoisted_defs: &mut serde_json::Map<String, Value>,
+) -> Vec<Value> {
+    let mut branches = Vec::with_capacity(tools.len());
+    for name in tools {
+        let mut inp = super::tools::describe(name)
+            .ok()
+            .and_then(|mut desc| desc.as_object_mut().and_then(|o| o.remove("inputs")))
+            .unwrap_or_else(|| json!({"type": "object"}));
+        strip_gbnf_annotations(&mut inp);
+        let prefix = format!(
+            "tool_{}",
+            name.chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                .collect::<String>()
+        );
+        if let Some(obj) = inp.as_object_mut() {
+            for sub_key in ["$defs", "definitions"] {
+                if let Some(Value::Object(sub_defs)) = obj.remove(sub_key) {
+                    for (k, mut v) in sub_defs {
+                        rewrite_tool_schema_refs(&mut v, defs_key, &prefix);
+                        hoisted_defs.insert(format!("{prefix}__{k}"), v);
+                    }
+                }
+            }
+        }
+        rewrite_tool_schema_refs(&mut inp, defs_key, &prefix);
+        branches.push(json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["tool", "id", "input"],
+            "properties": {
+                "tool": {"const": name},
+                "id": {"type": "string", "minLength": 1},
+                "input": inp
+            }
+        }));
+    }
+    branches
+}
+
 fn prune_unreachable_defs(schema: &mut Value, defs_key: &str) {
     let ref_prefix = format!("#/{defs_key}/");
     let mut reachable = std::collections::BTreeSet::new();
@@ -622,55 +689,72 @@ pub fn local_llm_decision_schema(ctx: &LocalLlmSchemaContext<'_>) -> Value {
             || (ctx.accepted && t == "peer.respond")
     };
 
-    if let Some(op_def) = schema
-        .get_mut(defs_key)
-        .and_then(Value::as_object_mut)
-        .and_then(|d| d.get_mut("Operation"))
-    {
-        if ctx.active && !ctx.accepted {
-            // Before accepting an invitation, operations.rs rejects ordinary work tools
-            // (web.search, workspace.write, command.local, etc.). Present peer.respond
-            // (accept: true or false) directly so small local models respond to their
-            // invitation cleanly on Turn 1 instead of looping on asset.search/tools.search.
-            *op_def = json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["id", "tool", "input"],
-                "properties": {
-                    "id": {"type": "string", "minLength": 1},
-                    "tool": {"const": "peer.respond"},
-                    "input": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["accept", "commitment", "reason"],
-                        "properties": {
-                            "accept": {"type": "boolean"},
-                            "commitment": {"type": "string", "minLength": 1},
-                            "reason": {"type": "string", "minLength": 1}
+    let mut hoisted_tool_defs = serde_json::Map::new();
+    let typed_active_ops = if ctx.active && ctx.accepted {
+        let filtered_tools: Vec<String> = dedup_strings(
+            &ctx.available_tools
+                .iter()
+                .filter(|t| !excluded_active_tool(t.as_str()))
+                .cloned()
+                .collect::<Vec<_>>(),
+        );
+        if !filtered_tools.is_empty() {
+            Some(typed_tool_operation_branches(
+                &filtered_tools,
+                defs_key,
+                &mut hoisted_tool_defs,
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(defs_map) = schema.get_mut(defs_key).and_then(Value::as_object_mut) {
+        for (k, v) in hoisted_tool_defs {
+            defs_map.insert(k, v);
+        }
+        if let Some(op_def) = defs_map.get_mut("Operation") {
+            if ctx.active && !ctx.accepted {
+                // Before accepting an invitation, operations.rs rejects ordinary work tools
+                // (web.search, workspace.write, command.local, etc.). Present peer.respond
+                // (accept: true or false) directly so small local models respond to their
+                // invitation cleanly on Turn 1 instead of looping on asset.search/tools.search.
+                *op_def = json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["tool", "id", "input"],
+                    "properties": {
+                        "tool": {"const": "peer.respond"},
+                        "id": {"type": "string", "minLength": 1},
+                        "input": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["accept", "commitment", "reason"],
+                            "properties": {
+                                "accept": {"type": "boolean"},
+                                "commitment": {"type": "string", "minLength": 1},
+                                "reason": {"type": "string", "minLength": 1}
+                            }
                         }
                     }
-                }
-            });
-        } else if let Some(op_props) = op_def
-            .get_mut("properties")
-            .and_then(Value::as_object_mut)
-        {
-            op_props.insert("id".into(), json!({"type": "string", "minLength": 1}));
-            op_props.insert("input".into(), json!({"type": "object"}));
-            if ctx.active {
-                let filtered_tools: Vec<String> = dedup_strings(
-                    &ctx.available_tools
-                        .iter()
-                        .filter(|t| !excluded_active_tool(t.as_str()))
-                        .cloned()
-                        .collect::<Vec<_>>(),
-                );
-                if !filtered_tools.is_empty() {
-                    op_props.insert(
-                        "tool".into(),
-                        json!({"type": "string", "enum": filtered_tools}),
-                    );
+                });
+            } else if let Some(branches) = typed_active_ops {
+                // Generically derive strict typed tool input schemas from `tools::describe`
+                // for every active tool so any local LLM is grammar-constrained to valid fields.
+                *op_def = if branches.len() == 1 {
+                    branches.into_iter().next().unwrap()
                 } else {
+                    json!({"oneOf": branches})
+                };
+            } else if let Some(op_props) = op_def
+                .get_mut("properties")
+                .and_then(Value::as_object_mut)
+            {
+                op_props.insert("id".into(), json!({"type": "string", "minLength": 1}));
+                op_props.insert("input".into(), json!({"type": "object"}));
+                if ctx.active {
                     op_props.insert("tool".into(), json!({"type": "string", "minLength": 1}));
                 }
             }
