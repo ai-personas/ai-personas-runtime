@@ -51,7 +51,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Linux build and document-printer dependencies
         if: runner.os == 'Linux'
@@ -82,10 +82,11 @@ jobs:
 
       - name: Restore cached document-printer
         id: printer-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .ci-cache/document-printer
           key: document-printer-${{ matrix.target }}-${{ hashFiles('scripts/prepare-document-printer.sh') }}
+          save-always: true
 
       - name: Install macOS Pango runtime for document-printer verification
         if: runner.os == 'macOS' && steps.printer-cache.outputs.cache-hit != 'true'
@@ -193,7 +194,7 @@ jobs:
           )
 
       - name: Upload platform bundle artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ai-personas-${{ matrix.platform }}
           path: artifacts/
@@ -213,10 +214,10 @@ jobs:
 
     steps:
       - name: Checkout repository metadata
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download all platform bundles
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: ai-personas-*
           path: release-assets

@@ -592,7 +592,15 @@ fn open_at(
     mode: libc::mode_t,
 ) -> io::Result<File> {
     // SAFETY: directory and NUL-terminated name remain alive for this call.
-    let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags, mode) };
+    // C variadic promotion widens mode_t (u16 on macOS) to c_uint.
+    let fd = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            flags,
+            libc::c_uint::from(mode),
+        )
+    };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
