@@ -2823,8 +2823,14 @@ pub fn request_for_mode(
             .data
             .get("last_contextual_evaluation")
             .is_some_and(|v| !v.is_null());
+        let accepted = snapshot
+            .data
+            .pointer("/participation/accepted")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         local_llm_decision_schema(
             snapshot.model.is_some(),
+            accepted,
             &snapshot.invocation,
             &snapshot.actor,
             &contract_digest,

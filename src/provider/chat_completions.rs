@@ -201,6 +201,9 @@ fn schema_property_rank(key: &str) -> usize {
         // Operation fields: id -> tool -> input (ALWAYS tool before input!)
         "id" => 21,
         "tool" => 22,
+        // peer.respond input: accept -> commitment -> reason
+        "accept" => 23,
+        "commitment" => 24,
         // persona.initialize input: package -> named_parameters
         "package" => 23,
         "persona" => 24,

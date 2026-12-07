@@ -821,12 +821,14 @@ impl LocalHardwareProfile {
         let quality_score =
             (quality_tier as f64) * 14.0 + effective_params_b.max(1.0).ln() * 11.5;
 
+        // Active multi-persona agent prompts with core_tool_schemas use ~28-30K tokens;
+        // 48K-64K context gives comfortable multi-turn web/tool headroom whereas 32K is tight.
         let ctx_bonus = if recommended_ctx_size >= 49_152 {
-            10.0
+            16.0
         } else if recommended_ctx_size >= 32_768 {
-            6.0
+            4.0
         } else {
-            -14.0
+            -16.0
         };
 
         let fit_bonus = match fit {

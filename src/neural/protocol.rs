@@ -335,6 +335,7 @@ fn prune_unreachable_defs(schema: &mut Value, defs_key: &str) {
 #[allow(clippy::too_many_arguments)]
 pub fn local_llm_decision_schema(
     active: bool,
+    accepted: bool,
     invocation: &str,
     actor: &str,
     contract_digest: &str,
@@ -365,13 +366,31 @@ pub fn local_llm_decision_schema(
     let in_axes: Vec<&str> = contract.inputs.iter().map(|a| a.id.as_str()).collect();
     let out_axes: Vec<&str> = contract.outputs.iter().map(|a| a.id.as_str()).collect();
 
+    let evidence_refs: Vec<String> = if active {
+        // Pre-decision appraisal probe handles (`experience:appr-*`) are not readable
+        // experiences in decision scope; keep only real event/call/record handles.
+        supplied_references
+            .iter()
+            .filter(|r| !r.starts_with("experience:appr-"))
+            .cloned()
+            .collect()
+    } else {
+        // Bootstrap tool_result events are not exposed through experience::read;
+        // restrict bootstrap evidence handles to persona/candidate/object/work.
+        supplied_references
+            .iter()
+            .filter(|r| !r.starts_with("experience:"))
+            .cloned()
+            .collect()
+    };
+
     if let Some(work_props) = schema
         .get_mut(defs_key)
         .and_then(|d| d.get_mut("WorkJudgment"))
         .and_then(|w| w.get_mut("properties"))
         .and_then(Value::as_object_mut)
     {
-        if supplied_references.is_empty() {
+        if evidence_refs.is_empty() {
             work_props.insert("evidence".into(), json!({"type": "array", "maxItems": 0}));
         } else {
             work_props.insert(
@@ -379,7 +398,7 @@ pub fn local_llm_decision_schema(
                 json!({
                     "type": "array",
                     "maxItems": 6,
-                    "items": {"type": "string", "enum": supplied_references}
+                    "items": {"type": "string", "enum": evidence_refs}
                 }),
             );
         }
@@ -389,25 +408,57 @@ pub fn local_llm_decision_schema(
         );
     }
 
-    if let Some(op_props) = schema
+    if let Some(op_def) = schema
         .get_mut(defs_key)
-        .and_then(|d| d.get_mut("Operation"))
-        .and_then(|o| o.get_mut("properties"))
         .and_then(Value::as_object_mut)
+        .and_then(|d| d.get_mut("Operation"))
     {
-        op_props.insert("input".into(), json!({"type": "object"}));
-        if active && !available_tools.is_empty() {
-            op_props.insert(
-                "tool".into(),
-                json!({"type": "string", "enum": available_tools}),
-            );
+        if active && !accepted {
+            // Before accepting an invitation, operations.rs rejects ordinary work tools
+            // (web.search, workspace.write, command.local, etc.). Present peer.respond
+            // (accept: true or false) directly so small local models respond to their
+            // invitation cleanly on Turn 1 instead of looping on asset.search/tools.search.
+            *op_def = json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id", "tool", "input"],
+                "properties": {
+                    "id": {"type": "string", "minLength": 1},
+                    "tool": {"const": "peer.respond"},
+                    "input": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["accept", "commitment", "reason"],
+                        "properties": {
+                            "accept": {"type": "boolean"},
+                            "commitment": {"type": "string", "minLength": 1},
+                            "reason": {"type": "string", "minLength": 1}
+                        }
+                    }
+                }
+            });
+        } else if let Some(op_props) = op_def
+            .get_mut("properties")
+            .and_then(Value::as_object_mut)
+        {
+            op_props.insert("input".into(), json!({"type": "object"}));
+            if active && !available_tools.is_empty() {
+                op_props.insert(
+                    "tool".into(),
+                    json!({"type": "string", "enum": available_tools}),
+                );
+            }
         }
     }
 
     if !active {
         let init_refs: Vec<String> = supplied_references
             .iter()
-            .filter(|r| !r.starts_with("work:"))
+            .filter(|r| {
+                r.starts_with("persona:")
+                    || r.starts_with("candidate:")
+                    || r.starts_with("object:")
+            })
             .cloned()
             .collect();
         let has_candidate = !candidate_refs.is_empty();
@@ -700,17 +751,32 @@ pub fn local_llm_decision_schema(
                     }),
                 );
             }
-            props.insert(
-                "operations".into(),
-                json!({
-                    "type": "array",
-                    "maxItems": 6,
-                    "items": {"$ref": format!("#/{defs_key}/Operation")}
-                }),
-            );
+            if active && !accepted {
+                // On the first active turn while the invitation is pending, require a single
+                // peer.respond (accept: true or false) so the persona cleanly accepts/declines
+                // and immediately unlocks web/workspace/collaboration tools on the next turn.
+                props.insert(
+                    "operations".into(),
+                    json!({
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 1,
+                        "items": {"$ref": format!("#/{defs_key}/Operation")}
+                    }),
+                );
+            } else {
+                props.insert(
+                    "operations".into(),
+                    json!({
+                        "type": "array",
+                        "maxItems": 6,
+                        "items": {"$ref": format!("#/{defs_key}/Operation")}
+                    }),
+                );
+            }
             let exp_refs: Vec<&String> = supplied_references
                 .iter()
-                .filter(|r| r.starts_with("experience:"))
+                .filter(|r| r.starts_with("experience:") && !r.starts_with("experience:appr-"))
                 .collect();
             if exp_refs.is_empty() {
                 props.insert(
