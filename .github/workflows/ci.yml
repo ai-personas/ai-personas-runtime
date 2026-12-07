@@ -33,30 +33,40 @@ jobs:
       matrix:
         include:
           - platform: linux-x86_64
+            arch: x86_64
+            deb_arch: amd64
             target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
             archive_ext: tar.gz
             bundle_printer: true
             check_headless: true
           - platform: linux-aarch64
+            arch: aarch64
+            deb_arch: arm64
             target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
             archive_ext: tar.gz
             bundle_printer: true
             check_headless: false
           - platform: macos-arm64
+            arch: arm64
+            deb_arch: ""
             target: aarch64-apple-darwin
             os: macos-15
             archive_ext: tar.gz
             bundle_printer: true
             check_headless: false
           - platform: macos-x86_64
+            arch: x86_64
+            deb_arch: ""
             target: x86_64-apple-darwin
             os: macos-15-intel
             archive_ext: tar.gz
             bundle_printer: true
             check_headless: false
           - platform: windows-x86_64
+            arch: x86_64
+            deb_arch: ""
             target: x86_64-pc-windows-msvc
             os: windows-2025
             archive_ext: zip
@@ -67,7 +77,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install Linux build and document-printer dependencies
+      - name: Install Linux build, packaging, and document-printer dependencies
         if: runner.os == 'Linux'
         shell: bash
         run: |
@@ -84,7 +94,9 @@ jobs:
             libpangoft2-1.0-0 \
             libharfbuzz0b \
             libfontconfig1 \
-            fonts-dejavu-core
+            fonts-dejavu-core \
+            squashfs-tools \
+            desktop-file-utils
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -120,6 +132,27 @@ jobs:
           mkdir -p .ci-cache
           rm -rf .ci-cache/document-printer
           sh scripts/prepare-document-printer.sh .ci-cache/document-printer
+
+      - name: Restore cached AppImage FUSE3 runtime
+        if: runner.os == 'Linux'
+        id: appimage-runtime-cache
+        uses: actions/cache@v6
+        with:
+          path: .ci-cache/appimage-runtime
+          key: appimage-type2-runtime-v1-${{ matrix.arch }}
+
+      - name: Download AppImage static FUSE3 runtime
+        if: runner.os == 'Linux' && steps.appimage-runtime-cache.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          mkdir -p .ci-cache/appimage-runtime
+          curl -fsSL --retry 3 \
+            "https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-${ARCH}" \
+            -o ".ci-cache/appimage-runtime/runtime-${ARCH}"
+          chmod 755 ".ci-cache/appimage-runtime/runtime-${ARCH}"
 
       - name: Build release binaries (desktop + runtime helpers)
         shell: bash
@@ -226,26 +259,71 @@ jobs:
           }
           Write-Output "Verified Windows PE binaries in $binDir (personas-desktop.exe: $($bytes.Length) bytes)"
 
-      - name: Create release archive and SHA-256 checksum (Unix)
+      - name: Create release archive, Linux .deb & .AppImage, and SHA-256 checksums (Unix)
         if: runner.os != 'Windows'
         shell: bash
         env:
           PLATFORM: ${{ matrix.platform }}
+          ARCH: ${{ matrix.arch }}
+          DEB_ARCH: ${{ matrix.deb_arch }}
         run: |
           set -euo pipefail
           archive="ai-personas-${PLATFORM}.tar.gz"
           rm -rf artifacts
           mkdir -p artifacts
           COPYFILE_DISABLE=1 tar -C dist -czf "artifacts/${archive}" "ai-personas-${PLATFORM}"
+
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            crate_version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+            short_sha="$(git rev-parse --short HEAD)"
+            if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+              deb_version="${GITHUB_REF_NAME#v}"
+              deb_version="${deb_version//-/\~}"
+            else
+              deb_version="${crate_version}+$(date -u +%Y%m%d%H%M%S).${short_sha}"
+            fi
+
+            deb="ai-personas-${PLATFORM}.deb"
+            sh scripts/package-deb.sh "dist/ai-personas-${PLATFORM}" "artifacts/${deb}" "${deb_version}" "${DEB_ARCH}"
+            dpkg-deb --info "artifacts/${deb}"
+
+            # Real Ubuntu .deb installation smoke check.
+            cp "artifacts/${deb}" /tmp/ai-personas-ci-test.deb
+            chmod 644 /tmp/ai-personas-ci-test.deb
+            sudo apt-get install -y --no-install-recommends /tmp/ai-personas-ci-test.deb
+            /usr/bin/ai-personas --help >/dev/null
+            /usr/bin/ai-personas neural --help >/dev/null
+            /opt/ai-personas/bin/personas-auth --help >/dev/null
+            /opt/ai-personas/bin/personas-provider --help >/dev/null
+            /opt/ai-personas/bin/personas-session --help >/dev/null
+            test -x /usr/bin/personas-desktop
+            test -f /usr/share/applications/org.ai-personas.desktop.desktop
+            test -f /usr/share/icons/hicolor/scalable/apps/org.ai-personas.desktop.svg
+            /opt/ai-personas/bin/document-printer/bin/python3 -I -B -c 'import weasyprint'
+            sudo apt-get remove -y ai-personas >/dev/null
+            rm -f /tmp/ai-personas-ci-test.deb
+
+            appimage="ai-personas-${PLATFORM}.AppImage"
+            sh scripts/package-appimage.sh \
+              "dist/ai-personas-${PLATFORM}" \
+              "artifacts/${appimage}" \
+              ".ci-cache/appimage-runtime/runtime-${ARCH}"
+            "artifacts/${appimage}" --appimage-version
+            APPIMAGE_EXTRACT_AND_RUN=1 "artifacts/${appimage}" --neural --help >/dev/null
+          fi
+
           (
             cd artifacts
-            if command -v sha256sum >/dev/null 2>&1; then
-              sha256sum "${archive}" > "${archive}.sha256"
-            else
-              shasum -a 256 "${archive}" > "${archive}.sha256"
-            fi
-            ls -lh "${archive}" "${archive}.sha256"
-            cat "${archive}.sha256"
+            for file in ai-personas-*; do
+              case "${file}" in *.sha256) continue ;; esac
+              if command -v sha256sum >/dev/null 2>&1; then
+                sha256sum "${file}" > "${file}.sha256"
+              else
+                shasum -a 256 "${file}" > "${file}.sha256"
+              fi
+            done
+            ls -lh
+            cat *.sha256
           )
 
       - name: Create release archive and SHA-256 checksum (Windows)
@@ -306,7 +384,11 @@ jobs:
           set -euo pipefail
           cd release-assets
           expected=(
+            ai-personas-linux-x86_64.deb
+            ai-personas-linux-x86_64.AppImage
             ai-personas-linux-x86_64.tar.gz
+            ai-personas-linux-aarch64.deb
+            ai-personas-linux-aarch64.AppImage
             ai-personas-linux-aarch64.tar.gz
             ai-personas-macos-arm64.tar.gz
             ai-personas-macos-x86_64.tar.gz
@@ -332,7 +414,11 @@ jobs:
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
 
           assets=(
+            release-assets/ai-personas-linux-x86_64.deb
+            release-assets/ai-personas-linux-x86_64.AppImage
             release-assets/ai-personas-linux-x86_64.tar.gz
+            release-assets/ai-personas-linux-aarch64.deb
+            release-assets/ai-personas-linux-aarch64.AppImage
             release-assets/ai-personas-linux-aarch64.tar.gz
             release-assets/ai-personas-macos-arm64.tar.gz
             release-assets/ai-personas-macos-x86_64.tar.gz
@@ -349,12 +435,17 @@ jobs:
             fi
 
             {
-              echo "Native Persona Studio and runtime bundles for **${tag}** (crate v${version}, commit \`${short_sha}\`)."
+              echo "Native Persona Studio and runtime packages for **${tag}** (crate v${version}, commit \`${short_sha}\`)."
               echo ""
-              echo "Each archive includes:"
-              echo "- \`personas-desktop\` (Persona Studio GUI), \`ai-personas\`, \`personas-auth\`, \`personas-provider\`, and \`personas-session\`"
-              echo "- Bundled offline \`document-printer\` (CPython 3.12 + WeasyPrint 70) on Linux and macOS"
-              echo "- Platform launcher (\`Personas\` + desktop entry on Linux; \`Personas.app\` on macOS; \`Personas.cmd\` on Windows)"
+              echo "### Quick Install & Launch"
+              echo "- **Ubuntu / Debian (recommended 1-click GUI install)**: download \`ai-personas-linux-x86_64.deb\` (or \`aarch64.deb\`), double-click it to open Ubuntu App Center, click **Install**, then launch **Persona Studio** from your Applications menu."
+              echo "- **Linux portable (AppImage)**: download \`ai-personas-linux-<arch>.AppImage\` (static FUSE 3 runtime — no \`libfuse2\` needed), enable *Executable as Program* (or \`chmod +x\`), and double-click to launch."
+              echo "- **Linux / macOS one-command install (no browser warning)**:"
+              echo '  ```sh'
+              echo "  curl -fsSL https://raw.githubusercontent.com/ai-personas/ai-personas-runtime/main/scripts/install.sh | AI_PERSONAS_RELEASE=${tag} sh"
+              echo '  ```'
+              echo "- **macOS (\`arm64\` / \`x86_64\`)**: unpack \`ai-personas-macos-<arch>.tar.gz\` and open \`Personas.app\`."
+              echo "- **Windows (\`x86_64\`)**: extract \`ai-personas-windows-x86_64.zip\` and run \`Personas.cmd\`."
               echo ""
               echo "### SHA-256 Checksums"
               echo '```'
@@ -394,15 +485,15 @@ jobs:
               echo ""
               printf '> %s\n' "${commit_subject}"
               echo ""
-              echo "Each archive includes:"
-              echo "- \`personas-desktop\` (Persona Studio GUI), \`ai-personas\`, \`personas-auth\`, \`personas-provider\`, and \`personas-session\`"
-              echo "- Bundled offline \`document-printer\` (CPython 3.12 + WeasyPrint 70) on Linux and macOS"
-              echo "- Platform launcher (\`Personas\` + desktop entry on Linux; \`Personas.app\` on macOS; \`Personas.cmd\` on Windows)"
-              echo ""
-              echo "### Quick Usage"
-              echo "- **Linux (\`x86_64\` / \`aarch64\`)**: unpack and run \`./ai-personas-linux-<arch>/Personas\`"
-              echo "- **macOS (\`arm64\` / \`x86_64\`)**: unpack and open \`ai-personas-macos-<arch>/Personas.app\`"
-              echo "- **Windows (\`x86_64\`)**: extract the ZIP and run \`ai-personas-windows-x86_64\\Personas.cmd\`"
+              echo "### Quick Install & Launch"
+              echo "- **Ubuntu / Debian (recommended 1-click GUI install)**: download \`ai-personas-linux-x86_64.deb\` (or \`aarch64.deb\`), double-click it to open Ubuntu App Center, click **Install**, then launch **Persona Studio** from your Applications menu."
+              echo "- **Linux portable (AppImage)**: download \`ai-personas-linux-<arch>.AppImage\` (static FUSE 3 runtime — no \`libfuse2\` needed), enable *Executable as Program* (or \`chmod +x\`), and double-click to launch."
+              echo "- **Linux / macOS one-command install (no browser warning)**:"
+              echo '  ```sh'
+              echo "  curl -fsSL https://raw.githubusercontent.com/ai-personas/ai-personas-runtime/main/scripts/install.sh | sh"
+              echo '  ```'
+              echo "- **macOS (\`arm64\` / \`x86_64\`)**: unpack \`ai-personas-macos-<arch>.tar.gz\` and open \`Personas.app\`."
+              echo "- **Windows (\`x86_64\`)**: extract \`ai-personas-windows-x86_64.zip\` and run \`Personas.cmd\`."
               echo ""
               echo "### SHA-256 Checksums"
               echo '```'
@@ -438,7 +529,7 @@ jobs:
         run: |
           set -euo pipefail
           {
-            echo "### Published Platform Bundles"
+            echo "### Published Platform Packages"
             echo ""
             echo "| Artifact | Size | SHA-256 |"
             echo "| --- | --- | --- |"
