@@ -35,19 +35,33 @@ jobs:
           - platform: linux-x86_64
             target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
+            archive_ext: tar.gz
+            bundle_printer: true
             check_headless: true
           - platform: linux-aarch64
             target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
+            archive_ext: tar.gz
+            bundle_printer: true
             check_headless: false
           - platform: macos-arm64
             target: aarch64-apple-darwin
             os: macos-15
+            archive_ext: tar.gz
+            bundle_printer: true
             check_headless: false
           - platform: macos-x86_64
             target: x86_64-apple-darwin
             os: macos-15-intel
+            archive_ext: tar.gz
+            bundle_printer: true
             check_headless: false
+          - platform: windows-x86_64
+            target: x86_64-pc-windows-msvc
+            os: windows-2025
+            archive_ext: zip
+            bundle_printer: false
+            check_headless: true
 
     steps:
       - name: Checkout repository
@@ -81,15 +95,15 @@ jobs:
           key: ${{ matrix.platform }}
 
       - name: Restore cached document-printer
+        if: matrix.bundle_printer
         id: printer-cache
         uses: actions/cache@v6
         with:
           path: .ci-cache/document-printer
           key: document-printer-${{ matrix.target }}-${{ hashFiles('scripts/prepare-document-printer.sh') }}
-          save-always: true
 
       - name: Install macOS Pango runtime for document-printer verification
-        if: runner.os == 'macOS' && steps.printer-cache.outputs.cache-hit != 'true'
+        if: matrix.bundle_printer && runner.os == 'macOS' && steps.printer-cache.outputs.cache-hit != 'true'
         shell: bash
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
@@ -99,7 +113,7 @@ jobs:
           brew install pango
 
       - name: Prepare bundled document-printer (CPython 3.12 + WeasyPrint 70)
-        if: steps.printer-cache.outputs.cache-hit != 'true'
+        if: matrix.bundle_printer && steps.printer-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -122,7 +136,8 @@ jobs:
           set -euo pipefail
           cargo check --locked --release --bins
 
-      - name: Package native Persona Studio bundle
+      - name: Package native Persona Studio bundle (Unix)
+        if: runner.os != 'Windows'
         shell: bash
         env:
           PLATFORM: ${{ matrix.platform }}
@@ -136,7 +151,20 @@ jobs:
           # Remove document-printer from target/release so rust-cache does not duplicate it.
           rm -rf target/release/document-printer
 
-      - name: Smoke-check packaged binaries and bundle layout
+      - name: Package native Persona Studio bundle (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (Test-Path "dist") { Remove-Item -Recurse -Force "dist" }
+          New-Item -ItemType Directory -Path "dist" | Out-Null
+          $bundleDir = "dist\ai-personas-$env:PLATFORM"
+          & scripts\package-desktop.ps1 -BuildDir "target\release" -OutputDir $bundleDir
+
+      - name: Smoke-check packaged binaries and bundle layout (Unix)
+        if: runner.os != 'Windows'
         shell: bash
         env:
           PLATFORM: ${{ matrix.platform }}
@@ -172,7 +200,34 @@ jobs:
           "${bin_dir}/document-printer/bin/python3" -I -B -c \
             'import importlib.util; assert importlib.util.find_spec("weasyprint") is not None'
 
-      - name: Create release archive and SHA-256 checksum
+      - name: Smoke-check packaged binaries and bundle layout (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bundleDir = "dist\ai-personas-$env:PLATFORM"
+          $binDir = Join-Path $bundleDir "bin"
+          if (-not (Test-Path (Join-Path $bundleDir "Personas.cmd"))) { throw "Missing Personas.cmd" }
+          foreach ($bin in @("ai-personas.exe", "personas-auth.exe", "personas-provider.exe", "personas-session.exe")) {
+            $exe = Join-Path $binDir $bin
+            if (-not (Test-Path $exe)) { throw "Missing $exe" }
+            & $exe --help | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "$bin --help exited with $LASTEXITCODE" }
+          }
+          & (Join-Path $binDir "ai-personas.exe") neural --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "ai-personas.exe neural --help exited with $LASTEXITCODE" }
+          $desktopExe = Join-Path $binDir "personas-desktop.exe"
+          if (-not (Test-Path $desktopExe)) { throw "Missing $desktopExe" }
+          $bytes = [System.IO.File]::ReadAllBytes($desktopExe)
+          if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
+            throw "personas-desktop.exe is not a valid PE executable"
+          }
+          Write-Output "Verified Windows PE binaries in $binDir (personas-desktop.exe: $($bytes.Length) bytes)"
+
+      - name: Create release archive and SHA-256 checksum (Unix)
+        if: runner.os != 'Windows'
         shell: bash
         env:
           PLATFORM: ${{ matrix.platform }}
@@ -192,6 +247,28 @@ jobs:
             ls -lh "${archive}" "${archive}.sha256"
             cat "${archive}.sha256"
           )
+
+      - name: Create release archive and SHA-256 checksum (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $archive = "ai-personas-$env:PLATFORM.zip"
+          if (Test-Path "artifacts") { Remove-Item -Recurse -Force "artifacts" }
+          New-Item -ItemType Directory -Path "artifacts" | Out-Null
+          $archivePath = Join-Path "artifacts" $archive
+          Compress-Archive -Path "dist\ai-personas-$env:PLATFORM" -DestinationPath $archivePath -CompressionLevel Optimal
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $archivePath).Hash.ToLowerInvariant()
+          $shaPath = Join-Path (Resolve-Path "artifacts").Path "$archive.sha256"
+          [System.IO.File]::WriteAllText(
+            $shaPath,
+            "$hash  $archive`n",
+            [System.Text.UTF8Encoding]::new($false)
+          )
+          Get-Item $archivePath, $shaPath | Format-Table Name, Length
+          Write-Output "$hash  $archive"
 
       - name: Upload platform bundle artifact
         uses: actions/upload-artifact@v7
@@ -228,13 +305,20 @@ jobs:
         run: |
           set -euo pipefail
           cd release-assets
-          for platform in linux-x86_64 linux-aarch64 macos-arm64 macos-x86_64; do
-            test -f "ai-personas-${platform}.tar.gz"
-            test -f "ai-personas-${platform}.tar.gz.sha256"
+          expected=(
+            ai-personas-linux-x86_64.tar.gz
+            ai-personas-linux-aarch64.tar.gz
+            ai-personas-macos-arm64.tar.gz
+            ai-personas-macos-x86_64.tar.gz
+            ai-personas-windows-x86_64.zip
+          )
+          for archive in "${expected[@]}"; do
+            test -f "${archive}"
+            test -f "${archive}.sha256"
           done
-          cat ai-personas-*.tar.gz.sha256 | sort -k2 > SHA256SUMS
+          cat ai-personas-*.sha256 | sort -k2 > SHA256SUMS
           sha256sum -c SHA256SUMS
-          ls -lh ai-personas-*.tar.gz SHA256SUMS
+          ls -lh "${expected[@]}" SHA256SUMS
 
       - name: Publish rolling or versioned GitHub Release
         shell: bash
@@ -252,6 +336,7 @@ jobs:
             release-assets/ai-personas-linux-aarch64.tar.gz
             release-assets/ai-personas-macos-arm64.tar.gz
             release-assets/ai-personas-macos-x86_64.tar.gz
+            release-assets/ai-personas-windows-x86_64.zip
             release-assets/SHA256SUMS
           )
 
@@ -268,8 +353,8 @@ jobs:
               echo ""
               echo "Each archive includes:"
               echo "- \`personas-desktop\` (Persona Studio GUI), \`ai-personas\`, \`personas-auth\`, \`personas-provider\`, and \`personas-session\`"
-              echo "- Bundled offline \`document-printer\` (CPython 3.12 + WeasyPrint 70)"
-              echo "- Platform launcher (\`Personas\` + desktop entry on Linux; \`Personas.app\` on macOS) and terminal launcher scripts"
+              echo "- Bundled offline \`document-printer\` (CPython 3.12 + WeasyPrint 70) on Linux and macOS"
+              echo "- Platform launcher (\`Personas\` + desktop entry on Linux; \`Personas.app\` on macOS; \`Personas.cmd\` on Windows)"
               echo ""
               echo "### SHA-256 Checksums"
               echo '```'
@@ -311,12 +396,13 @@ jobs:
               echo ""
               echo "Each archive includes:"
               echo "- \`personas-desktop\` (Persona Studio GUI), \`ai-personas\`, \`personas-auth\`, \`personas-provider\`, and \`personas-session\`"
-              echo "- Bundled offline \`document-printer\` (CPython 3.12 + WeasyPrint 70)"
-              echo "- Platform launcher (\`Personas\` + desktop entry on Linux; \`Personas.app\` on macOS) and terminal launcher scripts"
+              echo "- Bundled offline \`document-printer\` (CPython 3.12 + WeasyPrint 70) on Linux and macOS"
+              echo "- Platform launcher (\`Personas\` + desktop entry on Linux; \`Personas.app\` on macOS; \`Personas.cmd\` on Windows)"
               echo ""
               echo "### Quick Usage"
               echo "- **Linux (\`x86_64\` / \`aarch64\`)**: unpack and run \`./ai-personas-linux-<arch>/Personas\`"
               echo "- **macOS (\`arm64\` / \`x86_64\`)**: unpack and open \`ai-personas-macos-<arch>/Personas.app\`"
+              echo "- **Windows (\`x86_64\`)**: extract the ZIP and run \`ai-personas-windows-x86_64\\Personas.cmd\`"
               echo ""
               echo "### SHA-256 Checksums"
               echo '```'

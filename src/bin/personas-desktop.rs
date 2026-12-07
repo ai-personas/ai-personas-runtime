@@ -1,9 +1,7 @@
 //! Native foreground UI. The existing Rust helpers own all runtime operations.
-#[cfg(unix)]
 #[path = "../desktop/mod.rs"]
 mod desktop;
 
-#[cfg(unix)]
 fn main() -> eframe::Result {
     let mut args = std::env::args_os();
     let _ = args.next();
@@ -35,10 +33,4 @@ fn main() -> eframe::Result {
         std::env::set_var("LP_NUM_THREADS", "2");
     }
     desktop::run()
-}
-
-#[cfg(not(unix))]
-fn main() {
-    eprintln!("Personas Desktop currently supports Linux and macOS.");
-    std::process::exit(1);
 }

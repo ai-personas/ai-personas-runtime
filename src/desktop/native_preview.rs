@@ -5,7 +5,6 @@ use std::{
     collections::HashMap,
     ffi::OsString,
     io::{Read, Seek, SeekFrom},
-    os::unix::{fs::PermissionsExt, process::CommandExt},
     path::{Component, Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -14,6 +13,8 @@ use std::{
     },
     time::{Duration, Instant},
 };
+#[cfg(target_os = "linux")]
+use std::os::unix::process::CommandExt;
 
 const JOB_TIMEOUT: Duration = Duration::from_secs(45);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -237,8 +238,7 @@ pub(super) fn route(extension: &str) -> Option<&'static Route> {
 }
 
 fn is_executable_file(path: &Path) -> bool {
-    std::fs::metadata(path)
-        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    ai_personas::platform::is_executable_file(path)
 }
 
 pub(super) fn executable(name: &str) -> Option<PathBuf> {
@@ -264,16 +264,15 @@ pub(super) fn executable(name: &str) -> Option<PathBuf> {
                 continue;
             }
             for candidate in candidates {
-                let path = folder.join(candidate);
-                if is_executable_file(&path) {
-                    return std::fs::canonicalize(path).ok();
+                for path in ai_personas::platform::executable_candidates(&folder, candidate) {
+                    if is_executable_file(&path) {
+                        return std::fs::canonicalize(path).ok();
+                    }
                 }
             }
         }
     }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute());
+    let home = ai_personas::platform::home_dir().filter(|p| p.is_absolute());
     if name == "kicad-cli" {
         let mut fallbacks = Vec::new();
         if let Some(h) = &home {
@@ -619,8 +618,8 @@ fn kicad_kiface_available(kiface: KiCadKiface) -> Result<(), String> {
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .stdout(log.try_clone().map_err(|e| e.to_string())?)
-            .stderr(log.try_clone().map_err(|e| e.to_string())?)
-            .process_group(0);
+            .stderr(log.try_clone().map_err(|e| e.to_string())?);
+        ai_personas::platform::configure_process_group(&mut cmd);
         if let Some(path) = std::env::var_os("PATH") {
             cmd.env("PATH", path);
         }
@@ -639,9 +638,7 @@ fn kicad_kiface_available(kiface: KiCadKiface) -> Result<(), String> {
                     std::thread::sleep(Duration::from_millis(15));
                 }
                 _ => {
-                    unsafe {
-                        libc::kill(-(child.id() as i32), libc::SIGKILL);
-                    }
+                    ai_personas::platform::kill_process_tree(&mut child);
                     let _ = child.wait();
                     break None;
                 }
@@ -722,8 +719,8 @@ fn python_module_available(module: &str) -> bool {
     .env("LC_ALL", "C")
     .stdin(Stdio::null())
     .stdout(Stdio::null())
-    .stderr(Stdio::null())
-    .process_group(0);
+    .stderr(Stdio::null());
+    ai_personas::platform::configure_process_group(&mut cmd);
     if let Some(path) = std::env::var_os("PATH") {
         cmd.env("PATH", path);
     }
@@ -740,9 +737,7 @@ fn python_module_available(module: &str) -> bool {
                 std::thread::sleep(Duration::from_millis(15));
             }
             _ => {
-                unsafe {
-                    libc::kill(-(child.id() as i32), libc::SIGKILL);
-                }
+                ai_personas::platform::kill_process_tree(&mut child);
                 let _ = child.wait();
                 break false;
             }
@@ -858,9 +853,7 @@ impl Cancellation {
         if let Some(mut child) = process.take() {
             // Retain the unreaped child while signalling its owned process group.
             // The mutex also prevents a concurrent spawn or reap from reusing its ID.
-            unsafe {
-                libc::kill(-(child.id() as i32), libc::SIGKILL);
-            }
+            ai_personas::platform::kill_process_tree(&mut child);
             let _ = child.wait();
         }
     }
@@ -905,8 +898,8 @@ fn run(
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .stdout(log.try_clone().map_err(|e| e.to_string())?)
-            .stderr(log.try_clone().map_err(|e| e.to_string())?)
-            .process_group(0);
+            .stderr(log.try_clone().map_err(|e| e.to_string())?);
+        ai_personas::platform::configure_process_group(&mut cmd);
         // For python3 -E, omit HOME so site.getusersitepackages() resolves user packages
         // (ezdxf, gerbonara, h5py, OCP, PIL) while keeping caches isolated in `folder`.
         if name == "python3" {

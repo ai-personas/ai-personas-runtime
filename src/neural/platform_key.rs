@@ -6,7 +6,6 @@ use crate::provider::{
 };
 use std::{
     io::{Read, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -48,26 +47,29 @@ pub fn save_private_key(path: &Path, key: &str) -> Result<PathBuf> {
     let parent = path
         .parent()
         .ok_or_else(|| failure("Choose a valid path for the private key file"))?;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(parent)?;
+    crate::platform::create_private_dir_all(parent)?;
     let tmp = parent.join(format!(
         ".key-tmp-{}-{}",
         std::process::id(),
         super::now()
     ));
-    let mut file = std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&tmp)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options.open(&tmp)?;
     file.write_all(key.as_bytes())?;
     file.write_all(b"\n")?;
     file.sync_all()?;
     drop(file);
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
     std::fs::rename(&tmp, path)?;
     Ok(path.canonicalize()?)
 }
@@ -84,15 +86,37 @@ impl FileSource {
 
     fn key(&self) -> Result<String> {
         let (_, _, json_field, _, label) = mode_constants(self.mode)?;
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&self.path)?;
+        #[cfg(not(unix))]
+        {
+            let link_meta = std::fs::symlink_metadata(&self.path)?;
+            if crate::platform::is_reparse_or_symlink(&link_meta) || !link_meta.is_file() {
+                return Err(failure("Choose a regular private key file"));
+            }
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let mut file = options.open(&self.path)?;
         let meta = file.metadata()?;
-        if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
-            return Err(failure(
-                "Choose a private key file owned by your account (permissions 0600)",
-            ));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if !meta.is_file()
+                || meta.uid() != unsafe { libc::geteuid() }
+                || meta.mode() & 0o077 != 0
+            {
+                return Err(failure(
+                    "Choose a private key file owned by your account (permissions 0600)",
+                ));
+            }
+        }
+        #[cfg(not(unix))]
+        if !meta.is_file() {
+            return Err(failure("Choose a regular private key file"));
         }
         let mut raw = String::new();
         file.read_to_string(&mut raw)?;

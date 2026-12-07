@@ -1985,6 +1985,12 @@ impl Drop for ExecutionOwner {
                 }
             }
         }
+        #[cfg(windows)]
+        {
+            if std::process::id() == self.acquiring_pid {
+                crate::platform::unlock_file(&self._file);
+            }
+        }
     }
 }
 
@@ -2048,17 +2054,48 @@ impl ExecutionOwner {
         Ok(Some(owner))
     }
 
+    #[cfg(windows)]
+    fn try_acquire(database: &Path) -> Result<Option<Self>> {
+        let parent = database
+            .parent()
+            .ok_or_else(|| StoreError::InsecurePath(database.into()))?;
+        let path = parent.join("execution.lock");
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if crate::platform::is_reparse_or_symlink(&meta) || !meta.is_file() {
+                return Err(StoreError::InsecurePath(path));
+            }
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        if !file.metadata()?.is_file() {
+            return Err(StoreError::InsecurePath(path));
+        }
+        if !crate::platform::try_lock_exclusive(&file)? {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            _file: file,
+            acquiring_pid: std::process::id(),
+            database: database.to_path_buf(),
+        }))
+    }
+
     #[cfg(not(any(
         target_os = "linux",
         target_os = "macos",
         target_os = "freebsd",
         target_os = "openbsd",
         target_os = "netbsd",
-        target_os = "dragonfly"
+        target_os = "dragonfly",
+        windows
     )))]
     fn try_acquire(_database: &Path) -> Result<Option<Self>> {
         Err(StoreError::Unsupported(
-            "execution ownership requires supported Linux, macOS, or BSD flock",
+            "execution ownership requires supported Linux, macOS, Windows, or BSD file locking",
         ))
     }
 }

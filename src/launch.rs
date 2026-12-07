@@ -31,10 +31,8 @@ pub use feedback::{feedback, FeedbackInput};
 #[path = "launch/questions.rs"]
 mod question_commands;
 pub use question_commands::{answer_question, shared_questions, shared_questions_at, QuestionAnswerInput};
-#[cfg(unix)]
 #[path = "launch/native.rs"]
 mod native;
-#[cfg(unix)]
 pub use native::{native_continue_delegation, native_run, NativeInput};
 #[path = "launch/migration.rs"]
 mod migration;

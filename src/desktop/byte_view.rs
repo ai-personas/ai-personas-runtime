@@ -1,6 +1,6 @@
 use super::{input, theme};
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, RichText, Stroke, Ui};
-use std::{fmt::Write, fs::File, os::unix::fs::MetadataExt, sync::Arc};
+use std::{fmt::Write, fs::File, sync::Arc};
 
 const PAGE_BYTES: u64 = 4096;
 const WINDOW_4K: usize = 4096;
@@ -263,7 +263,7 @@ impl Page {
     pub fn read(file: Arc<File>, index: u64) -> Result<Self, String> {
         let meta = file.metadata().map_err(|e| e.to_string())?;
         let length = meta.len();
-        let file_key = (meta.dev(), meta.ino(), length);
+        let file_key = ai_personas::platform::file_identity_key(&meta);
         let index = index.min(length.saturating_sub(1) / PAGE_BYTES);
         let offset = index.saturating_mul(PAGE_BYTES);
         let bytes = input::read_at(&file, offset, WINDOW_16K + 4)?;

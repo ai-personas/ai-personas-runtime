@@ -250,14 +250,11 @@ pub async fn install(
     let mut db = store::Store::open(root)?;
     let local = operator_file
         .map(|path| -> Result<Vec<u8>> {
-            use std::{io::Read, os::unix::fs::OpenOptionsExt};
+            use std::io::Read;
             if call.is_some() || input.source.is_some() {
                 return Err(failure("Choose one operator file or one retained source"));
             }
-            let mut file = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(path)?;
+            let mut file = crate::platform::open_nonblocking_read(path)?;
             if !file.metadata()?.is_file() {
                 return Err(failure("Choose a regular program file"));
             }

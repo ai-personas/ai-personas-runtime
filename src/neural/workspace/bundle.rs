@@ -1,16 +1,14 @@
 //! Capture a persona-selected tree as reviewable bytes, not an automatic issue.
 //! Every file is read through an anchored descriptor. The manifest describes
 //! the bytes actually read, not a simultaneous snapshot of a changing project.
-use super::{directory_entries, open_relative};
+use super::{directory_entries, open_relative, open_root_dir};
 use crate::neural::{failure, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::File,
     io::{Cursor, Read, Write},
-    os::unix::fs::PermissionsExt,
     path::Path,
 };
 
@@ -76,7 +74,7 @@ pub(crate) fn capture(
     mut stopped: impl FnMut() -> bool,
 ) -> Result<Capture> {
     input.validate()?;
-    let root = File::open(root)?;
+    let root = open_root_dir(root)?;
     let explicit_paths: BTreeSet<String> = input.paths.into_iter().collect();
     let mut pending = explicit_paths.clone();
     let mut exclusions: BTreeSet<String> = input.exclude.into_iter().collect();
@@ -151,14 +149,21 @@ pub(crate) fn capture(
                 )));
             }
         }
-        let options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated)
-            .last_modified_time(zip::DateTime::default())
-            .unix_permissions(if metadata.permissions().mode() & 0o111 != 0 {
+        #[cfg(unix)]
+        let unix_mode = {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o111 != 0 {
                 0o755
             } else {
                 0o644
-            })
+            }
+        };
+        #[cfg(not(unix))]
+        let unix_mode = 0o644;
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .last_modified_time(zip::DateTime::default())
+            .unix_permissions(unix_mode)
             .large_file(metadata.len() >= u32::MAX as u64);
         zip.start_file(&name, options)?;
         let mut hash = Sha256::new();

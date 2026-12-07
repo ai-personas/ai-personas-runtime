@@ -1,5 +1,4 @@
 //! Machine boundary for a later dialogue. No interactive shell or credential input.
-#[cfg(unix)]
 mod cli {
     use ai_personas::{auth::onboarding as backend, provider::Cancellation};
     use clap::{error::ErrorKind, Parser, Subcommand};
@@ -107,6 +106,7 @@ mod cli {
     fn value(v: impl Serialize) -> backend::Result<Value> {
         serde_json::to_value(v).map_err(|_| backend::Code::InvalidState)
     }
+    #[cfg(unix)]
     async fn next_signal(
         sigint: &mut Option<tokio::signal::unix::Signal>,
         sigterm: &mut Option<tokio::signal::unix::Signal>,
@@ -129,6 +129,11 @@ mod cli {
                 130
             }
         }
+    }
+    #[cfg(not(unix))]
+    async fn next_signal() -> i32 {
+        let _ = tokio::signal::ctrl_c().await;
+        130
     }
     async fn cancelled_watch(rx: &mut tokio::sync::watch::Receiver<bool>) {
         loop {
@@ -255,12 +260,13 @@ mod cli {
                 return 2;
             }
         };
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut sigint = signal(SignalKind::interrupt()).ok();
-        let mut sigterm = signal(SignalKind::terminate()).ok();
         let cancellation = Cancellation::default();
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        #[cfg(unix)]
         let result = {
+            use tokio::signal::unix::{signal, SignalKind};
+            let mut sigint = signal(SignalKind::interrupt()).ok();
+            let mut sigterm = signal(SignalKind::terminate()).ok();
             let running = run(cli, cancellation.clone(), cancel_rx);
             tokio::pin!(running);
             tokio::select! {
@@ -271,6 +277,24 @@ mod cli {
                     tokio::select! {
                         biased;
                         code = next_signal(&mut sigint, &mut sigterm) => return code,
+                        result = &mut running => result,
+                    }
+                }
+                result = &mut running => result,
+            }
+        };
+        #[cfg(not(unix))]
+        let result = {
+            let running = run(cli, cancellation.clone(), cancel_rx);
+            tokio::pin!(running);
+            tokio::select! {
+                biased;
+                _ = next_signal() => {
+                    cancellation.cancel();
+                    let _ = cancel_tx.send_replace(true);
+                    tokio::select! {
+                        biased;
+                        code = next_signal() => return code,
                         result = &mut running => result,
                     }
                 }
@@ -295,15 +319,7 @@ mod cli {
         }
     }
 }
-#[cfg(unix)]
 #[tokio::main]
 async fn main() {
     std::process::exit(cli::main().await);
-}
-#[cfg(not(unix))]
-fn main() {
-    eprintln!(
-        "{{\"status\":\"error\",\"code\":\"platform_unsupported\",\"automatic_retry\":false}}"
-    );
-    std::process::exit(1);
 }

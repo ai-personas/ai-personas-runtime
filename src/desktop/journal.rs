@@ -5,16 +5,25 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::CString,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
-    os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
-    },
     path::{Path, PathBuf},
     time::SystemTime,
 };
+#[cfg(unix)]
+use std::{
+    ffi::CString,
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
+};
+
+#[cfg(unix)]
+type DirHandle = File;
+
+#[cfg(not(unix))]
+struct DirHandle(PathBuf);
 
 pub type Result<T> = std::result::Result<T, String>;
 pub const HELPERS: [&str; 4] = [
@@ -225,23 +234,29 @@ pub fn decode(bytes: &[u8]) -> Result<Value> {
 pub struct Journal {
     pub root: PathBuf,
     pub read_only: bool,
-    directory: File,
+    directory: DirHandle,
     _lock: File,
     pub data: Progress,
 }
 impl Journal {
     pub fn open(path: &Path) -> Result<Self> {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(path)
-            .map_err(io)?;
+        ai_personas::platform::create_private_dir_all(path).map_err(io)?;
         let root = fs::canonicalize(path).map_err(io)?;
+        #[cfg(unix)]
         let directory = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW)
             .open(&root)
             .map_err(io)?;
+        #[cfg(not(unix))]
+        let directory = {
+            let meta = fs::symlink_metadata(&root).map_err(io)?;
+            require(
+                meta.is_dir() && !ai_personas::platform::is_reparse_or_symlink(&meta),
+                "Progress folder must be a regular directory.",
+            )?;
+            DirHandle(root.clone())
+        };
         let names = || -> Result<Vec<String>> {
             fs::read_dir(&root)
                 .map_err(io)?
@@ -254,7 +269,7 @@ impl Journal {
         let before = names()?;
         require(before.iter().any(|s|s=="progress.json"||s=="interaction.lock") || before.iter().all(|s|s=="personas-account.json.lock"),
             "This folder contains retained files but no progress journal. Choose the original progress folder or a new empty folder.")?;
-        let lock = Self::open_at(&directory, "interaction.lock", libc::O_RDWR | libc::O_CREAT)?;
+        let lock = Self::open_rw(&directory, "interaction.lock", true)?;
         let read_only = !Self::try_lock(&lock)?;
         Self::same_file(&directory, "interaction.lock", &lock)?;
         let mut j = Self {
@@ -281,7 +296,7 @@ impl Journal {
                     .into_owned();
                 require(matches!(name.as_str(),"interaction.lock"|"personas-account.json.lock"),
                     "Progress is missing, but retained files exist. Choose the original progress folder or a new empty folder.")?;
-                let f = Self::open_at(&j.directory, &name, libc::O_RDWR)?;
+                let f = Self::open_rw(&j.directory, &name, false)?;
                 require(
                     f.metadata().map_err(io)?.len() == 0,
                     "A retained lock is not empty. Progress was not reset.",
@@ -296,6 +311,7 @@ impl Journal {
         }
         Ok(j)
     }
+    #[cfg(unix)]
     fn open_at(dir: &File, name: &str, flags: i32) -> Result<File> {
         require(
             !name.contains('/') && name != "." && name != "..",
@@ -308,7 +324,7 @@ impl Journal {
                 dir.as_raw_fd(),
                 name.as_ptr(),
                 flags | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-                0o600,
+                0o600 as libc::c_uint,
             )
         };
         if fd < 0 {
@@ -322,19 +338,66 @@ impl Journal {
         )?;
         Ok(file)
     }
+    fn open_ro(dir: &DirHandle, name: &str) -> Result<File> {
+        #[cfg(unix)]
+        {
+            Self::open_at(dir, name, libc::O_RDONLY)
+        }
+        #[cfg(not(unix))]
+        {
+            require(
+                !name.contains(['/', '\\', '\0']) && name != "." && name != "..",
+                "Invalid journal filename.",
+            )?;
+            let path = dir.0.join(name);
+            let meta = fs::symlink_metadata(&path).map_err(io)?;
+            require(
+                meta.is_file() && !ai_personas::platform::is_reparse_or_symlink(&meta),
+                "Journal entries must be regular files.",
+            )?;
+            File::open(&path).map_err(io)
+        }
+    }
+    fn open_rw(dir: &DirHandle, name: &str, create: bool) -> Result<File> {
+        #[cfg(unix)]
+        {
+            let flags = if create {
+                libc::O_RDWR | libc::O_CREAT
+            } else {
+                libc::O_RDWR
+            };
+            Self::open_at(dir, name, flags)
+        }
+        #[cfg(not(unix))]
+        {
+            require(
+                !name.contains(['/', '\\', '\0']) && name != "." && name != "..",
+                "Invalid journal filename.",
+            )?;
+            let path = dir.0.join(name);
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                require(
+                    meta.is_file() && !ai_personas::platform::is_reparse_or_symlink(&meta),
+                    "Journal entries must be regular files.",
+                )?;
+            }
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(create)
+                .truncate(false)
+                .open(&path)
+                .map_err(io)?;
+            let meta = file.metadata().map_err(io)?;
+            require(meta.is_file(), "Journal entries must be regular files.")?;
+            Ok(file)
+        }
+    }
     fn lock(file: &File) -> Result<()> {
         require(Self::try_lock(file)?, "This progress folder is in use by another launcher.")
     }
     fn try_lock(file: &File) -> Result<bool> {
-        // SAFETY: live file; nonblocking advisory lock shared with terminal UI.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::WouldBlock {
-                return Ok(false);
-            }
-            return Err(io(error));
-        }
-        Ok(true)
+        ai_personas::platform::try_lock_exclusive(file).map_err(io)
     }
     pub fn reload(&mut self) -> Result<()> {
         let raw = self.read("progress.json")?.ok_or("The workspace progress journal is missing.")?;
@@ -347,15 +410,21 @@ impl Journal {
         self.data = data;
         Ok(())
     }
-    fn same_file(dir: &File, name: &str, file: &File) -> Result<()> {
-        let linked = Self::open_at(dir, name, libc::O_RDONLY)?
-            .metadata()
-            .map_err(io)?;
-        let held = file.metadata().map_err(io)?;
-        require(
-            linked.dev() == held.dev() && linked.ino() == held.ino(),
-            "The journal lock changed while opening it. Retry.",
-        )
+    fn same_file(dir: &DirHandle, name: &str, file: &File) -> Result<()> {
+        #[cfg(unix)]
+        {
+            let linked = Self::open_ro(dir, name)?.metadata().map_err(io)?;
+            let held = file.metadata().map_err(io)?;
+            require(
+                linked.dev() == held.dev() && linked.ino() == held.ino(),
+                "The journal lock changed while opening it. Retry.",
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (dir, name, file);
+            Ok(())
+        }
     }
     pub fn read(&self, name: &str) -> Result<Option<Vec<u8>>> {
         // Determine absence without treating permission errors as missing state.
@@ -364,7 +433,7 @@ impl Journal {
             Err(e) => return Err(io(e)),
             _ => {}
         }
-        let mut f = Self::open_at(&self.directory, name, libc::O_RDONLY)?;
+        let mut f = Self::open_ro(&self.directory, name)?;
         let mut bytes = vec![];
         f.read_to_end(&mut bytes).map_err(io)?;
         Ok(Some(bytes))
@@ -377,38 +446,67 @@ impl Journal {
     fn write_bytes(&self, name: &str, bytes: &[u8]) -> Result<()> {
         require(!self.read_only, "This window is viewing progress. The other launcher owns workspace controls.")?;
         require(
-            !name.contains('/') && name != "." && name != "..",
+            !name.contains(['/', '\\', '\0']) && name != "." && name != "..",
             "Invalid journal filename.",
         )?;
         let temp = id("write")?;
-        let mut f = Self::open_at(
-            &self.directory,
-            &temp,
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
-        )?;
-        let temp_c = CString::new(temp.as_str()).unwrap();
-        let name_c = CString::new(name).map_err(|_| "Invalid journal filename.".to_owned())?;
-        let result = (|| {
-            f.write_all(bytes).map_err(io)?;
-            f.sync_all().map_err(io)?;
-            // SAFETY: both names are relative to the held directory descriptor.
-            if unsafe {
-                libc::renameat(
-                    self.directory.as_raw_fd(),
-                    temp_c.as_ptr(),
-                    self.directory.as_raw_fd(),
-                    name_c.as_ptr(),
-                )
-            } < 0
-            {
-                return Err(io(std::io::Error::last_os_error()));
+        #[cfg(unix)]
+        {
+            let mut f = Self::open_at(
+                &self.directory,
+                &temp,
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+            )?;
+            let temp_c = CString::new(temp.as_str()).unwrap();
+            let name_c = CString::new(name).map_err(|_| "Invalid journal filename.".to_owned())?;
+            let result = (|| {
+                f.write_all(bytes).map_err(io)?;
+                f.sync_all().map_err(io)?;
+                // SAFETY: both names are relative to the held directory descriptor.
+                if unsafe {
+                    libc::renameat(
+                        self.directory.as_raw_fd(),
+                        temp_c.as_ptr(),
+                        self.directory.as_raw_fd(),
+                        name_c.as_ptr(),
+                    )
+                } < 0
+                {
+                    return Err(io(std::io::Error::last_os_error()));
+                }
+                self.directory.sync_all().map_err(io)
+            })();
+            if result.is_err() {
+                unsafe { libc::unlinkat(self.directory.as_raw_fd(), temp_c.as_ptr(), 0) };
             }
-            self.directory.sync_all().map_err(io)
-        })();
-        if result.is_err() {
-            unsafe { libc::unlinkat(self.directory.as_raw_fd(), temp_c.as_ptr(), 0) };
+            result
         }
-        result
+        #[cfg(not(unix))]
+        {
+            let temp_path = self.directory.0.join(&temp);
+            let target_path = self.directory.0.join(name);
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)
+                .map_err(io)?;
+            let result = (|| {
+                f.write_all(bytes).map_err(io)?;
+                f.sync_all().map_err(io)?;
+                drop(f);
+                if let Ok(meta) = fs::symlink_metadata(&target_path) {
+                    require(
+                        !ai_personas::platform::is_reparse_or_symlink(&meta),
+                        "Journal entries must be regular files.",
+                    )?;
+                }
+                fs::rename(&temp_path, &target_path).map_err(io)
+            })();
+            if result.is_err() {
+                let _ = fs::remove_file(&temp_path);
+            }
+            result
+        }
     }
     pub fn save(&self) -> Result<()> {
         self.data.validate()?;
@@ -467,8 +565,8 @@ pub fn candidates() -> Vec<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|p| Path::new(p).is_absolute()) {
         paths.push(PathBuf::from(xdg).join("ai-personas-launcher"));
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        paths.push(PathBuf::from(home).join(".local/state/ai-personas-launcher"));
+    if let Some(home) = ai_personas::platform::home_dir() {
+        paths.push(home.join(".local/state/ai-personas-launcher"));
     }
     let mut seen = BTreeSet::new();
     paths.retain(|p| seen.insert(fs::canonicalize(p).unwrap_or_else(|_| p.clone())));
@@ -496,8 +594,8 @@ pub fn discover(current: &Path) -> Vec<SavedWorkspace> {
     if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|p| Path::new(p).is_absolute()) {
         state_dirs.push(PathBuf::from(xdg));
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        state_dirs.push(PathBuf::from(home).join(".local/state"));
+    if let Some(home) = ai_personas::platform::home_dir() {
+        state_dirs.push(home.join(".local/state"));
     }
     for parent in state_dirs {
         if let Ok(entries) = fs::read_dir(parent) {
@@ -532,12 +630,15 @@ pub fn discover(current: &Path) -> Vec<SavedWorkspace> {
             issue: None,
         };
         let read = || -> Result<Progress> {
+            #[cfg(unix)]
             let directory = OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW)
                 .open(&item.root)
                 .map_err(io)?;
-            let mut file = Journal::open_at(&directory, "progress.json", libc::O_RDONLY)?;
+            #[cfg(not(unix))]
+            let directory = DirHandle(item.root.clone());
+            let mut file = Journal::open_ro(&directory, "progress.json")?;
             let mut raw = vec![];
             file.read_to_end(&mut raw).map_err(io)?;
             let p: Progress = serde_json::from_value(decode(&raw)?).map_err(|_| {

@@ -98,8 +98,7 @@ pub fn codex_account(
     let host_home = std::fs::canonicalize(host_home).map_err(|_| Code::CredentialUnavailable)?;
     // A first Codex sign-in may create its selected home; status never does.
     if login.is_some() {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(codex_home)
+        crate::platform::create_private_dir_all(codex_home)
             .map_err(|_| Code::CredentialUnavailable)?;
     }
     let codex_home = std::fs::canonicalize(codex_home).map_err(|_| Code::CredentialUnavailable)?;
@@ -199,7 +198,6 @@ pub fn catalogue_codex_cancellable(
 
 /// Bind fresh settings to the selected Codex login without exporting credentials.
 /// This performs authentication only; model capability remains unverified.
-#[cfg(unix)]
 pub fn configure_codex(
     executable: &std::path::Path,
     host_home: &std::path::Path,
@@ -217,7 +215,6 @@ pub fn configure_codex(
     )
 }
 
-#[cfg(unix)]
 pub fn configure_codex_cancellable(
     executable: &std::path::Path,
     host_home: &std::path::Path,

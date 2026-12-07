@@ -2,7 +2,6 @@
 //! A progress file is never part of an archive, decision, prompt or wake event.
 use serde::{Deserialize, Serialize};
 use std::fs::File;
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -29,12 +28,26 @@ fn address(root: &Path, call: &str) -> PathBuf {
     ))
 }
 
+#[cfg(not(unix))]
+fn lock_address(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
 pub fn read(root: &Path, call: &str) -> Option<Progress> {
-    let file = File::open(address(root, call)).ok()?;
+    let path = address(root, call);
+    let file = File::open(&path).ok()?;
     let mut progress: Progress = serde_json::from_reader(&file).ok()?;
+    #[cfg(unix)]
+    let owned = session::locked_by_owner(&file).unwrap_or(false);
+    #[cfg(not(unix))]
+    let owned = File::open(lock_address(&path))
+        .ok()
+        .and_then(|lock| session::locked_by_owner(&lock).ok())
+        .unwrap_or(false);
     if progress.reply_draft.is_some()
-        && (progress.invocation.as_deref() != Some(call)
-            || !session::locked_by_owner(&file).unwrap_or(false))
+        && (progress.invocation.as_deref() != Some(call) || !owned)
     {
         progress.reply_draft = None;
     }
@@ -42,7 +55,10 @@ pub fn read(root: &Path, call: &str) -> Option<Progress> {
 }
 
 pub(super) fn remove(root: &Path, call: &str) {
-    let _ = std::fs::remove_file(address(root, call));
+    let path = address(root, call);
+    let _ = std::fs::remove_file(&path);
+    #[cfg(not(unix))]
+    let _ = std::fs::remove_file(lock_address(&path));
 }
 
 mod message_receipt;
@@ -110,7 +126,9 @@ impl Publisher {
             reply_draft: draft,
         };
         // An unavailable display must never interrupt an authorized call.
+        #[cfg(unix)]
         if let Ok(mut file) = tempfile::NamedTempFile::new_in(self.path.parent().unwrap()) {
+            use std::os::fd::AsRawFd;
             let has_draft = progress.reply_draft.is_some();
             if has_draft
                 && unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0
@@ -125,11 +143,48 @@ impl Publisher {
                 }
             }
         }
+        #[cfg(not(unix))]
+        {
+            let has_draft = progress.reply_draft.is_some();
+            let lock_file = if has_draft {
+                if self.owner.is_none() {
+                    let Ok(f) = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create(true)
+                        .truncate(false)
+                        .open(lock_address(&self.path))
+                    else {
+                        return;
+                    };
+                    if !crate::platform::try_lock_exclusive(&f).unwrap_or(false) {
+                        return;
+                    }
+                    Some(f)
+                } else {
+                    self.owner.take()
+                }
+            } else {
+                None
+            };
+            if let Ok(mut file) = tempfile::NamedTempFile::new_in(self.path.parent().unwrap()) {
+                if serde_json::to_writer(&mut file, &progress).is_ok()
+                    && file.persist(&self.path).is_ok()
+                {
+                    self.owner = lock_file;
+                    self.published = progress;
+                    self.revision = revision;
+                }
+            }
+        }
     }
 }
 
 impl Drop for Publisher {
     fn drop(&mut self) {
+        self.owner = None;
         let _ = std::fs::remove_file(&self.path);
+        #[cfg(not(unix))]
+        let _ = std::fs::remove_file(lock_address(&self.path));
     }
 }

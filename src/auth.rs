@@ -28,24 +28,16 @@ macro_rules! opaque_debug {
     )+};
 }
 
-#[cfg(unix)]
 pub(crate) mod codex_adapter;
-#[cfg(unix)]
 pub use codex_adapter::{
     catalogue_codex, catalogue_codex_cancellable, codex_account, codex_account_snapshot,
     configure_codex, configure_codex_cancellable, CodexModelCatalogue,
 };
-#[cfg(unix)]
 pub use codex_jsonrpc::{CodexEffortChoice, CodexModelChoice};
-#[cfg(unix)]
 pub(crate) mod codex_jsonrpc;
-#[cfg(unix)]
 mod vault;
-#[cfg(unix)]
 pub use vault::{LockedVault, Vault};
-#[cfg(unix)]
 pub(crate) mod native;
-#[cfg(unix)]
 pub mod onboarding;
 
 /// Fixed production issuer; JWKS provisioning is a trusted injection boundary.
@@ -968,7 +960,6 @@ pub struct CredentialRecord {
     // One-use authority minted only after verifying an authorization response.
     // Loading protected bytes never reconstructs this authority.
     verified_authorization: std::sync::atomic::AtomicBool,
-    #[cfg(unix)]
     source: std::sync::Mutex<Option<vault::RecordSource>>,
 }
 
@@ -992,7 +983,6 @@ impl CredentialRecord {
         Self {
             data,
             verified_authorization: std::sync::atomic::AtomicBool::new(verified_authorization),
-            #[cfg(unix)]
             source: std::sync::Mutex::new(None),
         }
     }
@@ -1034,7 +1024,6 @@ impl CredentialRecord {
         if self.data.refresh_uncertain.is_some() {
             return Err(AuthError::State);
         }
-        #[cfg(unix)]
         if let Some(source) = self.source.lock().map_err(|_| AuthError::Vault)?.as_ref() {
             source.check(&self.data)?;
         }

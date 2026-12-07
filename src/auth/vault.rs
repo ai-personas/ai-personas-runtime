@@ -12,40 +12,71 @@ use super::{
     StoredCredential, StoredRegistration, TokenTransport, RESOURCE,
 };
 use std::{
-    ffi::{CStr, CString},
     fmt,
     fs::{self, File, Metadata},
     io::{self, Read, Write},
+    path::{Path, PathBuf},
+};
+#[cfg(unix)]
+use std::{
+    ffi::{CStr, CString},
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::{
             ffi::OsStrExt,
-            fs::{DirBuilderExt, MetadataExt},
+            fs::MetadataExt,
         },
     },
-    path::{Component, Path, PathBuf},
+    path::Component,
 };
 
+#[cfg(unix)]
+type DirHandle = File;
+#[cfg(unix)]
+type EntryName = CString;
+#[cfg(unix)]
+type EntryRef = CStr;
+
+#[cfg(not(unix))]
+struct DirHandle(PathBuf);
+#[cfg(not(unix))]
+impl DirHandle {
+    fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self(self.0.clone()))
+    }
+    fn sync_all(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+#[cfg(not(unix))]
+type EntryName = String;
+#[cfg(not(unix))]
+type EntryRef = str;
+
 const HOST_NAME: &str = ".personas-host-id";
-const HOST_FILE: &CStr = c".personas-host-id";
+#[cfg(unix)]
+const HOST_FILE: &EntryRef = c".personas-host-id";
+#[cfg(not(unix))]
+const HOST_FILE: &EntryRef = HOST_NAME;
 const LOCK_SUFFIX: &str = ".lock";
 const REGISTRATION_SUFFIX: &str = ".registration";
 const REFRESH_SUFFIX: &str = ".refresh";
 const ONBOARDING_SUFFIX: &str = ".onboarding";
 const TEMP_PREFIX: &str = ".personas-tmp-";
+#[cfg(unix)]
 const READ_FLAGS: libc::c_int =
     libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
 
 pub struct Vault {
-    directory: File,
-    name: CString,
+    directory: DirHandle,
+    name: EntryName,
 }
 
 /// Owns both the anchored directory and the exclusive account lock. Dropping
 /// the guard closes the lock descriptor. No credential read API exists on Vault.
 pub struct LockedVault {
-    directory: File,
-    name: CString,
+    directory: DirHandle,
+    name: EntryName,
     _lock: File,
 }
 
@@ -54,8 +85,8 @@ opaque_debug!(Vault, LockedVault);
 // A saved or loaded handle must consult the anchored vault before handing off.
 // This also revokes handles loaded before a failed refresh or a replacement.
 pub(super) struct RecordSource {
-    directory: File,
-    name: CString,
+    directory: DirHandle,
+    name: EntryName,
 }
 
 impl RecordSource {
@@ -91,53 +122,104 @@ impl Vault {
     }
 
     fn open_canonical(path: &Path) -> Result<Self, AuthError> {
-        let name = path.file_name().ok_or(AuthError::Vault)?.as_bytes();
-        // These names are occupied by the vault's actual transaction sidecars.
-        if name.is_empty()
-            || name == HOST_NAME.as_bytes()
-            || name.ends_with(LOCK_SUFFIX.as_bytes())
-            || name.ends_with(REGISTRATION_SUFFIX.as_bytes())
-            || name.ends_with(REFRESH_SUFFIX.as_bytes())
-            || name.ends_with(ONBOARDING_SUFFIX.as_bytes())
-            || name.starts_with(TEMP_PREFIX.as_bytes())
-        {
-            return Err(AuthError::Vault);
-        }
-        let name = CString::new(name).map_err(|_| AuthError::Vault)?;
+        #[cfg(unix)]
+        let name = {
+            let bytes = path.file_name().ok_or(AuthError::Vault)?.as_bytes();
+            // These names are occupied by the vault's actual transaction sidecars.
+            if bytes.is_empty()
+                || bytes == HOST_NAME.as_bytes()
+                || bytes.ends_with(LOCK_SUFFIX.as_bytes())
+                || bytes.ends_with(REGISTRATION_SUFFIX.as_bytes())
+                || bytes.ends_with(REFRESH_SUFFIX.as_bytes())
+                || bytes.ends_with(ONBOARDING_SUFFIX.as_bytes())
+                || bytes.starts_with(TEMP_PREFIX.as_bytes())
+            {
+                return Err(AuthError::Vault);
+            }
+            CString::new(bytes).map_err(|_| AuthError::Vault)?
+        };
+        #[cfg(not(unix))]
+        let name = {
+            let s = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or(AuthError::Vault)?;
+            if s.is_empty()
+                || s == HOST_NAME
+                || s.ends_with(LOCK_SUFFIX)
+                || s.ends_with(REGISTRATION_SUFFIX)
+                || s.ends_with(REFRESH_SUFFIX)
+                || s.ends_with(ONBOARDING_SUFFIX)
+                || s.starts_with(TEMP_PREFIX)
+                || s.contains(['/', '\\', '\0'])
+            {
+                return Err(AuthError::Vault);
+            }
+            s.to_owned()
+        };
         let directory = open_parent_checked(path.parent().ok_or(AuthError::Vault)?)?;
         drop(open_optional(&directory, &name)?);
         Ok(Self { directory, name })
     }
 
-    /// Nonblocking exclusive flock. Busy is returned immediately on contention.
+    /// Nonblocking exclusive lock. Busy is returned immediately on contention.
     pub fn lock(&self) -> Result<LockedVault, AuthError> {
         let directory = self.directory.try_clone().map_err(|_| AuthError::Vault)?;
-        let mut lock_name = self.name.as_bytes().to_vec();
-        lock_name.extend_from_slice(LOCK_SUFFIX.as_bytes());
-        let lock_name = CString::new(lock_name).map_err(|_| AuthError::Vault)?;
-        let lock = open_at(
-            &directory,
-            &lock_name,
-            libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-            0o600,
-        )
-        .map_err(|_| AuthError::Vault)?;
-        check_file(&lock)?;
-        // SAFETY: the live File owns a valid descriptor; flock retains no pointer.
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            let error = io::Error::last_os_error();
-            return Err(if error.kind() == io::ErrorKind::WouldBlock {
-                AuthError::Busy
-            } else {
-                AuthError::Vault
-            });
-        }
-        let metadata = check_file(&lock)?;
-        let linked = open_optional(&directory, &lock_name)?.ok_or(AuthError::Vault)?;
-        let linked_metadata = check_file(&linked)?;
-        if metadata.dev() != linked_metadata.dev() || metadata.ino() != linked_metadata.ino() {
-            return Err(AuthError::Vault);
-        }
+        let lock_name = suffixed_name(&self.name, LOCK_SUFFIX)?;
+        #[cfg(unix)]
+        let lock = {
+            let lock = open_at(
+                &directory,
+                &lock_name,
+                libc::O_RDWR
+                    | libc::O_CREAT
+                    | libc::O_CLOEXEC
+                    | libc::O_NOFOLLOW
+                    | libc::O_NONBLOCK,
+                0o600,
+            )
+            .map_err(|_| AuthError::Vault)?;
+            check_file(&lock)?;
+            // SAFETY: the live File owns a valid descriptor; flock retains no pointer.
+            if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                let error = io::Error::last_os_error();
+                return Err(if error.kind() == io::ErrorKind::WouldBlock {
+                    AuthError::Busy
+                } else {
+                    AuthError::Vault
+                });
+            }
+            let metadata = check_file(&lock)?;
+            let linked = open_optional(&directory, &lock_name)?.ok_or(AuthError::Vault)?;
+            let linked_metadata = check_file(&linked)?;
+            if metadata.dev() != linked_metadata.dev() || metadata.ino() != linked_metadata.ino() {
+                return Err(AuthError::Vault);
+            }
+            lock
+        };
+        #[cfg(not(unix))]
+        let lock = {
+            let lock_path = directory.0.join(&lock_name);
+            if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+                if crate::platform::is_reparse_or_symlink(&meta) || !meta.is_file() {
+                    return Err(AuthError::Vault);
+                }
+            }
+            let lock = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+                .map_err(|_| AuthError::Vault)?;
+            check_file(&lock)?;
+            match crate::platform::try_lock_exclusive(&lock) {
+                Ok(true) => {}
+                Ok(false) => return Err(AuthError::Busy),
+                Err(_) => return Err(AuthError::Vault),
+            }
+            lock
+        };
         Ok(LockedVault {
             directory,
             name: self.name.clone(),
@@ -169,10 +251,8 @@ impl LockedVault {
         Staged::stage(&self.directory, bytes)?.replace(&name)
     }
 
-    fn onboarding_name(&self) -> Result<CString, AuthError> {
-        let mut name = self.name.as_bytes().to_vec();
-        name.extend_from_slice(ONBOARDING_SUFFIX.as_bytes());
-        CString::new(name).map_err(|_| AuthError::Vault)
+    fn onboarding_name(&self) -> Result<EntryName, AuthError> {
+        suffixed_name(&self.name, ONBOARDING_SUFFIX)
     }
 
     fn record_source(&self) -> Result<RecordSource, AuthError> {
@@ -489,13 +569,23 @@ impl LockedVault {
     }
 }
 
-fn suffixed_name(name: &CStr, suffix: &str) -> Result<CString, AuthError> {
-    let mut bytes = name.to_bytes().to_vec();
-    bytes.extend_from_slice(suffix.as_bytes());
-    CString::new(bytes).map_err(|_| AuthError::Vault)
+fn suffixed_name(name: &EntryRef, suffix: &str) -> Result<EntryName, AuthError> {
+    #[cfg(unix)]
+    {
+        let mut bytes = name.to_bytes().to_vec();
+        bytes.extend_from_slice(suffix.as_bytes());
+        CString::new(bytes).map_err(|_| AuthError::Vault)
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(format!("{name}{suffix}"))
+    }
 }
 
-fn read_credential(directory: &File, name: &CStr) -> Result<Option<StoredCredential>, AuthError> {
+fn read_credential(
+    directory: &DirHandle,
+    name: &EntryRef,
+) -> Result<Option<StoredCredential>, AuthError> {
     let Some(file) = open_optional(directory, name)? else {
         return Ok(None);
     };
@@ -505,7 +595,10 @@ fn read_credential(directory: &File, name: &CStr) -> Result<Option<StoredCredent
     Ok(Some(data))
 }
 
-fn read_recovery(directory: &File, name: &CStr) -> Result<Option<StoredCredential>, AuthError> {
+fn read_recovery(
+    directory: &DirHandle,
+    name: &EntryRef,
+) -> Result<Option<StoredCredential>, AuthError> {
     let recovery = read_credential(directory, &suffixed_name(name, REFRESH_SUFFIX)?)?;
     if recovery
         .as_ref()
@@ -516,7 +609,10 @@ fn read_recovery(directory: &File, name: &CStr) -> Result<Option<StoredCredentia
     Ok(recovery)
 }
 
-fn read_effective(directory: &File, name: &CStr) -> Result<Option<StoredCredential>, AuthError> {
+fn read_effective(
+    directory: &DirHandle,
+    name: &EntryRef,
+) -> Result<Option<StoredCredential>, AuthError> {
     let current = read_credential(directory, name)?;
     if current
         .as_ref()
@@ -537,8 +633,8 @@ fn read_effective(directory: &File, name: &CStr) -> Result<Option<StoredCredenti
 }
 
 fn read_pending_registration(
-    directory: &File,
-    name: &CStr,
+    directory: &DirHandle,
+    name: &EntryRef,
 ) -> Result<Option<PendingRegistration>, AuthError> {
     let name = suffixed_name(name, REGISTRATION_SUFFIX)?;
     let Some(file) = open_optional(directory, &name)? else {
@@ -550,12 +646,19 @@ fn read_pending_registration(
     Ok(Some(PendingRegistration { data }))
 }
 
-fn remove_at(directory: &File, name: &CStr) -> Result<(), AuthError> {
-    // SAFETY: the descriptor is live and the validated name is one component.
-    if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } != 0 {
-        return Err(AuthError::Vault);
+fn remove_at(directory: &DirHandle, name: &EntryRef) -> Result<(), AuthError> {
+    #[cfg(unix)]
+    {
+        // SAFETY: the descriptor is live and the validated name is one component.
+        if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+            return Err(AuthError::Vault);
+        }
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(unix))]
+    {
+        fs::remove_file(directory.0.join(name)).map_err(|_| AuthError::Vault)
+    }
 }
 
 fn canonical_path(path: &Path, create_parent: bool) -> Result<PathBuf, AuthError> {
@@ -563,7 +666,13 @@ fn canonical_path(path: &Path, create_parent: bool) -> Result<PathBuf, AuthError
         Ok(path) => Ok(path),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             // A trailing separator names a directory, not a new account file.
-            if path.as_os_str().as_bytes().last() == Some(&b'/') {
+            #[cfg(unix)]
+            let trailing_sep = path.as_os_str().as_bytes().last() == Some(&b'/');
+            #[cfg(not(unix))]
+            let trailing_sep = path
+                .to_str()
+                .is_some_and(|s| s.ends_with('/') || s.ends_with('\\'));
+            if trailing_sep {
                 return Err(AuthError::Vault);
             }
             let name = path.file_name().ok_or(AuthError::Vault)?;
@@ -572,11 +681,7 @@ fn canonical_path(path: &Path, create_parent: bool) -> Result<PathBuf, AuthError
                 .filter(|parent| !parent.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
             if create_parent {
-                fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(parent)
-                    .map_err(|_| AuthError::Vault)?;
+                crate::platform::create_private_dir_all(parent).map_err(|_| AuthError::Vault)?;
             }
             let parent = fs::canonicalize(parent).map_err(|_| AuthError::Vault)?;
             Ok(parent.join(name))
@@ -585,6 +690,7 @@ fn canonical_path(path: &Path, create_parent: bool) -> Result<PathBuf, AuthError
     }
 }
 
+#[cfg(unix)]
 fn open_at(
     directory: &File,
     name: &CStr,
@@ -608,7 +714,8 @@ fn open_at(
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
-fn open_parent_checked(parent: &Path) -> Result<File, AuthError> {
+#[cfg(unix)]
+fn open_parent_checked(parent: &Path) -> Result<DirHandle, AuthError> {
     // SAFETY: the literal is NUL terminated; open returns a new descriptor.
     let fd = unsafe {
         libc::open(
@@ -643,6 +750,17 @@ fn open_parent_checked(parent: &Path) -> Result<File, AuthError> {
     Ok(directory)
 }
 
+#[cfg(not(unix))]
+fn open_parent_checked(parent: &Path) -> Result<DirHandle, AuthError> {
+    let canon = fs::canonicalize(parent).map_err(|_| AuthError::Vault)?;
+    let meta = fs::symlink_metadata(&canon).map_err(|_| AuthError::Vault)?;
+    if !meta.is_dir() || crate::platform::is_reparse_or_symlink(&meta) {
+        return Err(AuthError::Vault);
+    }
+    Ok(DirHandle(canon))
+}
+
+#[cfg(unix)]
 fn check_directory(directory: &File) -> Result<(), AuthError> {
     let metadata = directory.metadata().map_err(|_| AuthError::Vault)?;
     if !metadata.is_dir() {
@@ -653,20 +771,49 @@ fn check_directory(directory: &File) -> Result<(), AuthError> {
 
 fn check_file(file: &File) -> Result<Metadata, AuthError> {
     let metadata = file.metadata().map_err(|_| AuthError::Vault)?;
+    #[cfg(unix)]
     if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(AuthError::Vault);
+    }
+    #[cfg(not(unix))]
+    if !metadata.is_file() {
         return Err(AuthError::Vault);
     }
     Ok(metadata)
 }
 
-fn open_optional(directory: &File, name: &CStr) -> Result<Option<File>, AuthError> {
-    match open_at(directory, name, READ_FLAGS, 0) {
-        Ok(file) => {
-            check_file(&file)?;
-            Ok(Some(file))
+fn open_optional(directory: &DirHandle, name: &EntryRef) -> Result<Option<File>, AuthError> {
+    #[cfg(unix)]
+    {
+        match open_at(directory, name, READ_FLAGS, 0) {
+            Ok(file) => {
+                check_file(&file)?;
+                Ok(Some(file))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(AuthError::Vault),
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(AuthError::Vault),
+    }
+    #[cfg(not(unix))]
+    {
+        let path = directory.0.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if crate::platform::is_reparse_or_symlink(&meta) || !meta.is_file() {
+                    return Err(AuthError::Vault);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(AuthError::Vault),
+        }
+        match File::open(&path) {
+            Ok(file) => {
+                check_file(&file)?;
+                Ok(Some(file))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(AuthError::Vault),
+        }
     }
 }
 
@@ -680,20 +827,27 @@ fn read_complete(mut file: File) -> Result<Vec<u8>, AuthError> {
     Ok(bytes)
 }
 
-fn read_host(directory: &File) -> Result<Option<String>, AuthError> {
+fn read_host(directory: &DirHandle) -> Result<Option<String>, AuthError> {
     // The portable linkat publication can briefly have two links until its
     // staging name is removed. Wait for publication to finish without accepting
     // a multiply linked credential file or imposing a retry-count quota.
     loop {
+        #[cfg(unix)]
         let file = match open_at(directory, HOST_FILE, READ_FLAGS, 0) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(AuthError::Vault),
         };
+        #[cfg(not(unix))]
+        let file = match open_optional(directory, HOST_FILE)? {
+            Some(file) => file,
+            None => return Ok(None),
+        };
         let metadata = file.metadata().map_err(|_| AuthError::Vault)?;
         if !metadata.is_file() {
             return Err(AuthError::Vault);
         }
+        #[cfg(unix)]
         if metadata.nlink() == 2 {
             std::thread::sleep(std::time::Duration::from_millis(10));
             continue;
@@ -708,36 +862,54 @@ fn read_host(directory: &File) -> Result<Option<String>, AuthError> {
 }
 
 struct Staged<'a> {
-    directory: &'a File,
-    name: CString,
+    directory: &'a DirHandle,
+    name: EntryName,
     present: bool,
 }
 
 impl<'a> Staged<'a> {
-    fn new(directory: &'a File, bytes: &[u8]) -> Result<Self, AuthError> {
+    fn new(directory: &'a DirHandle, bytes: &[u8]) -> Result<Self, AuthError> {
         Self::stage(directory, bytes)
     }
 
-    fn stage(directory: &'a File, bytes: &[u8]) -> Result<Self, AuthError> {
+    fn stage(directory: &'a DirHandle, bytes: &[u8]) -> Result<Self, AuthError> {
         loop {
             let mut random = [0_u8; 16];
             getrandom::fill(&mut random).map_err(|_| AuthError::Entropy)?;
-            let name = CString::new(format!("{TEMP_PREFIX}{}", hex::encode(random)))
-                .map_err(|_| AuthError::Vault)?;
-            let mut file = match open_at(
-                directory,
-                &name,
-                libc::O_WRONLY
-                    | libc::O_CREAT
-                    | libc::O_EXCL
-                    | libc::O_CLOEXEC
-                    | libc::O_NOFOLLOW
-                    | libc::O_NONBLOCK,
-                0o600,
-            ) {
-                Ok(file) => file,
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(_) => return Err(AuthError::Vault),
+            let raw_name = format!("{TEMP_PREFIX}{}", hex::encode(random));
+            #[cfg(unix)]
+            let (name, mut file) = {
+                let name = CString::new(raw_name).map_err(|_| AuthError::Vault)?;
+                let file = match open_at(
+                    directory,
+                    &name,
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_CLOEXEC
+                        | libc::O_NOFOLLOW
+                        | libc::O_NONBLOCK,
+                    0o600,
+                ) {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(_) => return Err(AuthError::Vault),
+                };
+                (name, file)
+            };
+            #[cfg(not(unix))]
+            let (name, mut file) = {
+                let path = directory.0.join(&raw_name);
+                let file = match fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(_) => return Err(AuthError::Vault),
+                };
+                (raw_name, file)
             };
             let pending = Self {
                 directory,
@@ -751,18 +923,32 @@ impl<'a> Staged<'a> {
         }
     }
 
-    fn replace(mut self, target: &CStr) -> Result<(), AuthError> {
-        // SAFETY: both names are single components and both descriptors are live.
-        if unsafe {
-            libc::renameat(
-                self.directory.as_raw_fd(),
-                self.name.as_ptr(),
-                self.directory.as_raw_fd(),
-                target.as_ptr(),
-            )
-        } != 0
+    fn replace(mut self, target: &EntryRef) -> Result<(), AuthError> {
+        #[cfg(unix)]
         {
-            return Err(AuthError::Vault);
+            // SAFETY: both names are single components and both descriptors are live.
+            if unsafe {
+                libc::renameat(
+                    self.directory.as_raw_fd(),
+                    self.name.as_ptr(),
+                    self.directory.as_raw_fd(),
+                    target.as_ptr(),
+                )
+            } != 0
+            {
+                return Err(AuthError::Vault);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let src = self.directory.0.join(&self.name);
+            let dst = self.directory.0.join(target);
+            if let Ok(meta) = fs::symlink_metadata(&dst) {
+                if crate::platform::is_reparse_or_symlink(&meta) {
+                    return Err(AuthError::Vault);
+                }
+            }
+            fs::rename(&src, &dst).map_err(|_| AuthError::Vault)?;
         }
         self.present = false;
         self.directory
@@ -770,43 +956,58 @@ impl<'a> Staged<'a> {
             .map_err(|_| AuthError::CommitUncertain)
     }
 
-    fn publish_new(&mut self, target: &CStr) -> Result<bool, AuthError> {
-        // Linux provides atomic no-replace rename without a transient hard link.
-        // Unsupported filesystems fail closed. Other Unix platforms use linkat.
-        #[cfg(target_os = "linux")]
-        // SAFETY: live descriptors and NUL-terminated single-component names.
-        let result = unsafe {
-            libc::renameat2(
-                self.directory.as_raw_fd(),
-                self.name.as_ptr(),
-                self.directory.as_raw_fd(),
-                target.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        };
-        #[cfg(not(target_os = "linux"))]
-        // SAFETY: live descriptors and NUL-terminated single-component names.
-        let result = unsafe {
-            libc::linkat(
-                self.directory.as_raw_fd(),
-                self.name.as_ptr(),
-                self.directory.as_raw_fd(),
-                target.as_ptr(),
-                0,
-            )
-        };
-        if result != 0 {
-            if io::Error::last_os_error().kind() == io::ErrorKind::AlreadyExists {
-                return Ok(false);
-            }
-            return Err(AuthError::Vault);
-        }
-        #[cfg(not(target_os = "linux"))]
+    fn publish_new(&mut self, target: &EntryRef) -> Result<bool, AuthError> {
+        #[cfg(unix)]
         {
-            // SAFETY: removes only this staging name from the anchored directory.
-            if unsafe { libc::unlinkat(self.directory.as_raw_fd(), self.name.as_ptr(), 0) } != 0 {
-                return Err(AuthError::CommitUncertain);
+            // Linux provides atomic no-replace rename without a transient hard link.
+            // Unsupported filesystems fail closed. Other Unix platforms use linkat.
+            #[cfg(target_os = "linux")]
+            // SAFETY: live descriptors and NUL-terminated single-component names.
+            let result = unsafe {
+                libc::renameat2(
+                    self.directory.as_raw_fd(),
+                    self.name.as_ptr(),
+                    self.directory.as_raw_fd(),
+                    target.as_ptr(),
+                    libc::RENAME_NOREPLACE,
+                )
+            };
+            #[cfg(not(target_os = "linux"))]
+            // SAFETY: live descriptors and NUL-terminated single-component names.
+            let result = unsafe {
+                libc::linkat(
+                    self.directory.as_raw_fd(),
+                    self.name.as_ptr(),
+                    self.directory.as_raw_fd(),
+                    target.as_ptr(),
+                    0,
+                )
+            };
+            if result != 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::AlreadyExists {
+                    return Ok(false);
+                }
+                return Err(AuthError::Vault);
             }
+            #[cfg(not(target_os = "linux"))]
+            {
+                // SAFETY: removes only this staging name from the anchored directory.
+                if unsafe { libc::unlinkat(self.directory.as_raw_fd(), self.name.as_ptr(), 0) } != 0
+                {
+                    return Err(AuthError::CommitUncertain);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let src = self.directory.0.join(&self.name);
+            let dst = self.directory.0.join(target);
+            match fs::hard_link(&src, &dst) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+                Err(_) => return Err(AuthError::Vault),
+            }
+            fs::remove_file(&src).map_err(|_| AuthError::CommitUncertain)?;
         }
         self.present = false;
         self.directory
@@ -819,8 +1020,11 @@ impl<'a> Staged<'a> {
 impl Drop for Staged<'_> {
     fn drop(&mut self) {
         if self.present {
+            #[cfg(unix)]
             // SAFETY: removes only our randomly generated staging component.
             let _ = unsafe { libc::unlinkat(self.directory.as_raw_fd(), self.name.as_ptr(), 0) };
+            #[cfg(not(unix))]
+            let _ = fs::remove_file(self.directory.0.join(&self.name));
         }
     }
 }

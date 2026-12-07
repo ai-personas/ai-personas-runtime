@@ -9,11 +9,12 @@ use std::{
     collections::BTreeMap,
     fs::File,
     io,
-    os::fd::AsRawFd,
     path::{Path, PathBuf},
 };
 
 pub(super) const FILE_NAME: &str = ".runner-session.json";
+#[cfg(not(unix))]
+const LOCK_FILE_NAME: &str = ".runner-session.lock";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -88,7 +89,6 @@ pub(crate) struct SessionOwner {
 impl SessionOwner {
     pub fn publish(root: &Path, scope: RunScope, watch: bool) -> Result<Self> {
         let path = root.join(FILE_NAME);
-        let mut temp = tempfile::NamedTempFile::new_in(root)?;
         let session = RunnerSession {
             id: id("run")?,
             scope,
@@ -96,11 +96,32 @@ impl SessionOwner {
             started_at: now(),
             process_id: std::process::id(),
         };
-        if unsafe { libc::flock(temp.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        serde_json::to_writer(temp.as_file_mut(), &session)?;
-        let marker = temp.persist(&path)?;
+        #[cfg(unix)]
+        let marker = {
+            use std::os::fd::AsRawFd;
+            let mut temp = tempfile::NamedTempFile::new_in(root)?;
+            if unsafe { libc::flock(temp.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            serde_json::to_writer(temp.as_file_mut(), &session)?;
+            temp.persist(&path)?
+        };
+        #[cfg(not(unix))]
+        let marker = {
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(root.join(LOCK_FILE_NAME))?;
+            if !crate::platform::try_lock_exclusive(&lock)? {
+                return Err(failure("another runner session owns this state"));
+            }
+            let mut temp = tempfile::NamedTempFile::new_in(root)?;
+            serde_json::to_writer(temp.as_file_mut(), &session)?;
+            temp.persist(&path)?;
+            lock
+        };
         Ok(Self {
             id: session.id,
             path,
@@ -148,17 +169,7 @@ impl Drop for SessionOwner {
 }
 
 pub(super) fn locked_by_owner(file: &File) -> io::Result<bool> {
-    loop {
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
-            return Ok(false);
-        }
-        let err = io::Error::last_os_error();
-        match err.kind() {
-            io::ErrorKind::Interrupted => continue,
-            io::ErrorKind::WouldBlock => return Ok(true),
-            _ => return Err(err),
-        }
-    }
+    Ok(!crate::platform::try_lock_shared(file)?)
 }
 
 fn current(root: &Path) -> Result<Option<RunnerSession>> {
@@ -167,11 +178,27 @@ fn current(root: &Path) -> Result<Option<RunnerSession>> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err.into()),
     };
-    if !locked_by_owner(&file)? {
-        return Ok(None);
+    #[cfg(unix)]
+    {
+        if !locked_by_owner(&file)? {
+            return Ok(None);
+        }
+        let session = serde_json::from_reader(&file)?;
+        Ok(locked_by_owner(&file)?.then_some(session))
     }
-    let session = serde_json::from_reader(&file)?;
-    Ok(locked_by_owner(&file)?.then_some(session))
+    #[cfg(not(unix))]
+    {
+        let lock = match File::open(root.join(LOCK_FILE_NAME)) {
+            Ok(lock) => lock,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        if !locked_by_owner(&lock)? {
+            return Ok(None);
+        }
+        let session = serde_json::from_reader(&file)?;
+        Ok(locked_by_owner(&lock)?.then_some(session))
+    }
 }
 
 pub fn observe_runner(root: &Path, db: &Connection) -> RunnerObservation {

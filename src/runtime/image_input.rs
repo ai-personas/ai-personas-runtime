@@ -1,7 +1,6 @@
 //! Native image observations retain exact host bytes separately from prompt text.
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use std::os::unix::fs::OpenOptionsExt;
 use std::sync::Arc;
 pub(super) mod selection;
 
@@ -74,10 +73,7 @@ fn capture(
         Path::new(&interface.default_working_directory).join(requested)
     };
     // Opening a FIFO must not block before the regular-file check.
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(&resolved)?;
+    let mut file = crate::platform::open_nonblocking_read(&resolved)?;
     require(
         file.metadata()?.is_file(),
         "image_read requires a regular file",

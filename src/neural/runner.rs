@@ -269,14 +269,13 @@ pub fn connect(
 pub struct RunnerLock(std::fs::File);
 impl RunnerLock {
     pub fn acquire(root: &Path) -> Result<Self> {
-        use std::os::fd::AsRawFd;
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
             .open(root.join("runner.lock"))?;
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        if !crate::platform::try_lock_exclusive(&file)? {
             return Err(failure(
                 "another runner owns this state; inspect or control it instead",
             ));
@@ -286,10 +285,7 @@ impl RunnerLock {
 }
 impl Drop for RunnerLock {
     fn drop(&mut self) {
-        use std::os::fd::AsRawFd;
-        unsafe {
-            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
-        }
+        crate::platform::unlock_file(&self.0);
     }
 }
 

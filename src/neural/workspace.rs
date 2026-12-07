@@ -8,16 +8,74 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    ffi::{CString, OsStr, OsString},
-    fs::{File, Permissions},
+    ffi::{OsStr, OsString},
+    fs::File,
     io::{self, Read, Write},
+    path::{Component, Path, PathBuf},
+    process::Stdio,
+};
+#[cfg(unix)]
+use std::{
+    ffi::CString,
+    fs::Permissions,
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::{ffi::OsStrExt, fs::PermissionsExt},
     },
-    path::{Component, Path, PathBuf},
-    process::Stdio,
 };
+
+#[cfg(unix)]
+pub(crate) type WorkspaceEntry = File;
+
+#[cfg(not(unix))]
+pub(crate) enum WorkspaceEntry {
+    Dir(PathBuf),
+    File(File),
+}
+
+#[cfg(not(unix))]
+impl WorkspaceEntry {
+    pub(crate) fn metadata(&self) -> io::Result<std::fs::Metadata> {
+        match self {
+            Self::Dir(path) => std::fs::symlink_metadata(path),
+            Self::File(file) => file.metadata(),
+        }
+    }
+
+    pub(crate) fn try_clone(&self) -> io::Result<Self> {
+        match self {
+            Self::Dir(path) => Ok(Self::Dir(path.clone())),
+            Self::File(file) => Ok(Self::File(file.try_clone()?)),
+        }
+    }
+
+    pub(crate) fn sync_all(&self) -> io::Result<()> {
+        match self {
+            Self::Dir(_) => Ok(()),
+            Self::File(file) => file.sync_all(),
+        }
+    }
+
+    fn dir_path(&self) -> Result<&Path> {
+        match self {
+            Self::Dir(path) => Ok(path.as_path()),
+            Self::File(_) => Err(failure("Expected a workspace directory")),
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl Read for WorkspaceEntry {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::File(file) => file.read(buf),
+            Self::Dir(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot read bytes from a directory",
+            )),
+        }
+    }
+}
 
 const MAX_WALK_DEPTH: usize = 64;
 const MAX_LIST_ENTRIES: usize = 10_000;
@@ -38,17 +96,19 @@ pub(super) fn read_file(directory: &Path, name: &str) -> Result<(PathBuf, Vec<u8
     Ok((path, bytes))
 }
 
-fn open_entry(directory: &Path, name: &str) -> Result<(PathBuf, File)> {
+fn open_entry(directory: &Path, name: &str) -> Result<(PathBuf, WorkspaceEntry)> {
     let path = Path::new(name);
     let relative = if path.is_absolute() {
         path.strip_prefix(directory)?
     } else {
         path
     };
-    Ok((directory.join(relative), open_relative(&File::open(directory)?, relative)?))
+    let root = open_root_dir(directory)?;
+    Ok((directory.join(relative), open_relative(&root, relative)?))
 }
 
-fn open_relative(root: &File, relative: &Path) -> Result<File> {
+#[cfg(unix)]
+fn open_relative(root: &WorkspaceEntry, relative: &Path) -> Result<WorkspaceEntry> {
     let mut parent = root.try_clone()?;
     let mut components = relative.components().peekable();
     while let Some(part) = components.next() {
@@ -71,68 +131,225 @@ fn open_relative(root: &File, relative: &Path) -> Result<File> {
     Ok(parent)
 }
 
-// Enumerate through the open directory rather than resolving its name again.
-fn descriptor_path(opened: &File) -> PathBuf {
-    #[cfg(target_os = "linux")]
-    let descriptors = Path::new("/proc/self/fd");
-    #[cfg(not(target_os = "linux"))]
-    let descriptors = Path::new("/dev/fd");
-    descriptors.join(opened.as_raw_fd().to_string())
+#[cfg(not(unix))]
+fn open_relative(root: &WorkspaceEntry, relative: &Path) -> Result<WorkspaceEntry> {
+    let mut current = root.dir_path()?.to_path_buf();
+    let mut components = relative.components().peekable();
+    let mut stepped = false;
+    while let Some(part) = components.next() {
+        let name = match part {
+            Component::Normal(name) => name,
+            Component::CurDir => continue,
+            _ => return Err(failure("Select a regular file inside the workspace")),
+        };
+        stepped = true;
+        current.push(name);
+        let meta = std::fs::symlink_metadata(&current)?;
+        if crate::platform::is_reparse_or_symlink(&meta) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "symlinks and reparse points are not followed in workspace",
+            )
+            .into());
+        }
+        if components.peek().is_some() && !meta.is_dir() {
+            return Err(io::Error::new(io::ErrorKind::NotADirectory, "not a directory").into());
+        }
+    }
+    if !stepped {
+        return Ok(WorkspaceEntry::Dir(current));
+    }
+    let meta = std::fs::symlink_metadata(&current)?;
+    if crate::platform::is_reparse_or_symlink(&meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "symlinks and reparse points are not followed in workspace",
+        )
+        .into());
+    }
+    if meta.is_dir() {
+        Ok(WorkspaceEntry::Dir(current))
+    } else {
+        Ok(WorkspaceEntry::File(File::open(&current)?))
+    }
 }
 
-fn directory_entries(opened: &File) -> std::io::Result<std::fs::ReadDir> {
+pub(crate) fn mkdir_child(parent: &WorkspaceEntry, part: &OsStr) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let c = CString::new(part.as_bytes())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        if unsafe { libc::mkdirat(parent.as_raw_fd(), c.as_ptr(), 0o755) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        match parent {
+            WorkspaceEntry::Dir(dir) => std::fs::create_dir(dir.join(part)),
+            WorkspaceEntry::File(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "parent is not a directory",
+            )),
+        }
+    }
+}
+
+// Enumerate through the open directory rather than resolving its name again.
+fn descriptor_path(opened: &WorkspaceEntry) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        Path::new("/proc/self/fd").join(opened.as_raw_fd().to_string())
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        Path::new("/dev/fd").join(opened.as_raw_fd().to_string())
+    }
+    #[cfg(not(unix))]
+    {
+        match opened {
+            WorkspaceEntry::Dir(path) => path.clone(),
+            WorkspaceEntry::File(_) => PathBuf::new(),
+        }
+    }
+}
+
+fn directory_entries(opened: &WorkspaceEntry) -> std::io::Result<std::fs::ReadDir> {
     std::fs::read_dir(descriptor_path(opened))
 }
 
 fn is_hidden_name(name: &OsStr) -> bool {
-    name.as_bytes().starts_with(b".")
+    #[cfg(unix)]
+    {
+        name.as_bytes().starts_with(b".")
+    }
+    #[cfg(not(unix))]
+    {
+        name.to_str().is_some_and(|s| s.starts_with('.'))
+    }
 }
 
 fn is_pycache_dir(name: &OsStr, kind: std::fs::FileType) -> bool {
-    kind.is_dir() && name.as_bytes() == b"__pycache__"
+    kind.is_dir() && name == OsStr::new("__pycache__")
 }
 
-fn open_root_dir(root: &Path) -> Result<File> {
-    let dir = File::open(root)?;
-    if !dir.metadata()?.is_dir() {
-        return Err(failure("Workspace root is not a directory"));
-    }
-    Ok(dir)
-}
-
-fn open_child_dir(parent: &File, name: &OsStr) -> Result<Option<File>> {
-    let c = CString::new(name.as_bytes())?;
-    let flags =
-        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_DIRECTORY;
-    let fd = unsafe { libc::openat(parent.as_raw_fd(), c.as_ptr(), flags) };
-    if fd < 0 {
-        let err = io::Error::last_os_error();
-        if matches!(
-            err.raw_os_error(),
-            Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP | libc::EACCES)
-        ) {
-            return Ok(None);
+pub(crate) fn open_root_dir(root: &Path) -> Result<WorkspaceEntry> {
+    #[cfg(unix)]
+    {
+        let dir = File::open(root)?;
+        if !dir.metadata()?.is_dir() {
+            return Err(failure("Workspace root is not a directory"));
         }
-        return Err(err.into());
+        Ok(dir)
     }
-    Ok(Some(unsafe { File::from_raw_fd(fd) }))
+    #[cfg(not(unix))]
+    {
+        let canon = root.canonicalize()?;
+        let meta = std::fs::symlink_metadata(&canon)?;
+        if !meta.is_dir() || crate::platform::is_reparse_or_symlink(&meta) {
+            return Err(failure("Workspace root is not a directory"));
+        }
+        Ok(WorkspaceEntry::Dir(canon))
+    }
 }
 
-fn open_child_file(parent: &File, name: &OsStr) -> Result<Option<File>> {
-    let c = CString::new(name.as_bytes())?;
-    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
-    let fd = unsafe { libc::openat(parent.as_raw_fd(), c.as_ptr(), flags) };
-    if fd < 0 {
-        let err = io::Error::last_os_error();
-        if matches!(
-            err.raw_os_error(),
-            Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP | libc::EACCES | libc::EISDIR)
-        ) {
-            return Ok(None);
+fn open_child_dir(parent: &WorkspaceEntry, name: &OsStr) -> Result<Option<WorkspaceEntry>> {
+    #[cfg(unix)]
+    {
+        let c = CString::new(name.as_bytes())?;
+        let flags = libc::O_RDONLY
+            | libc::O_NOFOLLOW
+            | libc::O_CLOEXEC
+            | libc::O_NONBLOCK
+            | libc::O_DIRECTORY;
+        let fd = unsafe { libc::openat(parent.as_raw_fd(), c.as_ptr(), flags) };
+        if fd < 0 {
+            let err = io::Error::last_os_error();
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP | libc::EACCES)
+            ) {
+                return Ok(None);
+            }
+            return Err(err.into());
         }
-        return Err(err.into());
+        Ok(Some(unsafe { File::from_raw_fd(fd) }))
     }
-    Ok(Some(unsafe { File::from_raw_fd(fd) }))
+    #[cfg(not(unix))]
+    {
+        let path = parent.dir_path()?.join(name);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if crate::platform::is_reparse_or_symlink(&meta) || !meta.is_dir() {
+                    Ok(None)
+                } else {
+                    Ok(Some(WorkspaceEntry::Dir(path)))
+                }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+}
+
+fn open_child_file(parent: &WorkspaceEntry, name: &OsStr) -> Result<Option<File>> {
+    #[cfg(unix)]
+    {
+        let c = CString::new(name.as_bytes())?;
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+        let fd = unsafe { libc::openat(parent.as_raw_fd(), c.as_ptr(), flags) };
+        if fd < 0 {
+            let err = io::Error::last_os_error();
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP | libc::EACCES | libc::EISDIR)
+            ) {
+                return Ok(None);
+            }
+            return Err(err.into());
+        }
+        Ok(Some(unsafe { File::from_raw_fd(fd) }))
+    }
+    #[cfg(not(unix))]
+    {
+        let path = parent.dir_path()?.join(name);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if crate::platform::is_reparse_or_symlink(&meta) || !meta.is_file() {
+                    return Ok(None);
+                }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(err) => return Err(err.into()),
+        }
+        match File::open(&path) {
+            Ok(file) => Ok(Some(file)),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
 }
 
 fn validate_relative_file_path(path: &str) -> Result<()> {
@@ -171,7 +388,7 @@ struct ListCtx {
 }
 
 fn walk_list(
-    dir_fd: &File,
+    dir_fd: &WorkspaceEntry,
     prefix: &str,
     prefix_utf8: bool,
     depth: usize,
@@ -299,6 +516,7 @@ pub fn list(
     Ok(result)
 }
 
+#[cfg(unix)]
 fn is_shebang_script(bytes: &[u8]) -> bool {
     let Some(rest) = bytes.strip_prefix(b"#!") else {
         return false;
@@ -310,6 +528,7 @@ fn is_shebang_script(bytes: &[u8]) -> bool {
     !line.trim_ascii().is_empty()
 }
 
+#[cfg(unix)]
 fn file_write_mode(bytes: &[u8], existing_mode: Option<u32>) -> u32 {
     if is_shebang_script(bytes) {
         match existing_mode {
@@ -359,7 +578,11 @@ pub fn write_file(
                     )));
                 }
             }
-            (true, Some(meta.permissions().mode() & 0o777))
+            #[cfg(unix)]
+            let mode = Some(meta.permissions().mode() & 0o777);
+            #[cfg(not(unix))]
+            let mode: Option<u32> = None;
+            (true, mode)
         }
         Err(err)
             if err
@@ -377,10 +600,8 @@ pub fn write_file(
     };
     let mut parent = root_fd;
     for part in parents {
-        let c = CString::new(part.as_bytes())?;
         // A concurrent creator may win; open_relative refuses symlinks.
-        if unsafe { libc::mkdirat(parent.as_raw_fd(), c.as_ptr(), 0o755) } != 0 {
-            let err = io::Error::last_os_error();
+        if let Err(err) = mkdir_child(&parent, OsStr::new(part)) {
             if err.kind() != io::ErrorKind::AlreadyExists {
                 return Err(err.into());
             }
@@ -393,9 +614,14 @@ pub fn write_file(
     let bytes = text.as_bytes();
     let dir = descriptor_path(&parent);
     let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
-    let mode = file_write_mode(bytes, existing_mode);
-    temp.as_file()
-        .set_permissions(Permissions::from_mode(mode))?;
+    #[cfg(unix)]
+    {
+        let mode = file_write_mode(bytes, existing_mode);
+        temp.as_file()
+            .set_permissions(Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    let _ = existing_mode;
     temp.write_all(bytes)?;
     temp.as_file().sync_all()?;
     if existed {
@@ -444,9 +670,12 @@ pub fn edit_file(
             "The selected workspace entry is not a regular file",
         ));
     }
+    #[cfg(unix)]
     let existing_mode = meta.permissions().mode() & 0o777;
     let mut raw = Vec::new();
     file.read_to_end(&mut raw)?;
+    // Drop the open read handle before replacing the file (required on Windows).
+    drop(file);
     let content =
         String::from_utf8(raw).map_err(|_| failure(format!("File {path:?} is not valid UTF-8")))?;
     let count = content.matches(old_text).count();
@@ -464,11 +693,14 @@ pub fn edit_file(
         (content.replacen(old_text, new_text, 1), 1)
     };
     let bytes = updated.as_bytes();
-    let mode = file_write_mode(bytes, Some(existing_mode));
     let dir = descriptor_path(&parent);
     let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
-    temp.as_file()
-        .set_permissions(Permissions::from_mode(mode))?;
+    #[cfg(unix)]
+    {
+        let mode = file_write_mode(bytes, Some(existing_mode));
+        temp.as_file()
+            .set_permissions(Permissions::from_mode(mode))?;
+    }
     temp.write_all(bytes)?;
     temp.as_file().sync_all()?;
     temp.persist(dir.join(leaf)).map_err(|e| e.error)?;
@@ -568,7 +800,12 @@ fn search_open_file(file: File, rel_path: &str, ctx: &mut FindCtx<'_>) -> Result
     Ok(())
 }
 
-fn walk_find(dir_fd: &File, prefix: &str, depth: usize, ctx: &mut FindCtx<'_>) -> Result<()> {
+fn walk_find(
+    dir_fd: &WorkspaceEntry,
+    prefix: &str,
+    depth: usize,
+    ctx: &mut FindCtx<'_>,
+) -> Result<()> {
     let mut items: Vec<(OsString, std::fs::FileType)> = Vec::new();
     for entry in directory_entries(dir_fd)? {
         let entry = entry?;
@@ -671,7 +908,14 @@ pub fn find_text(
         files_searched: 0,
     };
     if start_meta.is_file() {
-        search_open_file(start_fd, &prefix_clean, &mut ctx)?;
+        #[cfg(unix)]
+        let file = start_fd;
+        #[cfg(not(unix))]
+        let file = match start_fd {
+            WorkspaceEntry::File(file) => file,
+            WorkspaceEntry::Dir(_) => unreachable!(),
+        };
+        search_open_file(file, &prefix_clean, &mut ctx)?;
     } else if start_meta.is_dir() {
         walk_find(&start_fd, &prefix_clean, 0, &mut ctx)?;
     } else {
@@ -852,11 +1096,9 @@ pub(super) async fn controlled<T>(
 pub(super) fn node_executable() -> Result<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .filter(|p| p.is_absolute())
-        .map(|p| p.join("node"))
-        .find(|p| {
-            p.metadata()
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
+        .flat_map(|p| crate::platform::executable_candidates(&p, "node"))
+        .find(|p| crate::platform::is_executable_file(p))
         .ok_or_else(|| failure("A Node.js host with --permission is required on PATH"))?
-        .canonicalize().map_err(Into::into)
+        .canonicalize()
+        .map_err(Into::into)
 }

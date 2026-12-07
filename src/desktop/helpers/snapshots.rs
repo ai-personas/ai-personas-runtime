@@ -12,9 +12,19 @@ pub(super) struct Reader {
 
 impl Reader {
     fn start(helpers: &Helpers, args: &[String]) -> Result<Self> {
-        let mut child = Command::new(helpers.copies.path().join("personas-session"))
-            .args(args).stdin(Stdio::piped()).stdout(Stdio::piped())
-            .stderr(Stdio::null()).process_group(0).spawn()
+        let mut cmd = Command::new(
+            helpers
+                .copies
+                .path()
+                .join(ai_personas::platform::helper_filename("personas-session")),
+        );
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        ai_personas::platform::configure_process_group(&mut cmd);
+        let mut child = cmd
+            .spawn()
             .map_err(|_| "Could not start the workspace reader.")?;
         let stdout = child.stdout.take().ok_or("Workspace reader output is unavailable.")?;
         let (tx, responses) = mpsc::channel();

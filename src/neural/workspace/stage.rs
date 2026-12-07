@@ -1,17 +1,19 @@
 //! Publish a complete input file into a shared tree without replacing a peer’s
 //! work. The directory descriptors remain anchored while the name is installed.
-use super::{descriptor_path, open_relative};
+use super::{descriptor_path, mkdir_child, open_relative, WorkspaceEntry};
 use crate::neural::{failure, Result};
 use sha2::{Digest, Sha256};
 use std::{
-    ffi::CString,
-    fs::File,
     io::{self, Write},
-    os::{fd::AsRawFd, unix::ffi::OsStrExt},
     path::{Component, Path},
 };
 
-pub(crate) fn input(root: &File, name: &str, digest: &str, bytes: &[u8]) -> Result<&'static str> {
+pub(crate) fn input(
+    root: &WorkspaceEntry,
+    name: &str,
+    digest: &str,
+    bytes: &[u8],
+) -> Result<&'static str> {
     let path = Path::new(name);
     let mut parts = path.components().peekable();
     let mut parent = root.try_clone()?;
@@ -22,10 +24,8 @@ pub(crate) fn input(root: &File, name: &str, digest: &str, bytes: &[u8]) -> Resu
         if parts.peek().is_none() {
             break Path::new(part);
         }
-        let c = CString::new(part.as_bytes())?;
         // A concurrent creator may win; open_relative refuses symlinks.
-        if unsafe { libc::mkdirat(parent.as_raw_fd(), c.as_ptr(), 0o755) } != 0 {
-            let e = io::Error::last_os_error();
+        if let Err(e) = mkdir_child(&parent, part) {
             if e.kind() != io::ErrorKind::AlreadyExists {
                 return Err(e.into());
             }

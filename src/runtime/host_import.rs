@@ -1,6 +1,5 @@
 //! Explicit imports preserve actual host bytes, separate from persona authorship.
 use super::*;
-use std::os::unix::fs::OpenOptionsExt;
 
 pub(super) const INTERFACE: &str = "host-file-import-v1";
 
@@ -33,10 +32,7 @@ pub(super) fn read(
     };
     // Do not block opening a FIFO before discovering that it is not a regular
     // file. Host commands remain available for arbitrary devices and streams.
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(&resolved)
+    let mut file = crate::platform::open_nonblocking_read(&resolved)
         .map_err(|e| held(format!("file_import operations[{operation_index}].host_path: {e}")))?;
     require(
         file.metadata()

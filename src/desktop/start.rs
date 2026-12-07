@@ -390,8 +390,7 @@ fn base_directory(variable: &str, fallback: &str) -> PathBuf {
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
+            ai_personas::platform::home_dir()
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join(fallback)
         })
@@ -615,13 +614,14 @@ fn recent_directory() -> PathBuf {
 }
 
 fn remember_workspace(root: &std::path::Path) -> std::io::Result<()> {
-    use std::os::unix::{ffi::OsStrExt,fs::DirBuilderExt};
-    let directory=recent_directory();
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&directory)?;
-    let path=root.canonicalize()?;
-    let id=ai_personas::store::sha256_bytes(path.as_os_str().as_bytes());
-    let mut file=tempfile::NamedTempFile::new_in(&directory)?;
-    serde_json::to_writer(file.as_file_mut(),&path)?;
+    let directory = recent_directory();
+    ai_personas::platform::create_private_dir_all(&directory)?;
+    let path = root.canonicalize()?;
+    let id = ai_personas::store::sha256_bytes(&ai_personas::platform::os_str_bytes(
+        path.as_os_str(),
+    ));
+    let mut file = tempfile::NamedTempFile::new_in(&directory)?;
+    serde_json::to_writer(file.as_file_mut(), &path)?;
     file.persist(directory.join(format!("{id}.json")))?;
     Ok(())
 }

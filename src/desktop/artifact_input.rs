@@ -5,7 +5,6 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{self, Read, Seek, Write},
-    os::unix::fs::FileExt,
 };
 
 pub(super) fn copy(
@@ -34,11 +33,7 @@ impl Source {
         match self {
             Self::File(path) | Self::Snapshot { path, .. } => {
                 // A nonblocking open also permits identifying a FIFO without waiting for a writer.
-                use std::os::unix::fs::OpenOptionsExt;
-                let mut file = File::options()
-                    .read(true)
-                    .custom_flags(libc::O_NONBLOCK)
-                    .open(path)
+                let mut file = ai_personas::platform::open_nonblocking_read(path)
                     .map_err(|e| e.to_string())?;
                 if !file.metadata().map_err(|e| e.to_string())?.is_file() {
                     return Err("Select a regular file.".into());
@@ -106,7 +101,7 @@ pub(super) fn read_at(file: &File, offset: u64, length: usize) -> Result<Vec<u8>
     let mut bytes = vec![0; length];
     let mut read = 0;
     while read < length {
-        match file.read_at(&mut bytes[read..], offset + read as u64) {
+        match ai_personas::platform::read_file_at(file, &mut bytes[read..], offset + read as u64) {
             Ok(0) => break,
             Ok(n) => read += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,

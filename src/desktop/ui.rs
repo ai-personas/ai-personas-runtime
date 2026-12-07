@@ -153,13 +153,22 @@ impl App {
         if let Some(runtime) = &signals {
             let tx = tx.clone();
             runtime.spawn(async move {
-                use tokio::signal::unix::{signal, SignalKind};
-                if let (Ok(mut interrupt), Ok(mut terminate)) = (
-                    signal(SignalKind::interrupt()),
-                    signal(SignalKind::terminate()),
-                ) {
-                    tokio::select! { _ = interrupt.recv() => {}, _ = terminate.recv() => {} }
-                    let _ = tx.send(Input::Action(Action::Close));
+                #[cfg(unix)]
+                {
+                    use tokio::signal::unix::{signal, SignalKind};
+                    if let (Ok(mut interrupt), Ok(mut terminate)) = (
+                        signal(SignalKind::interrupt()),
+                        signal(SignalKind::terminate()),
+                    ) {
+                        tokio::select! { _ = interrupt.recv() => {}, _ = terminate.recv() => {} }
+                        let _ = tx.send(Input::Action(Action::Close));
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    if tokio::signal::ctrl_c().await.is_ok() {
+                        let _ = tx.send(Input::Action(Action::Close));
+                    }
                 }
             });
         }
@@ -175,7 +184,9 @@ impl App {
             .or_else(|| existing.first().map(|p| (*p).clone()))
             .or_else(|| choices.first().cloned())
             .unwrap_or_default();
-        let home = std::env::var("HOME").unwrap_or_default();
+        let home = ai_personas::platform::home_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let codex = super::helpers::codex(None).unwrap_or(CodexPaths {
             executable: String::new(),
             host_home: home.clone(),

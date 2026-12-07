@@ -16,17 +16,17 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::{CString, OsString},
+    ffi::OsString,
     fs::File,
     io::{ErrorKind, Read, Seek, Write},
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{OpenOptionsExt, PermissionsExt},
-        process::{CommandExt, ExitStatusExt},
-    },
     path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant},
+};
+#[cfg(unix)]
+use std::{
+    ffi::CString,
+    os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
 };
 
 const DEFAULT_EXCERPT_BYTES: usize = 2048;
@@ -49,11 +49,18 @@ const MAX_WORKSPACE_LIB_DIRS: usize = 48;
 const MAX_PYVENV_CFG_BYTES: usize = 16 * 1024;
 
 fn read_small_regular_file_nofollow(path: &Path, max_bytes: usize) -> Option<String> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .ok()?;
+    #[cfg(not(unix))]
+    {
+        let link_meta = std::fs::symlink_metadata(path).ok()?;
+        if crate::platform::is_reparse_or_symlink(&link_meta) || !link_meta.is_file() {
+            return None;
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = opts.open(path).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > max_bytes as u64 {
         return None;
@@ -68,10 +75,7 @@ fn read_small_regular_file_nofollow(path: &Path, max_bytes: usize) -> Option<Str
 }
 
 fn is_executable_path(path: &Path) -> bool {
-    let Ok(meta) = path.metadata() else {
-        return false;
-    };
-    meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
+    crate::platform::is_executable_file(path)
 }
 
 fn venv_site_package_dirs(venv_dir: &Path) -> Vec<PathBuf> {
@@ -179,6 +183,7 @@ fn canonical_workspace_dir(workspace_root: &Path, relative: &str) -> Option<Path
 /// descriptor-anchored `mkdirat` + `openat(..., O_DIRECTORY | O_NOFOLLOW)`.
 /// Refuses symlinks at any component so workspace symlinks can never redirect
 /// host directory creation, symlink writes, or file writes outside the workspace.
+#[cfg(unix)]
 fn ensure_workspace_subdir(workspace_root: &Path, components: &[&str]) -> Option<(File, PathBuf)> {
     use std::os::fd::{AsRawFd, FromRawFd};
 
@@ -214,6 +219,28 @@ fn ensure_workspace_subdir(workspace_root: &Path, components: &[&str]) -> Option
     }
     let canonical = joined.canonicalize().ok()?;
     (canonical.is_dir() && canonical.starts_with(workspace_root)).then_some((parent, canonical))
+}
+
+#[cfg(not(unix))]
+fn ensure_workspace_subdir(workspace_root: &Path, components: &[&str]) -> Option<((), PathBuf)> {
+    let mut joined = workspace_root.to_path_buf();
+    for &part in components {
+        if part.is_empty() || part == "." || part == ".." || part.contains(['/', '\\', '\0']) {
+            return None;
+        }
+        joined.push(part);
+        if let Err(err) = std::fs::create_dir(&joined) {
+            if err.kind() != ErrorKind::AlreadyExists {
+                return None;
+            }
+        }
+        let meta = std::fs::symlink_metadata(&joined).ok()?;
+        if crate::platform::is_reparse_or_symlink(&meta) || !meta.is_dir() {
+            return None;
+        }
+    }
+    let canonical = joined.canonicalize().ok()?;
+    (canonical.is_dir() && canonical.starts_with(workspace_root)).then_some(((), canonical))
 }
 
 fn is_multiarch_lib_dir(path: &Path) -> bool {
@@ -659,16 +686,27 @@ fn set_env_var_default_ci(
 }
 
 fn is_dir_writable(path: &Path) -> bool {
-    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
-        return false;
-    };
-    path.is_dir() && unsafe { libc::access(c_path.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+    #[cfg(unix)]
+    {
+        let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        path.is_dir() && unsafe { libc::access(c_path.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_dir()
+            && std::fs::metadata(path).is_ok_and(|m| !m.permissions().readonly())
+    }
 }
 
 fn host_home_dir(environment: &[(OsString, OsString)]) -> Option<PathBuf> {
     environment
         .iter()
-        .find(|(k, _)| k == "HOME")
+        .find(|(k, _)| {
+            k.to_str()
+                .is_some_and(|s| s == "HOME" || (cfg!(windows) && s.eq_ignore_ascii_case("USERPROFILE")))
+        })
         .map(|(_, v)| PathBuf::from(v))
         .filter(|p| !p.as_os_str().is_empty())
 }
@@ -1331,7 +1369,7 @@ pub(crate) fn run(
         }
     }
     let mut host = json!({"os":std::env::consts::OS,"arch":std::env::consts::ARCH,
-        "effective_uid":unsafe { libc::geteuid() },"working_directory":project,"directory_mode":input.directory,
+        "effective_uid":crate::platform::effective_uid(),"working_directory":project,"directory_mode":input.directory,
         "inherited_environment_sha256":crate::host_command::environment_sha256(&environment)});
     let launcher = std::env::var_os("AI_PERSONAS_LOCAL_LAUNCHER").map(PathBuf::from);
     if let Some(path) = &launcher {
@@ -1352,7 +1390,7 @@ pub(crate) fn run(
             )));
         }
         if !inputs.is_empty() {
-            let project_root = File::open(project)?;
+            let project_root = workspace::open_root_dir(project)?;
             for (path, reference) in &inputs {
                 if stop() { cancelled = true; return Err(failure("Stopped before staging all inputs")); }
                 let (digest, bytes) = if let Some(issue) = &edition {
@@ -1384,15 +1422,16 @@ pub(crate) fn run(
             cancelled = true;
             return Err(failure("Stopped before launch"));
         }
-        let mut child = command
+        command
             .env_clear()
             .envs(environment.iter().cloned())
             .args(&input.arguments)
             .current_dir(project)
             .stdin(stdin)
             .stdout(stdout.try_clone()?)
-            .stderr(stderr.try_clone()?)
-            .process_group(0)
+            .stderr(stderr.try_clone()?);
+        crate::platform::configure_process_group(&mut command);
+        let mut child = command
             .spawn()
             .map_err(|err| -> crate::neural::Error {
                 if err.kind() == ErrorKind::NotFound {
@@ -1426,10 +1465,7 @@ pub(crate) fn run(
                         }
                     }
                     // The child is unreaped; the process group still belongs to this launch.
-                    unsafe {
-                        libc::kill(-(child.id() as i32), libc::SIGKILL);
-                    }
-                    let _ = child.kill();
+                    crate::platform::kill_process_tree(&mut child);
                     let status = child.wait()?;
                     outcome?;
                     return Ok(status);
@@ -1440,7 +1476,7 @@ pub(crate) fn run(
     let (exit, signal, error) = match terminal {
         Ok(status) => (
             status.code(),
-            status.signal(),
+            crate::platform::exit_signal(&status),
             if timed_out {
                 Some(format!(
                     "The selected {} s process deadline elapsed",

@@ -7,10 +7,6 @@ use std::{
     collections::BTreeMap,
     fs::{self, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
-    os::unix::{
-        fs::{OpenOptionsExt, PermissionsExt},
-        process::CommandExt,
-    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -21,6 +17,12 @@ use std::{
     time::Duration,
 };
 mod snapshots;
+
+#[derive(Clone, Copy)]
+pub enum StopSignal {
+    Interrupt,
+    Terminate,
+}
 
 pub type Cancel = Arc<AtomicBool>;
 pub fn cancel() -> Cancel {
@@ -69,7 +71,11 @@ impl Helpers {
         let exe = std::env::current_exe().map_err(journal::io)?;
         if let Some(folder) = exe
             .parent()
-            .filter(|p| HELPERS.iter().all(|n| p.join(n).is_file()))
+            .filter(|p| {
+                HELPERS
+                    .iter()
+                    .all(|n| p.join(ai_personas::platform::helper_filename(n)).is_file())
+            })
         {
             match checked(Self::from_folder(folder)) {
                 Ok(helpers) => return Ok(helpers),
@@ -99,8 +105,9 @@ impl Helpers {
     fn from_folder(folder: &Path) -> Result<Self> {
         let mut mapping = BTreeMap::new();
         for name in HELPERS {
-            let path = fs::canonicalize(folder.join(name))
-                .map_err(|_| format!("The selected installation is missing {name}."))?;
+            let filename = ai_personas::platform::helper_filename(name);
+            let path = fs::canonicalize(folder.join(&filename))
+                .map_err(|_| format!("The selected installation is missing {filename}."))?;
             mapping.insert(
                 name.into(),
                 Binary {
@@ -121,23 +128,28 @@ impl Helpers {
                 .get_mut(name)
                 .ok_or("The saved helper installation is incomplete.")?;
             let path = fs::canonicalize(&binary.path).map_err(journal::io)?;
-            let mut input = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-                .open(path)
-                .map_err(journal::io)?;
+            let mut in_opts = OpenOptions::new();
+            in_opts.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                in_opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+            }
+            let mut input = in_opts.open(&path).map_err(journal::io)?;
             let before = input.metadata().map_err(journal::io)?;
             journal::require(
-                before.is_file() && before.permissions().mode() & 0o111 != 0,
+                ai_personas::platform::is_executable_file(&path),
                 "A runtime helper is not an executable file.",
             )?;
-            let target = copies.path().join(name);
-            let mut output = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o700)
-                .open(&target)
-                .map_err(journal::io)?;
+            let target = copies.path().join(ai_personas::platform::helper_filename(name));
+            let mut out_opts = OpenOptions::new();
+            out_opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                out_opts.mode(0o700);
+            }
+            let mut output = out_opts.open(&target).map_err(journal::io)?;
             let mut sha = Sha256::new();
             let mut buf = [0u8; 65536];
             loop {
@@ -160,7 +172,12 @@ impl Helpers {
             )?;
             binary.sha256 = digest;
             output.sync_all().map_err(journal::io)?;
-            fs::set_permissions(target, fs::Permissions::from_mode(0o500)).map_err(journal::io)?;
+            drop(output);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(target, fs::Permissions::from_mode(0o500)).map_err(journal::io)?;
+            }
         }
         Ok(Self {
             copies: Arc::new(copies),
@@ -178,24 +195,29 @@ impl Helpers {
         &self,
         name: &str,
         args: &[String],
-        stop: Option<(Cancel, i32)>,
+        stop: Option<(Cancel, StopSignal)>,
         event: impl Fn(Value) + Send + 'static,
     ) -> Result<Value> {
         self.call_events_with_environment(name, args, stop, &std::collections::BTreeMap::new(), event)
     }
     pub fn call_events_with_environment(
-        &self, name: &str, args: &[String], stop: Option<(Cancel, i32)>,
+        &self, name: &str, args: &[String], stop: Option<(Cancel, StopSignal)>,
         environment: &std::collections::BTreeMap<String, String>,
         event: impl Fn(Value) + Send + 'static,
     ) -> Result<Value> {
         journal::require(HELPERS.contains(&name), "Unknown runtime helper.")?;
-        let mut child = Command::new(self.copies.path().join(name))
-            .args(args)
+        let mut cmd = Command::new(
+            self.copies
+                .path()
+                .join(ai_personas::platform::helper_filename(name)),
+        );
+        cmd.args(args)
             .envs(environment)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
+            .stderr(Stdio::piped());
+        ai_personas::platform::configure_process_group(&mut cmd);
+        let mut child = cmd
             .spawn()
             .map_err(|_| format!("Could not start {name}. Check the selected installation."))?;
         let stdout = child.stdout.take().ok_or("Helper output is unavailable.")?;
@@ -272,9 +294,21 @@ impl Helpers {
             }
             if let Some((cancel, signal)) = &stop {
                 if !signaled && cancel.load(Ordering::Acquire) {
-                    // SAFETY: try_wait established the owned child is live. The
-                    // signal requests graceful recording; it is never a timeout.
-                    unsafe { libc::kill(child.id() as i32, *signal) };
+                    #[cfg(unix)]
+                    {
+                        let sig = match signal {
+                            StopSignal::Interrupt => libc::SIGINT,
+                            StopSignal::Terminate => libc::SIGTERM,
+                        };
+                        // SAFETY: try_wait established the owned child is live. The
+                        // signal requests graceful recording; it is never a timeout.
+                        unsafe { libc::kill(child.id() as i32, sig) };
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = signal;
+                        ai_personas::platform::kill_process_tree(&mut child);
+                    }
                     signaled = true;
                 }
             }
@@ -322,17 +356,17 @@ fn friendly(code: &str) -> String {
 }
 pub fn find_executable(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .map(|p| p.join(name))
+        .flat_map(|p| ai_personas::platform::executable_candidates(&p, name))
         .find(|p| executable(p))
 }
 fn executable(p: &Path) -> bool {
-    fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    ai_personas::platform::is_executable_file(p)
 }
 pub fn codex(saved: Option<&CodexPaths>) -> Option<CodexPaths> {
     if let Some(saved) = saved {
         return Some(saved.clone());
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let home = ai_personas::platform::home_dir()?;
     let mut paths = vec![];
     if let Some(p) = find_executable("codex") {
         paths.push(p)

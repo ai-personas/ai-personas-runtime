@@ -17,6 +17,10 @@ fn is_executable_file(path: &Path) -> bool {
     }
     #[cfg(unix)]
     {
+        use std::{
+            ffi::CString,
+            os::unix::{ffi::OsStrExt, fs::PermissionsExt},
+        };
         if meta.permissions().mode() & 0o111 == 0 {
             return false;
         }
@@ -37,8 +41,19 @@ fn executable(program: &str, cwd: &Path, environment: &[(OsString, OsString)]) -
             "Local executable {program:?} was not found or is not executable"
         )));
     }
-    if program.contains('/') {
+    if program.contains('/') || (cfg!(windows) && program.contains('\\')) {
         let candidate = cwd.join(program);
+        for candidate in crate::platform::executable_candidates(
+            candidate.parent().unwrap_or(cwd),
+            candidate
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(program),
+        ) {
+            if is_executable_file(&candidate) {
+                return Ok(candidate);
+            }
+        }
         if is_executable_file(&candidate) {
             return Ok(candidate);
         }
@@ -71,19 +86,24 @@ fn executable(program: &str, cwd: &Path, environment: &[(OsString, OsString)]) -
     let mut non_executable_hit: Option<PathBuf> = None;
     if let Some(search_path) = environment
         .iter()
-        .find(|(k, _)| k == "PATH")
+        .find(|(k, _)| {
+            k.to_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("PATH"))
+        })
         .map(|(_, v)| v.as_os_str())
         .filter(|v| !v.is_empty())
     {
         for dir in std::env::split_paths(search_path) {
-            let candidate = cwd.join(dir).join(program);
-            if is_executable_file(&candidate) {
-                return Ok(candidate);
-            }
-            if non_executable_hit.is_none()
-                && candidate.metadata().is_ok_and(|meta| meta.is_file())
-            {
-                non_executable_hit = Some(candidate);
+            let base = cwd.join(dir);
+            for candidate in crate::platform::executable_candidates(&base, program) {
+                if is_executable_file(&candidate) {
+                    return Ok(candidate);
+                }
+                if non_executable_hit.is_none()
+                    && candidate.metadata().is_ok_and(|meta| meta.is_file())
+                {
+                    non_executable_hit = Some(candidate);
+                }
             }
         }
     }
@@ -109,9 +129,8 @@ fn observe_launcher(path: &Path, setting: &str) -> Result<Value> {
         return Err(failure(format!("{setting} must name an absolute executable path")));
     }
     let resolved = path.canonicalize()?;
-    let mut file = File::options().read(true).custom_flags(libc::O_NONBLOCK).open(&resolved)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+    let mut file = crate::platform::open_nonblocking_read(&resolved)?;
+    if !is_executable_file(&resolved) {
         return Err(failure(format!("{setting} does not name an executable file")));
     }
     Ok(json!({"path":path.to_string_lossy(),"resolved":resolved.to_string_lossy(),"sha256_before_launch":digest(&mut file)?}))

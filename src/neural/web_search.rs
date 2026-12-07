@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     io::{Read, Write},
-    os::unix::process::CommandExt,
     path::Path,
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -147,7 +146,7 @@ pub(super) fn run_python_worker(
     temp.flush()?;
     let script_path = temp.path().to_path_buf();
 
-    let mut cmd = Command::new("python3");
+    let mut cmd = Command::new(if cfg!(windows) { "python" } else { "python3" });
     cmd.arg("-B")
         .arg(&script_path)
         .env_clear()
@@ -155,18 +154,12 @@ pub(super) fn run_python_worker(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setpgid(0, 0);
-            Ok(())
-        });
-    }
+    crate::platform::configure_process_group(&mut cmd);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(err) => return Ok(Err(format!("Could not launch python3 worker: {err}"))),
+        Err(err) => return Ok(Err(format!("Could not launch python worker: {err}"))),
     };
-    let pid = child.id() as i32;
 
     if let Some(mut stdin) = child.stdin.take() {
         let payload = stdin_payload.to_vec();
@@ -197,18 +190,12 @@ pub(super) fn run_python_worker(
             break Ok(status);
         }
         if stopped() {
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
-            }
-            let _ = child.kill();
+            crate::platform::kill_process_tree(&mut child);
             let _ = child.wait();
             break Err("cancelled".to_owned());
         }
         if started.elapsed() >= timeout {
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
-            }
-            let _ = child.kill();
+            crate::platform::kill_process_tree(&mut child);
             let _ = child.wait();
             break Err(format!("timed out after {}s", timeout.as_secs()));
         }

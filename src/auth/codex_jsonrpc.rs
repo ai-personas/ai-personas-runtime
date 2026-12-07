@@ -44,7 +44,6 @@ pub(crate) trait JsonRpcPeerFactory: Send + Sync {
 }
 
 /// Interactive process peer for the explicitly configured executable.
-#[cfg(unix)]
 pub(crate) struct ProcessJsonRpcPeerFactory {
     executable: std::path::PathBuf,
     args: Vec<std::ffi::OsString>,
@@ -52,7 +51,6 @@ pub(crate) struct ProcessJsonRpcPeerFactory {
     codex_home: std::path::PathBuf,
     cancellation: Option<p::Cancellation>,
 }
-#[cfg(unix)]
 impl ProcessJsonRpcPeerFactory {
     /// Use a fixed trusted executable/argv and explicitly selected non-secret host paths.
     /// The selected Codex home is a store location, not permission to export its contents.
@@ -77,6 +75,10 @@ impl ProcessJsonRpcPeerFactory {
         command.args(&self.args)
             .env("HOME", &self.host_home)
             .env("CODEX_HOME", &self.codex_home);
+        #[cfg(windows)]
+        {
+            command.env("USERPROFILE", &self.host_home);
+        }
         command
     }
 
@@ -294,6 +296,141 @@ impl JsonRpcPeerFactory for ProcessJsonRpcPeerFactory {
             }
         }
         Ok(peer)
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) struct ProcessJsonRpcPeer {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    lines: std::sync::mpsc::Receiver<Result<Vec<u8>, RpcError>>,
+    closed: bool,
+    cancellation: Option<p::Cancellation>,
+    cleanup_deadline: Option<std::time::Instant>,
+}
+
+#[cfg(not(unix))]
+impl ProcessJsonRpcPeer {
+    fn check_cancelled(&self) -> Result<(), RpcError> {
+        if self.cancellation.as_ref().is_some_and(p::Cancellation::is_cancelled)
+            || (self.cleanup_deadline.is_none() && crate::process_control::signal().is_some())
+        {
+            return Err(RpcError::Cancelled);
+        }
+        if self.cleanup_deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+            return Err(RpcError::Transport);
+        }
+        Ok(())
+    }
+
+    fn cleanup(&mut self) -> Result<(), RpcError> {
+        if self.closed {
+            return Ok(());
+        }
+        self.closed = true;
+        self.stdin.take();
+        crate::platform::kill_process_tree(&mut self.child);
+        self.child.wait().map_err(|_| RpcError::CleanupFailure)?;
+        Ok(())
+    }
+}
+
+#[cfg(not(unix))]
+impl JsonRpcPeer for ProcessJsonRpcPeer {
+    fn begin_cancel_cleanup(&mut self) {
+        self.cancellation = None;
+        self.cleanup_deadline = Some(std::time::Instant::now() + Duration::from_secs(2));
+    }
+
+    fn write_frame(&mut self, frame: &[u8]) -> Result<(), RpcError> {
+        use std::io::Write;
+        if frame.is_empty() || !frame.ends_with(b"\n") {
+            return Err(RpcError::MalformedFrame);
+        }
+        self.check_cancelled()?;
+        let stdin = self.stdin.as_mut().ok_or(RpcError::Transport)?;
+        stdin.write_all(frame).map_err(|_| RpcError::Transport)?;
+        stdin.flush().map_err(|_| RpcError::Transport)?;
+        Ok(())
+    }
+
+    fn read_frame(&mut self) -> Result<Vec<u8>, RpcError> {
+        loop {
+            self.check_cancelled()?;
+            match self.lines.recv_timeout(Duration::from_millis(20)) {
+                Ok(result) => return result,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(RpcError::Transport);
+                }
+            }
+        }
+    }
+
+    fn close(&mut self) -> Result<(), RpcError> {
+        self.cleanup()
+    }
+}
+
+#[cfg(not(unix))]
+impl Drop for ProcessJsonRpcPeer {
+    fn drop(&mut self) {
+        let _ = self.cleanup();
+    }
+}
+
+#[cfg(not(unix))]
+impl JsonRpcPeerFactory for ProcessJsonRpcPeerFactory {
+    type Peer = ProcessJsonRpcPeer;
+
+    fn open(&self) -> Result<Self::Peer, RpcError> {
+        use std::io::{BufRead, BufReader, Read};
+        use std::process::Stdio;
+        let mut command = self.command();
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        crate::platform::configure_process_group(&mut command);
+        let mut child = command.spawn().map_err(|_| RpcError::Transport)?;
+        let (Some(stdin), Some(stdout), Some(mut stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            crate::platform::kill_process_tree(&mut child);
+            let _ = child.wait();
+            return Err(RpcError::Transport);
+        };
+        std::thread::spawn(move || {
+            let mut sink = [0u8; 4096];
+            while matches!(stderr.read(&mut sink), Ok(n) if n > 0) {}
+        });
+        let (tx, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = Vec::new();
+                match reader.read_until(b'\n', &mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if tx.send(Ok(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        let _ = tx.send(Err(RpcError::Transport));
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(ProcessJsonRpcPeer {
+            child,
+            stdin: Some(stdin),
+            lines,
+            closed: false,
+            cancellation: self.cancellation.clone(),
+            cleanup_deadline: None,
+        })
     }
 }
 

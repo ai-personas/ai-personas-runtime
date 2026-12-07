@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -14,7 +13,12 @@ use std::time::{Duration, Instant};
 pub const PROFILE: &str = "host.command.v1";
 /// Historical reservation estimate; capture is not limited by this value.
 pub const OUTPUT_ESTIMATE_BYTES: usize = 16 * 1024;
+#[cfg(unix)]
 pub const SHELL: &str = "/bin/bash";
+#[cfg(windows)]
+pub const SHELL: &str = "cmd.exe";
+#[cfg(not(any(unix, windows)))]
+pub const SHELL: &str = "/bin/sh";
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -214,8 +218,7 @@ impl RunningCommand {
         // The child established its own process group and has not been reaped;
         // its PID cannot have been reused for another process group.
         if !self.reaped {
-            unsafe { libc::kill(-(self.child.id() as i32), libc::SIGKILL); }
-            let _ = self.child.kill();
+            crate::platform::kill_process_tree(&mut self.child);
         }
         let status = self.child.wait()?;
         self.reaped = true;
@@ -269,13 +272,12 @@ pub(crate) fn command_environment() -> Vec<(OsString, OsString)> {
 }
 
 pub(crate) fn environment_sha256(environment: &[(OsString, OsString)]) -> String {
-    use std::os::unix::ffi::OsStrExt;
     let mut environment_bytes = Vec::new();
     for (key, value) in environment {
         for part in [key, value] {
-            let bytes = part.as_os_str().as_bytes();
+            let bytes = crate::platform::os_str_bytes(part.as_os_str());
             environment_bytes.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-            environment_bytes.extend_from_slice(bytes);
+            environment_bytes.extend_from_slice(&bytes);
         }
     }
     sha256_bytes(&environment_bytes)
@@ -317,8 +319,7 @@ pub fn execute_with_start(
         shell: SHELL.into(),
         shell_sha256: file_hash(Path::new(SHELL)),
         runner_artifact_sha256: runner_artifact_hash(),
-        // SAFETY: geteuid has no arguments or memory access requirements.
-        effective_uid: unsafe { libc::geteuid() },
+        effective_uid: crate::platform::effective_uid(),
         inherited_environment_sha256: environment_sha256(&environment),
         elapsed_milliseconds: 0,
     };
@@ -344,17 +345,17 @@ pub fn execute_with_start(
             outcome.stderr = captured(&stderr_path)?;
             return Ok(());
         }
-        let child = Command::new(SHELL)
-            .env_clear()
+        let mut cmd = Command::new(SHELL);
+        cmd.env_clear()
             .envs(environment.iter().cloned())
-            .arg("-c")
+            .arg(if cfg!(windows) { "/C" } else { "-c" })
             .arg(&input.command)
             .current_dir(directory)
             .stdin(Stdio::from(stdin))
             .stdout(Stdio::from(stdout))
-            .stderr(Stdio::from(stderr))
-            .process_group(0)
-            .spawn()?;
+            .stderr(Stdio::from(stderr));
+        crate::platform::configure_process_group(&mut cmd);
+        let child = cmd.spawn()?;
         let execution_started = Instant::now();
         let mut child = RunningCommand { child, reaped: false };
         outcome.process_started = true;
@@ -382,7 +383,7 @@ pub fn execute_with_start(
             std::thread::sleep(Duration::from_millis(25));
         };
         outcome.exit_code = status.code();
-        outcome.signal = status.signal();
+        outcome.signal = crate::platform::exit_signal(&status);
         outcome.succeeded = status.success() && !outcome.timed_out
             && outcome.runtime_control_observation.is_none();
         outcome.stdout = captured(&stdout_path)?;

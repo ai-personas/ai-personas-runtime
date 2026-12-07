@@ -931,77 +931,59 @@ async fn execute_with_codex_transport(
             drive(app, &request.work, &mut driver, owner).await
         }
         SessionRoute::NativeSiwc { vault } => {
-            #[cfg(unix)]
-            {
-                native::run_session_owned(
-                    app,
-                    &request.operator,
-                    &request.work,
-                    vault,
-                    owner,
-                    request.intake_delegation.as_ref(),
-                )
-                .await
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = vault;
-                Err(invalid("native SIWC requires supported Unix"))
-            }
+            native::run_session_owned(
+                app,
+                &request.operator,
+                &request.work,
+                vault,
+                owner,
+                request.intake_delegation.as_ref(),
+            )
+            .await
         }
         SessionRoute::CodexAuthOnly { executable, host_home, codex_home, authorize_codex_auth_only: _ } => {
-            #[cfg(unix)]
-            {
-                use std::ffi::OsString;
-                use std::sync::Arc;
+            use std::ffi::OsString;
+            use std::sync::Arc;
 
-                // Resolve selected locations before passing HOME/CODEX_HOME to
-                // the child, so relative values cannot select another account
-                // when interpreted from the auth process's working directory.
-                let executable = std::fs::canonicalize(executable)?;
-                let host_home = std::fs::canonicalize(host_home)?;
-                let codex_home = std::fs::canonicalize(codex_home)?;
-                require(
-                    executable.is_file() && host_home.is_dir() && codex_home.is_dir(),
-                    "selected auth executable and home directories are unavailable",
-                )?;
-                let (_, saved) = load(app)?;
-                let (head, state) = app.load()?;
-                let settings = saved.execution_provider()?;
-                require(
-                    supports_codex_auth_only(&settings),
-                    "Codex auth-only route requires saved ephemeral ChatGPT settings",
-                )?;
-                let factory = crate::auth::codex_jsonrpc::ProcessJsonRpcPeerFactory::new(
-                    executable,
-                    vec![OsString::from("app-server")],
-                    host_home,
-                    codex_home,
-                );
-                let auth_source = crate::auth::codex_jsonrpc::AuthOnlyJsonRpc::new(factory);
-                let source = Arc::new(crate::auth::codex_adapter::CodexCredentialSource::new(
-                    auth_source,
-                    settings.evidence.account_sha256.clone(),
-                ).map_err(|failure| RuntimeError::Provider(provider::ProviderError::Rejected(failure)))?);
-                let mut driver = OwnedLive {
-                    owner,
-                    provider: build_codex_provider(&settings, &state.config, source, codex_transport.clone())?,
-                    binding: execution_binding(&saved)?,
-                    config: head.body["config"].clone(),
-                    intake_selection: request.intake_delegation.clone(),
-                };
-                drop(state);
-                drop(head);
-                drop(saved);
-                drive(app, &request.work, &mut driver, owner).await
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = executable;
-                let _ = host_home;
-                let _ = codex_home;
-                Err(invalid("Codex auth-only requires supported Unix"))
-            }
+            // Resolve selected locations before passing HOME/CODEX_HOME to
+            // the child, so relative values cannot select another account
+            // when interpreted from the auth process's working directory.
+            let executable = std::fs::canonicalize(executable)?;
+            let host_home = std::fs::canonicalize(host_home)?;
+            let codex_home = std::fs::canonicalize(codex_home)?;
+            require(
+                executable.is_file() && host_home.is_dir() && codex_home.is_dir(),
+                "selected auth executable and home directories are unavailable",
+            )?;
+            let (_, saved) = load(app)?;
+            let (head, state) = app.load()?;
+            let settings = saved.execution_provider()?;
+            require(
+                supports_codex_auth_only(&settings),
+                "Codex auth-only route requires saved ephemeral ChatGPT settings",
+            )?;
+            let factory = crate::auth::codex_jsonrpc::ProcessJsonRpcPeerFactory::new(
+                executable,
+                vec![OsString::from("app-server")],
+                host_home,
+                codex_home,
+            );
+            let auth_source = crate::auth::codex_jsonrpc::AuthOnlyJsonRpc::new(factory);
+            let source = Arc::new(crate::auth::codex_adapter::CodexCredentialSource::new(
+                auth_source,
+                settings.evidence.account_sha256.clone(),
+            ).map_err(|failure| RuntimeError::Provider(provider::ProviderError::Rejected(failure)))?);
+            let mut driver = OwnedLive {
+                owner,
+                provider: build_codex_provider(&settings, &state.config, source, codex_transport.clone())?,
+                binding: execution_binding(&saved)?,
+                config: head.body["config"].clone(),
+                intake_selection: request.intake_delegation.clone(),
+            };
+            drop(state);
+            drop(head);
+            drop(saved);
+            drive(app, &request.work, &mut driver, owner).await
         }
     }
 }

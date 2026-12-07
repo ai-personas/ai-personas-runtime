@@ -569,14 +569,14 @@ impl Controller {
         self.metadata = Some((job.clone(), token.clone()));
         self.view.loading_models = true;
         thread::spawn(move || {
-            let account = h.call_events(name, &args, Some((token.clone(), libc::SIGINT)), |_| {});
+            let account = h.call_events(name, &args, Some((token.clone(), helpers::StopSignal::Interrupt)), |_| {});
             let models = if token.load(Ordering::Acquire) {
                 Err("Model loading cancelled.".into())
             } else {
                 h.call_events(
                     "personas-provider",
                     &model_args,
-                    Some((token, libc::SIGINT)),
+                    Some((token, helpers::StopSignal::Interrupt)),
                     |_| {},
                 )
             };
@@ -885,7 +885,7 @@ impl Controller {
                             "personas-provider"
                         },
                         &args,
-                        Some((token, libc::SIGINT)),
+                        Some((token, helpers::StopSignal::Interrupt)),
                         move |v| {
                             if let Some(url) = v["url"].as_str() {
                                 e.send(Event::Authorization {
@@ -1367,7 +1367,7 @@ impl Controller {
             let result = h.call_events_with_environment(
                 "personas-session",
                 &args,
-                Some((token, libc::SIGTERM)),
+                Some((token, helpers::StopSignal::Terminate)),
                 &environment,
                 |_| {},
             );

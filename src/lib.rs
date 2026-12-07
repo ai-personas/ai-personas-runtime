@@ -14,6 +14,7 @@ pub mod local_llm;
 pub mod mock_effects;
 pub mod persona_model;
 pub mod pdf_preview;
+pub mod platform;
 pub mod neural;
 pub mod process_control;
 pub mod protocol;
