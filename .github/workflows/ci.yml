@@ -259,7 +259,7 @@ jobs:
           }
           Write-Output "Verified Windows PE binaries in $binDir (personas-desktop.exe: $($bytes.Length) bytes)"
 
-      - name: Create release archive, Linux .deb & .AppImage, and SHA-256 checksums (Unix)
+      - name: Create release archives, native installers (.deb / .AppImage / .dmg), and SHA-256 checksums (Unix)
         if: runner.os != 'Windows'
         shell: bash
         env:
@@ -310,6 +310,22 @@ jobs:
               ".ci-cache/appimage-runtime/runtime-${ARCH}"
             "artifacts/${appimage}" --appimage-version
             APPIMAGE_EXTRACT_AND_RUN=1 "artifacts/${appimage}" --neural --help >/dev/null
+          elif [ "${RUNNER_OS}" = "macOS" ]; then
+            dmg="ai-personas-${PLATFORM}.dmg"
+            sh scripts/package-dmg.sh "dist/ai-personas-${PLATFORM}" "artifacts/${dmg}" "Persona Studio"
+            hdiutil verify "artifacts/${dmg}"
+            mount_dir="/tmp/personas-dmg-test"
+            rm -rf "${mount_dir}"
+            mkdir -p "${mount_dir}"
+            hdiutil attach -nobrowse -readonly -mountpoint "${mount_dir}" "artifacts/${dmg}" >/dev/null
+            trap 'hdiutil detach "${mount_dir}" -force >/dev/null 2>&1 || true' EXIT
+            test -x "${mount_dir}/Personas.app/Contents/MacOS/personas-desktop"
+            test "$(readlink "${mount_dir}/Applications")" = "/Applications"
+            "${mount_dir}/Personas.app/Contents/MacOS/ai-personas" --help >/dev/null
+            "${mount_dir}/Personas.app/Contents/MacOS/ai-personas" neural --help >/dev/null
+            hdiutil detach "${mount_dir}" -force >/dev/null
+            trap - EXIT
+            rmdir "${mount_dir}" || true
           fi
 
           (
@@ -326,27 +342,79 @@ jobs:
             cat *.sha256
           )
 
-      - name: Create release archive and SHA-256 checksum (Windows)
+      - name: Create release archive, Windows setup.exe installer, and SHA-256 checksums (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         env:
           PLATFORM: ${{ matrix.platform }}
         run: |
           $ErrorActionPreference = "Stop"
-          $archive = "ai-personas-$env:PLATFORM.zip"
           if (Test-Path "artifacts") { Remove-Item -Recurse -Force "artifacts" }
           New-Item -ItemType Directory -Path "artifacts" | Out-Null
+
+          $archive = "ai-personas-$env:PLATFORM.zip"
           $archivePath = Join-Path "artifacts" $archive
           Compress-Archive -Path "dist\ai-personas-$env:PLATFORM" -DestinationPath $archivePath -CompressionLevel Optimal
-          $hash = (Get-FileHash -Algorithm SHA256 -Path $archivePath).Hash.ToLowerInvariant()
-          $shaPath = Join-Path (Resolve-Path "artifacts").Path "$archive.sha256"
-          [System.IO.File]::WriteAllText(
-            $shaPath,
-            "$hash  $archive`n",
-            [System.Text.UTF8Encoding]::new($false)
-          )
-          Get-Item $archivePath, $shaPath | Format-Table Name, Length
-          Write-Output "$hash  $archive"
+
+          # Ensure Inno Setup 6 (ISCC.exe) is installed (preinstalled on windows-2025; choco fallback if absent).
+          $hasIscc = (Get-Command "ISCC.exe" -ErrorAction SilentlyContinue) -or
+            (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") -or
+            (Test-Path "${env:ProgramFiles}\Inno Setup 6\ISCC.exe")
+          if (-not $hasIscc) {
+            choco install -y --no-progress innosetup
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install Inno Setup via Chocolatey" }
+          }
+
+          $version = "0.3.0"
+          foreach ($line in (Get-Content "Cargo.toml")) {
+            if ($line -match '^version\s*=\s*"([^"]+)"') { $version = $Matches[1]; break }
+          }
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          }
+
+          $setupExe = "ai-personas-$env:PLATFORM-setup.exe"
+          $setupPath = Join-Path "artifacts" $setupExe
+          & scripts\package-windows-installer.ps1 `
+            -BundleDir "dist\ai-personas-$env:PLATFORM" `
+            -OutputExe $setupPath `
+            -Version $version
+
+          # Real silent install + execute + silent uninstall smoke check.
+          $testDir = Join-Path $env:RUNNER_TEMP "personas-install-test"
+          if (Test-Path $testDir) { Remove-Item -Recurse -Force $testDir }
+          $installProc = Start-Process -FilePath (Resolve-Path $setupPath).Path `
+            -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER", "/DIR=`"$testDir`"" `
+            -Wait -PassThru -NoNewWindow
+          if ($installProc.ExitCode -ne 0) { throw "Silent installer exited with $($installProc.ExitCode)" }
+          if (-not (Test-Path (Join-Path $testDir "bin\personas-desktop.exe"))) {
+            throw "Installed personas-desktop.exe missing in $testDir"
+          }
+          & (Join-Path $testDir "bin\ai-personas.exe") --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Installed ai-personas.exe --help exited with $LASTEXITCODE" }
+          & (Join-Path $testDir "bin\ai-personas.exe") neural --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Installed ai-personas.exe neural --help exited with $LASTEXITCODE" }
+          $uninst = Join-Path $testDir "unins000.exe"
+          if (Test-Path $uninst) {
+            $uninstProc = Start-Process -FilePath $uninst `
+              -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" `
+              -Wait -PassThru -NoNewWindow
+            if ($uninstProc.ExitCode -ne 0) { throw "Silent uninstaller exited with $($uninstProc.ExitCode)" }
+          }
+
+          $artifactsDir = (Resolve-Path "artifacts").Path
+          foreach ($file in @($archive, $setupExe)) {
+            $full = Join-Path $artifactsDir $file
+            $hash = (Get-FileHash -Algorithm SHA256 -Path $full).Hash.ToLowerInvariant()
+            $shaPath = Join-Path $artifactsDir "$file.sha256"
+            [System.IO.File]::WriteAllText(
+              $shaPath,
+              "$hash  $file`n",
+              [System.Text.UTF8Encoding]::new($false)
+            )
+            Write-Output "$hash  $file"
+          }
+          Get-ChildItem $artifactsDir | Format-Table Name, Length
 
       - name: Upload platform bundle artifact
         uses: actions/upload-artifact@v7
@@ -390,8 +458,11 @@ jobs:
             ai-personas-linux-aarch64.deb
             ai-personas-linux-aarch64.AppImage
             ai-personas-linux-aarch64.tar.gz
+            ai-personas-macos-arm64.dmg
             ai-personas-macos-arm64.tar.gz
+            ai-personas-macos-x86_64.dmg
             ai-personas-macos-x86_64.tar.gz
+            ai-personas-windows-x86_64-setup.exe
             ai-personas-windows-x86_64.zip
           )
           for archive in "${expected[@]}"; do
@@ -420,8 +491,11 @@ jobs:
             release-assets/ai-personas-linux-aarch64.deb
             release-assets/ai-personas-linux-aarch64.AppImage
             release-assets/ai-personas-linux-aarch64.tar.gz
+            release-assets/ai-personas-macos-arm64.dmg
             release-assets/ai-personas-macos-arm64.tar.gz
+            release-assets/ai-personas-macos-x86_64.dmg
             release-assets/ai-personas-macos-x86_64.tar.gz
+            release-assets/ai-personas-windows-x86_64-setup.exe
             release-assets/ai-personas-windows-x86_64.zip
             release-assets/SHA256SUMS
           )
@@ -444,8 +518,8 @@ jobs:
               echo '  ```sh'
               echo "  curl -fsSL https://raw.githubusercontent.com/ai-personas/ai-personas-runtime/main/scripts/install.sh | AI_PERSONAS_RELEASE=${tag} sh"
               echo '  ```'
-              echo "- **macOS (\`arm64\` / \`x86_64\`)**: unpack \`ai-personas-macos-<arch>.tar.gz\` and open \`Personas.app\`."
-              echo "- **Windows (\`x86_64\`)**: extract \`ai-personas-windows-x86_64.zip\` and run \`Personas.cmd\`."
+              echo "- **macOS (\`arm64\` / \`x86_64\`)**: open \`ai-personas-macos-<arch>.dmg\` and drag \`Personas.app\` to \`Applications\` (or unpack \`.tar.gz\`)."
+              echo "- **Windows (\`x86_64\`)**: run \`ai-personas-windows-x86_64-setup.exe\` (or extract portable \`.zip\` and run \`Personas.cmd\`)."
               echo ""
               echo "### SHA-256 Checksums"
               echo '```'
@@ -492,8 +566,8 @@ jobs:
               echo '  ```sh'
               echo "  curl -fsSL https://raw.githubusercontent.com/ai-personas/ai-personas-runtime/main/scripts/install.sh | sh"
               echo '  ```'
-              echo "- **macOS (\`arm64\` / \`x86_64\`)**: unpack \`ai-personas-macos-<arch>.tar.gz\` and open \`Personas.app\`."
-              echo "- **Windows (\`x86_64\`)**: extract \`ai-personas-windows-x86_64.zip\` and run \`Personas.cmd\`."
+              echo "- **macOS (\`arm64\` / \`x86_64\`)**: open \`ai-personas-macos-<arch>.dmg\` and drag \`Personas.app\` to \`Applications\` (or unpack \`.tar.gz\`)."
+              echo "- **Windows (\`x86_64\`)**: run \`ai-personas-windows-x86_64-setup.exe\` (or extract portable \`.zip\` and run \`Personas.cmd\`)."
               echo ""
               echo "### SHA-256 Checksums"
               echo '```'
