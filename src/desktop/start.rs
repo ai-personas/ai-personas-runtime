@@ -1110,8 +1110,6 @@ impl App {
         let local_llm_auto_setup = route_is_local_llm
             && !self.local_llm.is_selected_running()
             && local_llm_hf_repo.is_some();
-        let allow_persona_local_llm_api = self.local_llm.allow_persona_api;
-        let local_llm_allowed_personas = self.local_llm.allowed_personas_vec();
         let effective_model = if route_is_local_llm {
             self.local_llm.selected_model_id.trim().to_owned()
         } else {
@@ -1172,8 +1170,6 @@ impl App {
                     local_llm_hf_repo,
                     local_llm_hf_file,
                     local_llm_auto_setup,
-                    allow_persona_local_llm_api,
-                    local_llm_allowed_personas,
                     codex_executable: codex.then(|| PathBuf::from(c.executable)),
                     host_home: codex.then(|| PathBuf::from(c.host_home)),
                     codex_home: codex.then(|| PathBuf::from(c.codex_home)),
@@ -2551,21 +2547,6 @@ impl App {
                 .wrap(),
             );
             ui.add_space(6.0_f32);
-            let known_personas: Vec<(String, String)> = self
-                .personas
-                .iter()
-                .zip(persona_slug_ids(&self.personas))
-                .map(|(draft, id)| {
-                    let label = draft.name.trim();
-                    let display = if label.is_empty() {
-                        id.clone()
-                    } else {
-                        label.to_owned()
-                    };
-                    (id, display)
-                })
-                .collect();
-            self.local_llm.set_known_personas(known_personas);
             let _ = self
                 .local_llm
                 .show(ui, ctx, !self.busy && !self.closing, 300.0);

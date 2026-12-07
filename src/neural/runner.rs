@@ -59,19 +59,6 @@ pub struct Config {
     pub local_llm: Option<crate::local_llm::WorkspaceLocalLlmConfig>,
 }
 
-fn local_llm_disallowed_reason(cfg: &Config, actor: &str) -> Option<String> {
-    let local = cfg.local_llm.as_ref()?;
-    let mut norm = local.clone();
-    norm.normalize();
-    if norm.persona_allowed(actor) {
-        None
-    } else {
-        Some(format!(
-            "Persona '{actor}' is not allowed to use the Local LLM API by workspace permission settings."
-        ))
-    }
-}
-
 static LOCAL_LLM_DISPATCH_SEMAPHORE: std::sync::OnceLock<tokio::sync::Semaphore> =
     std::sync::OnceLock::new();
 
@@ -117,11 +104,6 @@ async fn ensure_local_llm_ready(
     }
     let mut local_norm = local.clone();
     local_norm.normalize();
-    if !local_norm.persona_allowed(actor) {
-        return Err(failure(format!(
-            "Persona '{actor}' is not allowed to use the Local LLM API by workspace permission settings."
-        )));
-    }
     let base = crate::local_llm::normalize_loopback_endpoint_base(&local_norm.endpoint_base)
         .map_err(failure)?;
     let status = crate::local_llm::probe_server(&base).await;
@@ -207,14 +189,6 @@ pub fn connect(
     settings: provider::DirectSettings,
     config: &Config,
 ) -> Result<provider::DirectProvider> {
-    connect_for_persona(settings, config, None)
-}
-
-pub fn connect_for_persona(
-    settings: provider::DirectSettings,
-    config: &Config,
-    persona_id: Option<&str>,
-) -> Result<provider::DirectProvider> {
     if let Some(local) = &config.local_llm {
         if config.auth_route.is_some()
             || config.platform_key_file.is_some()
@@ -225,17 +199,6 @@ pub fn connect_for_persona(
         }
         let mut local_norm = local.clone();
         local_norm.normalize();
-        if let Some(actor) = persona_id {
-            if !local_norm.persona_allowed(actor) {
-                return Err(failure(format!(
-                    "Persona '{actor}' is not allowed to use the Local LLM API by workspace permission settings."
-                )));
-            }
-        } else if !local_norm.allow_persona_api || !local_norm.allowed_personas.is_empty() {
-            return Err(failure(
-                "Local LLM API access is restricted by workspace permission settings.",
-            ));
-        }
         let endpoint_base =
             crate::local_llm::normalize_loopback_endpoint_base(&local_norm.endpoint_base)
                 .map_err(failure)?;
@@ -373,11 +336,10 @@ pub async fn invoke(
         ensure_local_llm_ready(root, work, actor, &cfg, &settings).await?;
     }
     let call_id = request.invocation_id.clone();
-    let actor_for_connect = actor.to_owned();
     let (prepared, intent) = tokio::time::timeout(
         std::time::Duration::from_secs(30),
         tokio::task::spawn_blocking(move || -> Result<_> {
-            let provider = connect_for_persona(settings, &cfg, Some(&actor_for_connect))?;
+            let provider = connect(settings, &cfg)?;
             let intent = provider.intent();
             Ok((provider.prepare(request)?, intent))
         }),
@@ -552,13 +514,6 @@ fn admission_paused(db: &rusqlite::Connection) -> Result<bool> {
 }
 
 async fn decision(root: &Path, work: &str, actor: &str, session: Option<&str>) -> Result<()> {
-    {
-        let store = Store::open(root)?;
-        let cfg = config(&store)?;
-        if let Some(reason) = local_llm_disallowed_reason(&cfg, actor) {
-            return Err(failure(reason));
-        }
-    }
     if let Err(error) = super::appraisal_phase::maybe_appraise(root, work, actor, session).await {
         let rate_limited = error
             .downcast_ref::<provider::ProviderError>()
@@ -668,9 +623,6 @@ async fn assess(
     op: &Operation,
 ) -> Result<Value> {
     let mut store = Store::open(root)?;
-    if let Some(reason) = local_llm_disallowed_reason(&config(&store)?, actor) {
-        return Err(failure(reason));
-    }
     let source = super::assessment::dispatch_source(&store.db, actor, work, invocation, op)?;
     let input: tools::AssessModel = serde_json::from_value(op.input.clone())?;
     let operation = &op.id;
@@ -2095,8 +2047,6 @@ async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_a
         finish_requested = finish_requested || super::live::finish_requested(&store.db,session)?;
         let shutting_down = released || finish_requested || crate::process_control::signal().is_some();
         let draining = admission_paused(&store.db)?;
-        let current_cfg = config(&store).ok();
-        let mut paused_disallowed = BTreeSet::new();
         let mut eligible = Vec::new();
         let mut next_wake = None::<i64>;
         for record in store::list(&store.db, "participation")? {
@@ -2132,29 +2082,6 @@ async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_a
                         ready = false;
                         next_wake = Some(next_wake.map_or(not_before, |prior| prior.min(not_before)));
                     }
-                }
-            }
-            if !shutting_down && pending == 0 && ready {
-                if let Some(reason) = current_cfg
-                    .as_ref()
-                    .and_then(|c| local_llm_disallowed_reason(c, &part.persona))
-                {
-                    if paused_disallowed.insert(part.persona.clone()) {
-                        let paused = store.transaction(|db| {
-                            if store::stopped(db, &part.work, &part.persona)?.is_none() {
-                                pause(db, &part.persona, &reason, None)?;
-                                return Ok(true);
-                            }
-                            Ok(false)
-                        })?;
-                        if paused {
-                            eprintln!(
-                                "{}",
-                                json!({"event":"persona_paused","work":part.work,"actor":part.persona,"reason":reason})
-                            );
-                        }
-                    }
-                    continue;
                 }
             }
             if !shutting_down && (pending > 0 || ready) {

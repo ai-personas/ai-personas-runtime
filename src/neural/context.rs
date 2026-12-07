@@ -2527,19 +2527,16 @@ pub(super) fn prepare_when(
             if let Ok(local_cfg) = serde_json::from_value::<crate::local_llm::WorkspaceLocalLlmConfig>(
                 config.body["local_llm"].clone(),
             ) {
-                if local_cfg.persona_allowed(actor) {
-                    data["local_llm_api"] = json!({
-                        "allowed": true,
-                        "base_url": local_cfg.endpoint_base,
-                        "model": persona.provider.model,
-                        "env_vars": [
-                            "AI_PERSONAS_LOCAL_LLM_URL",
-                            "AI_PERSONAS_LOCAL_LLM_MODEL",
-                            "OPENAI_BASE_URL",
-                            "OPENAI_API_KEY"
-                        ],
-                    });
-                }
+                data["local_llm_api"] = json!({
+                    "base_url": local_cfg.endpoint_base,
+                    "model": persona.provider.model,
+                    "env_vars": [
+                        "AI_PERSONAS_LOCAL_LLM_URL",
+                        "AI_PERSONAS_LOCAL_LLM_MODEL",
+                        "OPENAI_BASE_URL",
+                        "OPENAI_API_KEY"
+                    ],
+                });
             }
         }
         if let Some(state) = character_state {

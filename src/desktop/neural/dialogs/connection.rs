@@ -564,7 +564,10 @@ impl Form {
                     if !model.is_empty() {
                         modal_pill(ui, model, TEAL);
                     }
-                    if !effort.is_empty() {
+                    if !effort.is_empty()
+                        && !(parse_access_mode(&settings["mode"]) == Some(AccessMode::LocalLlm)
+                            && effort == "default")
+                    {
                         modal_pill(ui, effort, palette.amber);
                     }
                     ui.label(
@@ -610,24 +613,6 @@ impl Form {
             .iter()
             .map(|p| s(&p["body"], "id").to_owned())
             .filter(|id| !id.is_empty())
-            .collect();
-        let known_personas: Vec<(String, String)> = personas_snapshot
-            .iter()
-            .filter_map(|p| {
-                let id = s(&p["body"], "id").trim();
-                if id.is_empty() {
-                    return None;
-                }
-                let label = s(&p["body"], "label").trim();
-                Some((
-                    id.to_owned(),
-                    if label.is_empty() {
-                        id.to_owned()
-                    } else {
-                        label.to_owned()
-                    },
-                ))
-            })
             .collect();
         if any_local_llm && self.codex_switch_model.trim().is_empty() && !self.switch_fields_edited
         {
@@ -691,15 +676,12 @@ impl Form {
                 }
                 Some(Choice::LocalLlm) => {
                     let ctx = ui.ctx().clone();
-                    self.local_llm.set_known_personas(known_personas.clone());
                     let snapshot_before = (!self.local_llm_edited).then(|| {
                         (
                             self.local_llm.selected_model_id.clone(),
                             self.local_llm.selected_hf_repo.clone(),
                             self.local_llm.selected_hf_file.clone(),
                             self.local_llm.endpoint_base.clone(),
-                            self.local_llm.allow_persona_api,
-                            self.local_llm.allowed_personas_csv.clone(),
                         )
                     });
                     let selection_changed = self.local_llm.show(ui, &ctx, editable, 260.0_f32);
@@ -709,8 +691,6 @@ impl Form {
                             || before.1 != self.local_llm.selected_hf_repo
                             || before.2 != self.local_llm.selected_hf_file
                             || before.3 != self.local_llm.endpoint_base
-                            || before.4 != self.local_llm.allow_persona_api
-                            || before.5 != self.local_llm.allowed_personas_csv
                         {
                             self.local_llm_edited = true;
                         }
@@ -740,9 +720,9 @@ impl Form {
                         "Save & Use Local LLM"
                     };
                     let apply_hover = if will_auto_start {
-                        "Connect this workspace to the selected local Hugging Face model (auto-pulling and starting llama-server if needed; use 'Pull & Start Local LLM' above for live download progress and Cancel) and apply the persona API permission policy."
+                        "Connect this workspace to the selected local Hugging Face model (auto-pulling and starting llama-server if needed; use 'Pull & Start Local LLM' above for live download progress and Cancel)."
                     } else {
-                        "Save this loopback Local LLM endpoint, model selection, and persona API permission policy for this workspace."
+                        "Save this loopback Local LLM endpoint and model selection for this workspace."
                     };
                     if ui
                         .add_enabled_ui(can_apply, |ui| {
@@ -759,8 +739,6 @@ impl Form {
                             model: Some(self.local_llm.selected_model_id.trim().to_owned()),
                             hf_repo: self.local_llm.selected_hf_repo.clone(),
                             hf_file: self.local_llm.selected_hf_file.clone(),
-                            allow_persona_api: self.local_llm.allow_persona_api,
-                            allowed_personas: self.local_llm.allowed_personas_vec(),
                             auto_start: will_auto_start,
                         })
                     } else {
@@ -1091,7 +1069,7 @@ impl Form {
                 }
             };
         });
-        if command.is_none() {
+        if command.is_none() && self.choice != Some(Choice::LocalLlm) {
             let personas = app.records("personas");
             if !personas.is_empty() {
                 ui.add_space(6.0_f32);

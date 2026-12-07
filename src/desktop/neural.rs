@@ -918,12 +918,6 @@ impl App {
             self.pending_connection_override = None;
             None
         };
-        let local_llm_allow_persona_api = match &command {
-            Command::ConnectLocalLlm {
-                allow_persona_api, ..
-            } => Some(*allow_persona_api),
-            _ => None,
-        };
         if run {
             self.notice.clear();
             self.running = true
@@ -933,7 +927,7 @@ impl App {
         self.error = None;
         let (root, tx, ctx) = (self.root.clone(), self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let mut result = if let Some(overrides) = connection_override {
+            let result = if let Some(overrides) = connection_override {
                 (|| -> Result<Value, String> {
                     let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
                     if let Command::ConnectCodex(ref route) = command {
@@ -990,11 +984,6 @@ impl App {
             } else {
                 operator_call(&root, &operator, command, request.as_deref())
             };
-            if let (Ok(value), Some(allow)) = (&mut result, local_llm_allow_persona_api) {
-                if value["allow_persona_api"].is_null() {
-                    value["allow_persona_api"] = serde_json::json!(allow);
-                }
-            }
             let _ = tx.send(if run {
                 Update::RunDone(result)
             } else if bench {
@@ -1636,8 +1625,6 @@ impl App {
                 } else if v["workspace_connection"] == "local_llm" {
                     if v["changed"] == false {
                         "Local LLM settings unchanged".into()
-                    } else if v["allow_persona_api"] == false {
-                        "Local LLM saved · persona API access is currently disabled".into()
                     } else {
                         "Local LLM connected · personas configured for local inference".into()
                     }

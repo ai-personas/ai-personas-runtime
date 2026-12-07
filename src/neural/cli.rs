@@ -68,12 +68,6 @@ pub enum Command {
         /// Automatically install llama-server (GPU or CPU), pull the chosen/best HF model, and start it during init.
         #[arg(long, requires = "local_llm", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file"])]
         local_llm_auto_setup: bool,
-        /// Allow personas to use the Local LLM API (inference and workspace tools). Defaults to true.
-        #[arg(long, default_value_t = true, action = clap::ArgAction::Set, requires = "local_llm", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file"])]
-        allow_persona_local_llm_api: bool,
-        /// Optional comma-separated persona IDs allowed to use the Local LLM API (empty = all personas).
-        #[arg(long, value_delimiter = ',', requires = "local_llm", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file"])]
-        local_llm_allowed_personas: Vec<String>,
         /// Codex account connection for authentication only.
         #[arg(long, required_unless_present_any = ["provider_config","platform_key_file","openrouter_key_file","local_llm"])]
         codex_executable: Option<PathBuf>,
@@ -169,12 +163,6 @@ pub enum Command {
         /// Optional exact `.gguf` file within `--hf-repo`.
         #[arg(long, requires = "hf_repo")]
         hf_file: Option<String>,
-        /// Whether personas are allowed to use the Local LLM API.
-        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-        allow_persona_api: bool,
-        /// Optional comma-separated persona IDs allowed to use the Local LLM API (empty = all).
-        #[arg(long, value_delimiter = ',')]
-        allowed_personas: Vec<String>,
         /// Automatically pull and start the selected (or best hardware-matched) local model first.
         #[arg(long)]
         auto_start: bool,
@@ -757,8 +745,6 @@ async fn resolve_local_model_spec(
 
 fn validate_and_normalize_local_cfg(
     mut cfg: crate::local_llm::WorkspaceLocalLlmConfig,
-    allow_flag: &str,
-    allowed_flag: &str,
 ) -> Result<crate::local_llm::WorkspaceLocalLlmConfig> {
     cfg.normalize();
     cfg.endpoint_base =
@@ -775,11 +761,6 @@ fn validate_and_normalize_local_cfg(
         return Err(failure(
             "Supply both the Hugging Face repository and `.gguf` file together.",
         ));
-    }
-    if !cfg.allow_persona_api && !cfg.allowed_personas.is_empty() {
-        return Err(failure(format!(
-            "{allow_flag} false cannot be combined with a non-empty {allowed_flag} allowlist."
-        )));
     }
     Ok(cfg)
 }
@@ -930,8 +911,6 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
             model,
             hf_repo,
             hf_file,
-            allow_persona_api,
-            allowed_personas,
             auto_start,
         } => {
             // Validate workspace ownership, settled state, existing config, and CLI flags
@@ -974,20 +953,16 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
-            let validated_policy = validate_and_normalize_local_cfg(
+            let validated = validate_and_normalize_local_cfg(
                 crate::local_llm::WorkspaceLocalLlmConfig {
                     endpoint_base: endpoint_base.clone(),
                     hf_repo: req_repo.clone(),
                     hf_file: req_file.clone(),
-                    allow_persona_api,
-                    allowed_personas,
                 },
-                "--allow-persona-api",
-                "--allowed-personas",
             )?;
             let mut chosen_model = req_model;
-            let mut chosen_repo = validated_policy.hf_repo.clone();
-            let mut chosen_file = validated_policy.hf_file.clone();
+            let mut chosen_repo = validated.hf_repo.clone();
+            let mut chosen_file = validated.hf_file.clone();
 
             if auto_start {
                 let hw = tokio::task::spawn_blocking(crate::local_llm::LocalHardwareProfile::detect)
@@ -1085,7 +1060,7 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
                     chosen_file = prev.hf_file.clone();
                 }
             } else if let Some(prev) = prior_local {
-                // Permission-only (or endpoint-only) update: preserve saved HF repo/file metadata.
+                // Endpoint-only update: preserve saved HF repo/file metadata.
                 chosen_repo = prev.hf_repo.clone();
                 chosen_file = prev.hf_file.clone();
             } else if let Some(state) = crate::local_llm::load_live_server_state()
@@ -1101,11 +1076,7 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
                     endpoint_base,
                     hf_repo: chosen_repo,
                     hf_file: chosen_file,
-                    allow_persona_api: validated_policy.allow_persona_api,
-                    allowed_personas: validated_policy.allowed_personas,
                 },
-                "--allow-persona-api",
-                "--allowed-personas",
             )?;
             drop(lock);
             drop(store);
@@ -1174,8 +1145,6 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
             local_llm_hf_repo,
             local_llm_hf_file,
             local_llm_auto_setup,
-            allow_persona_local_llm_api,
-            local_llm_allowed_personas,
             codex_executable,
             host_home,
             codex_home,
@@ -1222,19 +1191,15 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
                         .unwrap_or("http://127.0.0.1:18080/v1"),
                 )
                 .map_err(failure)?;
-                let validated_policy = validate_and_normalize_local_cfg(
+                let validated = validate_and_normalize_local_cfg(
                     crate::local_llm::WorkspaceLocalLlmConfig {
                         endpoint_base: endpoint_base.clone(),
                         hf_repo: local_llm_hf_repo,
                         hf_file: local_llm_hf_file,
-                        allow_persona_api: allow_persona_local_llm_api,
-                        allowed_personas: local_llm_allowed_personas,
                     },
-                    "--allow-persona-local-llm-api",
-                    "--local-llm-allowed-personas",
                 )?;
-                let mut chosen_repo = validated_policy.hf_repo.clone();
-                let mut chosen_file = validated_policy.hf_file.clone();
+                let mut chosen_repo = validated.hf_repo.clone();
+                let mut chosen_file = validated.hf_file.clone();
                 let mut chosen_model = model
                     .as_deref()
                     .map(str::trim)
@@ -1362,11 +1327,7 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
                         endpoint_base,
                         hf_repo: chosen_repo,
                         hf_file: chosen_file,
-                        allow_persona_api: validated_policy.allow_persona_api,
-                        allowed_personas: validated_policy.allowed_personas,
                     },
-                    "--allow-persona-local-llm-api",
-                    "--local-llm-allowed-personas",
                 )?;
                 (provider, None, Some(local_cfg))
             } else if let Some(executable) = codex_executable {

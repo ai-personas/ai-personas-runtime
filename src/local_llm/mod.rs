@@ -6,7 +6,7 @@ pub mod hardware;
 pub mod runtime;
 
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, path::PathBuf};
+use std::path::PathBuf;
 
 pub use benchmarks::{
     builtin_community_benchmarks, custom_benchmarks_path, infer_tps_from_community_benchmarks,
@@ -30,10 +30,9 @@ pub use runtime::{
 };
 
 /// Workspace-level Local LLM configuration stored in `config:runtime`.
-/// Contains NO secrets — only loopback endpoint, model provenance, and explicit
-/// persona API permission policy.
+/// Contains NO secrets — only loopback endpoint and optional Hugging Face model provenance.
+/// Unknown legacy fields (such as removed permission fields in older workspaces) are ignored on load.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct WorkspaceLocalLlmConfig {
     /// Loopback OpenAI-compatible base URL (e.g. `http://127.0.0.1:18080/v1`).
     pub endpoint_base: String,
@@ -43,51 +42,11 @@ pub struct WorkspaceLocalLlmConfig {
     /// Exact `.gguf` file within `hf_repo` if managed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hf_file: Option<String>,
-    /// Whether personas in this workspace are allowed to use the Local LLM API
-    /// (both for inference calls and, when permitted, from workspace commands/tools).
-    #[serde(default = "default_true")]
-    pub allow_persona_api: bool,
-    /// Optional explicit persona ID allowlist. Empty = all personas in the workspace
-    /// are permitted when `allow_persona_api` is true.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub allowed_personas: Vec<String>,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 impl WorkspaceLocalLlmConfig {
     pub fn normalize(&mut self) {
         self.endpoint_base = self.endpoint_base.trim().to_owned();
-        let mut seen = BTreeSet::new();
-        let mut normalized = Vec::with_capacity(self.allowed_personas.len());
-        for entry in self.allowed_personas.drain(..) {
-            let clean = entry.trim().to_ascii_lowercase();
-            if !clean.is_empty() && seen.insert(clean.clone()) {
-                normalized.push(clean);
-            }
-        }
-        self.allowed_personas = normalized;
-    }
-
-    pub fn persona_allowed(&self, persona_id: &str) -> bool {
-        if !self.allow_persona_api {
-            return false;
-        }
-        let actor = persona_id.trim();
-        let mut has_any = false;
-        for entry in &self.allowed_personas {
-            let allowed = entry.trim();
-            if allowed.is_empty() {
-                continue;
-            }
-            has_any = true;
-            if allowed == "*" || (!actor.is_empty() && allowed.eq_ignore_ascii_case(actor)) {
-                return true;
-            }
-        }
-        !has_any
     }
 
     pub fn chat_completions_url(&self) -> String {

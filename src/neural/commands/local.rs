@@ -1125,16 +1125,14 @@ pub(crate) fn run(
     // non-receiving `directory: "workspace"` runs. Both `receiving` checks and ordinary
     // `directory: "scratch"` runs stay isolated from mutable shared-workspace tool state.
     if input.receiving.is_none() && input.directory == Directory::Workspace {
-        // Expose local loopback LLM API environment variables ONLY when the workspace
-        // explicitly permits this persona to call the Local LLM API and the loopback
-        // endpoint and API key resolve cleanly. `host_command::command_environment()`
-        // already strips all Local LLM and llama-server env vars unconditionally.
-        let local_api_allowed = store::required(&db, "config", "runtime")
+        // Expose local loopback LLM API environment variables when the workspace uses Local LLM
+        // and the loopback endpoint and API key resolve cleanly. `host_command::command_environment()`
+        // already strips ambient Local LLM and llama-server env vars unconditionally.
+        let local_cfg = store::required(&db, "config", "runtime")
             .ok()
             .and_then(|rec| serde_json::from_value::<crate::neural::runner::Config>(rec.body).ok())
-            .and_then(|cfg| cfg.local_llm)
-            .filter(|local| local.persona_allowed(origin.actor));
-        if let Some(local) = local_api_allowed {
+            .and_then(|cfg| cfg.local_llm);
+        if let Some(local) = local_cfg {
             if let Ok(base) =
                 crate::local_llm::normalize_loopback_endpoint_base(&local.endpoint_base)
             {

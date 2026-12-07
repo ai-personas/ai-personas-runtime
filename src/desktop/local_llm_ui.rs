@@ -2,9 +2,8 @@
 //! auto-detected hardware profile (GPU/CPU + unexposed host GPU notices),
 //! Hugging Face GGUF catalog with live Hub search, community-benchmark &
 //! locally measured tok/s provenance, Suggested Best model highlight,
-//! external loopback server support (Ollama/LM Studio/vLLM), automatic pull &
-//! server startup with progress & cancellation, and 1-click persona API
-//! permission controls.
+//! external loopback server support (Ollama/LM Studio/vLLM), and automatic
+//! pull & server startup with progress & cancellation.
 use super::theme;
 use ai_personas::local_llm::{
     self, ExecutionFit, LocalHardwareProfile, LocalModelSpec, LocalServerStatus,
@@ -47,9 +46,6 @@ pub(crate) struct LocalLlmPanel {
     pub selected_hf_repo: Option<String>,
     pub selected_hf_file: Option<String>,
     pub endpoint_base: String,
-    pub allow_persona_api: bool,
-    pub allowed_personas_csv: String,
-    pub known_personas: Vec<(String, String)>,
     pub user_edited: bool,
     pub search_query: String,
     pub sort_mode: SortMode,
@@ -60,7 +56,6 @@ pub(crate) struct LocalLlmPanel {
     pub notice: Option<String>,
     pub error: Option<String>,
     busy_refreshing_hw: bool,
-    allow_too_large_override: bool,
     last_search_query: String,
     last_search_ids: BTreeSet<String>,
     probed_once: bool,
@@ -139,9 +134,6 @@ impl LocalLlmPanel {
             selected_hf_repo,
             selected_hf_file,
             endpoint_base,
-            allow_persona_api: true,
-            allowed_personas_csv: String::new(),
-            known_personas: Vec::new(),
             user_edited: false,
             search_query: String::new(),
             sort_mode: SortMode::Recommended,
@@ -152,7 +144,6 @@ impl LocalLlmPanel {
             notice: None,
             error: None,
             busy_refreshing_hw: false,
-            allow_too_large_override: false,
             last_search_query: String::new(),
             last_search_ids: BTreeSet::new(),
             probed_once: false,
@@ -160,26 +151,6 @@ impl LocalLlmPanel {
             tx,
             rx,
         }
-    }
-
-    #[allow(dead_code)]
-    pub fn set_known_personas(&mut self, personas: Vec<(String, String)>) {
-        let mut seen = BTreeSet::new();
-        let mut cleaned = Vec::with_capacity(personas.len());
-        for (id, label) in personas {
-            let norm_id = id.trim().to_ascii_lowercase();
-            if norm_id.is_empty() || !seen.insert(norm_id.clone()) {
-                continue;
-            }
-            let display = label.trim();
-            let display = if display.is_empty() {
-                norm_id.clone()
-            } else {
-                display.to_owned()
-            };
-            cleaned.push((norm_id, display));
-        }
-        self.known_personas = cleaned;
     }
 
     pub fn apply_workspace_config(
@@ -193,8 +164,6 @@ impl LocalLlmPanel {
         } else {
             endpoint.to_owned()
         };
-        self.allow_persona_api = cfg.allow_persona_api;
-        self.allowed_personas_csv = normalize_personas_slice(&cfg.allowed_personas).join(", ");
 
         let active_trimmed = active_model.map(str::trim).filter(|s| !s.is_empty());
         let cfg_repo = cfg
@@ -250,40 +219,8 @@ impl LocalLlmPanel {
                 }
             }
         }
-        self.allow_too_large_override = false;
         self.server_status = None;
         self.probed_once = false;
-    }
-
-    pub fn allowed_personas_vec(&self) -> Vec<String> {
-        let mut seen = BTreeSet::new();
-        let mut out = Vec::new();
-        for raw in self.allowed_personas_csv.split(',') {
-            let clean = raw.trim().to_ascii_lowercase();
-            if !clean.is_empty() && seen.insert(clean.clone()) {
-                out.push(clean);
-            }
-        }
-        out
-    }
-
-    fn toggle_allowed_persona(&mut self, persona_id: &str) {
-        let target = persona_id.trim().to_ascii_lowercase();
-        if target.is_empty() {
-            return;
-        }
-        let mut list: Vec<String> = self
-            .allowed_personas_vec()
-            .into_iter()
-            .filter(|id| id != "*")
-            .collect();
-        if let Some(pos) = list.iter().position(|id| id == &target) {
-            list.remove(pos);
-        } else {
-            list.push(target);
-        }
-        self.allowed_personas_csv = list.join(", ");
-        self.user_edited = true;
     }
 
     pub fn selected_spec(&self) -> Option<LocalModelSpec> {
@@ -330,7 +267,6 @@ impl LocalLlmPanel {
         self.selected_model_id = spec.model_id.clone();
         self.selected_hf_repo = Some(spec.hf_repo.clone());
         self.selected_hf_file = Some(spec.hf_file.clone());
-        self.allow_too_large_override = false;
     }
 
     fn select_model_from_user(&mut self, spec: &LocalModelSpec) {
@@ -342,7 +278,6 @@ impl LocalLlmPanel {
         self.selected_model_id = model_id;
         self.selected_hf_repo = None;
         self.selected_hf_file = None;
-        self.allow_too_large_override = false;
         self.user_edited = true;
     }
 
@@ -381,7 +316,6 @@ impl LocalLlmPanel {
             if had_hf && self.selected_model_id.trim().starts_with("hf/") {
                 self.selected_model_id.clear();
             }
-            self.allow_too_large_override = false;
         }
     }
 
@@ -449,20 +383,6 @@ impl LocalLlmPanel {
             );
             return;
         };
-        if let Some(ranked_item) = self
-            .ranked
-            .iter()
-            .find(|m| m.spec.model_id == spec.model_id)
-        {
-            if ranked_item.estimate.fit == ExecutionFit::TooLarge && !self.allow_too_large_override
-            {
-                self.error = Some(format!(
-                    "Cannot start {}: {} Enable the memory override checkbox below if you really want to attempt loading it.",
-                    spec.display_name, ranked_item.estimate.fit_note
-                ));
-                return;
-            }
-        }
         let port = local_llm::normalize_loopback_endpoint_base(&self.endpoint_base)
             .ok()
             .and_then(|norm| url::Url::parse(&norm).ok())
@@ -617,7 +537,6 @@ impl LocalLlmPanel {
                                 (!state.hf_repo.trim().is_empty()).then(|| state.hf_repo.clone());
                             self.selected_hf_file =
                                 (!state.hf_file.trim().is_empty()).then(|| state.hf_file.clone());
-                            self.allow_too_large_override = false;
                             self.progress = None;
                             self.error = None;
                             self.notice = Some(format!(
@@ -1312,7 +1231,7 @@ impl LocalLlmPanel {
             changed = true;
         }
 
-        // 5. Explicit TooLarge Warning + Pull & Start Action Row + Live Progress Bar
+        // 5. TooLarge Warning + Pull & Start Action Row + Live Progress Bar
         let selected_too_large_note = self
             .ranked
             .iter()
@@ -1338,7 +1257,7 @@ impl LocalLlmPanel {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(format!(
-                                    "{note}. Loading this model will likely fail or heavily swap."
+                                    "{note}. Loading this model may fail or heavily swap."
                                 ))
                                 .size(11.0)
                                 .color(p.text),
@@ -1346,14 +1265,6 @@ impl LocalLlmPanel {
                             .wrap(),
                         );
                     });
-                    ui.add_space(3.0);
-                    ui.add_enabled(
-                        editable && !self.busy_pulling,
-                        egui::Checkbox::new(
-                            &mut self.allow_too_large_override,
-                            "Override memory check and enable Pull & Start anyway",
-                        ),
-                    );
                 });
         }
 
@@ -1362,8 +1273,6 @@ impl LocalLlmPanel {
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
             let already_running = self.is_selected_running();
             let has_hf_spec = self.selected_spec().is_some();
-            let blocked_too_large =
-                selected_too_large_note.is_some() && !self.allow_too_large_override;
             let btn_label = if self.busy_pulling {
                 if self.cancel.load(Ordering::Acquire) {
                     "Cancelling…"
@@ -1379,11 +1288,8 @@ impl LocalLlmPanel {
                 && !self.busy_pulling
                 && !self.selected_model_id.trim().is_empty()
                 && !already_running
-                && has_hf_spec
-                && !blocked_too_large;
-            let hover_hint = if blocked_too_large {
-                "Disabled because the selected model exceeds this machine's available memory/VRAM. Pick a runnable model or check the override box above."
-            } else if !has_hf_spec {
+                && has_hf_spec;
+            let hover_hint = if !has_hf_spec {
                 "External loopback model selected — managed Pull & Start applies to Hugging Face GGUF models."
             } else {
                 "Automatically installs llama-server (GPU if available, else CPU), pulls the selected GGUF from Hugging Face, and starts serving on loopback."
@@ -1474,122 +1380,8 @@ impl LocalLlmPanel {
             );
         }
 
-        // 6. Explicit Persona API Permission Policy (with 1-Click Chips)
-        ui.add_space(8.0);
-        egui::Frame::new()
-            .fill(p.field)
-            .stroke(Stroke::new(1.0_f32, p.border))
-            .corner_radius(7)
-            .inner_margin(egui::Margin::symmetric(10, 8))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                if ui
-                    .add_enabled(
-                        editable,
-                        egui::Checkbox::new(
-                            &mut self.allow_persona_api,
-                            "Allow personas to use this Local LLM API",
-                        ),
-                    )
-                    .changed()
-                {
-                    self.user_edited = true;
-                }
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(
-                            "When allowed, permitted personas run inference on this local server and their workspace scripts receive AI_PERSONAS_LOCAL_LLM_URL / OPENAI_BASE_URL. When disabled, local LLM API access is blocked.",
-                        )
-                        .size(11.0)
-                        .color(p.muted),
-                    )
-                    .wrap(),
-                );
-                if self.allow_persona_api {
-                    ui.add_space(6.0);
-                    let current_allowed = self.allowed_personas_vec();
-                    let all_selected =
-                        current_allowed.is_empty() || current_allowed.iter().any(|id| id == "*");
-
-                    let mut clicked_all = false;
-                    let mut toggled_persona: Option<String> = None;
-
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
-                        if toggle_chip(ui, "All personas", all_selected, editable, p.green, p)
-                            .on_hover_text("Permit every persona in this workspace to access the Local LLM API.")
-                            .clicked()
-                        {
-                            clicked_all = true;
-                        }
-                        for (id, label) in &self.known_personas {
-                            let active =
-                                !all_selected && current_allowed.iter().any(|a| a == id);
-                            if toggle_chip(ui, label, active, editable, p.teal, p)
-                                .on_hover_text(format!(
-                                    "Toggle Local LLM API access for {label} ({id})"
-                                ))
-                                .clicked()
-                            {
-                                toggled_persona = Some(id.clone());
-                            }
-                        }
-                        for custom_id in &current_allowed {
-                            if custom_id == "*"
-                                || self.known_personas.iter().any(|(id, _)| id == custom_id)
-                            {
-                                continue;
-                            }
-                            if toggle_chip(
-                                ui,
-                                &format!("{custom_id} ×"),
-                                true,
-                                editable,
-                                p.teal,
-                                p,
-                            )
-                            .on_hover_text(format!("Remove '{custom_id}' from allowlist"))
-                            .clicked()
-                            {
-                                toggled_persona = Some(custom_id.clone());
-                            }
-                        }
-                    });
-
-                    if clicked_all {
-                        self.allowed_personas_csv.clear();
-                        self.user_edited = true;
-                    } else if let Some(pid) = toggled_persona {
-                        self.toggle_allowed_persona(&pid);
-                    }
-
-                    ui.add_space(5.0);
-                    let allowlist_w = (ui.available_width() - 16.0).clamp(140.0, 280.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-                        ui.label(
-                            RichText::new("Allowed persona IDs (optional, blank = all):")
-                                .size(11.0)
-                                .color(p.muted),
-                        );
-                        let csv_resp = ui.add_enabled(
-                            editable,
-                            egui::TextEdit::singleline(&mut self.allowed_personas_csv)
-                                .hint_text("e.g. solis, veritas (blank = all)")
-                                .desired_width(allowlist_w),
-                        );
-                        if csv_resp.changed() {
-                            self.user_edited = true;
-                        }
-                        if csv_resp.lost_focus() {
-                            self.allowed_personas_csv = self.allowed_personas_vec().join(", ");
-                        }
-                    });
-                }
-            });
-
-        // 7. Advanced Local Endpoint Override (custom port / Ollama / LM Studio / vLLM)
-        ui.add_space(5.0);
+        // 6. Advanced Local Endpoint Override (custom port / Ollama / LM Studio / vLLM)
+        ui.add_space(6.0);
         ui.collapsing(
             "Advanced local endpoint (custom port / Ollama / LM Studio / vLLM)",
             |ui| {
@@ -1704,18 +1496,6 @@ impl LocalLlmPanel {
 
         changed
     }
-}
-
-fn normalize_personas_slice(list: &[String]) -> Vec<String> {
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::with_capacity(list.len());
-    for entry in list {
-        let clean = entry.trim().to_ascii_lowercase();
-        if !clean.is_empty() && seen.insert(clean.clone()) {
-            out.push(clean);
-        }
-    }
-    out
 }
 
 fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
