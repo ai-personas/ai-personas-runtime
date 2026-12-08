@@ -108,7 +108,8 @@ impl Capture {
 
         let primary_msg = error["message"]
             .as_str()
-            .or_else(|| value["detail"].as_str());
+            .or_else(|| value["detail"].as_str())
+            .or_else(|| value["error"].as_str());
         let upstream_msg = raw_error
             .and_then(|e| e["message"].as_str().or_else(|| e["detail"].as_str()))
             .or(metadata_raw_str);
@@ -144,7 +145,18 @@ impl Capture {
             .as_str()
             .or_else(|| raw_error.and_then(|e| e["type"].as_str()));
         result.error_type = match raw_type_str {
-            Some("unavailable_error") => Some("service_unavailable_error"),
+            Some(
+                "unavailable_error"
+                | "ServiceUnavailableError"
+                | "EngineDeadError"
+                | "runtime_disconnected"
+                | "colab_runtime_disconnected"
+                | "proxy_error",
+            ) => Some("service_unavailable_error"),
+            Some("BadRequestError" | "bad_request_error") => Some("invalid_request_error"),
+            Some("NotFoundError") => Some("not_found_error"),
+            Some("InternalServerError") => Some("server_error"),
+            Some("compute_units_exhausted") => Some("insufficient_quota"),
             other => known(other, &[
                 "invalid_request_error", "authentication_error", "permission_error",
                 "not_found_error", "request_too_large", "billing_error",
@@ -157,12 +169,15 @@ impl Capture {
         let raw_code_str = error["code"]
             .as_str()
             .or_else(|| raw_error.and_then(|e| e["code"].as_str()));
-        result.error_code = known(raw_code_str, &[
-            "unsupported_parameter", "unknown_parameter", "invalid_value", "invalid_api_key",
-            "model_not_found", "context_length_exceeded", "exceed_context_size_error",
-            "rate_limit_exceeded", "insufficient_quota", "server_error",
-            "invalid_encrypted_content",
-        ]);
+        result.error_code = match raw_code_str {
+            Some("compute_units_exhausted") => Some("insufficient_quota"),
+            other => known(other, &[
+                "unsupported_parameter", "unknown_parameter", "invalid_value", "invalid_api_key",
+                "model_not_found", "context_length_exceeded", "exceed_context_size_error",
+                "rate_limit_exceeded", "insufficient_quota", "server_error",
+                "invalid_encrypted_content",
+            ]),
+        };
 
         // OpenRouter and some gateways emit integer error codes (402, 429, 502, 503, etc.).
         let int_code = error["code"]
@@ -227,6 +242,7 @@ impl Capture {
 
         let all_messages: Vec<&str> = [
             value["detail"].as_str(),
+            value["error"].as_str(),
             error["message"].as_str(),
             raw_error.and_then(|e| e["message"].as_str()),
             metadata_raw_str,
@@ -235,25 +251,75 @@ impl Capture {
         .flatten()
         .collect();
 
-        // Normalize Anthropic, OpenRouter, and LocalLLM context-length-exceeded errors.
-        let context_exceeded_msg = all_messages.iter().any(|m| {
-            let lower = m.to_ascii_lowercase();
-            lower.contains("prompt is too long")
-                || lower.contains("maximum context length")
-                || lower.contains("context_length_exceeded")
-                || lower.contains("context length exceeded")
-                || lower.contains("exceeds the available context size")
-                || lower.contains("exceed_context_size_error")
-                || lower.contains("exceeds the model's maximum context")
-                || (lower.contains("context window") && lower.contains("exceed"))
-                || (lower.contains("token limit") && lower.contains("exceed"))
-                || lower.contains("input is too long")
-        });
+        // Normalize Anthropic, OpenRouter, LocalLLM, vLLM, and Colab context-length-exceeded errors.
+        let context_exceeded_msg = all_messages
+            .iter()
+            .copied()
+            .any(is_context_length_exceeded_message);
         if result.error_type == Some("exceed_context_size_error")
             || result.error_code == Some("exceed_context_size_error")
             || context_exceeded_msg
         {
             result.error_code = Some("context_length_exceeded");
+        }
+
+        // Normalize Google Colab compute-unit / accelerator usage-limit exhaustion to insufficient_quota.
+        let colab_quota_exhausted = raw_type_str == Some("compute_units_exhausted")
+            || raw_code_str == Some("compute_units_exhausted")
+            || all_messages
+                .iter()
+                .copied()
+                .any(is_colab_quota_exhausted_message);
+        if colab_quota_exhausted {
+            result.error_code = Some("insufficient_quota");
+            result.error_type = Some("insufficient_quota");
+        }
+
+        // Normalize Google Colab OAuth2/ADC/keyring/scope/entitlement errors so
+        // proxy-wrapped HTTP 502 payloads are never misclassified as transient.
+        if result.error_code != Some("insufficient_quota")
+            && result.error_type != Some("insufficient_quota")
+            && result.error_code != Some("context_length_exceeded")
+        {
+            if all_messages
+                .iter()
+                .copied()
+                .any(is_colab_auth_error_message)
+            {
+                result.error_type = Some("authentication_error");
+            } else if all_messages
+                .iter()
+                .copied()
+                .any(is_colab_permission_error_message)
+            {
+                result.error_type = Some("permission_error");
+            }
+        }
+
+        // Normalize Google Colab runtime/kernel/tunnel disconnects and crashed vLLM engines.
+        let colab_runtime_disconnected = all_messages
+            .iter()
+            .copied()
+            .any(is_colab_runtime_disconnected_message);
+        if colab_runtime_disconnected
+            && result.error_code != Some("insufficient_quota")
+            && result.error_type != Some("insufficient_quota")
+            && result.error_code != Some("context_length_exceeded")
+            && result.error_type != Some("authentication_error")
+            && result.error_type != Some("permission_error")
+        {
+            result.error_type = Some("service_unavailable_error");
+        }
+
+        if result.error_type == Some("not_found_error")
+            && result.error_code.is_none()
+            && all_messages.iter().any(|m| {
+                let lower = m.to_ascii_lowercase();
+                lower.contains("model")
+                    && (lower.contains("does not exist") || lower.contains("not found"))
+            })
+        {
+            result.error_code = Some("model_not_found");
         }
 
         // OpenRouter daily free-tier 429s are quota exhaustion, not transient backoff.
@@ -310,6 +376,101 @@ impl Capture {
 
 fn known(value: Option<&str>, labels: &[&'static str]) -> Option<&'static str> {
     value.map(|value| labels.iter().copied().find(|label| *label == value).unwrap_or("unrecognized"))
+}
+
+pub(super) fn is_context_length_exceeded_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("prompt is too long")
+        || lower.contains("maximum context length")
+        || lower.contains("maximum model length")
+        || lower.contains("max_model_len")
+        || lower.contains("context_length_exceeded")
+        || lower.contains("context length exceeded")
+        || lower.contains("exceeds the available context size")
+        || lower.contains("exceed_context_size_error")
+        || lower.contains("exceeds the model's maximum context")
+        || (lower.contains("context window") && lower.contains("exceed"))
+        || (lower.contains("token limit") && lower.contains("exceed"))
+        || lower.contains("input is too long")
+}
+
+pub(super) fn is_colab_quota_exhausted_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("compute units exhausted")
+        || lower.contains("compute_units_exhausted")
+        || lower.contains("out of compute units")
+        || lower.contains("insufficient compute units")
+        || lower.contains("no compute units")
+        || (lower.contains("compute unit")
+            && (lower.contains("exhausted")
+                || lower.contains("depleted")
+                || lower.contains("insufficient")
+                || lower.contains("limit")))
+        || (lower.contains("usage limit")
+            && (lower.contains("colab")
+                || lower.contains("gpu backend")
+                || lower.contains("tpu backend")
+                || lower.contains("accelerator")))
+}
+
+pub(super) fn is_colab_auth_error_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("no valid default credentials")
+        || lower.contains("no valid google application default credentials")
+        || lower.contains("defaultcredentialserror")
+        || lower.contains("to authorize colab-cli")
+        || lower.contains("enter the authorization code")
+        || lower.contains("not signed in to google colab")
+        || lower.contains("invalid_grant")
+        || lower.contains("invalid_token")
+        || lower.contains("reauthentication is needed")
+        || lower.contains("401 unauthorized")
+        || lower.contains("401 client error")
+        || lower.contains("http 401")
+        || (lower.contains("keyring") && lower.contains("locked"))
+}
+
+pub(super) fn is_colab_permission_error_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("missing required scope")
+        || lower.contains("403 forbidden")
+        || lower.contains("403 client error")
+        || lower.contains("http 403")
+        || lower.contains("permission_denied")
+        || lower.contains("backend rejected accelerator")
+        || lower.contains("requires colab pro")
+        || lower.contains("terms of service")
+}
+
+pub(super) fn is_colab_runtime_disconnected_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("runtime disconnected")
+        || lower.contains("runtime was disconnected")
+        || lower.contains("runtime has been disconnected")
+        || lower.contains("runtime_disconnected")
+        || lower.contains("kernel disconnected")
+        || lower.contains("kernel died")
+        || lower.contains("kernel is not alive")
+        || lower.contains("tunnel disconnected")
+        || lower.contains("tunnel closed")
+        || lower.contains("enginedeaderror")
+        || lower.contains("enginecore encountered an issue")
+        || lower.contains("remote inference server unreachable")
+        || lower.contains("colab kernel proxy failed to reach")
+        || lower.contains("colab kernel returned no http response metadata")
+        || (lower.contains("colab runtime")
+            && (lower.contains("disconnected")
+                || lower.contains("terminated")
+                || lower.contains("expired")
+                || lower.contains("reclaimed")
+                || lower.contains("preempted")
+                || lower.contains("unreachable")
+                || lower.contains("not running")))
+        || (lower.contains("ssh tunnel")
+            && (lower.contains("closed")
+                || lower.contains("disconnected")
+                || lower.contains("broken")
+                || lower.contains("dropped")))
 }
 
 /// Some routes report an input-field length rejection without the usual

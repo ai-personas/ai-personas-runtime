@@ -153,6 +153,7 @@ const TIER_1_STATIC: &[&str] = &[
     "human_task_roles",
     "initial_seed",
     "local_llm_api",
+    "colab_llm_api",
     "baseline_character",
     "identity",
 ];
@@ -2789,19 +2790,48 @@ pub(super) fn prepare_when(
                     data["workspace_installed_tools"] = installed;
                 }
             }
-            if let Ok(local_cfg) = serde_json::from_value::<crate::local_llm::WorkspaceLocalLlmConfig>(
-                config.body["local_llm"].clone(),
-            ) {
-                data["local_llm_api"] = json!({
-                    "base_url": local_cfg.endpoint_base,
-                    "model": persona.provider.model,
-                    "env_vars": [
-                        "AI_PERSONAS_LOCAL_LLM_URL",
-                        "AI_PERSONAS_LOCAL_LLM_MODEL",
-                        "OPENAI_BASE_URL",
-                        "OPENAI_API_KEY"
-                    ],
-                });
+            if let Ok(runtime_cfg) =
+                serde_json::from_value::<super::runner::Config>(config.body.clone())
+            {
+                if runtime_cfg.validate_route_exclusivity().is_ok() {
+                    if persona.provider.mode == provider::AccessMode::LocalLlm {
+                        if let Some(local_cfg) = runtime_cfg.local_llm.as_ref() {
+                            if let Ok(base_url) = crate::local_llm::normalize_loopback_endpoint_base(
+                                &local_cfg.endpoint_base,
+                            ) {
+                                data["local_llm_api"] = json!({
+                                    "base_url": base_url,
+                                    "model": persona.provider.model,
+                                    "env_vars": [
+                                        "AI_PERSONAS_LOCAL_LLM_URL",
+                                        "AI_PERSONAS_LOCAL_LLM_MODEL",
+                                        "OPENAI_BASE_URL",
+                                        "OPENAI_API_KEY"
+                                    ],
+                                });
+                            }
+                        }
+                    } else if persona.provider.mode == provider::AccessMode::ColabCli {
+                        if let Some(colab_cfg) = runtime_cfg.colab_cli.as_ref() {
+                            if let Ok(base_url) = crate::colab_cli::normalize_colab_endpoint_base(
+                                &colab_cfg.endpoint_base,
+                            ) {
+                                data["colab_llm_api"] = json!({
+                                    "base_url": base_url,
+                                    "model": persona.provider.model,
+                                    "accelerator": colab_cfg.accelerator,
+                                    "engine": colab_cfg.engine,
+                                    "env_vars": [
+                                        "AI_PERSONAS_COLAB_URL",
+                                        "AI_PERSONAS_COLAB_MODEL",
+                                        "OPENAI_BASE_URL",
+                                        "OPENAI_API_KEY"
+                                    ],
+                                });
+                            }
+                        }
+                    }
+                }
             }
         }
         if let Some(state) = character_state {
@@ -3355,7 +3385,10 @@ pub fn request_for_mode(
             && prompt.is_char_boundary(split))
         .then_some(split)
     });
-    let output_schema = if mode == Some(provider::AccessMode::LocalLlm) {
+    let output_schema = if matches!(
+        mode,
+        Some(provider::AccessMode::LocalLlm | provider::AccessMode::ColabCli)
+    ) {
         let contract = FeatureContract::standard();
         let contract_digest = contract.digest().map_err(failure)?;
         let active = snapshot.model.is_some();

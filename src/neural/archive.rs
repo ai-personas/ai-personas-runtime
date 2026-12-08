@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
     io::{Read, Seek},
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -125,6 +125,10 @@ fn inspect(path: &Path) -> Result<()> {
             return Err(failure("A retained content digest differs in the archive"));
         }
     }
+    if let Some(runtime) = super::store::head(&db, "config", "runtime")? {
+        let cfg: super::runner::Config = serde_json::from_value(runtime.body)?;
+        cfg.validate_route_exclusivity()?;
+    }
     super::provider_evidence::archive_check(&db)
 }
 
@@ -184,6 +188,101 @@ pub(super) fn backup(store: &Store, path: &Path) -> Result<Value> {
     )
 }
 
+fn expand_tilde_path(raw: &str) -> PathBuf {
+    if raw == "~" {
+        if let Some(home) = crate::platform::home_dir() {
+            return home;
+        }
+    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        if let Some(home) = crate::platform::home_dir() {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(raw)
+}
+
+fn canonicalize_for_overlap(path: &Path) -> Option<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    if let Ok(canon) = crate::platform::canonicalize(&abs) {
+        return Some(canon);
+    }
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    if let Ok(canon) = crate::platform::canonicalize(&normalized) {
+        return Some(canon);
+    }
+    let mut suffix = Vec::new();
+    let mut cursor = normalized.as_path();
+    while let Some(parent) = cursor.parent() {
+        if let Some(name) = cursor.file_name() {
+            suffix.push(name.to_os_string());
+        }
+        if parent.exists() {
+            if let Ok(mut canon) = crate::platform::canonicalize(parent) {
+                for part in suffix.into_iter().rev() {
+                    canon.push(part);
+                }
+                return Some(canon);
+            }
+            break;
+        }
+        cursor = parent;
+    }
+    Some(normalized)
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+fn colab_binary_inside_dir(raw: &str, dir: &Path) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let expanded = expand_tilde_path(trimmed);
+    let has_separator = trimmed.contains('/') || trimmed.contains('\\');
+    if has_separator || expanded.is_absolute() {
+        if canonicalize_for_overlap(&expanded).is_some_and(|p| p.starts_with(dir)) {
+            return true;
+        }
+        if let Some(parent) = expanded.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if canonicalize_for_overlap(parent).is_some_and(|p| p.starts_with(dir)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if let Some(path_env) = std::env::var_os("PATH") {
+        for entry in std::env::split_paths(&path_env) {
+            for candidate in crate::platform::executable_candidates(&entry, trimmed) {
+                if crate::platform::is_executable_file(&candidate) {
+                    if canonicalize_for_overlap(&candidate).is_some_and(|p| p.starts_with(dir))
+                        || canonicalize_for_overlap(&entry).is_some_and(|p| p.starts_with(dir))
+                    {
+                        return true;
+                    }
+                    return false;
+                }
+            }
+        }
+    }
+    crate::colab_cli::find_colab_binary(Some(trimmed))
+        .is_some_and(|resolved| canonicalize_for_overlap(&resolved).is_some_and(|p| p.starts_with(dir)))
+}
+
 /// Select the backing directory for future work. All earlier decision inputs,
 /// effect receipts and issued files keep their original paths and identities.
 fn select_project(db: &Connection, directory: &Path, root: &Path, archive: &Path) -> Result<Value> {
@@ -198,9 +297,24 @@ fn select_project(db: &Connection, directory: &Path, root: &Path, archive: &Path
     }
     let current = super::store::required(db, "config", "runtime")?;
     let mut cfg: super::runner::Config = serde_json::from_value(current.body)?;
+    cfg.validate_route_exclusivity()?;
+    let colab_overlaps_next = cfg.colab_cli.as_ref().is_some_and(|colab| {
+        let binary_inside = colab
+            .colab_binary
+            .as_deref()
+            .is_some_and(|raw| colab_binary_inside_dir(raw, &next));
+        let state_overlaps = crate::colab_cli::state_dir()
+            .and_then(|dir| canonicalize_for_overlap(&dir))
+            .is_some_and(|dir| paths_overlap(&dir, &next));
+        let data_overlaps = crate::colab_cli::data_dir()
+            .and_then(|dir| canonicalize_for_overlap(&dir))
+            .is_some_and(|dir| paths_overlap(&dir, &next));
+        binary_inside || state_overlaps || data_overlaps
+    });
     if cfg.platform_key_file.as_ref().is_some_and(|p| p.starts_with(&next))
         || cfg.openrouter_key_file.as_ref().is_some_and(|p| p.starts_with(&next))
         || cfg.auth_route.as_ref().is_some_and(|r| r.codex_home.starts_with(&next) || next.starts_with(&r.codex_home))
+        || colab_overlaps_next
     {
         return Err(failure("Keep the project folder separate from private provider files."));
     }

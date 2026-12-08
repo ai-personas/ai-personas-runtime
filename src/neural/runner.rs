@@ -57,6 +57,24 @@ pub struct Config {
     pub openrouter_key_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_llm: Option<crate::local_llm::WorkspaceLocalLlmConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colab_cli: Option<crate::colab_cli::WorkspaceColabConfig>,
+}
+
+impl Config {
+    pub fn validate_route_exclusivity(&self) -> Result<()> {
+        let active_routes = usize::from(self.auth_route.is_some())
+            + usize::from(self.platform_key_file.is_some())
+            + usize::from(self.openrouter_key_file.is_some())
+            + usize::from(self.local_llm.is_some())
+            + usize::from(self.colab_cli.is_some());
+        if active_routes > 1 {
+            return Err(failure(
+                "Workspace runtime configuration specifies multiple mutually exclusive provider routes",
+            ));
+        }
+        Ok(())
+    }
 }
 
 struct LocalLlmDispatchGate {
@@ -136,6 +154,7 @@ async fn local_llm_needs_start(
     if cfg.auth_route.is_some()
         || cfg.platform_key_file.is_some()
         || cfg.openrouter_key_file.is_some()
+        || cfg.colab_cli.is_some()
     {
         return Err(failure(
             "The saved Local LLM configuration does not match this provider configuration",
@@ -271,6 +290,7 @@ async fn ensure_local_llm_ready(
     if cfg.auth_route.is_some()
         || cfg.platform_key_file.is_some()
         || cfg.openrouter_key_file.is_some()
+        || cfg.colab_cli.is_some()
     {
         return Err(failure(
             "The saved Local LLM configuration does not match this provider configuration",
@@ -359,14 +379,385 @@ async fn ensure_local_llm_ready(
     Ok(())
 }
 
+struct ColabCliDispatchGate {
+    semaphore: tokio::sync::Semaphore,
+    configured_permits: std::sync::Mutex<usize>,
+    lifecycle: tokio::sync::RwLock<()>,
+}
+
+struct ColabCliDispatchGuard {
+    _lifecycle: tokio::sync::RwLockReadGuard<'static, ()>,
+    _permit: tokio::sync::SemaphorePermit<'static>,
+}
+
+static COLAB_CLI_DISPATCH_GATE: std::sync::OnceLock<ColabCliDispatchGate> =
+    std::sync::OnceLock::new();
+
+fn desired_colab_cli_permits(colab: Option<&crate::colab_cli::WorkspaceColabConfig>) -> usize {
+    if let Some(state) = crate::colab_cli::runtime::load_live_colab_state() {
+        let matches_endpoint = colab.is_none_or(|c| {
+            let mut norm = c.clone();
+            norm.normalize();
+            crate::colab_cli::normalize_colab_endpoint_base(&norm.endpoint_base)
+                .ok()
+                .is_some_and(|base| {
+                    crate::colab_cli::runtime::endpoint_matches_managed(&state, &base)
+                })
+        });
+        if matches_endpoint {
+            if state.parallel_slots >= 1 {
+                return (state.parallel_slots as usize).clamp(1, 8);
+            }
+            if (state.accelerator.is_gpu() || state.accelerator.is_tpu())
+                && state.accelerator.accelerator_memory_gb(state.high_mem) >= 16.0
+            {
+                return 2;
+            }
+            return 1;
+        }
+    }
+    if let Some(cfg) = colab {
+        if (cfg.accelerator.is_gpu() || cfg.accelerator.is_tpu())
+            && cfg.accelerator.accelerator_memory_gb(cfg.high_mem) >= 16.0
+        {
+            return 2;
+        }
+    }
+    1
+}
+
+impl ColabCliDispatchGate {
+    fn global(colab: Option<&crate::colab_cli::WorkspaceColabConfig>) -> &'static Self {
+        COLAB_CLI_DISPATCH_GATE.get_or_init(|| {
+            let permits = desired_colab_cli_permits(colab);
+            Self {
+                semaphore: tokio::sync::Semaphore::new(permits),
+                configured_permits: std::sync::Mutex::new(permits),
+                lifecycle: tokio::sync::RwLock::new(()),
+            }
+        })
+    }
+
+    fn sync_permits(&self, desired: usize) {
+        let desired = desired.clamp(1, 8);
+        let mut current = self
+            .configured_permits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if desired > *current {
+            self.semaphore.add_permits(desired - *current);
+            *current = desired;
+        } else if desired < *current {
+            let mut removed = 0;
+            for _ in 0..(*current - desired) {
+                if let Ok(permit) = self.semaphore.try_acquire() {
+                    permit.forget();
+                    removed += 1;
+                } else {
+                    break;
+                }
+            }
+            *current -= removed;
+        }
+    }
+}
+
+fn build_colab_start_request(
+    colab_norm: &crate::colab_cli::WorkspaceColabConfig,
+    port: u16,
+    model_id: &str,
+    hf_repo: &str,
+) -> crate::colab_cli::runtime::ColabStartRequest {
+    crate::colab_cli::runtime::ColabStartRequest {
+        model_id: model_id.to_owned(),
+        hf_repo: Some(hf_repo.to_owned()),
+        hf_file: colab_norm
+            .hf_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        accelerator: colab_norm.accelerator,
+        high_mem: colab_norm.high_mem,
+        engine: colab_norm.engine,
+        auth_mode: colab_norm.auth_mode,
+        session_name: colab_norm.effective_session_name().to_owned(),
+        colab_binary: colab_norm
+            .colab_binary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        port,
+        auto_stop_on_exit: colab_norm.auto_stop_on_exit,
+    }
+}
+
+async fn colab_cli_needs_start(
+    cfg: &Config,
+    settings: &provider::DirectSettings,
+) -> Result<bool> {
+    if settings.mode != provider::AccessMode::ColabCli {
+        return Ok(false);
+    }
+    let Some(colab) = &cfg.colab_cli else {
+        return Ok(false);
+    };
+    if cfg.auth_route.is_some()
+        || cfg.platform_key_file.is_some()
+        || cfg.openrouter_key_file.is_some()
+        || cfg.local_llm.is_some()
+    {
+        return Err(failure(
+            "The saved Google Colab CLI configuration does not match this provider configuration",
+        ));
+    }
+    let mut colab_norm = colab.clone();
+    colab_norm.normalize();
+    let base = crate::colab_cli::normalize_colab_endpoint_base(&colab_norm.endpoint_base)
+        .map_err(failure)?;
+    let Some(hf_repo) = colab_norm
+        .hf_repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(false);
+    };
+    let port = url::Url::parse(&base)
+        .ok()
+        .and_then(|u| u.port_or_known_default())
+        .unwrap_or(crate::colab_cli::DEFAULT_COLAB_CLI_PORT);
+    let req = build_colab_start_request(&colab_norm, port, &settings.model, hf_repo);
+    let status = crate::colab_cli::runtime::probe_colab_server(&base).await;
+    Ok(!status.healthy
+        || status
+            .managed_state
+            .as_ref()
+            .is_some_and(|s| !crate::colab_cli::managed_state_matches_request(s, &req)))
+}
+
+async fn acquire_colab_cli_guard(
+    root: &Path,
+    work: &str,
+    actor: &str,
+    cfg: &Config,
+    settings: &provider::DirectSettings,
+) -> Result<ColabCliDispatchGuard> {
+    if control_stopped_async(root, work, actor).await {
+        return Err(failure("control stopped before provider dispatch"));
+    }
+    let colab_cfg = cfg.colab_cli.clone();
+    let gate = tokio::task::spawn_blocking(move || {
+        let gate = ColabCliDispatchGate::global(colab_cfg.as_ref());
+        gate.sync_permits(desired_colab_cli_permits(colab_cfg.as_ref()));
+        gate
+    })
+    .await
+    .map_err(|e| failure(format!("Google Colab CLI semaphore init failed: {e}")))?;
+
+    let acquire = gate.semaphore.acquire();
+    tokio::pin!(acquire);
+    let permit = loop {
+        tokio::select! {
+            p = &mut acquire => {
+                break p.map_err(|_| failure("Google Colab CLI dispatch semaphore closed"))?;
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+                if control_stopped_async(root, work, actor).await {
+                    return Err(failure("control stopped before provider dispatch"));
+                }
+            }
+        }
+    };
+
+    let read_fut = gate.lifecycle.read();
+    tokio::pin!(read_fut);
+    let read_guard = loop {
+        tokio::select! {
+            g = &mut read_fut => break g,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+                if control_stopped_async(root, work, actor).await {
+                    return Err(failure("control stopped before provider dispatch"));
+                }
+            }
+        }
+    };
+
+    if !colab_cli_needs_start(cfg, settings).await? {
+        return Ok(ColabCliDispatchGuard {
+            _lifecycle: read_guard,
+            _permit: permit,
+        });
+    }
+
+    // Drain all in-flight Colab streams via the exclusive lifecycle lock before
+    // starting or switching the remote Colab runtime/bridge so concurrent personas
+    // are never killed mid-stream.
+    drop(read_guard);
+    let write_fut = gate.lifecycle.write();
+    tokio::pin!(write_fut);
+    let write_guard = loop {
+        tokio::select! {
+            g = &mut write_fut => break g,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+                if control_stopped_async(root, work, actor).await {
+                    return Err(failure("control stopped before provider dispatch"));
+                }
+            }
+        }
+    };
+
+    ensure_colab_cli_ready(root, work, actor, cfg, settings).await?;
+
+    let colab_cfg_after = cfg.colab_cli.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        gate.sync_permits(desired_colab_cli_permits(colab_cfg_after.as_ref()));
+    })
+    .await;
+
+    Ok(ColabCliDispatchGuard {
+        _lifecycle: write_guard.downgrade(),
+        _permit: permit,
+    })
+}
+
+async fn ensure_colab_cli_ready(
+    root: &Path,
+    work: &str,
+    actor: &str,
+    cfg: &Config,
+    settings: &provider::DirectSettings,
+) -> Result<()> {
+    if settings.mode != provider::AccessMode::ColabCli {
+        return Ok(());
+    }
+    let Some(colab) = &cfg.colab_cli else {
+        return Ok(());
+    };
+    if cfg.auth_route.is_some()
+        || cfg.platform_key_file.is_some()
+        || cfg.openrouter_key_file.is_some()
+        || cfg.local_llm.is_some()
+    {
+        return Err(failure(
+            "The saved Google Colab CLI configuration does not match this provider configuration",
+        ));
+    }
+    let mut colab_norm = colab.clone();
+    colab_norm.normalize();
+    let base = crate::colab_cli::normalize_colab_endpoint_base(&colab_norm.endpoint_base)
+        .map_err(failure)?;
+    let Some(hf_repo) = colab_norm
+        .hf_repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(());
+    };
+    let parsed_base = url::Url::parse(&base).map_err(|_| {
+        failure(format!(
+            "Invalid Google Colab CLI loopback endpoint '{base}'. Use http://127.0.0.1:<port>/v1."
+        ))
+    })?;
+    let port = parsed_base
+        .port_or_known_default()
+        .unwrap_or(crate::colab_cli::DEFAULT_COLAB_CLI_PORT);
+    let host_is_ipv4_loopback = parsed_base.host_str().is_some_and(|h| {
+        h.eq_ignore_ascii_case("127.0.0.1") || h.eq_ignore_ascii_case("localhost")
+    });
+    if !host_is_ipv4_loopback || parsed_base.scheme() != "http" {
+        return Err(failure(format!(
+            "Managed Google Colab CLI bridge only binds to IPv4 loopback (http://127.0.0.1:<port>/v1); endpoint '{base}' cannot be auto-started. Configure http://127.0.0.1:{port}/v1 instead."
+        )));
+    }
+    let req = build_colab_start_request(&colab_norm, port, &settings.model, hf_repo);
+    let status = crate::colab_cli::runtime::probe_colab_server(&base).await;
+    let needs_start = !status.healthy
+        || status
+            .managed_state
+            .as_ref()
+            .is_some_and(|s| !crate::colab_cli::managed_state_matches_request(s, &req));
+    if !needs_start {
+        return Ok(());
+    }
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _done_guard = CancelBridgeGuard(done.clone());
+    let cancel_watch = cancel.clone();
+    let done_watch = done.clone();
+    let watch_root = root.to_owned();
+    let watch_work = work.to_owned();
+    let watch_actor = actor.to_owned();
+    let watcher = tokio::task::spawn_blocking(move || {
+        let watch_store = Store::open(&watch_root).ok();
+        while !done_watch.load(std::sync::atomic::Ordering::Acquire) {
+            if crate::process_control::signal().is_some()
+                || watch_store
+                    .as_ref()
+                    .is_some_and(|s| control_observation(s, &watch_work, &watch_actor).is_some())
+            {
+                cancel_watch.store(true, std::sync::atomic::Ordering::Release);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    });
+    let result = crate::colab_cli::runtime::ensure_colab_running(
+        &req,
+        |p| {
+            eprintln!(
+                "{}",
+                json!({
+                    "event": "colab_cli_setup",
+                    "stage": p.stage,
+                    "message": p.message,
+                    "pct": p.pct,
+                })
+            );
+        },
+        cancel,
+    )
+    .await;
+    done.store(true, std::sync::atomic::Ordering::Release);
+    let _ = watcher.await;
+    result.map_err(failure)?;
+    Ok(())
+}
+
 pub fn connect(
     settings: provider::DirectSettings,
     config: &Config,
 ) -> Result<provider::DirectProvider> {
+    if let Some(colab) = &config.colab_cli {
+        if config.auth_route.is_some()
+            || config.platform_key_file.is_some()
+            || config.openrouter_key_file.is_some()
+            || config.local_llm.is_some()
+            || settings.mode != provider::AccessMode::ColabCli
+        {
+            return Err(failure("The saved Google Colab CLI configuration does not match this provider configuration"));
+        }
+        let mut colab_norm = colab.clone();
+        colab_norm.normalize();
+        let endpoint_base =
+            crate::colab_cli::normalize_colab_endpoint_base(&colab_norm.endpoint_base)
+                .map_err(failure)?;
+        return Ok(provider::DirectProvider::new(
+            settings,
+            Arc::new(provider::ColabCliCredentialSource::new(
+                endpoint_base.as_str(),
+            )),
+            Arc::new(provider::ReqwestTransport::new()?),
+            Arc::new(provider::SystemClock),
+        )?);
+    }
     if let Some(local) = &config.local_llm {
         if config.auth_route.is_some()
             || config.platform_key_file.is_some()
             || config.openrouter_key_file.is_some()
+            || config.colab_cli.is_some()
             || settings.mode != provider::AccessMode::LocalLlm
         {
             return Err(failure("The saved Local LLM configuration does not match this provider configuration"));
@@ -386,6 +777,8 @@ pub fn connect(
     if let Some(path) = &config.openrouter_key_file {
         if config.auth_route.is_some()
             || config.platform_key_file.is_some()
+            || config.local_llm.is_some()
+            || config.colab_cli.is_some()
             || settings.mode != provider::AccessMode::OpenRouterApiKey
         {
             return Err(failure("The saved OpenRouter key file does not match this provider configuration"));
@@ -401,7 +794,12 @@ pub fn connect(
         )?);
     }
     if let Some(path) = &config.platform_key_file {
-        if config.auth_route.is_some() || settings.mode != provider::AccessMode::PlatformApiKey {
+        if config.auth_route.is_some()
+            || config.openrouter_key_file.is_some()
+            || config.local_llm.is_some()
+            || config.colab_cli.is_some()
+            || settings.mode != provider::AccessMode::PlatformApiKey
+        {
             return Err(failure("The saved key file does not match this provider configuration"));
         }
         return Ok(provider::DirectProvider::new(
@@ -415,6 +813,16 @@ pub fn connect(
         )?);
     }
     if let Some(route) = &config.auth_route {
+        if config.platform_key_file.is_some()
+            || config.openrouter_key_file.is_some()
+            || config.local_llm.is_some()
+            || config.colab_cli.is_some()
+            || settings.mode != provider::AccessMode::ChatgptOAuth
+        {
+            return Err(failure(
+                "The saved Codex auth route does not match this provider configuration",
+            ));
+        }
         let factory = crate::auth::codex_jsonrpc::ProcessJsonRpcPeerFactory::new(
             route.codex_executable.clone(),
             vec!["app-server".into()],
@@ -587,12 +995,33 @@ pub async fn invoke(
     let cfg = config(&store)?;
     let call_id = request.invocation_id.clone();
     let is_local_llm = settings.mode == provider::AccessMode::LocalLlm;
+    let is_colab_cli = settings.mode == provider::AccessMode::ColabCli;
     let local_model_id = is_local_llm.then(|| settings.model.clone());
+    let colab_model_id = is_colab_cli.then(|| settings.model.clone());
+    let colab_endpoint_base = is_colab_cli
+        .then(|| {
+            settings
+                .endpoint_url
+                .clone()
+                .or_else(|| cfg.colab_cli.as_ref().map(|c| c.endpoint_base.clone()))
+        })
+        .flatten();
     // Acquire the local LLM dispatch semaphore & lifecycle read lock BEFORE
     // starting/switching llama-server so concurrent personas can never kill an
     // active stream mid-flight.
     let _local_llm_guard = if is_local_llm {
         match acquire_local_llm_guard(root, work, actor, &cfg, &settings).await {
+            Ok(guard) => Some(guard),
+            Err(err) => {
+                abandon_prepared_invocation(&mut store, &call_id);
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
+    let _colab_guard = if is_colab_cli {
+        match acquire_colab_cli_guard(root, work, actor, &cfg, &settings).await {
             Ok(guard) => Some(guard),
             Err(err) => {
                 abandon_prepared_invocation(&mut store, &call_id);
@@ -699,6 +1128,7 @@ pub async fn invoke(
     };
     drop(progress);
     drop(_local_llm_guard);
+    drop(_colab_guard);
     match response {
         Ok(mut output) => {
             output.attempt.reported_model.clone_from(&output.reported_model);
@@ -758,6 +1188,44 @@ pub async fn invoke(
                         crate::local_llm::catalog::BenchmarkStore::record_measured_speed(
                             &model_id, tok_s,
                         );
+                    })
+                    .await;
+                }
+            }
+            if let Some(model_id) = colab_model_id {
+                if let Some(tok_s) = output
+                    .attempt
+                    .stream_progress
+                    .as_ref()
+                    .and_then(|p| p.get("measured_decode_tok_s"))
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                {
+                    let endpoint_hint = colab_endpoint_base;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Some(state) = crate::colab_cli::runtime::load_live_colab_state() {
+                            let raw_endpoint = endpoint_hint.unwrap_or_else(|| {
+                                crate::colab_cli::runtime::default_endpoint_base(
+                                    crate::colab_cli::DEFAULT_COLAB_CLI_PORT,
+                                )
+                            });
+                            let matches =
+                                crate::colab_cli::normalize_colab_endpoint_base(&raw_endpoint)
+                                    .ok()
+                                    .is_some_and(|base| {
+                                        crate::colab_cli::runtime::endpoint_matches_managed(
+                                            &state, &base,
+                                        )
+                                    });
+                            if matches {
+                                crate::colab_cli::runtime::ColabBenchmarkStore::record_measured_speed(
+                                    state.accelerator,
+                                    state.engine,
+                                    &model_id,
+                                    tok_s,
+                                );
+                            }
+                        }
                     })
                     .await;
                 }

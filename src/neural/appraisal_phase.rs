@@ -1224,7 +1224,10 @@ fn already_attempted(
     let failed_receipts = stmt
         .query_map(params![work, actor, state_key], |r| r.get::<_, Option<String>>(0))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let max_failed_attempts = if base.mode == provider::AccessMode::LocalLlm {
+    let max_failed_attempts = if matches!(
+        base.mode,
+        provider::AccessMode::LocalLlm | provider::AccessMode::ColabCli
+    ) {
         1
     } else {
         2
@@ -1401,7 +1404,10 @@ struct PreparedAppraisal {
 
 impl PreparedAppraisal {
     fn request(&self) -> provider::ProviderRequest {
-        let output_schema = if self.settings.mode == provider::AccessMode::LocalLlm {
+        let output_schema = if matches!(
+            self.settings.mode,
+            provider::AccessMode::LocalLlm | provider::AccessMode::ColabCli
+        ) {
             local_llm_appraisal_schema(
                 &FeatureContract::standard(),
                 &self.schema_evidence_refs,
@@ -2220,6 +2226,10 @@ pub(super) async fn maybe_appraise(
             return Ok(());
         };
         let is_local_llm = prepared.settings.mode == provider::AccessMode::LocalLlm;
+        let is_constrained_chat = matches!(
+            prepared.settings.mode,
+            provider::AccessMode::LocalLlm | provider::AccessMode::ColabCli
+        );
         let output = match runner::invoke(
             root,
             work_id,
@@ -2412,9 +2422,9 @@ pub(super) async fn maybe_appraise(
                         super::operations::check_references(db, &feature.evidence)?;
                     }
                     if !mutable_heads_current(db, &appraisal)? {
-                        // On LocalLlm, cap at 1 attempt rather than doubling
-                        // local inference latency with a second full pass.
-                        return Ok(!is_local_llm);
+                        // On LocalLlm and ColabCli, cap at 1 attempt rather than doubling
+                        // inference latency with a second full pass.
+                        return Ok(!is_constrained_chat);
                     }
                     let result =
                         super::operations::record_appraisal(db, &persona, &mut part, &appraisal)?;

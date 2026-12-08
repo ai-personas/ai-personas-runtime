@@ -1344,7 +1344,7 @@ impl App {
                                 (
                                     "02",
                                     "Connect a model",
-                                    "Run Local LLM (Hugging Face GGUF), OpenRouter, Codex, or OpenAI API.",
+                                    "Run Google Colab (GPU/TPU), Local LLM (GGUF), OpenRouter, Codex, or OpenAI API.",
                                     theme::BLUE,
                                 ),
                                 (
@@ -2919,7 +2919,12 @@ fn workspace_tile(
                         .color(tip_p.muted),
                 );
                 if let Some(tag) = entry.route_tag.as_deref() {
-                    design::pill_tag(ui, tag, tip_p.accent, true, false);
+                    let tag_tone = match tag {
+                        "Colab" => tip_p.teal,
+                        "Local" => tip_p.green,
+                        _ => tip_p.accent,
+                    };
+                    design::pill_tag(ui, tag, tag_tone, true, false);
                 }
             });
             if let Some(brief) = entry.active_brief.as_deref() {

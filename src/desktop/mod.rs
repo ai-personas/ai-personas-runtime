@@ -10,6 +10,7 @@ mod html_view;
 mod data_view;
 mod backend;
 pub(crate) mod llm_tracker;
+mod colab_ui;
 mod local_llm_ui;
 mod providers;
 mod helpers;

@@ -1,5 +1,6 @@
 use super::*;
 use crate::desktop::{
+    colab_ui::ColabPanel,
     helpers,
     journal::{self, CodexPaths},
     local_llm_ui::LocalLlmPanel,
@@ -12,6 +13,7 @@ enum Choice {
     Platform,
     OpenRouter,
     LocalLlm,
+    Colab,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -33,6 +35,7 @@ struct RecalledSettings {
     platform_key_file: Option<String>,
     openrouter_key_file: Option<String>,
     local_cfg: Option<ai_personas::local_llm::WorkspaceLocalLlmConfig>,
+    colab_cfg: Option<ai_personas::colab_cli::WorkspaceColabConfig>,
     codex_model_effort: Option<(String, String)>,
     platform_model_effort: Option<(String, String)>,
     openrouter_model_effort: Option<(String, String)>,
@@ -93,6 +96,24 @@ fn is_local_model_slug(model: &str) -> bool {
     model.trim().starts_with("hf/")
 }
 
+fn non_cloud_source_label(people: &[Value], include_hf_hint: bool) -> &'static str {
+    let any_colab = people.iter().any(|p| {
+        parse_access_mode(&p["body"]["provider"]["mode"]) == Some(AccessMode::ColabCli)
+    });
+    let any_non_colab_local = people.iter().any(|p| {
+        let mode = parse_access_mode(&p["body"]["provider"]["mode"]);
+        mode == Some(AccessMode::LocalLlm)
+            || (mode != Some(AccessMode::ColabCli)
+                && is_local_model_slug(s(&p["body"]["provider"], "model")))
+    });
+    match (any_colab, any_non_colab_local) {
+        (true, true) => "Local LLM / Google Colab",
+        (true, false) => "Google Colab",
+        _ if include_hf_hint => "Local LLM (hf/…)",
+        _ => "Local LLM",
+    }
+}
+
 fn valid_identifier(value: &str) -> bool {
     let trimmed = value.trim();
     !trimmed.is_empty() && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
@@ -132,6 +153,11 @@ pub(in crate::desktop::neural) struct Form {
     local_llm_edited: bool,
     pending_apply_after_local_llm: bool,
     workspace_local_model: Option<String>,
+    colab: ColabPanel,
+    colab_active: bool,
+    colab_edited: bool,
+    pending_apply_after_colab: bool,
+    workspace_colab_model: Option<String>,
     codex_switch_model: String,
     codex_switch_effort: String,
     platform_switch_model: String,
@@ -166,6 +192,10 @@ impl Drop for Form {
         if self.local_llm.busy_pulling {
             self.local_llm.cancel_pull();
         }
+        self.pending_apply_after_colab = false;
+        if self.colab.is_starting() {
+            self.colab.cancel_start();
+        }
     }
 }
 
@@ -187,15 +217,45 @@ impl Form {
         }
     }
 
+    pub(in crate::desktop::neural) fn is_starting_colab(&self) -> bool {
+        self.colab.is_starting()
+    }
+
+    pub(in crate::desktop::neural) fn is_stopping_colab(&self) -> bool {
+        self.colab.is_stopping()
+    }
+
+    pub(in crate::desktop::neural) fn cancel_colab_start(&mut self) {
+        self.pending_apply_after_colab = false;
+        if self.colab.is_starting() {
+            self.colab.cancel_start();
+        }
+    }
+
+    pub(in crate::desktop::neural) fn poll_colab_if_starting(&mut self, ctx: &egui::Context) {
+        if self.colab.is_starting() {
+            let _ = self.colab.poll(ctx);
+        }
+    }
+
+    pub(in crate::desktop::neural) fn poll_colab_if_stopping(&mut self, ctx: &egui::Context) {
+        if self.colab.is_stopping() {
+            let _ = self.colab.poll(ctx);
+        }
+    }
+
     pub(super) fn is_clean(&self) -> bool {
         !self.local_llm.busy_pulling
             && !self.pending_apply_after_local_llm
+            && !self.colab.is_busy()
+            && !self.pending_apply_after_colab
             && self.key_save_rx.is_none()
             && self.file_picker.is_none()
             && !self.key_file_edited
             && !self.openrouter_key_file_edited
             && self.openrouter_key_input.trim().is_empty()
             && !self.local_llm_edited
+            && !self.colab_edited
             && !self.switch_fields_edited
             && self.edit_reason.trim().is_empty()
     }
@@ -223,12 +283,16 @@ impl Form {
         let people = app.records("personas");
         let route_kind = detect_workspace_route(people);
         let local_llm_active = route_kind == WorkspaceRouteKind::Uniform(AccessMode::LocalLlm);
+        let colab_active = route_kind == WorkspaceRouteKind::Uniform(AccessMode::ColabCli);
         let any_local = people.iter().any(|p| {
-            parse_access_mode(&p["body"]["provider"]["mode"]) == Some(AccessMode::LocalLlm)
-                || is_local_model_slug(s(&p["body"]["provider"], "model"))
+            matches!(
+                parse_access_mode(&p["body"]["provider"]["mode"]),
+                Some(AccessMode::LocalLlm | AccessMode::ColabCli)
+            ) || is_local_model_slug(s(&p["body"]["provider"], "model"))
         });
         let choice = match route_kind {
             WorkspaceRouteKind::Uniform(AccessMode::LocalLlm) => Some(Choice::LocalLlm),
+            WorkspaceRouteKind::Uniform(AccessMode::ColabCli) => Some(Choice::Colab),
             WorkspaceRouteKind::Uniform(AccessMode::OpenRouterApiKey) => Some(Choice::OpenRouter),
             WorkspaceRouteKind::Uniform(AccessMode::PlatformApiKey) => Some(Choice::Platform),
             WorkspaceRouteKind::Uniform(AccessMode::ChatgptOAuth | AccessMode::SiwcOAuth) => {
@@ -275,6 +339,20 @@ impl Form {
             local_llm.selected_hf_repo = None;
             local_llm.selected_hf_file = None;
         }
+        let mut colab = ColabPanel::new();
+        let workspace_colab_model = colab_active
+            .then(|| {
+                people
+                    .first()
+                    .and_then(|p| p["body"]["provider"]["model"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+            .flatten();
+        if let Some(active_model) = &workspace_colab_model {
+            colab.set_selected_model_fallback(active_model);
+        }
         Self {
             choice,
             codex,
@@ -288,6 +366,11 @@ impl Form {
             local_llm_edited: false,
             pending_apply_after_local_llm: false,
             workspace_local_model,
+            colab,
+            colab_active,
+            colab_edited: false,
+            pending_apply_after_colab: false,
+            workspace_colab_model,
             codex_switch_model: if any_local {
                 "gpt-5.4".into()
             } else {
@@ -370,6 +453,11 @@ impl Form {
         if self.choice != Some(Choice::LocalLlm) {
             let _ = self.local_llm.poll(ctx);
         }
+        if self.choice != Some(Choice::Colab)
+            && (self.colab.is_busy() || self.pending_apply_after_colab)
+        {
+            let _ = self.colab.poll(ctx);
+        }
         if self.pending_apply_after_local_llm && !self.local_llm.busy_pulling {
             self.pending_apply_after_local_llm = false;
             if self.choice == Some(Choice::LocalLlm)
@@ -388,7 +476,48 @@ impl Form {
                 });
             }
         }
+        if self.pending_apply_after_colab && !self.colab.is_starting() {
+            self.pending_apply_after_colab = false;
+            if self.choice == Some(Choice::Colab)
+                && !self.colab.has_error()
+                && self.colab.is_selected_running()
+            {
+                self.local_error = None;
+                app.pending_connection_override = None;
+                return Some(self.build_connect_colab_command(false));
+            }
+        }
         None
+    }
+
+    fn build_connect_colab_command(&self, auto_start: bool) -> Command {
+        let endpoint_trimmed = self.colab.endpoint_base();
+        let (gpu, tpu) = match self.colab.accelerator().cli_flag_pair() {
+            Some(("--gpu", v)) => (Some(v.to_owned()), None),
+            Some(("--tpu", v)) => (None, Some(v.to_owned())),
+            _ => (Some("cpu".to_owned()), None),
+        };
+        let model = self.colab.selected_model_id();
+        Command::ConnectColab {
+            endpoint: (!endpoint_trimmed.is_empty()).then(|| endpoint_trimmed.to_owned()),
+            model: (!model.is_empty()).then(|| model.to_owned()),
+            gpu,
+            tpu,
+            high_mem: self.colab.high_mem(),
+            engine: Some(self.colab.engine().as_str().to_owned()),
+            auth_mode: Some(self.colab.auth_mode().cli_value().to_owned()),
+            session: Some(
+                self.colab
+                    .session_name()
+                    .unwrap_or(ai_personas::colab_cli::DEFAULT_COLAB_SESSION_NAME)
+                    .to_owned(),
+            ),
+            colab_bin: Some(self.colab.colab_binary_raw().trim().to_owned()),
+            hf_repo: self.colab.hf_repo().map(str::to_owned),
+            hf_file: self.colab.hf_file().map(str::to_owned),
+            auto_start,
+            auto_stop_on_exit: Some(self.colab.auto_stop_on_exit()),
+        }
     }
 
     fn poll_key_file(&mut self, ctx: &egui::Context) {
@@ -424,6 +553,19 @@ impl Form {
                         .ok()?;
                     serde_json::from_str::<ai_personas::local_llm::WorkspaceLocalLlmConfig>(&raw)
                         .ok()
+                });
+                let colab_cfg = db.as_ref().and_then(|db| {
+                    let raw: String = db
+                        .query_row(
+                            "SELECT json_extract(CAST(o.bytes AS TEXT),'$.colab_cli')
+                                FROM heads h JOIN objects o ON o.digest=h.digest
+                                WHERE h.kind='config' AND h.id='runtime'
+                                AND json_type(CAST(o.bytes AS TEXT),'$.colab_cli')='object'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .ok()?;
+                    serde_json::from_str::<ai_personas::colab_cli::WorkspaceColabConfig>(&raw).ok()
                 });
                 let mut codex_model_effort: Option<(String, String)> = None;
                 let mut platform_model_effort: Option<(String, String)> = None;
@@ -483,6 +625,7 @@ impl Form {
                     platform_key_file: query_field("platform_key_file"),
                     openrouter_key_file: query_field("openrouter_key_file"),
                     local_cfg,
+                    colab_cfg,
                     codex_model_effort,
                     platform_model_effort,
                     openrouter_model_effort,
@@ -507,6 +650,13 @@ impl Form {
                     if let Some(cfg) = recalled.local_cfg {
                         let active_model = self.workspace_local_model.clone();
                         self.local_llm
+                            .apply_workspace_config(&cfg, active_model.as_deref());
+                    }
+                }
+                if self.colab_active && !self.colab_edited {
+                    if let Some(cfg) = recalled.colab_cfg {
+                        let active_model = self.workspace_colab_model.clone();
+                        self.colab
                             .apply_workspace_config(&cfg, active_model.as_deref());
                     }
                 }
@@ -645,9 +795,12 @@ impl Form {
     pub(super) fn submit_primary(&mut self, ctx: &egui::Context, app: &mut App) -> Option<Command> {
         let personas_snapshot = app.records("personas");
         let any_local_llm = personas_snapshot.iter().any(|p| {
-            parse_access_mode(&p["body"]["provider"]["mode"]) == Some(AccessMode::LocalLlm)
-                || is_local_model_slug(s(&p["body"]["provider"], "model"))
+            matches!(
+                parse_access_mode(&p["body"]["provider"]["mode"]),
+                Some(AccessMode::LocalLlm | AccessMode::ColabCli)
+            ) || is_local_model_slug(s(&p["body"]["provider"], "model"))
         });
+        let current_non_cloud_label = non_cloud_source_label(personas_snapshot, false);
         let any_default_effort = personas_snapshot
             .iter()
             .any(|p| s(&p["body"]["provider"], "effort").trim() == "default");
@@ -684,6 +837,25 @@ impl Form {
                     auto_start: false,
                 })
             }
+            Some(Choice::Colab) => {
+                if self.colab.is_stopping() {
+                    return None;
+                }
+                let endpoint_trimmed = self.colab.endpoint_base();
+                if ai_personas::colab_cli::normalize_colab_endpoint_base(endpoint_trimmed).is_err()
+                {
+                    return None;
+                }
+                if !self.colab.is_selected_running() {
+                    self.local_error = None;
+                    self.pending_apply_after_colab = true;
+                    self.colab.trigger_start(ctx);
+                    return None;
+                }
+                self.local_error = None;
+                app.pending_connection_override = None;
+                Some(self.build_connect_colab_command(false))
+            }
             Some(Choice::OpenRouter) => {
                 if self.key_save_rx.is_some() {
                     return None;
@@ -698,9 +870,9 @@ impl Form {
                     personas: persona_ids,
                     model: Some(self.openrouter_switch_model.trim().to_owned()),
                     effort: Some(self.openrouter_switch_effort.trim().to_owned()),
-                    reason:
-                        "Operator switched workspace from Local LLM to OpenRouter in Studio settings"
-                            .to_owned(),
+                    reason: format!(
+                        "Operator switched workspace from {current_non_cloud_label} to OpenRouter in Studio settings"
+                    ),
                 });
                 let raw_key = self.openrouter_key_input.trim().to_owned();
                 if !raw_key.is_empty() {
@@ -730,8 +902,9 @@ impl Form {
                     personas: persona_ids,
                     model: Some(self.platform_switch_model.trim().to_owned()),
                     effort: Some(self.platform_switch_effort.trim().to_owned()),
-                    reason: "Operator switched workspace from Local LLM to OpenAI API key in Studio settings"
-                        .to_owned(),
+                    reason: format!(
+                        "Operator switched workspace from {current_non_cloud_label} to OpenAI API key in Studio settings"
+                    ),
                 });
                 Some(Command::ConnectPlatform {
                     platform_key_file: journal::expand(std::path::Path::new(self.key_file.trim())),
@@ -820,8 +993,10 @@ impl Form {
                         modal_pill(ui, model, TEAL);
                     }
                     if !effort.is_empty()
-                        && !(parse_access_mode(&settings["mode"]) == Some(AccessMode::LocalLlm)
-                            && effort == "default")
+                        && !(matches!(
+                            parse_access_mode(&settings["mode"]),
+                            Some(AccessMode::LocalLlm | AccessMode::ColabCli)
+                        ) && effort == "default")
                     {
                         modal_pill(ui, effort, palette.amber);
                     }
@@ -859,14 +1034,18 @@ impl Form {
             };
         }
         ui.add_space(6.0_f32);
-        let ready = app.can_start_run() && self.key_save_rx.is_none();
+        let ready =
+            app.can_start_run() && self.key_save_rx.is_none() && !self.colab.is_stopping();
         let editable = !app.busy && self.key_save_rx.is_none();
         let personas_snapshot = app.records("personas");
         let workspace_route = detect_workspace_route(personas_snapshot);
         let any_local_llm = personas_snapshot.iter().any(|p| {
-            parse_access_mode(&p["body"]["provider"]["mode"]) == Some(AccessMode::LocalLlm)
-                || is_local_model_slug(s(&p["body"]["provider"], "model"))
+            matches!(
+                parse_access_mode(&p["body"]["provider"]["mode"]),
+                Some(AccessMode::LocalLlm | AccessMode::ColabCli)
+            ) || is_local_model_slug(s(&p["body"]["provider"], "model"))
         });
+        let current_non_cloud_label = non_cloud_source_label(personas_snapshot, true);
         let any_default_effort = personas_snapshot
             .iter()
             .any(|p| s(&p["body"]["provider"], "effort").trim() == "default");
@@ -914,6 +1093,7 @@ impl Form {
                             (Some(Choice::Platform), "OpenAI API key", None),
                             (Some(Choice::OpenRouter), "OpenRouter", None),
                             (Some(Choice::LocalLlm), "Local LLM", None),
+                            (Some(Choice::Colab), "Google Colab", None),
                         ],
                         None,
                     )
@@ -922,8 +1102,12 @@ impl Form {
             if tab_changed && self.choice != prev_choice {
                 self.local_error = None;
                 self.pending_apply_after_local_llm = false;
+                self.pending_apply_after_colab = false;
                 if prev_choice == Some(Choice::LocalLlm) && self.local_llm.busy_pulling {
                     self.local_llm.cancel_pull();
+                }
+                if prev_choice == Some(Choice::Colab) && self.colab.is_starting() {
+                    self.colab.cancel_start();
                 }
             }
             ui.add_space(4.0_f32);
@@ -993,6 +1177,45 @@ impl Form {
                             "Pull the selected Hugging Face GGUF (with cancellable live progress), start llama-server on loopback, and connect this workspace."
                         } else {
                             "Save this loopback Local LLM endpoint and model selection for this workspace."
+                        }
+                        .to_owned(),
+                    );
+                }
+                Some(Choice::Colab) => {
+                    let _ = self.colab.show(ui, &ctx, editable, None, false);
+                    if self.colab.is_user_edited() {
+                        self.colab_edited = true;
+                    }
+                    let endpoint_ok = ai_personas::colab_cli::normalize_colab_endpoint_base(
+                        self.colab.endpoint_base(),
+                    )
+                    .is_ok();
+                    let has_model = !self.colab.selected_model_id().is_empty();
+                    let auth_ok = self.colab.is_selected_running() || self.colab.is_signed_in();
+                    let will_auto_start = !self.colab.is_selected_running();
+                    primary_label = Some(
+                        if self.colab.is_starting() {
+                            "Provisioning Colab…"
+                        } else if will_auto_start {
+                            "Start & Use Google Colab"
+                        } else {
+                            "Save & Use Google Colab"
+                        }
+                        .to_owned(),
+                    );
+                    primary_enabled = ready
+                        && has_model
+                        && endpoint_ok
+                        && auth_ok
+                        && !self.colab.is_starting()
+                        && !self.colab.is_stopping();
+                    primary_hover = Some(
+                        if !auth_ok {
+                            "Sign in with Google Colab CLI above before provisioning or connecting a Colab runtime."
+                        } else if will_auto_start {
+                            "Provision the selected Google Colab GPU/TPU runtime, boot the inference server over a loopback bridge, and connect this workspace."
+                        } else {
+                            "Save this Google Colab CLI endpoint, accelerator, and model selection for this workspace."
                         }
                         .to_owned(),
                     );
@@ -1067,11 +1290,14 @@ impl Form {
                         });
                     });
                     let transition_ok = if any_local_llm {
+                        let banner = format!(
+                            "This workspace currently uses {current_non_cloud_label}. Switching to OpenRouter will update all personas to the OpenRouter model slug and effort below."
+                        );
                         Self::show_cloud_transition_fields(
                             ui,
                             palette,
                             editable,
-                            "This workspace currently uses Local LLM (hf/…). Switching to OpenRouter will update all personas to the OpenRouter model slug and effort below.",
+                            &banner,
                             &mut self.openrouter_switch_model,
                             "e.g. openai/gpt-4o-mini",
                             true,
@@ -1152,11 +1378,14 @@ impl Form {
                         });
                     });
                     let transition_ok = if any_local_llm {
+                        let banner = format!(
+                            "This workspace currently uses {current_non_cloud_label}. Switching to OpenAI API key will update all personas to the OpenAI model and reasoning effort below."
+                        );
                         Self::show_cloud_transition_fields(
                             ui,
                             palette,
                             editable,
-                            "This workspace currently uses Local LLM (hf/…). Switching to OpenAI API key will update all personas to the OpenAI model and reasoning effort below.",
+                            &banner,
                             &mut self.platform_switch_model,
                             "e.g. gpt-5.4",
                             true,
@@ -1203,15 +1432,17 @@ impl Form {
                     let needs_codex_transition = any_local_llm || any_default_effort;
                     let transition_ok = if needs_codex_transition {
                         let banner = if any_local_llm {
-                            "This workspace currently uses Local LLM (hf/… with 'default' effort). Codex login requires a cloud model and explicit reasoning effort (low, medium, high, or xhigh). Switching will update all personas below."
+                            format!(
+                                "This workspace currently uses {current_non_cloud_label} (with 'default' effort). Codex login requires a cloud model and explicit reasoning effort (low, medium, high, or xhigh). Switching will update all personas below."
+                            )
                         } else {
-                            "One or more personas currently use 'default' reasoning effort, which Codex login does not accept. Switching will update their reasoning effort (and optional model) below."
+                            "One or more personas currently use 'default' reasoning effort, which Codex login does not accept. Switching will update their reasoning effort (and optional model) below.".to_owned()
                         };
                         Self::show_cloud_transition_fields(
                             ui,
                             palette,
                             editable,
-                            banner,
+                            &banner,
                             &mut self.codex_switch_model,
                             "e.g. gpt-5.4",
                             any_local_llm,
@@ -1248,6 +1479,8 @@ impl Form {
             let personas = app.records("personas");
             if !personas.is_empty() {
                 ui.add_space(6.0_f32);
+                let colab_busy_transition = self.colab.is_starting() || self.colab.is_stopping();
+                let persona_editable = editable && !colab_busy_transition;
                 modal_plate(ui, None, |ui| {
                     ui.label(design::caption("Change persona model", palette.muted));
                     ui.add_space(4.0_f32);
@@ -1263,36 +1496,68 @@ impl Form {
                             .iter()
                             .find(|p| s(&p["body"], "id") == self.edit_persona_id)
                             .map(|p| s(&p["body"], "label"))
-                            .unwrap_or(self.edit_persona_id.as_str());
-                        egui::ComboBox::from_id_salt("settings-edit-persona")
-                            .selected_text(selected_label)
-                            .show_ui(ui, |ui| {
-                                for person in personas {
-                                    let pid = s(&person["body"], "id");
-                                    let plabel = s(&person["body"], "label");
-                                    if ui
-                                        .selectable_value(
-                                            &mut self.edit_persona_id,
-                                            pid.to_owned(),
-                                            plabel,
-                                        )
-                                        .changed()
-                                    {
-                                        self.edit_model =
-                                            s(&person["body"]["provider"], "model").to_owned();
-                                        self.edit_effort =
-                                            s(&person["body"]["provider"], "effort").to_owned();
+                            .unwrap_or(self.edit_persona_id.as_str())
+                            .to_owned();
+                        ui.add_enabled_ui(persona_editable, |ui| {
+                            egui::ComboBox::from_id_salt("settings-edit-persona")
+                                .selected_text(selected_label)
+                                .show_ui(ui, |ui| {
+                                    for person in personas {
+                                        let pid = s(&person["body"], "id");
+                                        let plabel = s(&person["body"], "label");
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.edit_persona_id,
+                                                pid.to_owned(),
+                                                plabel,
+                                            )
+                                            .changed()
+                                        {
+                                            self.edit_model =
+                                                s(&person["body"]["provider"], "model").to_owned();
+                                            self.edit_effort =
+                                                s(&person["body"]["provider"], "effort").to_owned();
+                                        }
                                     }
-                                }
-                            });
+                                });
+                        });
                         ui.add_enabled(
-                            editable,
+                            persona_editable,
                             egui::TextEdit::singleline(&mut self.edit_model)
-                                .hint_text("Model slug")
+                                .hint_text(if self.choice == Some(Choice::Colab) {
+                                    "Colab model ID (e.g. Qwen/Qwen2.5-7B-Instruct)"
+                                } else {
+                                    "Model slug"
+                                })
                                 .desired_width(220.0_f32),
                         );
+                        if self.choice == Some(Choice::Colab) {
+                            let colab_models = self.colab.selectable_models();
+                            if !colab_models.is_empty() {
+                                ui.add_enabled_ui(persona_editable, |ui| {
+                                    egui::ComboBox::from_id_salt("settings-edit-colab-model")
+                                        .selected_text("Pick Colab model")
+                                        .width(150.0_f32)
+                                        .show_ui(ui, |ui| {
+                                            for slug in &colab_models {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut self.edit_model,
+                                                        slug.clone(),
+                                                        slug.as_str(),
+                                                    )
+                                                    .changed()
+                                                    && self.edit_effort.trim().is_empty()
+                                                {
+                                                    self.edit_effort = "default".to_owned();
+                                                }
+                                            }
+                                        });
+                                });
+                            }
+                        }
                         ui.add_enabled(
-                            editable,
+                            persona_editable,
                             egui::TextEdit::singleline(&mut self.edit_effort)
                                 .hint_text("effort")
                                 .desired_width(72.0_f32),
@@ -1300,13 +1565,14 @@ impl Form {
                     });
                     ui.add_space(4.0_f32);
                     ui.add_enabled(
-                        editable,
+                        persona_editable,
                         egui::TextEdit::singleline(&mut self.edit_reason)
                             .hint_text("Reason for model update (optional)")
                             .desired_width(f32::INFINITY),
                     );
                     ui.add_space(6.0_f32);
                     let can_save = ready
+                        && !colab_busy_transition
                         && !self.edit_persona_id.trim().is_empty()
                         && !self.edit_model.trim().is_empty()
                         && !self.edit_effort.trim().is_empty();

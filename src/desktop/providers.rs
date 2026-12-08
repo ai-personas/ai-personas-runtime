@@ -18,11 +18,13 @@ pub(super) fn transport_label(profile: &str) -> Option<&'static str> {
             AccessMode::AnthropicApiKey => "Anthropic API key",
             AccessMode::OpenCodeApiKey => "OpenCode API key",
             AccessMode::LocalLlm => "Local LLM",
+            AccessMode::ColabCli => "Google Colab CLI",
         });
     }
     match profile {
         "anthropic_messages_v1" | "anthropic_messages_v2" => Some("Anthropic"),
         "local_llm_chat_v1" | "local_llm_chat_v2" => Some("Local LLM"),
+        "colab_cli_chat_v1" => Some("Google Colab CLI"),
         _ => None,
     }
 }
@@ -108,7 +110,7 @@ impl Credentials {
     pub fn environment(&self, required: &[DirectSettings]) -> Result<BTreeMap<String, String>> {
         let mut env = BTreeMap::new();
         for settings in required {
-            if settings.mode == AccessMode::LocalLlm {
+            if matches!(settings.mode, AccessMode::LocalLlm | AccessMode::ColabCli) {
                 if let Some(url) = settings.endpoint_url.as_deref() {
                     ai_personas::local_llm::normalize_loopback_endpoint_base(url)?;
                 }

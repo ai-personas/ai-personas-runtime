@@ -1071,7 +1071,7 @@ fn release_asset_candidates(hw: &LocalHardwareProfile, tag: &str) -> Vec<Release
                 push(format!("llama-{tag}-bin-ubuntu-vulkan-x64.tar.gz"), true, None);
                 push(format!("llama-{tag}-bin-ubuntu-x64.tar.gz"), false, None);
             }
-            AcceleratorKind::Cpu | AcceleratorKind::Metal => {
+            AcceleratorKind::Cpu | AcceleratorKind::Metal | AcceleratorKind::Tpu => {
                 push(format!("llama-{tag}-bin-ubuntu-x64.tar.gz"), false, None);
             }
         }
@@ -1132,7 +1132,7 @@ fn release_asset_candidates(hw: &LocalHardwareProfile, tag: &str) -> Vec<Release
                 push(format!("llama-{tag}-bin-win-vulkan-x64.zip"), true, None);
                 push(format!("llama-{tag}-bin-win-cpu-x64.zip"), false, None);
             }
-            AcceleratorKind::Cpu | AcceleratorKind::Metal => {
+            AcceleratorKind::Cpu | AcceleratorKind::Metal | AcceleratorKind::Tpu => {
                 push(format!("llama-{tag}-bin-win-cpu-x64.zip"), false, None);
             }
         }

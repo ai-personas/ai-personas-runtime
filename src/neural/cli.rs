@@ -45,35 +45,74 @@ pub enum Command {
         seeds: PathBuf,
         #[arg(long)]
         working_directory: PathBuf,
-        #[arg(long, required_unless_present_any = ["codex_executable","platform_key_file","openrouter_key_file","local_llm"], conflicts_with_all = ["codex_executable","platform_key_file","openrouter_key_file","local_llm"])]
+        #[arg(long, required_unless_present_any = ["codex_executable","platform_key_file","openrouter_key_file","local_llm","colab"], conflicts_with_all = ["codex_executable","platform_key_file","openrouter_key_file","local_llm","colab"])]
         provider_config: Option<PathBuf>,
         /// Private plain-text OpenAI key file or a saved Studio provider-credentials.json.
-        #[arg(long, required_unless_present_any = ["provider_config","codex_executable","openrouter_key_file","local_llm"], conflicts_with_all = ["codex_executable","openrouter_key_file","local_llm"])]
+        #[arg(long, required_unless_present_any = ["provider_config","codex_executable","openrouter_key_file","local_llm","colab"], conflicts_with_all = ["provider_config","codex_executable","openrouter_key_file","local_llm","colab"])]
         platform_key_file: Option<PathBuf>,
         /// Private plain-text OpenRouter key file or a saved Studio provider-credentials.json.
-        #[arg(long, required_unless_present_any = ["provider_config","codex_executable","platform_key_file","local_llm"], conflicts_with_all = ["codex_executable","platform_key_file","local_llm"])]
+        #[arg(long, required_unless_present_any = ["provider_config","codex_executable","platform_key_file","local_llm","colab"], conflicts_with_all = ["provider_config","codex_executable","platform_key_file","local_llm","colab"])]
         openrouter_key_file: Option<PathBuf>,
         /// Use a local Hugging Face / llama.cpp OpenAI-compatible LLM server on loopback.
-        #[arg(long, required_unless_present_any = ["provider_config","codex_executable","platform_key_file","openrouter_key_file"], conflicts_with_all = ["codex_executable","platform_key_file","openrouter_key_file"])]
+        #[arg(long, required_unless_present_any = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","colab"], conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","colab"])]
         local_llm: bool,
         /// Loopback endpoint base URL for Local LLM (defaults to http://127.0.0.1:18080/v1).
-        #[arg(long, requires = "local_llm", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file"])]
+        #[arg(long, requires = "local_llm", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","colab"])]
         local_llm_endpoint: Option<String>,
         /// Hugging Face GGUF repository ID for automatic pull & managed llama-server launch.
-        #[arg(long, requires_all = ["local_llm", "local_llm_hf_file"], conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file"])]
+        #[arg(long, requires_all = ["local_llm", "local_llm_hf_file"], conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","colab"])]
         local_llm_hf_repo: Option<String>,
         /// Exact `.gguf` file path inside `--local-llm-hf-repo`.
-        #[arg(long, requires_all = ["local_llm", "local_llm_hf_repo"], conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file"])]
+        #[arg(long, requires_all = ["local_llm", "local_llm_hf_repo"], conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","colab"])]
         local_llm_hf_file: Option<String>,
         /// Automatically install llama-server (GPU or CPU), pull the chosen/best HF model, and start it during init.
-        #[arg(long, requires = "local_llm", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file"])]
+        #[arg(long, requires = "local_llm", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","colab"])]
         local_llm_auto_setup: bool,
+        /// Use a Google Colab CLI GPU/TPU/CPU LLM server bridged onto loopback.
+        #[arg(long, required_unless_present_any = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","local_llm"], conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","local_llm"])]
+        colab: bool,
+        /// Loopback endpoint base URL for Google Colab CLI bridge (defaults to http://127.0.0.1:18081/v1).
+        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","local_llm"])]
+        colab_endpoint: Option<String>,
+        /// Target Google Colab GPU accelerator (t4, l4, g4, a100, h100, or cpu).
+        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","local_llm"])]
+        colab_gpu: Option<String>,
+        /// Target Google Colab TPU accelerator (v5e1, v6e1). Takes precedence over --colab-gpu.
+        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","local_llm"])]
+        colab_tpu: Option<String>,
+        /// Request high-memory Google Colab VM variant where supported (cpu, t4, a100).
+        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","local_llm"])]
+        colab_high_mem: bool,
+        /// Remote Google Colab serving engine: auto (default), llama_server, vllm, vllm_tpu, or ollama.
+        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","local_llm"])]
+        colab_engine: Option<String>,
+        /// Google Colab CLI authentication mode: oauth2 (default) or adc.
+        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","local_llm"])]
+        colab_auth: Option<String>,
+        /// Named Google Colab CLI session (default: ai-personas).
+        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","local_llm"])]
+        colab_session: Option<String>,
+        /// Optional explicit path to the `colab` CLI binary.
+        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","local_llm"])]
+        colab_bin: Option<String>,
+        /// Optional Hugging Face repository ID (`owner/repo`) for Colab remote launch.
+        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","local_llm"])]
+        colab_hf_repo: Option<String>,
+        /// Optional exact `.gguf` file path inside `--colab-hf-repo`.
+        #[arg(long, requires_all = ["colab", "colab_hf_repo"], conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","local_llm"])]
+        colab_hf_file: Option<String>,
+        /// Automatically provision the Colab VM, start the remote LLM server, and open the bridge during init.
+        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","local_llm"])]
+        colab_auto_setup: bool,
+        /// Keep the Google Colab VM running when this app exits instead of auto-stopping it.
+        #[arg(long, requires = "colab", conflicts_with_all = ["provider_config","codex_executable","platform_key_file","openrouter_key_file","local_llm"])]
+        colab_no_auto_stop: bool,
         /// Codex account connection for authentication only.
-        #[arg(long, required_unless_present_any = ["provider_config","platform_key_file","openrouter_key_file","local_llm"])]
+        #[arg(long, required_unless_present_any = ["provider_config","platform_key_file","openrouter_key_file","local_llm","colab"], conflicts_with_all = ["provider_config","platform_key_file","openrouter_key_file","local_llm","colab"])]
         codex_executable: Option<PathBuf>,
-        #[arg(long, requires = "codex_executable")]
+        #[arg(long, requires = "codex_executable", conflicts_with_all = ["provider_config","platform_key_file","openrouter_key_file","local_llm","colab"])]
         host_home: Option<PathBuf>,
-        #[arg(long, requires = "codex_executable")]
+        #[arg(long, requires = "codex_executable", conflicts_with_all = ["provider_config","platform_key_file","openrouter_key_file","local_llm","colab"])]
         codex_home: Option<PathBuf>,
         #[arg(long, conflicts_with = "provider_config")]
         model: Option<String>,
@@ -166,6 +205,48 @@ pub enum Command {
         /// Automatically pull and start the selected (or best hardware-matched) local model first.
         #[arg(long)]
         auto_start: bool,
+    },
+    /// Connect this saved workspace to a Google Colab CLI GPU/TPU/CPU LLM server bridged on loopback.
+    ConnectColab {
+        /// Loopback endpoint base URL (defaults to http://127.0.0.1:18081/v1).
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Model ID (updates all personas to this model when provided).
+        #[arg(long)]
+        model: Option<String>,
+        /// Target Google Colab GPU accelerator (t4, l4, g4, a100, h100, or cpu).
+        #[arg(long)]
+        gpu: Option<String>,
+        /// Target Google Colab TPU accelerator (v5e1, v6e1). Takes precedence over --gpu.
+        #[arg(long)]
+        tpu: Option<String>,
+        /// Request high-memory Google Colab VM variant where supported (cpu, t4, a100).
+        #[arg(long)]
+        high_mem: bool,
+        /// Remote Google Colab serving engine: auto (default), llama_server, vllm, vllm_tpu, or ollama.
+        #[arg(long)]
+        engine: Option<String>,
+        /// Google Colab CLI authentication mode: oauth2 (default) or adc.
+        #[arg(long)]
+        auth_mode: Option<String>,
+        /// Named Google Colab CLI session (default: ai-personas).
+        #[arg(long)]
+        session: Option<String>,
+        /// Optional explicit path to the `colab` CLI binary.
+        #[arg(long)]
+        colab_bin: Option<String>,
+        /// Optional Hugging Face repository ID (`owner/repo`) for managed Colab launch & auto-start.
+        #[arg(long)]
+        hf_repo: Option<String>,
+        /// Optional exact `.gguf` file within `--hf-repo`.
+        #[arg(long, requires = "hf_repo")]
+        hf_file: Option<String>,
+        /// Automatically provision the Colab VM, start the remote server, and open the loopback bridge first.
+        #[arg(long)]
+        auto_start: bool,
+        /// Automatically stop the remote Colab VM when the app exits (`true` or `false`).
+        #[arg(long)]
+        auto_stop_on_exit: Option<bool>,
     },
     /// Continue eligible decisions and accepted effects. Never resumes an explicit stop.
     Run {
@@ -788,6 +869,527 @@ fn endpoint_port(endpoint_base: &str) -> u16 {
         .unwrap_or(crate::local_llm::DEFAULT_LOCAL_LLM_PORT)
 }
 
+fn colab_endpoint_port(endpoint_base: &str) -> u16 {
+    url::Url::parse(endpoint_base)
+        .ok()
+        .and_then(|u| u.port_or_known_default())
+        .unwrap_or(crate::colab_cli::DEFAULT_COLAB_CLI_PORT)
+}
+
+fn parse_colab_accelerator(
+    gpu: Option<&str>,
+    tpu: Option<&str>,
+) -> Result<crate::colab_cli::accelerators::ColabAccelerator> {
+    use crate::colab_cli::accelerators::ColabAccelerator;
+    if let Some(raw) = tpu.map(str::trim).filter(|s| !s.is_empty()) {
+        let accel = ColabAccelerator::parse(raw).ok_or_else(|| {
+            failure(format!(
+                "Unknown Colab TPU '{raw}'. Supported TPUs: v5e1, v6e1."
+            ))
+        })?;
+        if !accel.is_tpu() {
+            return Err(failure(format!(
+                "'{raw}' is not a Google Colab TPU accelerator. Use --gpu/--colab-gpu for GPUs/CPU or pass v5e1 / v6e1 for TPU."
+            )));
+        }
+        return Ok(accel);
+    }
+    if let Some(raw) = gpu.map(str::trim).filter(|s| !s.is_empty()) {
+        let accel = ColabAccelerator::parse(raw).ok_or_else(|| {
+            failure(format!(
+                "Unknown Colab GPU '{raw}'. Supported GPUs: t4, l4, g4, a100, h100 (or cpu)."
+            ))
+        })?;
+        if accel.is_tpu() {
+            return Err(failure(format!(
+                "'{raw}' is a Google Colab TPU accelerator. Pass it via --tpu/--colab-tpu instead of --gpu/--colab-gpu."
+            )));
+        }
+        return Ok(accel);
+    }
+    Ok(ColabAccelerator::T4)
+}
+
+fn parse_colab_engine(
+    raw: Option<&str>,
+) -> Result<crate::colab_cli::accelerators::ColabServingEngine> {
+    use crate::colab_cli::accelerators::ColabServingEngine;
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(ColabServingEngine::Auto),
+        Some(v) => ColabServingEngine::parse(v).ok_or_else(|| {
+            failure(format!(
+                "Unknown Colab serving engine '{v}'. Supported engines: auto, llama_server, vllm, vllm_tpu, ollama."
+            ))
+        }),
+    }
+}
+
+fn parse_colab_auth_mode(
+    raw: Option<&str>,
+) -> Result<crate::colab_cli::accelerators::ColabAuthMode> {
+    use crate::colab_cli::accelerators::ColabAuthMode;
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(ColabAuthMode::OAuth2),
+        Some(v) => ColabAuthMode::parse(v).ok_or_else(|| {
+            failure(format!(
+                "Unknown Colab auth mode '{v}'. Supported modes: oauth2, adc."
+            ))
+        }),
+    }
+}
+
+fn validate_ollama_model_tag(tag: &str) -> std::result::Result<(), String> {
+    if tag.is_empty() {
+        return Err("Ollama model tag must not be empty.".into());
+    }
+    if tag.len() > 256 {
+        return Err("Ollama model tag exceeds maximum length (256).".into());
+    }
+    if tag.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || tag.chars().any(char::is_whitespace)
+        || tag.starts_with('-')
+        || tag.contains("..")
+        || tag.starts_with('/')
+        || tag.ends_with('/')
+        || tag.contains('\\')
+        || tag.contains('?')
+        || tag.contains('#')
+    {
+        return Err(format!("Invalid Ollama model tag '{tag}'."));
+    }
+    Ok(())
+}
+
+fn same_accelerator_class(
+    a: crate::colab_cli::accelerators::ColabAccelerator,
+    b: crate::colab_cli::accelerators::ColabAccelerator,
+) -> bool {
+    (a.is_gpu() && b.is_gpu()) || (a.is_tpu() && b.is_tpu()) || (a.is_cpu() && b.is_cpu())
+}
+
+fn live_colab_state_compatible(
+    state: &crate::colab_cli::runtime::ManagedColabState,
+    accel_explicit: bool,
+    accelerator: crate::colab_cli::accelerators::ColabAccelerator,
+    high_mem_explicit: bool,
+    effective_high_mem: bool,
+    engine_explicit: bool,
+    engine: crate::colab_cli::accelerators::ColabServingEngine,
+) -> bool {
+    use crate::colab_cli::accelerators::ColabServingEngine;
+    if accel_explicit && state.accelerator != accelerator {
+        return false;
+    }
+    if high_mem_explicit && state.high_mem != effective_high_mem {
+        return false;
+    }
+    if engine_explicit && engine != ColabServingEngine::Auto && state.engine != engine {
+        return false;
+    }
+    true
+}
+
+fn prior_colab_model_compatible(
+    prev: &crate::colab_cli::WorkspaceColabConfig,
+    current_model: &str,
+    target_accel: crate::colab_cli::accelerators::ColabAccelerator,
+    target_engine: crate::colab_cli::accelerators::ColabServingEngine,
+) -> bool {
+    use crate::colab_cli::accelerators::{curated_tpu_vllm_models, ColabServingEngine};
+    if !same_accelerator_class(prev.accelerator, target_accel) {
+        return false;
+    }
+    let prev_is_ollama = prev.engine == ColabServingEngine::Ollama;
+    let target_is_ollama = target_engine == ColabServingEngine::Ollama;
+    if prev_is_ollama != target_is_ollama {
+        return false;
+    }
+    let lower_model = current_model.trim().to_ascii_lowercase();
+    if lower_model.starts_with("ollama:")
+        && !matches!(
+            target_engine,
+            ColabServingEngine::Ollama | ColabServingEngine::Auto
+        )
+    {
+        return false;
+    }
+    let prev_is_gguf = prev
+        .hf_file
+        .as_deref()
+        .is_some_and(|f| !f.trim().is_empty())
+        || prev
+            .hf_repo
+            .as_deref()
+            .is_some_and(|r| r.to_ascii_lowercase().contains("gguf"))
+        || lower_model.starts_with("hf/")
+        || lower_model.ends_with(".gguf")
+        || lower_model.contains("-gguf")
+        || lower_model.contains("_gguf");
+    if matches!(
+        target_engine,
+        ColabServingEngine::Vllm | ColabServingEngine::VllmTpu
+    ) && prev_is_gguf
+    {
+        return false;
+    }
+    if target_engine == ColabServingEngine::LlamaServer {
+        if matches!(
+            prev.engine,
+            ColabServingEngine::Vllm | ColabServingEngine::VllmTpu
+        ) && !prev_is_gguf
+        {
+            return false;
+        }
+        if prev.hf_file.is_none()
+            && prev.hf_repo.as_deref().is_some_and(|repo| {
+                curated_tpu_vllm_models()
+                    .iter()
+                    .any(|p| p.hf_repo.eq_ignore_ascii_case(repo) && p.hf_file.is_none())
+            })
+        {
+            return false;
+        }
+    }
+    if !target_is_ollama {
+        if let Some(repo) = prev
+            .hf_repo
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if crate::local_llm::validate_hf_repo(repo).is_err() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+async fn await_until_signal() -> &'static str {
+    loop {
+        if let Some(sig) = crate::process_control::signal() {
+            return sig;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+async fn race_with_signal<F, T>(fut: F, action: &str) -> Result<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    if let Some(sig) = crate::process_control::signal() {
+        return Err(failure(format!("Cancelled {action} ({sig}).")));
+    }
+    tokio::select! {
+        biased;
+        sig = await_until_signal() => Err(failure(format!("Cancelled {action} ({sig})."))),
+        val = fut => {
+            if let Some(sig) = crate::process_control::signal() {
+                return Err(failure(format!("Cancelled {action} ({sig}).")));
+            }
+            Ok(val)
+        }
+    }
+}
+
+fn validate_and_normalize_colab_cfg(
+    mut cfg: crate::colab_cli::WorkspaceColabConfig,
+) -> Result<crate::colab_cli::WorkspaceColabConfig> {
+    cfg.normalize();
+    cfg.endpoint_base =
+        crate::colab_cli::normalize_colab_endpoint_base(&cfg.endpoint_base).map_err(failure)?;
+    cfg.session_name = cfg
+        .session_name
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    if let Some(name) = cfg.session_name.as_deref() {
+        crate::colab_cli::cli_bridge::validate_session_name(name).map_err(failure)?;
+    }
+    cfg.colab_binary = cfg
+        .colab_binary
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    cfg.hf_repo = cfg
+        .hf_repo
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    cfg.hf_file = cfg
+        .hf_file
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    if cfg.hf_file.is_some() && cfg.hf_repo.is_none() {
+        return Err(failure(
+            "Supply the Hugging Face repository together with the `.gguf` file.",
+        ));
+    }
+    if let Some(repo) = cfg.hf_repo.as_deref() {
+        if cfg.engine == crate::colab_cli::accelerators::ColabServingEngine::Ollama {
+            validate_ollama_model_tag(repo).map_err(failure)?;
+        } else {
+            crate::local_llm::validate_hf_repo(repo).map_err(failure)?;
+        }
+    }
+    if let Some(file) = cfg.hf_file.as_deref() {
+        crate::local_llm::catalog::validate_hf_file(file).map_err(failure)?;
+    }
+    if !cfg.engine.supports_accelerator(cfg.accelerator) {
+        return Err(failure(format!(
+            "Serving engine '{}' does not support Google Colab {}.",
+            cfg.engine.label(),
+            cfg.accelerator.display_label(cfg.high_mem)
+        )));
+    }
+    Ok(cfg)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_colab_model_choice(
+    accelerator: crate::colab_cli::accelerators::ColabAccelerator,
+    high_mem: bool,
+    engine: crate::colab_cli::accelerators::ColabServingEngine,
+    model: Option<&str>,
+    hf_repo: Option<&str>,
+    hf_file: Option<&str>,
+    endpoint_base: Option<&str>,
+    require_launchable: bool,
+) -> Result<(String, Option<String>, Option<String>)> {
+    use crate::colab_cli::accelerators::{
+        curated_tpu_vllm_models, rank_models_for_colab, ColabServingEngine,
+    };
+    let req_repo = hf_repo.map(str::trim).filter(|s| !s.is_empty());
+    let req_file = hf_file.map(str::trim).filter(|s| !s.is_empty());
+    if req_file.is_some() && req_repo.is_none() {
+        return Err(failure(
+            "Supply the Hugging Face repository together with the `.gguf` file.",
+        ));
+    }
+    let explicit_model = model
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+    if let (Some(repo), Some(file)) = (req_repo, req_file) {
+        crate::local_llm::validate_hf_repo(repo).map_err(failure)?;
+        crate::local_llm::catalog::validate_hf_file(file).map_err(failure)?;
+        let spec = resolve_explicit_hf_pair(explicit_model, repo, file);
+        return Ok((spec.model_id, Some(spec.hf_repo), Some(spec.hf_file)));
+    }
+    if let Some(repo) = req_repo {
+        if engine == ColabServingEngine::Ollama {
+            validate_ollama_model_tag(repo).map_err(failure)?;
+            let id = explicit_model.unwrap_or(repo).to_owned();
+            return Ok((id, Some(repo.to_owned()), None));
+        }
+        crate::local_llm::validate_hf_repo(repo).map_err(failure)?;
+        if engine != ColabServingEngine::LlamaServer && !accelerator.is_cpu() {
+            if let Some(preset) = curated_tpu_vllm_models()
+                .into_iter()
+                .find(|p| p.hf_repo.eq_ignore_ascii_case(repo))
+            {
+                let id = explicit_model
+                    .map(ToOwned::to_owned)
+                    .unwrap_or(preset.model_id);
+                return Ok((id, Some(preset.hf_repo), preset.hf_file));
+            }
+        }
+        if !matches!(
+            engine,
+            ColabServingEngine::Vllm | ColabServingEngine::VllmTpu
+        ) {
+            let requested_quant = explicit_model
+                .and_then(|m| crate::local_llm::catalog::parse_hf_selector_quant(m).1);
+            if let Some(curated) = crate::local_llm::curated_catalog().into_iter().find(|m| {
+                m.hf_repo.eq_ignore_ascii_case(repo)
+                    && requested_quant.is_none_or(|q| quant_matches(&m.quant, q))
+            }) {
+                let id = explicit_model
+                    .filter(|m| !m.eq_ignore_ascii_case(repo))
+                    .map(ToOwned::to_owned)
+                    .unwrap_or(curated.model_id);
+                return Ok((id, Some(curated.hf_repo), Some(curated.hf_file)));
+            }
+            if require_launchable {
+                let lower_repo = repo.to_ascii_lowercase();
+                let wants_gguf = engine == ColabServingEngine::LlamaServer
+                    || accelerator.is_cpu()
+                    || requested_quant.is_some()
+                    || lower_repo.contains("gguf");
+                if wants_gguf {
+                    let found = race_with_signal(
+                        crate::local_llm::inspect_huggingface_repo(repo),
+                        "inspecting Hugging Face repository",
+                    )
+                    .await?
+                    .map_err(failure)?;
+                    if !found.is_empty() {
+                        let spec = crate::local_llm::catalog::select_repo_quant(
+                            &found,
+                            requested_quant,
+                        )
+                        .ok_or_else(|| {
+                            let available = found
+                                .iter()
+                                .map(|s| s.quant.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            failure(format!(
+                                "Quantization '{}' not found in Hugging Face repo '{repo}'. Available quants: {available}.",
+                                requested_quant.unwrap_or("GGUF")
+                            ))
+                        })?;
+                        let id = explicit_model
+                            .filter(|m| !m.eq_ignore_ascii_case(repo))
+                            .map(ToOwned::to_owned)
+                            .unwrap_or(spec.model_id);
+                        return Ok((id, Some(spec.hf_repo), Some(spec.hf_file)));
+                    }
+                    if engine == ColabServingEngine::LlamaServer || accelerator.is_cpu() {
+                        return Err(failure(format!(
+                            "No single-file GGUF found in Hugging Face repo '{repo}'."
+                        )));
+                    }
+                }
+            }
+        }
+        let id = explicit_model.unwrap_or(repo).to_owned();
+        return Ok((id, Some(repo.to_owned()), None));
+    }
+    if let Some(sel) = explicit_model {
+        if engine == ColabServingEngine::Ollama
+            || (engine == ColabServingEngine::Auto
+                && sel.to_ascii_lowercase().starts_with("ollama:"))
+        {
+            validate_ollama_model_tag(sel).map_err(failure)?;
+            return Ok((sel.to_owned(), None, None));
+        }
+        let prefer_preset = (accelerator.is_tpu() && engine == ColabServingEngine::Auto)
+            || matches!(engine, ColabServingEngine::Vllm | ColabServingEngine::VllmTpu);
+        let mut preset_match = curated_tpu_vllm_models().into_iter().find(|p| {
+            p.model_id.eq_ignore_ascii_case(sel) || p.hf_repo.eq_ignore_ascii_case(sel)
+        });
+        if prefer_preset {
+            if let Some(preset) = preset_match.take() {
+                return Ok((preset.model_id, Some(preset.hf_repo), preset.hf_file));
+            }
+        }
+        if let Some(curated) = find_curated_matching_quant(sel) {
+            return Ok((
+                curated.model_id,
+                Some(curated.hf_repo),
+                Some(curated.hf_file),
+            ));
+        }
+        if engine != ColabServingEngine::LlamaServer && !accelerator.is_cpu() {
+            if let Some(preset) = preset_match {
+                return Ok((preset.model_id, Some(preset.hf_repo), preset.hf_file));
+            }
+        }
+        if let Some(ep) = endpoint_base {
+            if let Some(state) = crate::colab_cli::runtime::load_live_colab_state().filter(|s| {
+                crate::colab_cli::runtime::endpoint_matches_managed(s, ep)
+                    && s.model_id.eq_ignore_ascii_case(sel)
+                    && s.engine != ColabServingEngine::Ollama
+                    && (engine == ColabServingEngine::Auto || s.engine == engine)
+                    && (!matches!(
+                        engine,
+                        ColabServingEngine::Vllm | ColabServingEngine::VllmTpu
+                    ) || s
+                        .hf_file
+                        .as_deref()
+                        .is_none_or(|f| !f.trim().to_ascii_lowercase().ends_with(".gguf")))
+            }) {
+                let repo = (!state.hf_repo.trim().is_empty()).then_some(state.hf_repo);
+                let file = state.hf_file.filter(|f| !f.trim().is_empty());
+                return Ok((state.model_id, repo, file));
+            }
+        }
+        if looks_like_hf_repo_selector(sel) {
+            let (repo_part, requested_quant) =
+                crate::local_llm::catalog::parse_hf_selector_quant(sel);
+            if prefer_preset
+                && requested_quant.is_none()
+                && (require_launchable || crate::local_llm::validate_hf_repo(repo_part).is_ok())
+            {
+                crate::local_llm::validate_hf_repo(repo_part).map_err(failure)?;
+                return Ok((repo_part.to_owned(), Some(repo_part.to_owned()), None));
+            }
+            if require_launchable {
+                let found = race_with_signal(
+                    crate::local_llm::inspect_huggingface_repo(sel),
+                    "inspecting Hugging Face repository",
+                )
+                .await?
+                .map_err(failure)?;
+                if !found.is_empty() {
+                    let spec = crate::local_llm::catalog::select_repo_quant(&found, requested_quant)
+                        .ok_or_else(|| {
+                            let available = found
+                                .iter()
+                                .map(|s| s.quant.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            failure(format!(
+                                "Quantization '{}' not found in Hugging Face repo '{repo_part}'. Available quants: {available}.",
+                                requested_quant.unwrap_or("GGUF")
+                            ))
+                        })?;
+                    return Ok((spec.model_id, Some(spec.hf_repo), Some(spec.hf_file)));
+                }
+                if requested_quant.is_none()
+                    && ((engine == ColabServingEngine::Auto && !accelerator.is_cpu())
+                        || matches!(
+                            engine,
+                            ColabServingEngine::Vllm | ColabServingEngine::VllmTpu
+                        ))
+                {
+                    crate::local_llm::validate_hf_repo(repo_part).map_err(failure)?;
+                    return Ok((repo_part.to_owned(), Some(repo_part.to_owned()), None));
+                }
+                return Err(failure(format!(
+                    "No single-file GGUF found in Hugging Face repo '{repo_part}'."
+                )));
+            }
+        }
+        if !require_launchable {
+            return Ok((sel.to_owned(), None, None));
+        }
+        return Err(failure(format!(
+            "Unknown Colab model '{sel}'. Run `ai-personas colab models` to list curated models, pass `auto`, or pass a Hugging Face `owner/repo[:QUANT]` or `--colab-hf-repo`."
+        )));
+    }
+    if engine == ColabServingEngine::Ollama {
+        return Ok(("qwen2.5:7b".to_owned(), None, None));
+    }
+    if (accelerator.is_tpu() && engine == ColabServingEngine::Auto)
+        || matches!(engine, ColabServingEngine::Vllm | ColabServingEngine::VllmTpu)
+    {
+        let chosen =
+            crate::colab_cli::default_preset_for_accelerator(accelerator, high_mem, engine)
+                .ok_or_else(|| {
+                    failure(format!(
+                        "No curated TPU/vLLM preset model is available for Google Colab {}",
+                        accelerator.display_label(high_mem)
+                    ))
+                })?;
+        return Ok((chosen.model_id, Some(chosen.hf_repo), chosen.hf_file));
+    }
+    let ranked = rank_models_for_colab(accelerator, high_mem, &[]);
+    let chosen = ranked
+        .iter()
+        .find(|m| m.is_suggested_best)
+        .or_else(|| ranked.iter().find(|m| m.estimate.fit.runnable()))
+        .ok_or_else(|| {
+            failure(format!(
+                "No runnable model fits Google Colab {}",
+                accelerator.display_label(high_mem)
+            ))
+        })?;
+    Ok((
+        chosen.spec.model_id.clone(),
+        Some(chosen.spec.hf_repo.clone()),
+        Some(chosen.spec.hf_file.clone()),
+    ))
+}
+
 struct SignalCancelGuard {
     done: std::sync::Arc<std::sync::atomic::AtomicBool>,
     handle: Option<tokio::task::JoinHandle<()>>,
@@ -941,6 +1543,46 @@ pub async fn execute_connection_with_overrides(
                 hf_repo,
                 hf_file,
                 auto_start,
+                overrides,
+            )
+            .await
+        }
+        Command::ConnectColab {
+            endpoint,
+            model,
+            gpu,
+            tpu,
+            high_mem,
+            engine,
+            auth_mode,
+            session,
+            colab_bin,
+            hf_repo,
+            hf_file,
+            auto_start,
+            auto_stop_on_exit,
+        } => {
+            if request_key.is_some() {
+                return Err(failure(
+                    "--request-id applies to operator actions and portable command runs",
+                ));
+            }
+            connect_colab(
+                root,
+                operator,
+                endpoint,
+                model,
+                gpu,
+                tpu,
+                high_mem,
+                engine,
+                auth_mode,
+                session,
+                colab_bin,
+                hf_repo,
+                hf_file,
+                auto_start,
+                auto_stop_on_exit,
                 overrides,
             )
             .await
@@ -1145,6 +1787,474 @@ async fn connect_local_llm(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn connect_colab(
+    root: &Path,
+    operator: &str,
+    endpoint: Option<String>,
+    model: Option<String>,
+    gpu: Option<String>,
+    tpu: Option<String>,
+    high_mem: bool,
+    engine: Option<String>,
+    auth_mode: Option<String>,
+    session: Option<String>,
+    colab_bin: Option<String>,
+    hf_repo: Option<String>,
+    hf_file: Option<String>,
+    auto_start: bool,
+    auto_stop_on_exit: Option<bool>,
+    overrides: Option<&ConnectionModelOverride>,
+) -> Result<Value> {
+    use crate::colab_cli::accelerators::{ColabAccelerator, ColabAuthMode, ColabServingEngine};
+    // Validate workspace ownership, settled state, existing config, and flags
+    // BEFORE provisioning any Colab VM or restarting the remote server.
+    // Drop `store` before awaiting `ensure_colab_running`, keeping `lock` alive.
+    let (store_root, lock, existing_cfg, first_persona) = {
+        let store = Store::open(root)?;
+        let lock = runner::RunnerLock::acquire(&store.root)?;
+        check_workspace_settled(&store.db)?;
+        let existing_cfg: Config =
+            serde_json::from_value(store::required(&store.db, "config", "runtime")?.body)?;
+        let first_persona: Persona = serde_json::from_value(
+            store::list(&store.db, "persona")?
+                .into_iter()
+                .next()
+                .ok_or_else(|| failure("This workspace has no personas"))?
+                .body,
+        )?;
+        (store.root.clone(), lock, existing_cfg, first_persona)
+    };
+
+    let prior_colab = existing_cfg.colab_cli.as_ref();
+    let req_endpoint = endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let default_ep = crate::colab_cli::runtime::default_endpoint_base(
+        crate::colab_cli::DEFAULT_COLAB_CLI_PORT,
+    );
+    let mut endpoint_base = crate::colab_cli::normalize_colab_endpoint_base(
+        req_endpoint
+            .or_else(|| prior_colab.map(|p| p.endpoint_base.as_str()))
+            .unwrap_or(&default_ep),
+    )
+    .map_err(failure)?;
+
+    let live_on_endpoint = crate::colab_cli::runtime::load_live_colab_state()
+        .filter(|s| crate::colab_cli::runtime::endpoint_matches_managed(s, &endpoint_base));
+
+    let accel_explicit = gpu.as_deref().map(str::trim).is_some_and(|s| !s.is_empty())
+        || tpu.as_deref().map(str::trim).is_some_and(|s| !s.is_empty());
+    let high_mem_explicit = high_mem;
+    let engine_explicit = engine
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let parsed_req_engine = if engine_explicit {
+        Some(parse_colab_engine(engine.as_deref())?)
+    } else {
+        None
+    };
+
+    let mut accelerator = if accel_explicit {
+        parse_colab_accelerator(gpu.as_deref(), tpu.as_deref())?
+    } else if let Some(prev) = prior_colab {
+        prev.accelerator
+    } else if let Some(live) = live_on_endpoint.as_ref().filter(|l| {
+        (!high_mem_explicit || l.high_mem)
+            && parsed_req_engine
+                .is_none_or(|e| e == ColabServingEngine::Auto || l.engine == e)
+    }) {
+        live.accelerator
+    } else {
+        ColabAccelerator::T4
+    };
+
+    let mut effective_high_mem = if high_mem {
+        accelerator.supports_high_mem()
+    } else if !accel_explicit {
+        prior_colab
+            .map(|p| p.high_mem && accelerator.supports_high_mem())
+            .or_else(|| {
+                live_on_endpoint
+                    .as_ref()
+                    .filter(|l| {
+                        l.accelerator == accelerator
+                            && parsed_req_engine
+                                .is_none_or(|e| e == ColabServingEngine::Auto || l.engine == e)
+                    })
+                    .map(|l| l.high_mem && accelerator.supports_high_mem())
+            })
+            .unwrap_or(false)
+    } else {
+        false
+    };
+
+    let mut selected_engine = if let Some(req_eng) = parsed_req_engine {
+        req_eng
+    } else if let Some(prev) = prior_colab {
+        if same_accelerator_class(prev.accelerator, accelerator)
+            && prev.engine.supports_accelerator(accelerator)
+        {
+            prev.engine
+        } else {
+            ColabServingEngine::Auto
+        }
+    } else if let Some(live) = live_on_endpoint.as_ref().filter(|l| {
+        l.accelerator == accelerator
+            && l.high_mem == effective_high_mem
+            && l.engine.supports_accelerator(accelerator)
+    }) {
+        live.engine
+    } else {
+        ColabServingEngine::Auto
+    };
+    if !selected_engine.supports_accelerator(accelerator) {
+        return Err(failure(format!(
+            "Serving engine '{}' does not support Google Colab {}.",
+            selected_engine.label(),
+            accelerator.display_label(effective_high_mem)
+        )));
+    }
+
+    let live_matching = live_on_endpoint.filter(|s| {
+        live_colab_state_compatible(
+            s,
+            accel_explicit || prior_colab.is_some(),
+            accelerator,
+            high_mem_explicit || prior_colab.is_some(),
+            effective_high_mem,
+            engine_explicit || prior_colab.is_some(),
+            selected_engine,
+        )
+    });
+
+    let selected_auth_mode = if auth_mode
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        parse_colab_auth_mode(auth_mode.as_deref())?
+    } else if let Some(prev) = prior_colab {
+        prev.auth_mode
+    } else if let Some(live) = &live_matching {
+        live.auth_mode
+    } else {
+        ColabAuthMode::OAuth2
+    };
+
+    let mut session_name = session
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| prior_colab.and_then(|p| p.session_name.clone()))
+        .or_else(|| live_matching.as_ref().map(|l| l.colab_session_name.clone()));
+    if let Some(name) = session_name.as_deref() {
+        crate::colab_cli::cli_bridge::validate_session_name(name).map_err(failure)?;
+    }
+    let colab_binary = match colab_bin.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        None => prior_colab.and_then(|p| p.colab_binary.clone()),
+    };
+    let effective_auto_stop_on_exit = auto_stop_on_exit
+        .or_else(|| prior_colab.map(|p| p.auto_stop_on_exit))
+        .unwrap_or(true);
+
+    let req_model = model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let req_repo = hf_repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let req_file = hf_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if req_file.is_some() && req_repo.is_none() {
+        return Err(failure(
+            "Supply --hf-repo together with --hf-file.",
+        ));
+    }
+    if let Some(repo) = req_repo.as_deref() {
+        if selected_engine == ColabServingEngine::Ollama && req_file.is_none() {
+            validate_ollama_model_tag(repo).map_err(failure)?;
+        } else {
+            crate::local_llm::validate_hf_repo(repo).map_err(failure)?;
+        }
+    }
+    if let Some(file) = req_file.as_deref() {
+        crate::local_llm::catalog::validate_hf_file(file).map_err(failure)?;
+    }
+
+    let prior_compatible = prior_colab.is_some_and(|prev| {
+        prior_colab_model_compatible(
+            prev,
+            &first_persona.provider.model,
+            accelerator,
+            selected_engine,
+        )
+    });
+
+    let mut chosen_model = req_model;
+    let mut chosen_repo = req_repo;
+    let mut chosen_file = req_file;
+
+    if auto_start {
+        let (seed_model, seed_repo, seed_file) = if chosen_model.is_none()
+            && chosen_repo.is_none()
+            && chosen_file.is_none()
+            && first_persona.provider.mode == crate::provider::AccessMode::ColabCli
+            && prior_compatible
+        {
+            if let Some(prev) = prior_colab
+                .filter(|p| p.hf_repo.is_some() || p.engine == ColabServingEngine::Ollama)
+            {
+                (
+                    Some(first_persona.provider.model.as_str()),
+                    prev.hf_repo.as_deref(),
+                    prev.hf_file.as_deref(),
+                )
+            } else {
+                (None, None, None)
+            }
+        } else {
+            (
+                chosen_model.as_deref(),
+                chosen_repo.as_deref(),
+                chosen_file.as_deref(),
+            )
+        };
+        let (resolved_model, resolved_repo, resolved_file) = resolve_colab_model_choice(
+            accelerator,
+            effective_high_mem,
+            selected_engine,
+            seed_model,
+            seed_repo,
+            seed_file,
+            Some(&endpoint_base),
+            true,
+        )
+        .await?;
+        crate::provider::DirectSettings::colab_cli(
+            &endpoint_base,
+            resolved_model.trim(),
+            "default",
+        )?;
+        let port = colab_endpoint_port(&endpoint_base);
+        let req = crate::colab_cli::runtime::ColabStartRequest {
+            model_id: resolved_model,
+            hf_repo: resolved_repo,
+            hf_file: resolved_file,
+            accelerator,
+            high_mem: effective_high_mem,
+            engine: selected_engine,
+            auth_mode: selected_auth_mode,
+            session_name: session_name
+                .clone()
+                .unwrap_or_else(|| crate::colab_cli::DEFAULT_COLAB_SESSION_NAME.to_owned()),
+            colab_binary: colab_binary.clone(),
+            port,
+            auto_stop_on_exit: effective_auto_stop_on_exit,
+        };
+        let (cancel, cancel_guard) = SignalCancelGuard::spawn();
+        let state = crate::colab_cli::runtime::ensure_colab_running(
+            &req,
+            move |p| {
+                eprintln!(
+                    "{}",
+                    json!({
+                        "event": "colab_setup",
+                        "stage": p.stage,
+                        "message": p.message,
+                        "pct": p.pct,
+                        "detail": p.detail,
+                    })
+                );
+            },
+            cancel,
+        )
+        .await;
+        cancel_guard.finish().await;
+        let state = state.map_err(failure)?;
+        endpoint_base = state.endpoint_base;
+        chosen_model = Some(state.model_id);
+        chosen_repo = (!state.hf_repo.trim().is_empty()).then_some(state.hf_repo);
+        chosen_file = state.hf_file.filter(|f| !f.trim().is_empty());
+        accelerator = state.accelerator;
+        effective_high_mem = state.high_mem;
+        selected_engine = state.engine;
+        session_name = Some(state.colab_session_name);
+    } else if chosen_repo.is_some() || chosen_model.is_some() {
+        let (resolved_model, resolved_repo, resolved_file) = resolve_colab_model_choice(
+            accelerator,
+            effective_high_mem,
+            selected_engine,
+            chosen_model.as_deref(),
+            chosen_repo.as_deref(),
+            chosen_file.as_deref(),
+            Some(&endpoint_base),
+            false,
+        )
+        .await?;
+        chosen_model = Some(resolved_model);
+        chosen_repo = resolved_repo;
+        chosen_file = resolved_file;
+        if chosen_repo.is_none() && prior_compatible {
+            if let Some(prev) = prior_colab.filter(|p| {
+                chosen_model
+                    .as_deref()
+                    .is_some_and(|m| first_persona.provider.model.eq_ignore_ascii_case(m))
+                    && crate::colab_cli::normalize_colab_endpoint_base(&p.endpoint_base)
+                        .ok()
+                        .as_deref()
+                        == Some(endpoint_base.as_str())
+            }) {
+                chosen_repo = prev.hf_repo.clone();
+                chosen_file = prev.hf_file.clone();
+            }
+        }
+    } else if let Some(prev) = prior_colab.filter(|_| prior_compatible) {
+        // Endpoint/settings-only update on an existing compatible Colab workspace: preserve saved HF metadata.
+        chosen_repo = prev.hf_repo.clone();
+        chosen_file = prev.hf_file.clone();
+    } else if let Some(live) = live_matching {
+        chosen_model = Some(live.model_id);
+        chosen_repo = (!live.hf_repo.trim().is_empty()).then_some(live.hf_repo);
+        chosen_file = live.hf_file.filter(|f| !f.trim().is_empty());
+        if (!engine_explicit || selected_engine == ColabServingEngine::Auto)
+            && live.engine.supports_accelerator(accelerator)
+        {
+            selected_engine = live.engine;
+        }
+    } else {
+        let probed = race_with_signal(
+            crate::colab_cli::runtime::probe_colab_server(&endpoint_base),
+            "probing Google Colab server",
+        )
+        .await?;
+        if probed.healthy {
+            match probed.managed_state {
+                Some(st) => {
+                    if live_colab_state_compatible(
+                        &st,
+                        accel_explicit || prior_colab.is_some(),
+                        accelerator,
+                        high_mem_explicit || prior_colab.is_some(),
+                        effective_high_mem,
+                        engine_explicit || prior_colab.is_some(),
+                        selected_engine,
+                    ) {
+                        if let Some(active) = probed
+                            .active_model
+                            .or_else(|| probed.served_models.into_iter().next())
+                            .map(|m| m.trim().to_owned())
+                            .filter(|m| !m.is_empty())
+                        {
+                            chosen_model = Some(active);
+                        }
+                        chosen_repo = (!st.hf_repo.trim().is_empty()).then_some(st.hf_repo);
+                        chosen_file = st.hf_file.filter(|f| !f.trim().is_empty());
+                        if (!engine_explicit || selected_engine == ColabServingEngine::Auto)
+                            && st.engine.supports_accelerator(accelerator)
+                        {
+                            selected_engine = st.engine;
+                        }
+                    }
+                }
+                None => {
+                    if let Some(active) = probed
+                        .active_model
+                        .or_else(|| probed.served_models.into_iter().next())
+                        .map(|m| m.trim().to_owned())
+                        .filter(|m| !m.is_empty())
+                    {
+                        chosen_model = Some(active);
+                    }
+                }
+            }
+        }
+        if chosen_model.is_none()
+            && (first_persona.provider.mode != crate::provider::AccessMode::ColabCli
+                || !prior_compatible)
+        {
+            let (resolved_model, resolved_repo, resolved_file) = resolve_colab_model_choice(
+                accelerator,
+                effective_high_mem,
+                selected_engine,
+                None,
+                None,
+                None,
+                Some(&endpoint_base),
+                false,
+            )
+            .await?;
+            chosen_model = Some(resolved_model);
+            chosen_repo = resolved_repo;
+            chosen_file = resolved_file;
+        }
+    }
+
+    let cfg = validate_and_normalize_colab_cfg(crate::colab_cli::WorkspaceColabConfig {
+        endpoint_base,
+        accelerator,
+        high_mem: effective_high_mem,
+        engine: selected_engine,
+        auth_mode: selected_auth_mode,
+        session_name,
+        colab_binary,
+        hf_repo: chosen_repo,
+        hf_file: chosen_file,
+        auto_stop_on_exit: effective_auto_stop_on_exit,
+    })?;
+
+    if let Some(sig) = crate::process_control::signal() {
+        return Err(failure(format!(
+            "Cancelled connecting Google Colab ({sig})."
+        )));
+    }
+
+    let mut store = Store::open(&store_root)?;
+    let result = super::connection::change_with_lock(
+        &store_root,
+        &mut store,
+        &lock,
+        operator,
+        super::connection::Route::ColabCli {
+            endpoint_base: cfg.endpoint_base,
+            accelerator: cfg.accelerator,
+            high_mem: cfg.high_mem,
+            engine: cfg.engine,
+            auth_mode: cfg.auth_mode,
+            session_name: cfg.session_name,
+            colab_binary: cfg.colab_binary,
+            hf_repo: cfg.hf_repo,
+            hf_file: cfg.hf_file,
+            auto_stop_on_exit: cfg.auto_stop_on_exit,
+            model: chosen_model,
+        },
+        overrides,
+    )
+    .await?;
+    if let Some(v) = auto_stop_on_exit {
+        crate::colab_cli::update_live_auto_stop_on_exit(v);
+    }
+    Ok(result)
+}
+
 pub(super) fn operator_request_address(operator: &str, key: &str) -> Result<String> {
     if key.trim().is_empty() { return Err(failure("Supply a nonblank operator request ID")); }
     Ok(crate::store::sha256_bytes(&serde_json::to_vec(&(operator, key))?))
@@ -1208,6 +2318,41 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
                 hf_repo,
                 hf_file,
                 auto_start,
+                None,
+            )
+            .await
+        }
+        Command::ConnectColab {
+            endpoint,
+            model,
+            gpu,
+            tpu,
+            high_mem,
+            engine,
+            auth_mode,
+            session,
+            colab_bin,
+            hf_repo,
+            hf_file,
+            auto_start,
+            auto_stop_on_exit,
+        } => {
+            connect_colab(
+                root,
+                operator,
+                endpoint,
+                model,
+                gpu,
+                tpu,
+                high_mem,
+                engine,
+                auth_mode,
+                session,
+                colab_bin,
+                hf_repo,
+                hf_file,
+                auto_start,
+                auto_stop_on_exit,
                 None,
             )
             .await
@@ -1283,12 +2428,36 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
             local_llm_hf_repo,
             local_llm_hf_file,
             local_llm_auto_setup,
+            colab,
+            colab_endpoint,
+            colab_gpu,
+            colab_tpu,
+            colab_high_mem,
+            colab_engine,
+            colab_auth,
+            colab_session,
+            colab_bin,
+            colab_hf_repo,
+            colab_hf_file,
+            colab_auto_setup,
+            colab_no_auto_stop,
             codex_executable,
             host_home,
             codex_home,
             model,
             effort,
         } => {
+            let selected_routes = usize::from(local_llm)
+                + usize::from(colab)
+                + usize::from(codex_executable.is_some())
+                + usize::from(openrouter_key_file.is_some())
+                + usize::from(platform_key_file.is_some())
+                + usize::from(provider_config.is_some());
+            if selected_routes != 1 {
+                return Err(failure(
+                    "Select exactly one provider route (--provider-config, --platform-key-file, --openrouter-key-file, --local-llm, --colab, or --codex-executable)",
+                ));
+            }
             if root.exists() && !root.is_dir() {
                 return Err(failure(format!(
                     "State root '{}' exists and is not a directory",
@@ -1322,7 +2491,317 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
             let openrouter_key_file = openrouter_key_file
                 .map(|p| super::platform_key::canonical(&p, &working_directory))
                 .transpose()?;
-            let (provider, auth_route, local_llm_cfg) = if local_llm {
+            let (provider, auth_route, local_llm_cfg, colab_cli_cfg) = if colab {
+                use crate::colab_cli::accelerators::ColabServingEngine;
+                let auto_stop_on_exit = !colab_no_auto_stop;
+                let mut accelerator =
+                    parse_colab_accelerator(colab_gpu.as_deref(), colab_tpu.as_deref())?;
+                let mut effective_high_mem = colab_high_mem && accelerator.supports_high_mem();
+                let mut engine = parse_colab_engine(colab_engine.as_deref())?;
+                if !engine.supports_accelerator(accelerator) {
+                    return Err(failure(format!(
+                        "Serving engine '{}' does not support Google Colab {}.",
+                        engine.label(),
+                        accelerator.display_label(effective_high_mem)
+                    )));
+                }
+                let auth_mode = parse_colab_auth_mode(colab_auth.as_deref())?;
+                let default_ep = crate::colab_cli::runtime::default_endpoint_base(
+                    crate::colab_cli::DEFAULT_COLAB_CLI_PORT,
+                );
+                let mut endpoint_base = crate::colab_cli::normalize_colab_endpoint_base(
+                    colab_endpoint
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&default_ep),
+                )
+                .map_err(failure)?;
+                let mut session_name = colab_session
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                if let Some(name) = session_name.as_deref() {
+                    crate::colab_cli::cli_bridge::validate_session_name(name).map_err(failure)?;
+                }
+                let colab_binary = colab_bin
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let mut chosen_repo = colab_hf_repo
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let mut chosen_file = colab_hf_file
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                if chosen_file.is_some() && chosen_repo.is_none() {
+                    return Err(failure(
+                        "Supply --colab-hf-repo together with --colab-hf-file.",
+                    ));
+                }
+                if let Some(repo) = chosen_repo.as_deref() {
+                    if engine == ColabServingEngine::Ollama && chosen_file.is_none() {
+                        validate_ollama_model_tag(repo).map_err(failure)?;
+                    } else {
+                        crate::local_llm::validate_hf_repo(repo).map_err(failure)?;
+                    }
+                }
+                if let Some(file) = chosen_file.as_deref() {
+                    crate::local_llm::catalog::validate_hf_file(file).map_err(failure)?;
+                }
+                let mut chosen_model = model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let effort_str = effort
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("default")
+                    .to_owned();
+
+                if colab_auto_setup {
+                    let (resolved_model, resolved_repo, resolved_file) =
+                        resolve_colab_model_choice(
+                            accelerator,
+                            effective_high_mem,
+                            engine,
+                            chosen_model.as_deref(),
+                            chosen_repo.as_deref(),
+                            chosen_file.as_deref(),
+                            Some(&endpoint_base),
+                            true,
+                        )
+                        .await?;
+                    // Validate provider settings & all seed overrides before provisioning a Colab VM.
+                    let trial_provider = crate::provider::DirectSettings::colab_cli(
+                        &endpoint_base,
+                        resolved_model.trim(),
+                        &effort_str,
+                    )?;
+                    trial_provider.validate()?;
+                    for seed in &seeds.personas {
+                        let _ = match (
+                            seed.model
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty()),
+                            seed.effort
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty()),
+                        ) {
+                            (None, None) => trial_provider.clone(),
+                            (m, e) => trial_provider.selection(
+                                m.unwrap_or(&trial_provider.model),
+                                e.unwrap_or(&trial_provider.effort),
+                            )?,
+                        };
+                    }
+                    let port = colab_endpoint_port(&endpoint_base);
+                    let req = crate::colab_cli::runtime::ColabStartRequest {
+                        model_id: resolved_model,
+                        hf_repo: resolved_repo,
+                        hf_file: resolved_file,
+                        accelerator,
+                        high_mem: effective_high_mem,
+                        engine,
+                        auth_mode,
+                        session_name: session_name.clone().unwrap_or_else(|| {
+                            crate::colab_cli::DEFAULT_COLAB_SESSION_NAME.to_owned()
+                        }),
+                        colab_binary: colab_binary.clone(),
+                        port,
+                        auto_stop_on_exit,
+                    };
+                    let (cancel, cancel_guard) = SignalCancelGuard::spawn();
+                    let state = crate::colab_cli::runtime::ensure_colab_running(
+                        &req,
+                        move |p| {
+                            eprintln!(
+                                "{}",
+                                json!({
+                                    "event": "colab_setup",
+                                    "stage": p.stage,
+                                    "message": p.message,
+                                    "pct": p.pct,
+                                    "detail": p.detail,
+                                })
+                            );
+                        },
+                        cancel,
+                    )
+                    .await;
+                    cancel_guard.finish().await;
+                    let state = state.map_err(failure)?;
+                    endpoint_base = state.endpoint_base;
+                    chosen_model = Some(state.model_id);
+                    chosen_repo = (!state.hf_repo.trim().is_empty()).then_some(state.hf_repo);
+                    chosen_file = state.hf_file.filter(|f| !f.trim().is_empty());
+                    accelerator = state.accelerator;
+                    effective_high_mem = state.high_mem;
+                    engine = state.engine;
+                    session_name = Some(state.colab_session_name);
+                } else if chosen_model.is_none() && chosen_repo.is_none() {
+                    let accel_explicit = colab_gpu
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty())
+                        || colab_tpu
+                            .as_deref()
+                            .map(str::trim)
+                            .is_some_and(|s| !s.is_empty());
+                    let high_mem_explicit = colab_high_mem;
+                    let engine_explicit = colab_engine
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty());
+                    if let Some(state) = crate::colab_cli::runtime::load_live_colab_state()
+                        .filter(|s| {
+                            crate::colab_cli::runtime::endpoint_matches_managed(s, &endpoint_base)
+                                && live_colab_state_compatible(
+                                    s,
+                                    accel_explicit,
+                                    accelerator,
+                                    high_mem_explicit,
+                                    effective_high_mem,
+                                    engine_explicit,
+                                    engine,
+                                )
+                        })
+                    {
+                        chosen_model = Some(state.model_id);
+                        chosen_repo = (!state.hf_repo.trim().is_empty()).then_some(state.hf_repo);
+                        chosen_file = state.hf_file.filter(|f| !f.trim().is_empty());
+                        if !accel_explicit {
+                            accelerator = state.accelerator;
+                            effective_high_mem = (colab_high_mem || state.high_mem)
+                                && accelerator.supports_high_mem();
+                        }
+                        if (!engine_explicit || engine == ColabServingEngine::Auto)
+                            && state.engine.supports_accelerator(accelerator)
+                        {
+                            engine = state.engine;
+                        }
+                        if session_name.is_none() {
+                            session_name = Some(state.colab_session_name);
+                        }
+                    } else {
+                        let probed = race_with_signal(
+                            crate::colab_cli::runtime::probe_colab_server(&endpoint_base),
+                            "probing Google Colab server",
+                        )
+                        .await?;
+                        if probed.healthy {
+                            match probed.managed_state {
+                                Some(st) => {
+                                    if live_colab_state_compatible(
+                                        &st,
+                                        accel_explicit,
+                                        accelerator,
+                                        high_mem_explicit,
+                                        effective_high_mem,
+                                        engine_explicit,
+                                        engine,
+                                    ) {
+                                        chosen_model = probed
+                                            .active_model
+                                            .or_else(|| probed.served_models.into_iter().next())
+                                            .map(|m| m.trim().to_owned())
+                                            .filter(|m| !m.is_empty());
+                                        chosen_repo =
+                                            (!st.hf_repo.trim().is_empty()).then_some(st.hf_repo);
+                                        chosen_file =
+                                            st.hf_file.filter(|f| !f.trim().is_empty());
+                                        if !accel_explicit {
+                                            accelerator = st.accelerator;
+                                            effective_high_mem = (colab_high_mem || st.high_mem)
+                                                && accelerator.supports_high_mem();
+                                        }
+                                        if (!engine_explicit || engine == ColabServingEngine::Auto)
+                                            && st.engine.supports_accelerator(accelerator)
+                                        {
+                                            engine = st.engine;
+                                        }
+                                        if session_name.is_none() {
+                                            session_name = Some(st.colab_session_name);
+                                        }
+                                    }
+                                }
+                                None => {
+                                    chosen_model = probed
+                                        .active_model
+                                        .or_else(|| probed.served_models.into_iter().next())
+                                        .map(|m| m.trim().to_owned())
+                                        .filter(|m| !m.is_empty());
+                                }
+                            }
+                        }
+                        if chosen_model.is_none() {
+                            let (resolved_model, resolved_repo, resolved_file) =
+                                resolve_colab_model_choice(
+                                    accelerator,
+                                    effective_high_mem,
+                                    engine,
+                                    None,
+                                    None,
+                                    None,
+                                    Some(&endpoint_base),
+                                    false,
+                                )
+                                .await?;
+                            chosen_model = Some(resolved_model);
+                            chosen_repo = resolved_repo;
+                            chosen_file = resolved_file;
+                        }
+                    }
+                } else {
+                    let (resolved_model, resolved_repo, resolved_file) =
+                        resolve_colab_model_choice(
+                            accelerator,
+                            effective_high_mem,
+                            engine,
+                            chosen_model.as_deref(),
+                            chosen_repo.as_deref(),
+                            chosen_file.as_deref(),
+                            Some(&endpoint_base),
+                            false,
+                        )
+                        .await?;
+                    chosen_model = Some(resolved_model);
+                    chosen_repo = resolved_repo;
+                    chosen_file = resolved_file;
+                }
+
+                let model_str = required(chosen_model, "--model")?;
+                let provider = crate::provider::DirectSettings::colab_cli(
+                    &endpoint_base,
+                    model_str.trim(),
+                    effort_str.trim(),
+                )?;
+                let colab_cfg = validate_and_normalize_colab_cfg(
+                    crate::colab_cli::WorkspaceColabConfig {
+                        endpoint_base,
+                        accelerator,
+                        high_mem: effective_high_mem,
+                        engine,
+                        auth_mode,
+                        session_name,
+                        colab_binary,
+                        hf_repo: chosen_repo,
+                        hf_file: chosen_file,
+                        auto_stop_on_exit,
+                    },
+                )?;
+                (provider, None, None, Some(colab_cfg))
+            } else if local_llm {
                 let mut endpoint_base = crate::local_llm::normalize_loopback_endpoint_base(
                     local_llm_endpoint
                         .as_deref()
@@ -1467,7 +2946,7 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
                         hf_file: chosen_file,
                     },
                 )?;
-                (provider, None, Some(local_cfg))
+                (provider, None, Some(local_cfg), None)
             } else if let Some(executable) = codex_executable {
                 let route = AuthRoute {
                     codex_executable: executable,
@@ -1477,7 +2956,7 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
                 let model = required(model, "--model")?;
                 let effort = required(effort, "--effort")?;
                 let provider = route.settings(model.trim(), effort.trim())?;
-                (provider, Some(route), None)
+                (provider, Some(route), None, None)
             } else if let Some(path) = &openrouter_key_file {
                 let model = required(model, "--model")?;
                 let effort = effort.unwrap_or_else(|| "default".to_owned());
@@ -1490,17 +2969,24 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
                     )?,
                     None,
                     None,
+                    None,
                 )
             } else if let Some(path) = &platform_key_file {
                 let model = required(model, "--model")?;
                 let effort = required(effort, "--effort")?;
-                (super::platform_key::settings(path, model.trim(), effort.trim())?, None, None)
+                (
+                    super::platform_key::settings(path, model.trim(), effort.trim())?,
+                    None,
+                    None,
+                    None,
+                )
             } else {
                 (
                     read_json::<crate::provider::DirectSettings>(&required(
                         provider_config,
                         "--provider-config",
                     )?)?,
+                    None,
                     None,
                     None,
                 )
@@ -1513,7 +2999,13 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
                 platform_key_file,
                 openrouter_key_file,
                 local_llm: local_llm_cfg,
+                colab_cli: colab_cli_cfg,
             };
+            if let Some(sig) = crate::process_control::signal() {
+                return Err(failure(format!(
+                    "Cancelled workspace initialization ({sig})."
+                )));
+            }
             let store = Store::create(root, |db| {
                 store::write(db, "config", "runtime", 0, &config, None)?;
                 store::write(db, "project_start", "working-directory", 0, &project_start, None)?;
@@ -1532,6 +3024,16 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
                 }
                 Ok(())
             })?;
+            if let Some(ref colab_cfg) = config.colab_cli {
+                if crate::colab_cli::runtime::load_live_colab_state().is_some_and(|s| {
+                    crate::colab_cli::runtime::endpoint_matches_managed(
+                        &s,
+                        &colab_cfg.endpoint_base,
+                    )
+                }) {
+                    crate::colab_cli::update_live_auto_stop_on_exit(colab_cfg.auto_stop_on_exit);
+                }
+            }
             Ok(
                 json!({"created":store.root,"personas":seen.len(),"model":provider.model,"effort":provider.effort,"inference_performed":false}),
             )

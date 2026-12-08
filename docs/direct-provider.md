@@ -57,8 +57,62 @@ release or evidence checks.
 | `open_router_api_key` | `openrouter_responses_v1` | `https://openrouter.ai/api/v1/responses` | Explicit OpenRouter API key |
 | `anthropic_api_key` | `anthropic_messages_v1` | `https://api.anthropic.com/v1/messages` | Explicit Anthropic API key; native Messages |
 | `open_code_api_key` | `opencode_responses_v1` | `https://opencode.ai/inference/openai/v1/responses` | Explicit OpenCode Console API key |
+| `colab_cli` | `colab_cli_chat_v1` | `http://127.0.0.1:18081/v1/chat/completions` (loopback bridge to remote Colab VM) | Official `google-colab-cli` OAuth2 / ADC session + per-session loopback proxy bearer token (`PERSONAS_COLAB_CLI_API_KEY` / `PERSONAS_COLAB_CLI_BINDING`) |
 
 These modes never substitute for one another. A missing credential, unsupported model/effort, or unsuccessful OAuth request cannot activate API-key billing. The SIWC profile follows the documented public Responses contract; it does not send OpenClaw's preview test header or claim access from that header's existence.
+
+## Google Colab CLI (`colab_cli`)
+
+`AccessMode::ColabCli` (`colab_cli` / `colab_cli_chat_v1`) runs open-weight persona models on remote Google Colab GPU and TPU runtimes provisioned through the official `google-colab-cli` (`colab whoami`, `usage`, `sessions`, `new`, `exec`, `ssh`, `restart-kernel`, `stop`). It performs no undocumented authentication or OAuth token extraction: Google account sign-in (`oauth2` or `adc`) stays strictly inside the official `colab` CLI.
+
+### Supported Accelerators & Serving Engines
+
+Google Colab and Google Gemini subscribers (Colab Free, Pay As You Go, Colab Pro / Google AI Pro, Colab Pro+ / Google AI Ultra, and Colab Enterprise) can target:
+
+- **NVIDIA GPUs**: `T4` (16 GB VRAM), `L4` (24 GB VRAM), `G4` (96 GB VRAM), `A100` (40 GB VRAM standard, or 80 GB VRAM with `--high-mem`), and `H100` (80 GB VRAM)
+- **Google Cloud TPUs**: `v5e1` (16 GB HBM) and `v6e1` (31.25 GB HBM)
+- **Cloud CPU**: standard or `--high-mem` fallback runtime
+
+Remote inference runs an OpenAI-compatible Chat Completions server inside the Colab VM (`auto`, `llama_server`, `vllm`, `vllm_tpu`, or `ollama`) using schema-constrained JSON output (`colab_cli_chat_v1`, `system` reusable prefix role, and exact requested-model matching without silent substitution).
+
+### Dual Loopback Bridge (SSH Tunnel & Jupyter Kernel Proxy)
+
+All model traffic between the Personas runtime and the remote Colab VM passes through a loopback-only local bridge (`http://127.0.0.1:18081/v1` by default, validated as loopback):
+
+1. **Primary SSH Tunnel (`ssh_tunnel`)**: forwards the remote serving port over `colab ssh` using an auto-generated `0o600` ed25519 key in the application's `colab-cli` data directory.
+2. **Automatic Jupyter Kernel Proxy (`kernel_proxy`)**: when OpenSSH or direct SSH tunneling is unavailable, falls back to a local HTTP-to-kernel proxy (`kernel_proxy.py`) that relays OpenAI Chat Completions requests through the authenticated Colab session.
+
+Requests bind to `PERSONAS_COLAB_CLI_API_KEY` (a per-session local proxy token) and `PERSONAS_COLAB_CLI_BINDING` (`colab-cli:<sha256(endpoint_base)>`). No Google OAuth tokens ever enter workspace configuration, persona prompts, or attempt receipts. Each completed or failed dispatch records optional non-secret runtime provenance in `AttemptReceipt.colab_runtime` (`session_name`, `endpoint_id`, `accelerator`, `variant`, `high_mem`, `memory_gb`, `system_ram_gb`, `engine`, `bridge_kind`, `cu_rate_per_hour`, `cu_rate_is_live`, `cu_balance_snapshot`, `gpu_name`, `started_unix`, `uptime_secs`).
+
+### CLI Commands
+
+```sh
+# Install / verify google-colab-cli and sign in with your Google account
+ai-personas colab install-cli
+ai-personas colab login                        # supports --auth-mode oauth2|adc
+ai-personas colab auth
+ai-personas colab usage
+
+# Inspect hardware tiers & ranked models for a target GPU or TPU
+ai-personas colab hardware --gpu a100 --high-mem
+ai-personas colab models --gpu l4 --runnable-only
+ai-personas colab models --tpu v6e1 --runnable-only
+
+# Start, inspect, and stop a managed Colab inference bridge
+ai-personas colab start --gpu a100 --high-mem --engine auto --model <model-id> --port 18081
+ai-personas colab sessions
+ai-personas colab status --port 18081
+ai-personas colab stop                         # add --keep-vm to keep the remote VM alive
+
+# Initialize or reconnect a neural workspace to Google Colab CLI
+ai-personas --state-root <DIR> neural init --seeds <SEEDS_JSON> --working-directory <DIR> --colab --colab-gpu a100 --colab-high-mem --colab-engine auto --colab-auto-setup
+ai-personas --state-root <DIR> neural connect-colab --gpu l4 --model <model-id> --auto-start
+```
+
+### Persona Studio & LLM Tracker Integration
+
+- **Workspace Wizard & Connection Settings**: select **Google Colab** in **New workspace → Model connection** or **Workspace settings → Model connection** to sign in, choose GPU/TPU hardware and engine, pick models per persona, and launch or stop the Colab bridge directly from Studio (with optional clean teardown on exit).
+- **LLM Tracker Observatory**: Colab calls are classified under `BillingMode::ColabCompute` (`COLAB CU`) — kept strictly separate from local workstation specs/electricity and manual cloud GPU instances. When a scanned workspace uses Colab CLI, the tracker polls `colab whoami` and `colab usage` on a non-blocking 90-second TTL (with zero subprocess spawns when no Colab workspace exists) to power the live Compute Units quota strip, Colab top-bar pill, per-call hardware badges, and GPU/TPU runtime cards under **Economics → Cloud & Credits**.
 
 ## Configuration and evidence
 

@@ -230,7 +230,7 @@ impl Stream {
         if settings.mode == AccessMode::AnthropicApiKey {
             return Self::Messages(Messages::new(&settings.model));
         }
-        if settings.mode == AccessMode::LocalLlm {
+        if is_chat_completions_mode(settings.mode) {
             return Self::ChatCompletions(chat_completions::ChatCompletions::new(
                 &settings.model,
                 cancellation,

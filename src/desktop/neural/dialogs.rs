@@ -1674,6 +1674,7 @@ impl App {
                 if let Some(cmd) = &command {
                     let label = match cmd {
                         Command::ConnectLocalLlm { .. } => "Starting Local LLM…",
+                        Command::ConnectColab { .. } => "Connecting Google Colab…",
                         _ => "Applying connection…",
                     };
                     ctx.data_mut(|d| {

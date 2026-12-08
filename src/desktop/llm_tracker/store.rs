@@ -1,11 +1,13 @@
 //! Fast incremental SQLite scanner & multi-scope aggregator (Per-Task,
 //! Workspace, and Global across all saved studios) with full Account,
 //! Purpose, Date/Time, and Flow-Ribbon attribution.
+use super::hardware::{format_remote_accelerator, RemoteAcceleratorKind};
 use super::pricing::{
-    compute_token_cost, infer_billing_mode_for_call, now_unix, resolve_market_rate, state_base,
-    utc_billing_month, AccountPlanStore, BillingMode, CloudUsageSummary, CreditBurnAllocation,
-    CreditKind, DeployedInstanceUsage, EconomicsConfig, PricingCatalogCache, RateCard, RateSource,
-    ResolvedRate, TokenCostBreakdown,
+    colab_preset_for, compute_token_cost, infer_billing_mode_for_call, now_unix,
+    resolve_market_rate, state_base, utc_billing_month, AccountPlanStore, BillingMode,
+    CloudUsageSummary, ColabHostingConfig, ColabLiveSnapshot, ColabRuntimeUsage,
+    ColabUsageSummary, CreditBurnAllocation, CreditKind, DeployedInstanceUsage, EconomicsConfig,
+    PricingCatalogCache, RateCard, RateSource, ResolvedRate, TokenCostBreakdown,
 };
 use crate::desktop::providers::{transport_label, OpenRouterKeyQuota};
 use ai_personas::neural::accounting::normalize_receipt_usage;
@@ -187,6 +189,96 @@ impl CallKind {
     }
 }
 
+/// Optional Google Colab runtime metadata captured in `AttemptReceipt.colab_runtime`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColabRuntimeMeta {
+    pub session_name: Option<String>,
+    pub endpoint_id: Option<String>,
+    pub accelerator: String,
+    pub variant: String,
+    pub high_mem: bool,
+    pub memory_gb: Option<f64>,
+    pub system_ram_gb: Option<f64>,
+    pub engine: Option<String>,
+    pub bridge_kind: Option<String>,
+    pub cu_rate_per_hour: Option<f64>,
+    pub cu_rate_is_live: bool,
+    pub cu_balance_snapshot: Option<f64>,
+    pub gpu_name: Option<String>,
+    pub started_unix: Option<u64>,
+    pub uptime_secs: Option<u64>,
+}
+
+/// Non-secret Google Colab CLI route metadata parsed from workspace `config.colab_cli`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ColabRouteInfo {
+    pub endpoint_base: String,
+    pub accelerator: String,
+    pub high_mem: bool,
+    pub engine: String,
+    pub auth_mode: String,
+    pub session_name: Option<String>,
+}
+
+fn parse_colab_runtime_meta(val: &Value) -> Option<ColabRuntimeMeta> {
+    let obj = val.as_object()?;
+    let opt_str = |k: &str| -> Option<String> {
+        obj.get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    let opt_f64 = |k: &str| -> Option<f64> {
+        obj.get(k)
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+    };
+    let raw_variant = opt_str("variant").unwrap_or_default();
+    let raw_accel = opt_str("accelerator")
+        .or_else(|| opt_str("gpu_name"))
+        .unwrap_or_else(|| {
+            if raw_variant.is_empty() {
+                "Colab".to_owned()
+            } else {
+                raw_variant.clone()
+            }
+        });
+    let kind = RemoteAcceleratorKind::from_variant_and_name(&raw_variant, &raw_accel);
+    let variant = if raw_variant.is_empty() {
+        match kind {
+            RemoteAcceleratorKind::NvidiaGpu => "GPU".to_owned(),
+            RemoteAcceleratorKind::GoogleTpu => "TPU".to_owned(),
+            RemoteAcceleratorKind::CloudCpu => "DEFAULT".to_owned(),
+        }
+    } else {
+        raw_variant
+    };
+    Some(ColabRuntimeMeta {
+        session_name: opt_str("session_name"),
+        endpoint_id: opt_str("endpoint_id"),
+        accelerator: raw_accel,
+        variant,
+        high_mem: obj
+            .get("high_mem")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        memory_gb: opt_f64("memory_gb"),
+        system_ram_gb: opt_f64("system_ram_gb"),
+        engine: opt_str("engine"),
+        bridge_kind: opt_str("bridge_kind"),
+        cu_rate_per_hour: opt_f64("cu_rate_per_hour"),
+        cu_rate_is_live: obj
+            .get("cu_rate_is_live")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        cu_balance_snapshot: opt_f64("cu_balance_snapshot"),
+        gpu_name: opt_str("gpu_name"),
+        started_unix: obj.get("started_unix").and_then(Value::as_u64),
+        uptime_secs: obj.get("uptime_secs").and_then(Value::as_u64),
+    })
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct CallRecord {
     pub workspace_dir: PathBuf,
@@ -210,6 +302,8 @@ pub struct CallRecord {
     pub account_short: String,
     /// Optional loopback host:port extracted from workspace/persona Local LLM config (e.g. `"127.0.0.1:18080"`).
     pub local_endpoint: Option<String>,
+    /// Optional Google Colab runtime metadata captured at dispatch/completion time.
+    pub colab_runtime: Option<ColabRuntimeMeta>,
     pub model: String,
     pub effort: String,
     pub input_tokens: u64,
@@ -227,6 +321,7 @@ pub struct CallRecord {
     pub is_quota_error: bool,
     pub is_daily_free_limit: bool,
     pub is_rate_limit: bool,
+    pub is_colab_disconnect: bool,
     pub rate_limit: Option<RateLimitDiagnostic>,
 }
 
@@ -263,7 +358,10 @@ pub struct WorkspaceTelemetry {
     pub calls: Vec<Arc<CallRecord>>,
     pub openrouter_key_file: Option<PathBuf>,
     pub codex_route: Option<(PathBuf, PathBuf, PathBuf)>,
+    pub colab_route: Option<ColabRouteInfo>,
+    pub colab_account_sha256: Option<String>,
     pub is_local_llm_configured: bool,
+    pub is_colab_cli_configured: bool,
 }
 
 struct CachedWorkspace {
@@ -561,7 +659,10 @@ struct WorkspaceHeads {
     default_local_endpoint: Option<String>,
     openrouter_key_file: Option<PathBuf>,
     codex_route: Option<(PathBuf, PathBuf, PathBuf)>,
+    colab_route: Option<ColabRouteInfo>,
+    colab_account_sha256: Option<String>,
     is_local_llm_configured: bool,
+    is_colab_cli_configured: bool,
 }
 
 fn is_mutable_invocation_state(state: &str) -> bool {
@@ -600,7 +701,9 @@ fn parse_invocation_row(
     let lower_tp = transport_profile.to_ascii_lowercase();
     let provider_label = transport_label(&transport_profile)
         .unwrap_or_else(|| {
-            if lower_tp.contains("local")
+            if lower_tp.contains("colab") {
+                "Google Colab CLI"
+            } else if lower_tp.contains("local")
                 || lower_tp.contains("llama")
                 || lower_tp.contains("ollama")
                 || lower_tp.contains("vllm")
@@ -654,11 +757,14 @@ fn parse_invocation_row(
     };
     let account_key = format!("{provider_label}::{account_short}");
 
-    let is_local_call = provider_label.eq_ignore_ascii_case("local llm")
-        || lower_tp.contains("local")
-        || lower_tp.contains("llama")
-        || lower_tp.contains("ollama")
-        || lower_tp.contains("vllm");
+    let is_colab_call =
+        lower_tp.contains("colab") || provider_label.to_ascii_lowercase().contains("colab");
+    let is_local_call = !is_colab_call
+        && (provider_label.eq_ignore_ascii_case("local llm")
+            || lower_tp.contains("local")
+            || lower_tp.contains("llama")
+            || lower_tp.contains("ollama")
+            || lower_tp.contains("vllm"));
     let local_endpoint = if is_local_call {
         heads
             .actor_endpoints
@@ -679,6 +785,7 @@ fn parse_invocation_row(
     } else {
         None
     };
+    let colab_runtime = rec.get("colab_runtime").and_then(parse_colab_runtime_meta);
 
     let model = rec["reported_model"]
         .as_str()
@@ -728,18 +835,37 @@ fn parse_invocation_row(
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
 
+    let is_colab_cu_exhausted = is_colab_call
+        && (lower_err.contains("compute unit")
+            || lower_err.contains("usage limit")
+            || lower_err.contains("gpu quota")
+            || lower_err.contains("tpu quota")
+            || lower_err.contains("out of compute")
+            || lower_err.contains("cannot connect to gpu backend")
+            || lower_err.contains("colab quota"));
+    let is_colab_disconnect = is_colab_call
+        && (lower_err.contains("runtime disconnected")
+            || lower_err.contains("tunnel closed")
+            || lower_err.contains("ssh tunnel")
+            || lower_err.contains("kernel proxy")
+            || lower_err.contains("session expired")
+            || lower_err.contains("too many sessions")
+            || lower_err.contains("backend unavailable")
+            || http_status == Some(502)
+            || http_status == Some(503));
     let is_daily_free_limit = http_status == Some(429)
         && (lower_err.contains("free-models-per-day")
             || lower_err.contains("daily limit")
             || lower_err.contains("per-day"));
     let is_quota_error = is_daily_free_limit
+        || is_colab_cu_exhausted
         || http_status == Some(402)
         || http_diag["error_type"] == "insufficient_quota"
         || http_diag["error_code"] == "insufficient_quota"
         || lower_err.contains("insufficient_quota")
         || lower_err.contains("insufficient credits")
         || lower_err.contains("quota exceeded");
-    let is_rate_limit = http_status == Some(429);
+    let is_rate_limit = http_status == Some(429) || is_colab_disconnect;
 
     let rate_limit: Option<RateLimitDiagnostic> = rec
         .get("rate_limit")
@@ -791,6 +917,7 @@ fn parse_invocation_row(
         account_key,
         account_short,
         local_endpoint,
+        colab_runtime,
         model,
         effort,
         input_tokens,
@@ -808,6 +935,7 @@ fn parse_invocation_row(
         is_quota_error,
         is_daily_free_limit,
         is_rate_limit,
+        is_colab_disconnect,
         rate_limit,
     }
 }
@@ -867,6 +995,7 @@ fn scan_workspace_in_tx(
     let mut default_local_endpoint: Option<String> = None;
     let mut openrouter_key_file: Option<PathBuf> = None;
     let mut codex_route: Option<(PathBuf, PathBuf, PathBuf)> = None;
+    let mut colab_route: Option<ColabRouteInfo> = None;
 
     {
         let mut stmt = conn
@@ -985,17 +1114,80 @@ fn scan_workspace_in_tx(
                             ));
                         }
                     }
+                    if let Some(cc) = body.get("colab_cli").and_then(Value::as_object) {
+                        let ep = cc
+                            .get("endpoint_base")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("http://127.0.0.1:18081/v1")
+                            .to_owned();
+                        let accel = cc
+                            .get("accelerator")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("t4")
+                            .to_owned();
+                        let high_mem = cc
+                            .get("high_mem")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let engine = cc
+                            .get("engine")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("auto")
+                            .to_owned();
+                        let auth_mode = cc
+                            .get("auth_mode")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("oauth2")
+                            .to_owned();
+                        let session_name = cc
+                            .get("session_name")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
+                        if default_endpoint.is_none() {
+                            default_endpoint = Some(ep.clone());
+                        }
+                        colab_route = Some(ColabRouteInfo {
+                            endpoint_base: ep,
+                            accelerator: accel,
+                            high_mem,
+                            engine,
+                            auth_mode,
+                            session_name,
+                        });
+                    }
                 }
                 _ => {}
             }
         }
     }
 
-    let is_local_llm_configured = default_local_endpoint.is_some()
-        || default_profile.as_deref().is_some_and(|tp| {
-            let l = tp.to_ascii_lowercase();
-            l.contains("local") || l.contains("llama") || l.contains("ollama") || l.contains("vllm")
-        });
+    let is_colab_cli_configured = colab_route.is_some()
+        || default_profile
+            .as_deref()
+            .is_some_and(|tp| tp.to_ascii_lowercase().contains("colab"));
+    let colab_account_sha256 = is_colab_cli_configured
+        .then(|| default_account.clone())
+        .flatten();
+    let is_local_llm_configured = !is_colab_cli_configured
+        && (default_local_endpoint.is_some()
+            || default_profile.as_deref().is_some_and(|tp| {
+                let l = tp.to_ascii_lowercase();
+                !l.contains("colab")
+                    && (l.contains("local")
+                        || l.contains("llama")
+                        || l.contains("ollama")
+                        || l.contains("vllm"))
+            }));
 
     let heads = WorkspaceHeads {
         works,
@@ -1011,7 +1203,10 @@ fn scan_workspace_in_tx(
         default_local_endpoint,
         openrouter_key_file,
         codex_route,
+        colab_route,
+        colab_account_sha256,
         is_local_llm_configured,
+        is_colab_cli_configured,
     };
 
     // Attempt incremental WAL scan when cached workspace has monotonic mtime/length/rowid
@@ -1132,7 +1327,10 @@ fn scan_workspace_in_tx(
             || actor_accounts_changed
             || heads.openrouter_key_file != prev.telemetry.openrouter_key_file
             || heads.codex_route != prev.telemetry.codex_route
-            || heads.is_local_llm_configured != prev.telemetry.is_local_llm_configured;
+            || heads.colab_route != prev.telemetry.colab_route
+            || heads.colab_account_sha256 != prev.telemetry.colab_account_sha256
+            || heads.is_local_llm_configured != prev.telemetry.is_local_llm_configured
+            || heads.is_colab_cli_configured != prev.telemetry.is_colab_cli_configured;
         let calls_changed = delta.iter().any(|(_, _, rec)| {
             match prev.call_index.get(&rec.invocation_id) {
                 Some(&idx) => prev.telemetry.calls.get(idx).map(|a| a.as_ref()) != Some(rec),
@@ -1200,7 +1398,10 @@ fn scan_workspace_in_tx(
                 calls,
                 openrouter_key_file: heads.openrouter_key_file,
                 codex_route: heads.codex_route,
+                colab_route: heads.colab_route,
+                colab_account_sha256: heads.colab_account_sha256,
                 is_local_llm_configured: heads.is_local_llm_configured,
+                is_colab_cli_configured: heads.is_colab_cli_configured,
             });
             return Ok(ScanOutcome::Updated(CachedWorkspace {
                 stamp,
@@ -1280,7 +1481,10 @@ fn scan_workspace_in_tx(
         calls,
         openrouter_key_file: heads.openrouter_key_file,
         codex_route: heads.codex_route,
+        colab_route: heads.colab_route,
+        colab_account_sha256: heads.colab_account_sha256,
         is_local_llm_configured: heads.is_local_llm_configured,
+        is_colab_cli_configured: heads.is_colab_cli_configured,
     });
     Ok(ScanOutcome::Updated(CachedWorkspace {
         stamp,
@@ -1507,10 +1711,19 @@ pub struct AccountRow {
     /// Live-retrieved actual plan metadata (never fabricated or hardcoded).
     pub verified_plan_label: Option<String>,
     pub verified_monthly_usd: Option<f64>,
+    pub verified_included_cu: Option<f64>,
+    pub verified_remaining_cu: Option<f64>,
+    pub verified_payg_remaining_cu: Option<f64>,
     pub verified_source: Option<String>,
     pub verified_at_unix: Option<u64>,
     pub verified_month_matches_usage: bool,
     pub plan_history: Vec<(String, String, Option<f64>)>,
+    /// Distinct remote Google Colab hardware labels observed for this account (e.g. `"NVIDIA A100 High-RAM (80 GB VRAM)"`).
+    pub colab_accelerators: Vec<String>,
+    /// Estimated Google Colab Compute Units burned by this specific account in the active scope/window.
+    pub colab_estimated_cu_burned: f64,
+    /// Estimated USD cost for this account's Google Colab CU burn (`$0.00` on Colab Free).
+    pub colab_estimated_cu_cost_usd: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -1674,6 +1887,7 @@ pub struct QuotaAlert {
     pub http_status: u16,
     pub is_daily_free_limit: bool,
     pub is_quota_exhausted: bool,
+    pub is_colab_disconnect: bool,
     pub active_now: bool,
     pub total_hits: u64,
     pub message: String,
@@ -1782,6 +1996,49 @@ pub(crate) fn topbar_local_hint(
     (slot.calls == calls && slot.total_tokens == total_tokens).then_some(slot)
 }
 
+/// Companion hint populated by all-time Workspace/Global rollups so `paint_topbar_pill`
+/// can distinguish Google Colab CLI workspaces without breaking `TopBarSummary`'s API.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TopBarColabHint {
+    pub calls: u64,
+    pub total_tokens: u64,
+    pub colab_only: bool,
+    pub colab_configured_empty: bool,
+    pub accelerator_label: Option<String>,
+    pub estimated_cu_burned: f64,
+    pub live_balance_cu: Option<f64>,
+    pub colab_tok_s: Option<f64>,
+}
+
+static TOPBAR_COLAB_HINTS: OnceLock<Mutex<(Option<TopBarColabHint>, Option<TopBarColabHint>)>> =
+    OnceLock::new();
+
+fn record_topbar_colab_hint(global: bool, hint: TopBarColabHint) {
+    let lock = TOPBAR_COLAB_HINTS.get_or_init(|| Mutex::new((None, None)));
+    if let Ok(mut guard) = lock.lock() {
+        if global {
+            guard.0 = Some(hint);
+        } else {
+            guard.1 = Some(hint);
+        }
+    }
+}
+
+pub(crate) fn topbar_colab_hint(
+    global: bool,
+    calls: u64,
+    total_tokens: u64,
+) -> Option<TopBarColabHint> {
+    let lock = TOPBAR_COLAB_HINTS.get()?;
+    let guard = lock.lock().ok()?;
+    let slot = if global {
+        guard.0.as_ref()
+    } else {
+        guard.1.as_ref()
+    }?;
+    (slot.calls == calls && slot.total_tokens == total_tokens).then(|| slot.clone())
+}
+
 #[derive(Clone, Debug)]
 pub struct EnrichedCall {
     pub raw: Arc<CallRecord>,
@@ -1826,6 +2083,7 @@ pub struct TrackerRollup {
     pub openrouter_free: Option<OpenRouterFreeQuotaStatus>,
     pub subscription_roi: Vec<SubscriptionRoiRow>,
     pub cloud_summary: CloudUsageSummary,
+    pub colab_summary: ColabUsageSummary,
     pub local_summary: LocalUsageSummary,
     pub recent_calls: Vec<EnrichedCall>,
 }
@@ -1833,7 +2091,9 @@ pub struct TrackerRollup {
 fn provider_kind_for_call(c: &CallRecord) -> Option<&'static str> {
     let p = c.transport_profile.to_ascii_lowercase();
     let lbl = c.provider_label.to_ascii_lowercase();
-    if p.contains("chatgpt") || p.contains("siwc") || p.contains("oauth") || lbl.contains("chatgpt") {
+    if p.contains("colab") || lbl.contains("colab") {
+        Some("google_colab")
+    } else if p.contains("chatgpt") || p.contains("siwc") || p.contains("oauth") || lbl.contains("chatgpt") {
         Some("chatgpt_oauth")
     } else if p.contains("openrouter") || lbl.contains("openrouter") {
         Some("openrouter")
@@ -1860,7 +2120,8 @@ fn resolve_account_display(
     plan_store: &AccountPlanStore,
     openrouter_quotas: &[OpenRouterKeyQuota],
 ) -> (String, Option<String>) {
-    let matched_or_label = (provider_kind_for_call(c) == Some("openrouter"))
+    let pkind = provider_kind_for_call(c);
+    let matched_or_label = (pkind == Some("openrouter"))
         .then(|| {
             match_openrouter_quota(&c.account_sha256, openrouter_quotas)
                 .and_then(|q| q.label.clone())
@@ -1872,10 +2133,19 @@ fn resolve_account_display(
         })
         .flatten();
 
-    let matched_chatgpt_email = (provider_kind_for_call(c) == Some("chatgpt_oauth"))
+    let matched_chatgpt_email = (pkind == Some("chatgpt_oauth"))
         .then(|| {
             plan_store
                 .latest_for_account(&c.account_sha256, "chatgpt_oauth")
+                .and_then(|s| s.account_identity.clone())
+        })
+        .flatten();
+
+    let matched_colab_email = (pkind == Some("google_colab"))
+        .then(|| {
+            plan_store
+                .latest_for_account(&c.account_sha256, "google_colab")
+                .or_else(|| plan_store.latest_for_account("", "google_colab"))
                 .and_then(|s| s.account_identity.clone())
         })
         .flatten();
@@ -1891,6 +2161,7 @@ fn resolve_account_display(
             nick.to_owned(),
             matched_or_label
                 .or(matched_chatgpt_email)
+                .or(matched_colab_email)
                 .or_else(|| c.local_endpoint.clone()),
         );
     }
@@ -1899,6 +2170,9 @@ fn resolve_account_display(
     }
     if let Some(email) = &matched_chatgpt_email {
         return (format!("ChatGPT ({email})"), Some(email.clone()));
+    }
+    if let Some(email) = &matched_colab_email {
+        return (format!("Google Colab ({email})"), Some(email.clone()));
     }
     if let Some(ep) = &c.local_endpoint {
         return (format!("{} ({ep})", c.provider_label), Some(ep.clone()));
@@ -1993,6 +2267,7 @@ pub fn compute_rollup(
     config: &EconomicsConfig,
     plan_store: &AccountPlanStore,
     openrouter_quotas: &[OpenRouterKeyQuota],
+    colab_live: Option<&ColabLiveSnapshot>,
 ) -> TrackerRollup {
     let now = now_unix();
     let cutoff = window.cutoff_unix(now);
@@ -2138,7 +2413,8 @@ pub fn compute_rollup(
             BillingMode::FreeApi
             | BillingMode::SubscriptionOAuth
             | BillingMode::LocalSelfHosted
-            | BillingMode::CloudSelfHosted => (0.0, 0.0, true),
+            | BillingMode::CloudSelfHosted
+            | BillingMode::ColabCompute => (0.0, 0.0, true),
             BillingMode::PayPerToken => match c.actual_cost_microusd {
                 Some(micro) => (micro as f64 / 1_000_000.0, 0.0, true),
                 None if c.tokens_reported => (0.0, breakdown.market_equiv_usd, false),
@@ -2218,6 +2494,7 @@ pub fn compute_rollup(
         account_sha256: String,
         row: AccountRow,
         models: BTreeSet<String>,
+        colab_accelerators: BTreeSet<String>,
         purposes: BTreeMap<(PathBuf, String), AccountPurposeRow>,
     }
     let mut account_map: BTreeMap<String, AcctAcc> = BTreeMap::new();
@@ -2287,12 +2564,19 @@ pub fn compute_rollup(
                     purposes: Vec::new(),
                     verified_plan_label: None,
                     verified_monthly_usd: None,
+                    verified_included_cu: None,
+                    verified_remaining_cu: None,
+                    verified_payg_remaining_cu: None,
                     verified_source: None,
                     verified_at_unix: None,
                     verified_month_matches_usage: false,
                     plan_history: Vec::new(),
+                    colab_accelerators: Vec::new(),
+                    colab_estimated_cu_burned: 0.0,
+                    colab_estimated_cu_cost_usd: 0.0,
                 },
                 models: BTreeSet::new(),
+                colab_accelerators: BTreeSet::new(),
                 purposes: BTreeMap::new(),
             });
         acct_entry
@@ -2300,6 +2584,15 @@ pub fn compute_rollup(
             .metrics
             .accumulate(c, pc.measured_usd, pc.estimated_usd, pc.breakdown);
         acct_entry.models.insert(c.model.clone());
+        if let Some(rt) = &c.colab_runtime {
+            let preset = colab_preset_for(&rt.accelerator, rt.high_mem);
+            let kind = RemoteAcceleratorKind::from_variant_and_name(&rt.variant, &rt.accelerator);
+            let code = preset.map(|p| p.code).unwrap_or(rt.accelerator.as_str());
+            let mem = rt.memory_gb.or_else(|| preset.map(|p| p.memory_gb));
+            acct_entry
+                .colab_accelerators
+                .insert(format_remote_accelerator(kind, code, rt.high_mem, mem));
+        }
         if c.created_unix > 0 && c.created_unix < acct_entry.row.first_used_unix {
             acct_entry.row.first_used_unix = c.created_unix;
         }
@@ -2521,24 +2814,21 @@ pub fn compute_rollup(
         .into_values()
         .map(|mut acc| {
             acc.row.models = acc.models.into_iter().collect();
+            acc.row.colab_accelerators = acc.colab_accelerators.into_iter().collect();
             let mut ps: Vec<AccountPurposeRow> = acc.purposes.into_values().collect();
             ps.sort_by(|a, b| b.metrics.total_tokens.cmp(&a.metrics.total_tokens));
             acc.row.purposes = ps;
 
-            let pkind = if acc.row.billing_mode == BillingMode::SubscriptionOAuth
-                || acc
-                    .row
-                    .provider_label
-                    .to_ascii_lowercase()
-                    .contains("chatgpt")
+            let lower_provider = acc.row.provider_label.to_ascii_lowercase();
+            let pkind = if acc.row.billing_mode == BillingMode::ColabCompute
+                || lower_provider.contains("colab")
+            {
+                Some("google_colab")
+            } else if acc.row.billing_mode == BillingMode::SubscriptionOAuth
+                || lower_provider.contains("chatgpt")
             {
                 Some("chatgpt_oauth")
-            } else if acc
-                .row
-                .provider_label
-                .to_ascii_lowercase()
-                .contains("openrouter")
-            {
+            } else if lower_provider.contains("openrouter") {
                 Some("openrouter")
             } else {
                 None
@@ -2549,23 +2839,44 @@ pub fn compute_rollup(
                 } else {
                     utc_billing_month(now)
                 };
-                if let Some(snap) =
-                    plan_store.for_account_month(&acc.account_sha256, pk, &usage_month)
-                {
+                let month_snap = plan_store
+                    .for_account_month(&acc.account_sha256, pk, &usage_month)
+                    .or_else(|| {
+                        (pk == "google_colab")
+                            .then(|| plan_store.for_account_month("", pk, &usage_month))
+                            .flatten()
+                    });
+                let latest_snap = plan_store
+                    .latest_for_account(&acc.account_sha256, pk)
+                    .or_else(|| {
+                        (pk == "google_colab")
+                            .then(|| plan_store.latest_for_account("", pk))
+                            .flatten()
+                    });
+                if let Some(snap) = month_snap {
                     acc.row.verified_plan_label = Some(snap.plan_label.clone());
                     acc.row.verified_monthly_usd = snap.list_monthly_usd;
+                    acc.row.verified_included_cu = snap.included_monthly_cu;
+                    acc.row.verified_remaining_cu = snap.remaining_cu;
+                    acc.row.verified_payg_remaining_cu = snap.payg_remaining_cu;
                     acc.row.verified_source = Some(snap.source.clone());
                     acc.row.verified_at_unix = Some(snap.retrieved_unix);
                     acc.row.verified_month_matches_usage = true;
-                } else if let Some(snap) = plan_store.latest_for_account(&acc.account_sha256, pk) {
+                } else if let Some(snap) = latest_snap {
                     acc.row.verified_plan_label = Some(snap.plan_label.clone());
                     acc.row.verified_monthly_usd = snap.list_monthly_usd;
+                    acc.row.verified_included_cu = snap.included_monthly_cu;
+                    acc.row.verified_remaining_cu = snap.remaining_cu;
+                    acc.row.verified_payg_remaining_cu = snap.payg_remaining_cu;
                     acc.row.verified_source = Some(snap.source.clone());
                     acc.row.verified_at_unix = Some(snap.retrieved_unix);
                     acc.row.verified_month_matches_usage = false;
                 }
-                acc.row.plan_history = plan_store
-                    .history_for_account(&acc.account_sha256, pk)
+                let mut hist = plan_store.history_for_account(&acc.account_sha256, pk);
+                if hist.is_empty() && pk == "google_colab" {
+                    hist = plan_store.history_for_account("", pk);
+                }
+                acc.row.plan_history = hist
                     .into_iter()
                     .map(|s| {
                         (
@@ -2575,6 +2886,40 @@ pub fn compute_rollup(
                         )
                     })
                     .collect();
+                if pk == "google_colab" {
+                    let colab_cfg = &config.colab_hosting;
+                    if colab_cfg.has_explicit_plan() {
+                        let (cfg_label, cfg_monthly, cfg_included_cu) =
+                            colab_cfg.effective_plan_details();
+                        acc.row.verified_plan_label = Some(cfg_label);
+                        acc.row.verified_monthly_usd = cfg_monthly;
+                        acc.row.verified_included_cu = cfg_included_cu;
+                        acc.row.verified_month_matches_usage = true;
+                    } else {
+                        // Reverting to "Auto / Live" must immediately clear any plan price / CU tier
+                        // (including stale entries written by older versions to `plan_store`).
+                        if acc.row.verified_plan_label.is_some() {
+                            acc.row.verified_plan_label = Some("Google Colab CLI".to_owned());
+                        }
+                        acc.row.verified_monthly_usd = None;
+                        acc.row.verified_included_cu = None;
+                    }
+                    if let Some(live) = colab_live.filter(|s| s.connected) {
+                        if acc.row.verified_plan_label.is_none() {
+                            acc.row.verified_plan_label = Some("Google Colab CLI".to_owned());
+                        }
+                        if acc.row.verified_source.is_none() {
+                            acc.row.verified_source =
+                                Some("Google Colab CLI (whoami + usage)".to_owned());
+                        }
+                        if acc.row.verified_at_unix.is_none() {
+                            acc.row.verified_at_unix = Some(live.retrieved_unix);
+                        }
+                        if live.balance_compute_units.is_some() {
+                            acc.row.verified_remaining_cu = live.balance_compute_units;
+                        }
+                    }
+                }
             }
             acc.row
         })
@@ -2621,9 +2966,14 @@ pub fn compute_rollup(
     let mut quota_alerts: Vec<QuotaAlert> = Vec::new();
     for (_acct, (consec, total_hits, models_hit, maybe_call)) in trail_state {
         if let Some((c, acct_display)) = maybe_call {
+            let is_colab = provider_kind_for_call(c) == Some("google_colab");
             let msg = c.error_message.clone().unwrap_or_else(|| {
                 if c.is_daily_free_limit {
                     "Daily free-model request quota reached (HTTP 429)".to_owned()
+                } else if is_colab && c.is_quota_error {
+                    "Google Colab Compute Units or accelerator quota exhausted".to_owned()
+                } else if is_colab {
+                    "Google Colab runtime session or bridge disconnected".to_owned()
                 } else if c.is_quota_error {
                     "Provider quota or credit balance exhausted".to_owned()
                 } else {
@@ -2638,9 +2988,14 @@ pub fn compute_rollup(
                 model: c.model.clone(),
                 models_count: models_hit.len().max(1),
                 work_title: c.work_title.clone(),
-                http_status: c.http_status.unwrap_or(429),
+                http_status: if is_colab {
+                    c.http_status.unwrap_or(0)
+                } else {
+                    c.http_status.unwrap_or(429)
+                },
                 is_daily_free_limit: c.is_daily_free_limit,
                 is_quota_exhausted: c.is_quota_error,
+                is_colab_disconnect: c.is_colab_disconnect && c.http_status != Some(429),
                 active_now: consec > 0,
                 total_hits: total_hits.max(consec).max(1),
                 message: msg,
@@ -2679,8 +3034,28 @@ pub fn compute_rollup(
         }
     }
 
-    // Strictly ACTUAL deployed Cloud GPU usage & per-account credit burn (ZERO leakage from OAuth/Free APIs!)
+    // Strictly ACTUAL deployed Cloud GPU usage & per-account credit burn (ZERO leakage from OAuth/Free/Colab APIs!)
     let cloud_summary = compute_actual_cloud_usage(&config.cloud_hosting, &enriched_calls);
+
+    // Strictly ACTUAL Google Colab CLI usage & live CU balance (ONLY `BillingMode::ColabCompute` calls!)
+    let colab_summary = compute_actual_colab_usage(
+        &config.colab_hosting,
+        &enriched_calls,
+        all_workspaces,
+        scope,
+        filter_account,
+        filter_day_utc,
+        plan_store,
+        colab_live,
+    );
+    populate_per_account_colab_cu(
+        &mut accounts,
+        &enriched_calls,
+        all_workspaces,
+        &config.colab_hosting,
+        &colab_summary,
+        colab_live,
+    );
 
     // Strictly ACTUAL Local Hardware usage (ONLY `BillingMode::LocalSelfHosted` calls — ZERO leakage!)
     let local_summary = compute_actual_local_usage(&config.local_hosting, &enriched_calls);
@@ -2690,6 +3065,15 @@ pub fn compute_rollup(
         let local_tok_s = local_summary
             .avg_measured_decode_tok_s
             .or(local_summary.effective_output_tok_s);
+        let colab_only = colab_summary.calls > 0 && colab_summary.calls == total.calls;
+        let colab_tok_s = colab_summary
+            .avg_measured_decode_tok_s
+            .or(colab_summary.effective_output_tok_s);
+        let runtime_accel_label = colab_summary.runtimes.first().map(|rt| {
+            let kind =
+                RemoteAcceleratorKind::from_variant_and_name(&rt.variant, &rt.accelerator);
+            format_remote_accelerator(kind, &rt.accelerator, rt.high_mem, rt.memory_gb)
+        });
         match scope {
             TrackerScope::Global => {
                 let local_configured_empty = total.calls == 0
@@ -2706,13 +3090,42 @@ pub fn compute_rollup(
                         local_tok_s,
                     },
                 );
+                let colab_configured_empty = total.calls == 0
+                    && !all_workspaces.is_empty()
+                    && all_workspaces.iter().all(|w| w.is_colab_cli_configured);
+                let accel_label = runtime_accel_label.or_else(|| {
+                    all_workspaces
+                        .iter()
+                        .find_map(|w| w.colab_route.as_ref())
+                        .map(|r| {
+                            let preset = colab_preset_for(&r.accelerator, r.high_mem);
+                            let kind = RemoteAcceleratorKind::from_variant_and_name(
+                                preset.map(|p| p.variant).unwrap_or(""),
+                                &r.accelerator,
+                            );
+                            let code = preset.map(|p| p.code).unwrap_or(r.accelerator.as_str());
+                            let mem = preset.map(|p| p.memory_gb);
+                            format_remote_accelerator(kind, code, r.high_mem, mem)
+                        })
+                });
+                record_topbar_colab_hint(
+                    true,
+                    TopBarColabHint {
+                        calls: total.calls,
+                        total_tokens: total.total_tokens,
+                        colab_only,
+                        colab_configured_empty,
+                        accelerator_label: accel_label,
+                        estimated_cu_burned: colab_summary.estimated_cu_burned,
+                        live_balance_cu: colab_summary.live_balance_cu,
+                        colab_tok_s,
+                    },
+                );
             }
             TrackerScope::Workspace(ws_dir) => {
-                let local_configured_empty = total.calls == 0
-                    && all_workspaces
-                        .iter()
-                        .find(|w| &w.dir == ws_dir)
-                        .is_some_and(|w| w.is_local_llm_configured);
+                let ws_opt = all_workspaces.iter().find(|w| &w.dir == ws_dir);
+                let local_configured_empty =
+                    total.calls == 0 && ws_opt.is_some_and(|w| w.is_local_llm_configured);
                 record_topbar_local_hint(
                     false,
                     TopBarLocalHint {
@@ -2722,6 +3135,33 @@ pub fn compute_rollup(
                         local_configured_empty,
                         local_power_usd: local_summary.actual_power_usd,
                         local_tok_s,
+                    },
+                );
+                let colab_configured_empty =
+                    total.calls == 0 && ws_opt.is_some_and(|w| w.is_colab_cli_configured);
+                let accel_label = runtime_accel_label.or_else(|| {
+                    ws_opt.and_then(|w| w.colab_route.as_ref()).map(|r| {
+                        let preset = colab_preset_for(&r.accelerator, r.high_mem);
+                        let kind = RemoteAcceleratorKind::from_variant_and_name(
+                            preset.map(|p| p.variant).unwrap_or(""),
+                            &r.accelerator,
+                        );
+                        let code = preset.map(|p| p.code).unwrap_or(r.accelerator.as_str());
+                        let mem = preset.map(|p| p.memory_gb);
+                        format_remote_accelerator(kind, code, r.high_mem, mem)
+                    })
+                });
+                record_topbar_colab_hint(
+                    false,
+                    TopBarColabHint {
+                        calls: total.calls,
+                        total_tokens: total.total_tokens,
+                        colab_only,
+                        colab_configured_empty,
+                        accelerator_label: accel_label,
+                        estimated_cu_burned: colab_summary.estimated_cu_burned,
+                        live_balance_cu: colab_summary.live_balance_cu,
+                        colab_tok_s,
                     },
                 );
             }
@@ -2751,6 +3191,7 @@ pub fn compute_rollup(
         openrouter_free,
         subscription_roi,
         cloud_summary,
+        colab_summary,
         local_summary,
         recent_calls: enriched_calls,
     }
@@ -2808,7 +3249,14 @@ fn compute_actual_cloud_usage(
 
         for ec in enriched_calls {
             let matches = if needle.is_empty() {
+                // Blank matcher binds ONLY `CloudSelfHosted`, never `ColabCompute` / `LocalSelfHosted`.
                 ec.billing_mode == BillingMode::CloudSelfHosted
+            } else if matches!(
+                ec.billing_mode,
+                BillingMode::ColabCompute | BillingMode::LocalSelfHosted
+            ) {
+                // Never double-count Colab or Local self-hosted calls inside manual Cloud deployments.
+                false
             } else {
                 ec.raw.model.to_ascii_lowercase().contains(&needle)
                     || ec.raw.account_key.to_ascii_lowercase().contains(&needle)
@@ -2931,6 +3379,595 @@ fn compute_actual_cloud_usage(
         total_deployed_api_equiv_usd: total_deployed_api,
         allocations,
         instances,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_actual_colab_usage(
+    cfg: &ColabHostingConfig,
+    enriched_calls: &[EnrichedCall],
+    all_workspaces: &[Arc<WorkspaceTelemetry>],
+    scope: &TrackerScope,
+    filter_account: Option<&str>,
+    filter_day_utc: Option<u64>,
+    plan_store: &AccountPlanStore,
+    colab_live: Option<&ColabLiveSnapshot>,
+) -> ColabUsageSummary {
+    struct ColabRtAcc<'a> {
+        usage: ColabRuntimeUsage,
+        raw_refs: Vec<&'a CallRecord>,
+        sessions: BTreeSet<String>,
+        models: BTreeSet<String>,
+        live_cu_rate_sum: f64,
+        live_cu_rate_count: u64,
+        receipt_ref_cu_rate_sum: f64,
+        receipt_ref_cu_rate_count: u64,
+        measured_tok_s_sum: f64,
+        measured_tok_s_count: u64,
+        eff_output_tokens: u64,
+        eff_elapsed_ms: u64,
+    }
+
+    let ws_routes: HashMap<&Path, &ColabRouteInfo> = all_workspaces
+        .iter()
+        .filter_map(|w| w.colab_route.as_ref().map(|r| (w.dir.as_path(), r)))
+        .collect();
+
+    let mut raw_refs: Vec<&CallRecord> = Vec::new();
+    let mut calls = 0_u64;
+    let mut total_tokens = 0_u64;
+    let mut input_tokens = 0_u64;
+    let mut cached_tokens = 0_u64;
+    let mut cache_reported_input_tokens = 0_u64;
+    let mut cache_reported_calls = 0_u64;
+    let mut output_tokens = 0_u64;
+    let mut elapsed_ms_total = 0_u64;
+    let mut measured_tok_s_sum = 0.0_f64;
+    let mut measured_tok_s_count = 0_u64;
+    let mut eff_output_tokens = 0_u64;
+    let mut eff_elapsed_ms = 0_u64;
+    let mut hypothetical_api_usd = 0.0_f64;
+    let mut net_cache_savings_usd = 0.0_f64;
+    let mut latest_receipt_balance: Option<(u64, f64)> = None;
+    let mut by_runtime: BTreeMap<String, ColabRtAcc<'_>> = BTreeMap::new();
+
+    for ec in enriched_calls {
+        if ec.billing_mode != BillingMode::ColabCompute {
+            continue;
+        }
+        let c = ec.raw.as_ref();
+        raw_refs.push(c);
+        calls += 1;
+        total_tokens = total_tokens.saturating_add(c.total_tokens);
+        input_tokens = input_tokens.saturating_add(c.input_tokens);
+        cached_tokens = cached_tokens.saturating_add(c.cached_input_tokens);
+        if c.cache_reported {
+            cache_reported_calls += 1;
+            cache_reported_input_tokens =
+                cache_reported_input_tokens.saturating_add(c.input_tokens);
+        }
+        output_tokens = output_tokens.saturating_add(c.output_tokens);
+        if !c.is_in_flight() {
+            elapsed_ms_total = elapsed_ms_total.saturating_add(c.elapsed_ms);
+            if c.output_tokens > 0 && c.elapsed_ms > 0 {
+                eff_output_tokens = eff_output_tokens.saturating_add(c.output_tokens);
+                eff_elapsed_ms = eff_elapsed_ms.saturating_add(c.elapsed_ms);
+            }
+        }
+        if let Some(tps) = c.measured_decode_tok_s {
+            measured_tok_s_sum += tps;
+            measured_tok_s_count += 1;
+        }
+        hypothetical_api_usd += ec.market_equiv_usd;
+        net_cache_savings_usd += ec.net_cache_savings_usd;
+
+        let fallback_route = ws_routes.get(c.workspace_dir.as_path()).copied();
+        let (
+            accel,
+            variant,
+            high_mem,
+            mem_gb,
+            ram_gb,
+            gpu_name,
+            engine,
+            bridge,
+            session,
+            cu_rate,
+            cu_rate_is_live,
+        ) = if let Some(rt) = &c.colab_runtime {
+            let preset = colab_preset_for(&rt.accelerator, rt.high_mem);
+            (
+                preset
+                    .map(|p| p.code.to_owned())
+                    .unwrap_or_else(|| rt.accelerator.clone()),
+                rt.variant.clone(),
+                rt.high_mem,
+                rt.memory_gb.or_else(|| preset.map(|p| p.memory_gb)),
+                rt.system_ram_gb.or_else(|| preset.map(|p| p.system_ram_gb)),
+                rt.gpu_name.clone(),
+                rt.engine.clone().unwrap_or_else(|| "auto".to_owned()),
+                rt.bridge_kind.clone(),
+                rt.session_name.clone(),
+                rt.cu_rate_per_hour,
+                rt.cu_rate_is_live,
+            )
+        } else if let Some(route) = fallback_route {
+            let preset = colab_preset_for(&route.accelerator, route.high_mem);
+            let kind = RemoteAcceleratorKind::from_variant_and_name("", &route.accelerator);
+            let var = match kind {
+                RemoteAcceleratorKind::NvidiaGpu => "GPU",
+                RemoteAcceleratorKind::GoogleTpu => "TPU",
+                RemoteAcceleratorKind::CloudCpu => "CPU",
+            };
+            (
+                preset
+                    .map(|p| p.code.to_owned())
+                    .unwrap_or_else(|| route.accelerator.to_ascii_uppercase()),
+                var.to_owned(),
+                route.high_mem,
+                preset.map(|p| p.memory_gb),
+                preset.map(|p| p.system_ram_gb),
+                None,
+                route.engine.clone(),
+                None,
+                route.session_name.clone(),
+                None,
+                false,
+            )
+        } else {
+            (
+                "GPU".to_owned(),
+                "GPU".to_owned(),
+                false,
+                None,
+                None,
+                None,
+                "auto".to_owned(),
+                None,
+                None,
+                None,
+                false,
+            )
+        };
+
+        if let Some(bal) = c
+            .colab_runtime
+            .as_ref()
+            .and_then(|rt| rt.cu_balance_snapshot)
+        {
+            let ts = c.updated_unix.max(c.created_unix);
+            if latest_receipt_balance.is_none_or(|(prev_ts, _)| ts >= prev_ts) {
+                latest_receipt_balance = Some((ts, bal));
+            }
+        }
+
+        let rt_key = format!(
+            "{}::{}::{}",
+            accel.to_ascii_uppercase(),
+            if high_mem { "high_mem" } else { "std" },
+            engine.to_ascii_lowercase()
+        );
+        let entry = by_runtime.entry(rt_key).or_insert_with(|| ColabRtAcc {
+            usage: ColabRuntimeUsage {
+                accelerator: accel.clone(),
+                variant: variant.clone(),
+                high_mem,
+                memory_gb: mem_gb,
+                system_ram_gb: ram_gb,
+                gpu_name: gpu_name.clone(),
+                engine: engine.clone(),
+                bridge_kind: bridge.clone(),
+                ..Default::default()
+            },
+            raw_refs: Vec::new(),
+            sessions: BTreeSet::new(),
+            models: BTreeSet::new(),
+            live_cu_rate_sum: 0.0,
+            live_cu_rate_count: 0,
+            receipt_ref_cu_rate_sum: 0.0,
+            receipt_ref_cu_rate_count: 0,
+            measured_tok_s_sum: 0.0,
+            measured_tok_s_count: 0,
+            eff_output_tokens: 0,
+            eff_elapsed_ms: 0,
+        });
+        entry.raw_refs.push(c);
+        if entry.usage.gpu_name.is_none() && gpu_name.is_some() {
+            entry.usage.gpu_name = gpu_name;
+        }
+        if entry.usage.bridge_kind.is_none() && bridge.is_some() {
+            entry.usage.bridge_kind = bridge;
+        }
+        if let Some(s) = session {
+            entry.sessions.insert(s);
+        }
+        entry.models.insert(c.model.clone());
+        entry.usage.calls += 1;
+        entry.usage.total_tokens = entry.usage.total_tokens.saturating_add(c.total_tokens);
+        entry.usage.input_tokens = entry.usage.input_tokens.saturating_add(c.input_tokens);
+        entry.usage.cached_tokens = entry
+            .usage
+            .cached_tokens
+            .saturating_add(c.cached_input_tokens);
+        if c.cache_reported {
+            entry.usage.cache_reported_calls += 1;
+            entry.usage.cache_reported_input_tokens = entry
+                .usage
+                .cache_reported_input_tokens
+                .saturating_add(c.input_tokens);
+        }
+        entry.usage.output_tokens = entry.usage.output_tokens.saturating_add(c.output_tokens);
+        if !c.is_in_flight() {
+            entry.usage.elapsed_ms_total =
+                entry.usage.elapsed_ms_total.saturating_add(c.elapsed_ms);
+            if c.output_tokens > 0 && c.elapsed_ms > 0 {
+                entry.eff_output_tokens = entry.eff_output_tokens.saturating_add(c.output_tokens);
+                entry.eff_elapsed_ms = entry.eff_elapsed_ms.saturating_add(c.elapsed_ms);
+            }
+        }
+        if let Some(tps) = c.measured_decode_tok_s {
+            entry.measured_tok_s_sum += tps;
+            entry.measured_tok_s_count += 1;
+        }
+        if let Some(rate) = cu_rate.filter(|r| r.is_finite() && *r > 0.0) {
+            if cu_rate_is_live {
+                entry.live_cu_rate_sum += rate;
+                entry.live_cu_rate_count += 1;
+            } else {
+                entry.receipt_ref_cu_rate_sum += rate;
+                entry.receipt_ref_cu_rate_count += 1;
+            }
+        }
+        entry.usage.hypothetical_api_usd += ec.market_equiv_usd;
+    }
+
+    let persisted_snap = plan_store
+        .latest_for_account("", "google_colab")
+        .or_else(|| {
+            plan_store
+                .latest
+                .values()
+                .find(|s| s.provider_kind == "google_colab")
+        });
+
+    let live_connected = colab_live.filter(|s| s.connected);
+    let live_account_email = live_connected
+        .and_then(|s| s.email.clone())
+        .or_else(|| persisted_snap.and_then(|s| s.account_identity.clone()));
+    let live_balance_cu = live_connected
+        .and_then(|s| s.balance_compute_units)
+        .or_else(|| persisted_snap.and_then(|s| s.remaining_cu))
+        .or_else(|| latest_receipt_balance.map(|(_, b)| b));
+    let live_consumption_rate_hourly = live_connected.and_then(|s| s.consumption_rate_hourly);
+    let live_active_assignments = live_connected.and_then(|s| s.active_assignments);
+    let live_probed_unix = live_connected
+        .map(|s| s.retrieved_unix)
+        .or_else(|| persisted_snap.map(|s| s.retrieved_unix));
+
+    let has_user_plan = cfg.has_explicit_plan();
+    let (cfg_label, cfg_monthly, cfg_included_cu) = cfg.effective_plan_details();
+    let plan_label = if has_user_plan {
+        Some(cfg_label)
+    } else if live_connected.is_some() || persisted_snap.is_some() {
+        Some("Google Colab CLI".to_owned())
+    } else {
+        None
+    };
+    let plan_monthly_usd = if has_user_plan { cfg_monthly } else { None };
+    let included_monthly_cu = if has_user_plan { cfg_included_cu } else { None };
+    let is_free_plan = plan_monthly_usd.is_some_and(|m| m <= 0.0);
+
+    let usd_per_cu = cfg.effective_usd_per_cu();
+    let rt_count = by_runtime.len();
+    let live_rate_opt = live_connected
+        .and_then(|s| s.consumption_rate_hourly)
+        .filter(|r| r.is_finite() && *r > 0.0);
+
+    let mut runtimes: Vec<ColabRuntimeUsage> = by_runtime
+        .into_values()
+        .map(|mut acc| {
+            acc.usage.session_names = acc.sessions.into_iter().collect();
+            acc.usage.models_observed = acc.models.into_iter().collect();
+            acc.usage.active_hours = estimate_active_hours(&acc.raw_refs);
+            if acc.live_cu_rate_count > 0 {
+                acc.usage.cu_rate_per_hour =
+                    acc.live_cu_rate_sum / acc.live_cu_rate_count as f64;
+                acc.usage.cu_rate_is_live = true;
+            } else if rt_count == 1 && live_rate_opt.is_some() {
+                acc.usage.cu_rate_per_hour = live_rate_opt.unwrap_or(0.0);
+                acc.usage.cu_rate_is_live = true;
+            } else if acc.receipt_ref_cu_rate_count > 0 {
+                acc.usage.cu_rate_per_hour =
+                    acc.receipt_ref_cu_rate_sum / acc.receipt_ref_cu_rate_count as f64;
+                acc.usage.cu_rate_is_live = false;
+            } else {
+                acc.usage.cu_rate_per_hour =
+                    colab_preset_for(&acc.usage.accelerator, acc.usage.high_mem)
+                        .map(|p| p.ref_cu_per_hour)
+                        .unwrap_or(0.0);
+                acc.usage.cu_rate_is_live = false;
+            }
+            acc.usage.estimated_cu_burned = acc.usage.active_hours * acc.usage.cu_rate_per_hour;
+            acc.usage.estimated_cu_cost_usd = if is_free_plan {
+                0.0
+            } else {
+                acc.usage.estimated_cu_burned * usd_per_cu
+            };
+            acc.usage.avg_measured_decode_tok_s = (acc.measured_tok_s_count > 0)
+                .then_some(acc.measured_tok_s_sum / acc.measured_tok_s_count as f64);
+            acc.usage.effective_output_tok_s =
+                (acc.eff_output_tokens > 0 && acc.eff_elapsed_ms > 0)
+                    .then_some(acc.eff_output_tokens as f64 / (acc.eff_elapsed_ms as f64 / 1000.0));
+            acc.usage
+        })
+        .collect();
+    runtimes.sort_by(|a, b| b.total_tokens.cmp(&a.total_tokens));
+
+    let scope_has_colab_workspace = all_workspaces.iter().any(|w| {
+        w.is_colab_cli_configured
+            && match scope {
+                TrackerScope::Global => true,
+                TrackerScope::Workspace(p) => &w.dir == p,
+                TrackerScope::Task { workspace, .. } => &w.dir == workspace,
+            }
+    });
+    let allow_manual_hours = calls > 0
+        || (scope_has_colab_workspace
+            && filter_account.is_none()
+            && filter_day_utc.is_none());
+    let manual_hours = if cfg.manual_runtime_hours.is_finite() {
+        cfg.manual_runtime_hours.max(0.0)
+    } else {
+        0.0
+    };
+    let use_manual = cfg.use_manual_hours && allow_manual_hours;
+
+    let active_hours = estimate_active_hours(&raw_refs);
+    let billed_hours = if use_manual {
+        manual_hours
+    } else {
+        active_hours
+    };
+    let raw_cu_burned: f64 = runtimes.iter().map(|rt| rt.estimated_cu_burned).sum();
+    let estimated_cu_burned = if use_manual {
+        if active_hours > 1e-6 && raw_cu_burned > 0.0 {
+            raw_cu_burned * (billed_hours / active_hours)
+        } else if billed_hours > 0.0 {
+            let fallback_rate = runtimes
+                .first()
+                .map(|rt| rt.cu_rate_per_hour)
+                .filter(|r| *r > 0.0)
+                .or(live_rate_opt)
+                .or_else(|| {
+                    all_workspaces
+                        .iter()
+                        .filter(|w| match scope {
+                            TrackerScope::Global => true,
+                            TrackerScope::Workspace(p) => &w.dir == p,
+                            TrackerScope::Task { workspace, .. } => &w.dir == workspace,
+                        })
+                        .find_map(|w| w.colab_route.as_ref())
+                        .and_then(|r| colab_preset_for(&r.accelerator, r.high_mem))
+                        .map(|p| p.ref_cu_per_hour)
+                })
+                .unwrap_or(1.96);
+            billed_hours * fallback_rate
+        } else {
+            0.0
+        }
+    } else {
+        raw_cu_burned
+    };
+    let estimated_cu_cost_usd = if is_free_plan {
+        0.0
+    } else {
+        estimated_cu_burned * usd_per_cu
+    };
+    let effective_usd_per_m_tokens = (total_tokens > 0)
+        .then_some(estimated_cu_cost_usd * 1_000_000.0 / total_tokens as f64);
+    let avg_measured_decode_tok_s =
+        (measured_tok_s_count > 0).then_some(measured_tok_s_sum / measured_tok_s_count as f64);
+    let effective_output_tok_s = (eff_output_tokens > 0 && eff_elapsed_ms > 0)
+        .then_some(eff_output_tokens as f64 / (eff_elapsed_ms as f64 / 1000.0));
+
+    ColabUsageSummary {
+        calls,
+        total_tokens,
+        input_tokens,
+        cached_tokens,
+        cache_reported_input_tokens,
+        cache_reported_calls,
+        output_tokens,
+        elapsed_ms_total,
+        active_hours,
+        billed_hours,
+        estimated_cu_burned,
+        estimated_cu_cost_usd,
+        hypothetical_api_usd,
+        net_cache_savings_usd,
+        savings_vs_api_usd: hypothetical_api_usd - estimated_cu_cost_usd,
+        effective_usd_per_m_tokens,
+        avg_measured_decode_tok_s,
+        effective_output_tok_s,
+        live_account_email,
+        live_balance_cu,
+        live_consumption_rate_hourly,
+        live_active_assignments,
+        live_probed_unix,
+        included_monthly_cu,
+        plan_label,
+        plan_monthly_usd,
+        runtimes,
+    }
+}
+
+fn populate_per_account_colab_cu(
+    accounts: &mut [AccountRow],
+    enriched_calls: &[EnrichedCall],
+    all_workspaces: &[Arc<WorkspaceTelemetry>],
+    cfg: &ColabHostingConfig,
+    colab_summary: &ColabUsageSummary,
+    colab_live: Option<&ColabLiveSnapshot>,
+) {
+    let colab_indices: Vec<usize> = accounts
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, a)| (a.billing_mode == BillingMode::ColabCompute).then_some(idx))
+        .collect();
+    if colab_indices.is_empty() {
+        return;
+    }
+    if colab_indices.len() == 1 {
+        let acct = &mut accounts[colab_indices[0]];
+        acct.colab_estimated_cu_burned = colab_summary.estimated_cu_burned;
+        acct.colab_estimated_cu_cost_usd = colab_summary.estimated_cu_cost_usd;
+        return;
+    }
+
+    let ws_routes: HashMap<&Path, &ColabRouteInfo> = all_workspaces
+        .iter()
+        .filter_map(|w| w.colab_route.as_ref().map(|r| (w.dir.as_path(), r)))
+        .collect();
+    let live_rate_opt = colab_live
+        .filter(|s| s.connected)
+        .and_then(|s| s.consumption_rate_hourly)
+        .filter(|r| r.is_finite() && *r > 0.0);
+
+    struct AcctRtAcc<'a> {
+        accelerator: String,
+        high_mem: bool,
+        raw_refs: Vec<&'a CallRecord>,
+        live_rate_sum: f64,
+        live_rate_count: u64,
+        ref_rate_sum: f64,
+        ref_rate_count: u64,
+    }
+
+    let mut per_acct_rts: HashMap<&str, BTreeMap<String, AcctRtAcc<'_>>> = HashMap::new();
+    for ec in enriched_calls {
+        if ec.billing_mode != BillingMode::ColabCompute {
+            continue;
+        }
+        let c = ec.raw.as_ref();
+        let fallback_route = ws_routes.get(c.workspace_dir.as_path()).copied();
+        let (accel, high_mem, engine, cu_rate, cu_rate_is_live) =
+            if let Some(rt) = &c.colab_runtime {
+                let preset = colab_preset_for(&rt.accelerator, rt.high_mem);
+                (
+                    preset
+                        .map(|p| p.code.to_owned())
+                        .unwrap_or_else(|| rt.accelerator.clone()),
+                    rt.high_mem,
+                    rt.engine.clone().unwrap_or_else(|| "auto".to_owned()),
+                    rt.cu_rate_per_hour,
+                    rt.cu_rate_is_live,
+                )
+            } else if let Some(route) = fallback_route {
+                let preset = colab_preset_for(&route.accelerator, route.high_mem);
+                (
+                    preset
+                        .map(|p| p.code.to_owned())
+                        .unwrap_or_else(|| route.accelerator.to_ascii_uppercase()),
+                    route.high_mem,
+                    route.engine.clone(),
+                    None,
+                    false,
+                )
+            } else {
+                ("GPU".to_owned(), false, "auto".to_owned(), None, false)
+            };
+        let rt_key = format!(
+            "{}::{}::{}",
+            accel.to_ascii_uppercase(),
+            if high_mem { "high_mem" } else { "std" },
+            engine.to_ascii_lowercase()
+        );
+        let rt_map = per_acct_rts.entry(c.account_key.as_str()).or_default();
+        let entry = rt_map.entry(rt_key).or_insert_with(|| AcctRtAcc {
+            accelerator: accel,
+            high_mem,
+            raw_refs: Vec::new(),
+            live_rate_sum: 0.0,
+            live_rate_count: 0,
+            ref_rate_sum: 0.0,
+            ref_rate_count: 0,
+        });
+        entry.raw_refs.push(c);
+        if let Some(rate) = cu_rate.filter(|r| r.is_finite() && *r > 0.0) {
+            if cu_rate_is_live {
+                entry.live_rate_sum += rate;
+                entry.live_rate_count += 1;
+            } else {
+                entry.ref_rate_sum += rate;
+                entry.ref_rate_count += 1;
+            }
+        }
+    }
+
+    let mut raw_cu_by_idx: Vec<(usize, f64)> = Vec::with_capacity(colab_indices.len());
+    let mut sum_raw_cu = 0.0_f64;
+    for &idx in &colab_indices {
+        let key = accounts[idx].account_key.as_str();
+        let cu = if let Some(rt_map) = per_acct_rts.get(key) {
+            rt_map
+                .values()
+                .map(|acc| {
+                    let hrs = estimate_active_hours(&acc.raw_refs);
+                    let rate = if acc.live_rate_count > 0 {
+                        acc.live_rate_sum / acc.live_rate_count as f64
+                    } else if colab_summary.runtimes.len() == 1 && live_rate_opt.is_some() {
+                        live_rate_opt.unwrap_or(0.0)
+                    } else if acc.ref_rate_count > 0 {
+                        acc.ref_rate_sum / acc.ref_rate_count as f64
+                    } else {
+                        colab_preset_for(&acc.accelerator, acc.high_mem)
+                            .map(|p| p.ref_cu_per_hour)
+                            .unwrap_or(0.0)
+                    };
+                    hrs * rate
+                })
+                .sum::<f64>()
+        } else {
+            0.0
+        };
+        sum_raw_cu += cu;
+        raw_cu_by_idx.push((idx, cu));
+    }
+
+    let is_free_plan = colab_summary.plan_monthly_usd.is_some_and(|m| m <= 0.0);
+    let usd_per_cu = cfg.effective_usd_per_cu();
+    let total_elapsed: u64 = colab_indices
+        .iter()
+        .map(|&i| accounts[i].metrics.elapsed_ms_total)
+        .sum();
+    let total_calls: u64 = colab_indices
+        .iter()
+        .map(|&i| accounts[i].metrics.calls)
+        .sum();
+    let use_manual_scale = cfg.use_manual_hours && colab_summary.estimated_cu_burned > 0.0;
+
+    for (idx, raw_cu) in raw_cu_by_idx {
+        let acct_cu = if use_manual_scale {
+            if sum_raw_cu > 1e-9 {
+                colab_summary.estimated_cu_burned * (raw_cu / sum_raw_cu)
+            } else if total_elapsed > 0 {
+                colab_summary.estimated_cu_burned
+                    * (accounts[idx].metrics.elapsed_ms_total as f64 / total_elapsed as f64)
+            } else if total_calls > 0 {
+                colab_summary.estimated_cu_burned
+                    * (accounts[idx].metrics.calls as f64 / total_calls as f64)
+            } else {
+                colab_summary.estimated_cu_burned / colab_indices.len() as f64
+            }
+        } else {
+            raw_cu
+        };
+        accounts[idx].colab_estimated_cu_burned = acct_cu;
+        accounts[idx].colab_estimated_cu_cost_usd = if is_free_plan {
+            0.0
+        } else {
+            acct_cu * usd_per_cu
+        };
     }
 }
 

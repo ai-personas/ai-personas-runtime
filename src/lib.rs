@@ -4,6 +4,7 @@ mod phase_timing;
 mod schema_diagnostics;
 mod shared_values;
 pub mod auth;
+pub mod colab_cli;
 pub mod computation;
 pub mod document_print;
 pub mod http_fetch;

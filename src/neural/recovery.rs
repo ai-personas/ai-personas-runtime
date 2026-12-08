@@ -9,7 +9,7 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-fn temporary_overload(d: &crate::provider::StreamDiagnostic) -> bool {
+fn is_error_event_diagnostic(d: &crate::provider::StreamDiagnostic) -> bool {
     d.stage == "event"
         && matches!(
             d.event_type,
@@ -21,6 +21,23 @@ fn temporary_overload(d: &crate::provider::StreamDiagnostic) -> bool {
         )
         && d.remote_error_code != Some("insufficient_quota")
         && d.remote_error_type != Some("insufficient_quota")
+}
+
+fn temporary_overload_http_error(d: &crate::provider::HttpErrorDiagnostic) -> bool {
+    matches!(
+        d.error_type,
+        Some(
+            "service_unavailable_error"
+                | "server_error"
+                | "rate_limit_error"
+                | "overloaded_error"
+                | "api_error"
+        )
+    )
+}
+
+fn temporary_overload(d: &crate::provider::StreamDiagnostic) -> bool {
+    is_error_event_diagnostic(d)
         && (matches!(
             d.remote_error_code,
             Some("server_is_overloaded" | "server_error" | "rate_limit_exceeded" | "slow_down")
@@ -41,13 +58,36 @@ fn premature_stream_eof(d: &crate::provider::StreamDiagnostic) -> bool {
 }
 
 fn non_retryable_http_error(d: &crate::provider::HttpErrorDiagnostic) -> bool {
-    let daily_or_credit_limit = d.message.as_deref().is_some_and(|msg| {
+    let permanent_message = d.message.as_deref().is_some_and(|msg| {
         let lower = msg.to_ascii_lowercase();
         lower.contains("free-models-per-day")
             || lower.contains("per-day")
             || lower.contains("insufficient credits")
+            || lower.contains("compute units exhausted")
+            || lower.contains("compute_units_exhausted")
+            || lower.contains("out of compute units")
+            || lower.contains("insufficient compute units")
+            || lower.contains("backend rejected accelerator")
+            || lower.contains("not signed in to google colab")
+            || lower.contains("no valid default credentials")
+            || lower.contains("no valid google application default credentials")
+            || lower.contains("defaultcredentialserror")
+            || lower.contains("to authorize colab-cli")
+            || lower.contains("enter the authorization code")
+            || lower.contains("invalid_grant")
+            || lower.contains("invalid_token")
+            || lower.contains("reauthentication is needed")
+            || lower.contains("401 unauthorized")
+            || lower.contains("401 client error")
+            || lower.contains("403 forbidden")
+            || lower.contains("403 client error")
+            || lower.contains("permission_denied")
+            || lower.contains("missing required scopes")
+            || lower.contains("keyring is locked")
+            || lower.contains("requires colab pro")
+            || lower.contains("terms of service")
     });
-    daily_or_credit_limit
+    permanent_message
         || matches!(
             d.error_type,
             Some(
@@ -417,14 +457,17 @@ pub fn schedule(
     if probe || receipt.response_completed {
         return Ok(false);
     }
-    let is_temporary_overload = receipt
-        .stream_diagnostic
+    let is_temporary_overload = receipt.stream_diagnostic.as_ref().is_some_and(|sd| {
+        temporary_overload(sd)
+            || (is_error_event_diagnostic(sd)
+                && receipt
+                    .stream_error_diagnostic
+                    .as_ref()
+                    .is_some_and(temporary_overload_http_error))
+    }) && !receipt
+        .stream_error_diagnostic
         .as_ref()
-        .is_some_and(temporary_overload)
-        && !receipt
-            .stream_error_diagnostic
-            .as_ref()
-            .is_some_and(non_retryable_http_error);
+        .is_some_and(non_retryable_http_error);
     let transient_terminal_failed = matches!(
         receipt.reported_terminal_status,
         Some(ReportedTerminalStatus::Failed)
@@ -441,12 +484,16 @@ pub fn schedule(
         ) if !receipt
             .http_diagnostic
             .as_ref()
-            .is_some_and(non_retryable_http_error) =>
+            .is_some_and(non_retryable_http_error)
+            && !receipt
+                .stream_error_diagnostic
+                .as_ref()
+                .is_some_and(non_retryable_http_error) =>
         {
             "network"
         }
-        // An upstream proxy/gateway or local LLM server can close an established
-        // HTTP 200 SSE stream with a clean TCP FIN before response completion.
+        // An upstream proxy/gateway, Colab tunnel, or local LLM server can close an
+        // established HTTP 200 SSE stream with a clean TCP FIN before response completion.
         // Treat that premature EOF identically to a mid-stream transport drop
         // (zero response adopted).
         (Failure::Protocol, Some(200))
@@ -454,7 +501,11 @@ pub fn schedule(
                 && receipt
                     .stream_diagnostic
                     .as_ref()
-                    .is_some_and(premature_stream_eof) =>
+                    .is_some_and(premature_stream_eof)
+                && !receipt
+                    .stream_error_diagnostic
+                    .as_ref()
+                    .is_some_and(non_retryable_http_error) =>
         {
             "network"
         }

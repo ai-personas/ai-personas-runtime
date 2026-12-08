@@ -1668,6 +1668,13 @@ impl App {
                     } else {
                         "Local LLM connected · personas configured for local inference".into()
                     }
+                } else if v["workspace_connection"] == "colab_cli" {
+                    if v["changed"] == false {
+                        "Google Colab settings unchanged".into()
+                    } else {
+                        "Google Colab connected · personas configured for Colab CLI inference"
+                            .into()
+                    }
                 } else if v["operator_receipt"].is_string() {
                     if v["success"]!=true {"Render failed · compiler receipt opened".into()}
                     else if v["warnings"].as_array().is_some_and(|w|!w.is_empty()) {"Mesh rendered with compiler warnings".into()}
@@ -1867,6 +1874,7 @@ impl Drop for App {
     fn drop(&mut self) {
         if let Some(Dialog::Settings(form)) = &mut self.dialog {
             form.cancel_local_llm_pull();
+            form.cancel_colab_start();
         }
         self.stop_monitor();
         self.reap_workers();
@@ -1909,19 +1917,34 @@ impl eframe::App for App {
         self.find_shortcut(ctx);
         if let Some(Dialog::Settings(form)) = &mut self.dialog {
             form.poll_local_llm_if_pulling(ctx);
+            form.poll_colab_if_starting(ctx);
+            form.poll_colab_if_stopping(ctx);
         }
         let local_llm_pulling = matches!(
             &self.dialog,
             Some(Dialog::Settings(form)) if form.is_pulling_local_llm()
         );
-        let active_close_work =
-            self.running || self.command_bench.executing() || self.busy || local_llm_pulling;
+        let colab_starting = matches!(
+            &self.dialog,
+            Some(Dialog::Settings(form)) if form.is_starting_colab()
+        );
+        let colab_stopping = matches!(
+            &self.dialog,
+            Some(Dialog::Settings(form)) if form.is_stopping_colab()
+        );
+        let active_close_work = self.running
+            || self.command_bench.executing()
+            || self.busy
+            || local_llm_pulling
+            || colab_starting
+            || colab_stopping;
         if ctx.input(|i| i.viewport().close_requested()) && active_close_work {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if !self.closing {
                 self.closing = true;
                 if let Some(Dialog::Settings(form)) = &mut self.dialog {
                     form.cancel_local_llm_pull();
+                    form.cancel_colab_start();
                 }
                 if self.running || self.command_bench.executing() {
                     self.finish_following();
@@ -1938,6 +1961,12 @@ impl eframe::App for App {
                 } else if local_llm_pulling {
                     self.notice =
                         "Closing… cancelling active Local LLM download / startup…".into();
+                } else if colab_starting {
+                    self.notice =
+                        "Closing… cancelling active Google Colab provisioning…".into();
+                } else if colab_stopping {
+                    self.notice =
+                        "Closing… waiting for Google Colab VM release to finish…".into();
                 } else if self.busy {
                     self.notice =
                         "Closing… waiting for the active workspace action to finish…".into();
@@ -1946,7 +1975,10 @@ impl eframe::App for App {
         }
         let still_pulling = matches!(
             &self.dialog,
-            Some(Dialog::Settings(form)) if form.is_pulling_local_llm()
+            Some(Dialog::Settings(form))
+                if form.is_pulling_local_llm()
+                    || form.is_starting_colab()
+                    || form.is_stopping_colab()
         );
         if self.closing
             && !self.running
@@ -2065,6 +2097,7 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if let Some(Dialog::Settings(form)) = &mut self.dialog {
             form.cancel_local_llm_pull();
+            form.cancel_colab_start();
         }
         self.stop_monitor();
         self.finish_following();
@@ -2077,6 +2110,7 @@ impl eframe::App for App {
         self.delivery_desk.release();
         if !self.exiting_to_workspace_or_library {
             let _ = ai_personas::local_llm::runtime::stop_if_owned_by_pid(std::process::id());
+            let _ = ai_personas::colab_cli::runtime::stop_if_owned_by_pid(std::process::id());
         }
     }
 }

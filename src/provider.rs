@@ -98,12 +98,30 @@ pub enum AccessMode {
     AnthropicApiKey,
     OpenCodeApiKey,
     LocalLlm,
+    #[serde(rename = "colab_cli")]
+    ColabCli,
 }
 impl AccessMode {
-    pub const ALL: [Self; 7] = [Self::ChatgptOAuth, Self::SiwcOAuth, Self::PlatformApiKey,
-        Self::OpenRouterApiKey, Self::AnthropicApiKey, Self::OpenCodeApiKey, Self::LocalLlm];
+    pub const ALL: [Self; 8] = [
+        Self::ChatgptOAuth,
+        Self::SiwcOAuth,
+        Self::PlatformApiKey,
+        Self::OpenRouterApiKey,
+        Self::AnthropicApiKey,
+        Self::OpenCodeApiKey,
+        Self::LocalLlm,
+        Self::ColabCli,
+    ];
     pub fn is_api_key(self) -> bool {
-        matches!(self, Self::PlatformApiKey | Self::OpenRouterApiKey | Self::AnthropicApiKey | Self::OpenCodeApiKey | Self::LocalLlm)
+        matches!(
+            self,
+            Self::PlatformApiKey
+                | Self::OpenRouterApiKey
+                | Self::AnthropicApiKey
+                | Self::OpenCodeApiKey
+                | Self::LocalLlm
+                | Self::ColabCli
+        )
     }
     pub(crate) fn is_api_key_profile(profile: &str) -> bool {
         Self::ALL.into_iter().any(|mode| mode.is_api_key() && mode.profile() == profile)
@@ -114,6 +132,7 @@ impl AccessMode {
             Self::AnthropicApiKey => "anthropic",
             Self::OpenCodeApiKey => "opencode",
             Self::LocalLlm => "local_llm",
+            Self::ColabCli => "colab_cli",
             _ => "openai",
         }
     }
@@ -147,6 +166,7 @@ impl AccessMode {
             Self::AnthropicApiKey => ("anthropic_messages_v1", "https://api.anthropic.com/v1/messages", ANTHROPIC_HEADERS, None),
             Self::OpenCodeApiKey => ("opencode_responses_v1", "https://opencode.ai/inference/openai/v1/responses", PUBLIC_HEADERS, None),
             Self::LocalLlm => ("local_llm_chat_v1", "http://127.0.0.1:18080/v1/chat/completions", PUBLIC_HEADERS, None),
+            Self::ColabCli => ("colab_cli_chat_v1", "http://127.0.0.1:18081/v1/chat/completions", PUBLIC_HEADERS, None),
         };
         WireProfile {
             id,
@@ -157,10 +177,18 @@ impl AccessMode {
             authorization_scheme: if self == Self::AnthropicApiKey { "" } else { "Bearer" },
             account_header,
             input_role: "user",
-            reusable_prefix_role: if self == Self::LocalLlm { "system" } else { "developer" },
+            reusable_prefix_role: if is_chat_completions_mode(self) { "system" } else { "developer" },
             instructions: if self == Self::PlatformApiKey { RESEARCH_INSTRUCTIONS } else { INSTRUCTIONS },
         }
     }
+}
+
+pub(crate) fn is_chat_completions_mode(mode: AccessMode) -> bool {
+    matches!(mode, AccessMode::LocalLlm | AccessMode::ColabCli)
+}
+
+pub(crate) fn is_chat_completions_profile(profile: &str) -> bool {
+    profile == AccessMode::LocalLlm.profile() || profile == AccessMode::ColabCli.profile()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -268,7 +296,7 @@ pub struct DirectSettings {
     /// Explicit operator/provider limit required by the Messages API; no application default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u64>,
-    /// Explicit loopback Chat Completions endpoint for `AccessMode::LocalLlm` only.
+    /// Explicit loopback Chat Completions endpoint for `AccessMode::LocalLlm` and `AccessMode::ColabCli` only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint_url: Option<String>,
     pub credentials: CredentialReference,
@@ -344,7 +372,7 @@ impl DirectSettings {
             return Err(Failure::Configuration);
         }
         if let Some(url) = &self.endpoint_url {
-            if self.mode != AccessMode::LocalLlm
+            if !is_chat_completions_mode(self.mode)
                 || url.trim().is_empty()
                 || crate::local_llm::normalize_loopback_endpoint_base(url).as_deref()
                     != Ok(url.as_str())
@@ -407,6 +435,17 @@ impl DirectSettings {
                             .account_env
                             .environment()
                             .is_none_or(|r| r.env != "PERSONAS_LOCAL_LLM_BINDING"))
+                {
+                    return Err(Failure::Configuration);
+                }
+                if self.mode == AccessMode::ColabCli
+                    && (key_env.env != "PERSONAS_COLAB_CLI_API_KEY"
+                        || account_env.env != "PERSONAS_COLAB_CLI_BINDING"
+                        || self
+                            .evidence
+                            .account_env
+                            .environment()
+                            .is_none_or(|r| r.env != "PERSONAS_COLAB_CLI_BINDING"))
                 {
                     return Err(Failure::Configuration);
                 }
@@ -475,6 +514,47 @@ impl DirectSettings {
         Ok(settings)
     }
 
+    /// Construct validated settings for a loopback Google Colab CLI inference endpoint.
+    pub fn colab_cli(endpoint_base: &str, model: &str, effort: &str) -> Result<Self, ProviderError> {
+        let normalized = crate::colab_cli::normalize_colab_endpoint_base(endpoint_base)
+            .map_err(|_| ProviderError::Rejected(Failure::Configuration))?;
+        let binding = colab_cli_binding(&normalized);
+        let account_ref = SecretReference {
+            env: "PERSONAS_COLAB_CLI_BINDING".into(),
+        };
+        let trimmed_model = model.trim();
+        let trimmed_effort = effort.trim();
+        let settings = Self {
+            mode: AccessMode::ColabCli,
+            model: trimmed_model.into(),
+            effort: if trimmed_effort.is_empty() {
+                "default".into()
+            } else {
+                trimmed_effort.into()
+            },
+            max_output_tokens: None,
+            endpoint_url: Some(normalized),
+            credentials: CredentialReference::ApiKey {
+                key_env: SecretReference {
+                    env: "PERSONAS_COLAB_CLI_API_KEY".into(),
+                },
+                account_env: account_ref.clone(),
+            },
+            evidence: CapabilityEvidence {
+                mode: AccessMode::ColabCli,
+                model: trimmed_model.into(),
+                efforts: BTreeSet::new(),
+                account_env: AccountBindingReference::Environment(account_ref),
+                account_sha256: digest(binding.as_bytes()),
+                transport_profile: AccessMode::ColabCli.profile().into(),
+                catalog_evidence_sha256: None,
+                structured_output_evidence_sha256: None,
+            },
+        };
+        settings.validate()?;
+        Ok(settings)
+    }
+
     /// Builds a client without reading credentials or making a request.
     pub fn connect(&self) -> Result<DirectProvider, ProviderError> {
         self.validate()?;
@@ -487,6 +567,18 @@ impl DirectSettings {
             return DirectProvider::new(
                 self.clone(),
                 Arc::new(LocalLlmCredentialSource::new(base)),
+                transport,
+                Arc::new(SystemClock),
+            );
+        }
+        if self.mode == AccessMode::ColabCli {
+            let default_base = crate::colab_cli::default_endpoint_base(
+                crate::colab_cli::DEFAULT_COLAB_CLI_PORT,
+            );
+            let base = self.endpoint_url.as_deref().unwrap_or(&default_base);
+            return DirectProvider::new(
+                self.clone(),
+                Arc::new(ColabCliCredentialSource::new(base)),
                 transport,
                 Arc::new(SystemClock),
             );
@@ -648,6 +740,66 @@ impl CredentialSource for LocalLlmCredentialSource {
                     }
                 };
                 let binding = local_llm_binding(&self.endpoint_base);
+                Ok(CredentialBundle {
+                    credential: Credential::ApiKey {
+                        key: Secret::new(key),
+                        account: Secret::new(binding.clone()),
+                    },
+                    evidence_account: Secret::new(binding),
+                })
+            }
+            _ => Err(Failure::Configuration),
+        }
+    }
+}
+
+pub fn colab_cli_binding(endpoint_base: &str) -> String {
+    format!("colab-cli:{}", digest(endpoint_base.as_bytes()))
+}
+
+/// Loopback credential source for `AccessMode::ColabCli`.
+/// Resolves managed or explicitly configured Colab tunnel/proxy API keys without contacting remote hosts.
+pub struct ColabCliCredentialSource {
+    endpoint_base: String,
+}
+impl ColabCliCredentialSource {
+    pub fn new(endpoint_base: impl Into<String>) -> Self {
+        let raw = endpoint_base.into();
+        let normalized = crate::colab_cli::normalize_colab_endpoint_base(&raw)
+            .unwrap_or_else(|_| raw.trim().to_owned());
+        Self {
+            endpoint_base: normalized,
+        }
+    }
+}
+impl CredentialSource for ColabCliCredentialSource {
+    fn load(
+        &self,
+        reference: &CredentialReference,
+        evidence_account: &SecretReference,
+    ) -> Result<CredentialBundle, Failure> {
+        match reference {
+            CredentialReference::ApiKey {
+                key_env,
+                account_env,
+            } if key_env.env == "PERSONAS_COLAB_CLI_API_KEY"
+                && account_env.env == "PERSONAS_COLAB_CLI_BINDING"
+                && evidence_account.env == "PERSONAS_COLAB_CLI_BINDING" =>
+            {
+                let key = match crate::colab_cli::resolve_colab_api_key(&self.endpoint_base) {
+                    crate::colab_cli::ResolvedColabApiKey::Managed(k)
+                    | crate::colab_cli::ResolvedColabApiKey::EnvOverride(k) => k,
+                    crate::colab_cli::ResolvedColabApiKey::UnauthenticatedDefault => {
+                        crate::colab_cli::DEFAULT_FALLBACK_COLAB_API_KEY.to_owned()
+                    }
+                    crate::colab_cli::ResolvedColabApiKey::ManagedKeyUnavailable => {
+                        return Err(Failure::CredentialMissing);
+                    }
+                    crate::colab_cli::ResolvedColabApiKey::InvalidEnvKey => {
+                        return Err(Failure::InvalidCredential);
+                    }
+                };
+                let binding = colab_cli_binding(&self.endpoint_base);
                 Ok(CredentialBundle {
                     credential: Credential::ApiKey {
                         key: Secret::new(key),
@@ -1201,6 +1353,9 @@ pub struct AttemptReceipt {
     pub elapsed_ms: u64,
     pub remote_stop_confirmed: bool,
     pub remote_effects_and_charges_may_remain: bool,
+    /// Optional Google Colab runtime metadata captured at dispatch/completion time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colab_runtime: Option<Value>,
 }
 impl AttemptReceipt {
     fn new(audit: RequestAudit) -> Self {
@@ -1233,6 +1388,7 @@ impl AttemptReceipt {
             elapsed_ms: 0,
             remote_stop_confirmed: false,
             remote_effects_and_charges_may_remain: false,
+            colab_runtime: None,
         }
     }
 }
@@ -1429,7 +1585,7 @@ impl Cancellation {
 }
 
 /// No arbitrary remote URL routing: fixed by explicit mode, with validated
-/// loopback-only override exclusively for `AccessMode::LocalLlm`.
+/// loopback-only override exclusively for `AccessMode::LocalLlm` and `AccessMode::ColabCli`.
 pub struct HttpRequest {
     pub mode: AccessMode,
     pub body: Vec<u8>,
@@ -1555,7 +1711,7 @@ impl ReqwestTransport {
         authorization.set_sensitive(true);
         let method = reqwest::Method::from_bytes(profile.method.as_bytes())
             .map_err(|_| Failure::Configuration)?;
-        let (active_client, target_url) = if request.mode == AccessMode::LocalLlm {
+        let (active_client, target_url) = if is_chat_completions_mode(request.mode) {
             let url = match request.endpoint_override.as_deref() {
                 Some(override_url) => {
                     if override_url.trim().is_empty() {
@@ -1637,7 +1793,7 @@ impl ReqwestTransport {
             if let Some(guard) = &guard {
                 guard.begin_launch()?;
             }
-            let active_client = if mode == AccessMode::LocalLlm {
+            let active_client = if is_chat_completions_mode(mode) {
                 &self.local_client
             } else {
                 &self.client
@@ -1959,7 +2115,7 @@ fn response_only_body_for_contract(
             max_output_tokens,
         );
     }
-    if profile.id == AccessMode::LocalLlm.profile() {
+    if is_chat_completions_profile(profile.id) {
         return chat_completions::body(
             profile,
             model,
@@ -2085,7 +2241,7 @@ pub(crate) fn response_only_request_matches(
                 && audit["request_sha256"] == digest(bytes)
                 && audit["request_bytes"] == bytes.len() as u64
         };
-        if profile.id == AccessMode::LocalLlm.profile() {
+        if is_chat_completions_profile(profile.id) {
             if chat_completions::encode_body(&body)
                 .is_ok_and(|bytes| matches_bytes(&bytes))
             {
@@ -2136,7 +2292,7 @@ pub(crate) fn response_only_request_matches(
                 ),
             );
         }
-        if mode == AccessMode::LocalLlm {
+        if is_chat_completions_mode(mode) {
             if audited_cache_key.is_some() {
                 return false;
             }
@@ -2239,8 +2395,13 @@ impl ModelProvider for DirectProvider {
                 request.reusable_prefix_bytes,
                 request.stable_user_prefix_bytes,
             );
-            let include_llama_cpp_extensions = settings.mode == AccessMode::LocalLlm
-                && is_llama_cpp_endpoint(settings.endpoint_url.as_deref());
+            let include_llama_cpp_extensions = match settings.mode {
+                AccessMode::LocalLlm => is_llama_cpp_endpoint(settings.endpoint_url.as_deref()),
+                AccessMode::ColabCli => {
+                    crate::colab_cli::is_llama_cpp_endpoint(settings.endpoint_url.as_deref())
+                }
+                _ => false,
+            };
             let body_value = response_only_body(
                 &profile,
                 &settings.model,
@@ -2256,7 +2417,7 @@ impl ModelProvider for DirectProvider {
                 &request.output_schema,
                 settings.max_output_tokens,
             )?;
-            let body = if profile.id == AccessMode::LocalLlm.profile() {
+            let body = if is_chat_completions_profile(profile.id) {
                 chat_completions::encode_body(&body_value)?
             } else {
                 encoded(&body_value)?
@@ -2352,14 +2513,25 @@ impl DirectCall {
             let cred_inner = inner.clone();
             let expected_account = account.clone();
             let cred_task = tokio::task::spawn_blocking(move || {
-                cred_inner.credentials(Some(&expected_account))
+                let cred_res = cred_inner.credentials(Some(&expected_account));
+                let colab_runtime = if cred_inner.settings.mode == AccessMode::ColabCli {
+                    crate::colab_cli::live_receipt_metadata(
+                        cred_inner.settings.endpoint_url.as_deref(),
+                    )
+                } else {
+                    None
+                };
+                (cred_res, colab_runtime)
             });
             let cred_result = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => Err(Failure::Cancelled),
                 timed = tokio::time::timeout(std::time::Duration::from_secs(30), cred_task) => {
                     match timed {
-                        Ok(Ok(res)) => res,
+                        Ok(Ok((res, colab_runtime))) => {
+                            receipt.colab_runtime = colab_runtime;
+                            res
+                        }
                         Ok(Err(_)) => Err(Failure::Network),
                         Err(_) => Err(Failure::Timeout),
                     }
@@ -2368,9 +2540,11 @@ impl DirectCall {
             let (bearer, account) = cred_result
                 .map_err(|failure| attempt_error(failure, receipt.clone()))?;
             let settings = &inner.settings;
-            let error_secrets = if settings.mode == AccessMode::LocalLlm
-                && bearer.expose() == crate::local_llm::DEFAULT_FALLBACK_LOCAL_API_KEY
-            {
+            let is_fallback_key = (settings.mode == AccessMode::LocalLlm
+                && bearer.expose() == crate::local_llm::DEFAULT_FALLBACK_LOCAL_API_KEY)
+                || (settings.mode == AccessMode::ColabCli
+                    && bearer.expose() == crate::colab_cli::DEFAULT_FALLBACK_COLAB_API_KEY);
+            let error_secrets = if is_fallback_key {
                 [account.clone(), account.clone()]
             } else {
                 [bearer.clone(), account.clone()]
@@ -2381,9 +2555,11 @@ impl DirectCall {
             let mut http_error_capture: Option<(http_error::Capture, bool)> = None;
             let diagnostics = TransportDiagnostics::default();
             let started = tokio::time::Instant::now();
-            let is_local = settings.mode == AccessMode::LocalLlm;
-            let idle_timeout = std::time::Duration::from_secs(if is_local { 300 } else { 180 });
-            let total_timeout = std::time::Duration::from_secs(if is_local { 1800 } else { 900 });
+            let is_chat_completions = is_chat_completions_mode(settings.mode);
+            let idle_timeout =
+                std::time::Duration::from_secs(if is_chat_completions { 300 } else { 180 });
+            let total_timeout =
+                std::time::Duration::from_secs(if is_chat_completions { 1800 } else { 900 });
             let error_body_timeout = std::time::Duration::from_secs(15);
             let total_deadline = started + total_timeout;
             let result = {
@@ -2529,6 +2705,28 @@ impl DirectCall {
             receipt.network_diagnostic = diagnostics.snapshot();
             receipt.elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
             receipt.remote_effects_and_charges_may_remain = receipt.dispatch_may_have_begun;
+            if settings.mode == AccessMode::ColabCli
+                && !matches!(result, Err(Failure::Cancelled))
+                && !cancellation.is_cancelled()
+            {
+                let endpoint_url = settings.endpoint_url.clone();
+                let meta_task = tokio::task::spawn_blocking(move || {
+                    crate::colab_cli::live_receipt_metadata(endpoint_url.as_deref())
+                });
+                let refreshed = tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => None,
+                    timed = tokio::time::timeout(std::time::Duration::from_secs(2), meta_task) => {
+                        match timed {
+                            Ok(Ok(meta)) => meta,
+                            _ => None,
+                        }
+                    }
+                };
+                if let Some(meta) = refreshed {
+                    receipt.colab_runtime = Some(meta);
+                }
+            }
             let response = result.map_err(|failure| attempt_error(failure, receipt.clone()))?;
             if receipt
                 .reported_effort
@@ -2572,7 +2770,15 @@ fn grant_matches(mode: AccessMode, grant: Option<OAuthGrant>) -> bool {
             AccessMode::ChatgptOAuth,
             Some(OAuthGrant::TraditionalChatgpt)
         ) | (AccessMode::SiwcOAuth, Some(OAuthGrant::SiwcTokenSharing))
-            | (AccessMode::PlatformApiKey | AccessMode::OpenRouterApiKey | AccessMode::AnthropicApiKey | AccessMode::OpenCodeApiKey | AccessMode::LocalLlm, None)
+            | (
+                AccessMode::PlatformApiKey
+                    | AccessMode::OpenRouterApiKey
+                    | AccessMode::AnthropicApiKey
+                    | AccessMode::OpenCodeApiKey
+                    | AccessMode::LocalLlm
+                    | AccessMode::ColabCli,
+                None
+            )
     )
 }
 fn secret_valid(secret: &Secret, _historical_maximum: usize) -> bool {
@@ -2625,7 +2831,7 @@ pub(super) fn model_matches_requested(mode: AccessMode, requested: &str, reporte
         | AccessMode::ChatgptOAuth
         | AccessMode::SiwcOAuth
         | AccessMode::OpenCodeApiKey => is_date_pinned_snapshot(requested, reported),
-        AccessMode::LocalLlm => false,
+        AccessMode::LocalLlm | AccessMode::ColabCli => false,
     }
 }
 fn model_matches_requested_for_profile(
@@ -2658,7 +2864,7 @@ fn digest_string(s: &str) -> bool {
 pub(crate) fn retained_decision_matches(items: &Value, expected: &[u8], profile: &str) -> Option<bool> {
     if profile == AccessMode::AnthropicApiKey.profile() {
         messages::retained_decision_matches(items, expected)
-    } else if profile == AccessMode::LocalLlm.profile() {
+    } else if is_chat_completions_profile(profile) {
         chat_completions::retained_decision_matches(items, expected)
     } else {
         sse::retained_decision_matches(items, expected, profile)

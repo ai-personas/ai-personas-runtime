@@ -1289,6 +1289,7 @@ fn connection_change_route(body: &Value) -> String {
     }
     match s(body, "workspace_connection") {
         "local_llm" => "Local LLM".to_owned(),
+        "colab_cli" => "Google Colab CLI".to_owned(),
         "openrouter_key_file" => "OpenRouter API key".to_owned(),
         "platform_key_file" => "OpenAI API key".to_owned(),
         "codex_oauth" => "ChatGPT OAuth".to_owned(),
@@ -3852,10 +3853,14 @@ impl Builder {
                         .unwrap_or(0)
                         .saturating_sub(ai_personas::neural::now());
                     let is_local = provider_route == "Local LLM";
+                    let is_colab =
+                        matches!(provider_route.as_str(), "Google Colab CLI" | "Google Colab");
                     let timing = (secs > 0).then(|| format!("{secs}s"));
                     let prefix = match cause {
                         "provider_overload" => {
-                            let base = if is_local {
+                            let base = if is_colab {
+                                "Colab server busy"
+                            } else if is_local {
                                 "Local server busy"
                             } else {
                                 "Provider busy"
@@ -3866,7 +3871,9 @@ impl Builder {
                             })
                         }
                         "network" => {
-                            let base = if is_local {
+                            let base = if is_colab {
+                                "Reconnecting Colab bridge"
+                            } else if is_local {
                                 "Retrying local server"
                             } else {
                                 "Reconnecting"
@@ -3881,7 +3888,9 @@ impl Builder {
                                 .as_u64()
                                 .map(|st| format!(" (HTTP {st})"))
                                 .unwrap_or_default();
-                            let base = if is_local {
+                            let base = if is_colab {
+                                format!("Retrying Colab server{status}")
+                            } else if is_local {
                                 format!("Retrying local server{status}")
                             } else {
                                 format!("Server error{status}")
@@ -3891,10 +3900,17 @@ impl Builder {
                                 None => format!("{base} · retrying"),
                             })
                         }
-                        "rate_limit" => Some(match timing {
-                            Some(t) => format!("Rate limited · {t}"),
-                            None => "Rate limited · retrying".to_owned(),
-                        }),
+                        "rate_limit" => {
+                            let base = if is_colab {
+                                "Colab quota / rate limit"
+                            } else {
+                                "Rate limited"
+                            };
+                            Some(match timing {
+                                Some(t) => format!("{base} · {t}"),
+                                None => format!("{base} · retrying"),
+                            })
+                        }
                         _ => None,
                     };
                     match prefix {

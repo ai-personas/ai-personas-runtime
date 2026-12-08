@@ -1273,61 +1273,139 @@ pub(crate) fn run(
     // non-receiving `directory: "workspace"` runs. Both `receiving` checks and ordinary
     // `directory: "scratch"` runs stay isolated from mutable shared-workspace tool state.
     if input.receiving.is_none() && input.directory == Directory::Workspace {
-        // Expose local loopback LLM API environment variables when the workspace uses Local LLM
-        // and the loopback endpoint and API key resolve cleanly. `host_command::command_environment()`
-        // already strips ambient Local LLM and llama-server env vars unconditionally.
-        let local_cfg = store::required(&db, "config", "runtime")
+        // Expose local loopback LLM / Colab proxy API environment variables when the workspace
+        // uses Local LLM or Google Colab CLI and the loopback endpoint and proxy key resolve
+        // cleanly. Only local loopback proxy tokens are ever injected — never Google OAuth/ADC.
+        let runtime_cfg = store::required(&db, "config", "runtime")
             .ok()
-            .and_then(|rec| serde_json::from_value::<crate::neural::runner::Config>(rec.body).ok())
-            .and_then(|cfg| cfg.local_llm);
-        if let Some(local) = local_cfg {
-            if let Ok(base) =
-                crate::local_llm::normalize_loopback_endpoint_base(&local.endpoint_base)
+            .and_then(|rec| serde_json::from_value::<crate::neural::runner::Config>(rec.body).ok());
+        if let Some(cfg) = runtime_cfg.as_ref() {
+            let has_other_route = cfg.auth_route.is_some()
+                || cfg.platform_key_file.is_some()
+                || cfg.openrouter_key_file.is_some();
+            if let Some(local) = cfg
+                .local_llm
+                .as_ref()
+                .filter(|_| !has_other_route && cfg.colab_cli.is_none())
             {
-                let resolved_key = match crate::local_llm::resolve_local_api_key(&base) {
-                    crate::local_llm::ResolvedLocalApiKey::Managed(k)
-                    | crate::local_llm::ResolvedLocalApiKey::EnvOverride(k) => Some(k),
-                    crate::local_llm::ResolvedLocalApiKey::UnauthenticatedDefault => {
-                        Some(crate::local_llm::DEFAULT_FALLBACK_LOCAL_API_KEY.to_owned())
-                    }
-                    crate::local_llm::ResolvedLocalApiKey::ManagedKeyUnavailable
-                    | crate::local_llm::ResolvedLocalApiKey::InvalidEnvKey => None,
-                };
-                if let Some(key) = resolved_key {
-                    set_env_var(
-                        &mut environment,
-                        "AI_PERSONAS_LOCAL_LLM_URL",
-                        OsString::from(&base),
-                    );
-                    set_env_var(
-                        &mut environment,
-                        "OPENAI_BASE_URL",
-                        OsString::from(&base),
-                    );
-                    set_env_var(&mut environment, "OPENAI_API_KEY", OsString::from(key));
-                    let actor_model = store::head(&db, "persona", origin.actor)
-                        .ok()
-                        .flatten()
-                        .and_then(|p| {
-                            p.body["provider"]["model"]
-                                .as_str()
-                                .map(str::trim)
-                                .filter(|m| !m.is_empty())
-                                .map(ToOwned::to_owned)
-                        })
-                        .or_else(|| {
-                            crate::local_llm::load_live_server_state()
-                                .filter(|s| crate::local_llm::endpoint_matches_managed(s, &base))
-                                .map(|s| s.model_id)
-                                .map(|m| m.trim().to_owned())
-                                .filter(|m| !m.is_empty())
-                        });
-                    if let Some(model) = actor_model {
+                if let Ok(base) =
+                    crate::local_llm::normalize_loopback_endpoint_base(&local.endpoint_base)
+                {
+                    let resolved_key = match crate::local_llm::resolve_local_api_key(&base) {
+                        crate::local_llm::ResolvedLocalApiKey::Managed(k)
+                        | crate::local_llm::ResolvedLocalApiKey::EnvOverride(k) => Some(k),
+                        crate::local_llm::ResolvedLocalApiKey::UnauthenticatedDefault => {
+                            Some(crate::local_llm::DEFAULT_FALLBACK_LOCAL_API_KEY.to_owned())
+                        }
+                        crate::local_llm::ResolvedLocalApiKey::ManagedKeyUnavailable
+                        | crate::local_llm::ResolvedLocalApiKey::InvalidEnvKey => None,
+                    };
+                    if let Some(key) = resolved_key {
                         set_env_var(
                             &mut environment,
-                            "AI_PERSONAS_LOCAL_LLM_MODEL",
-                            OsString::from(model),
+                            "AI_PERSONAS_LOCAL_LLM_URL",
+                            OsString::from(&base),
                         );
+                        set_env_var(
+                            &mut environment,
+                            "OPENAI_BASE_URL",
+                            OsString::from(&base),
+                        );
+                        set_env_var(&mut environment, "OPENAI_API_KEY", OsString::from(key));
+                        let actor_model = store::head(&db, "persona", origin.actor)
+                            .ok()
+                            .flatten()
+                            .and_then(|p| {
+                                p.body["provider"]["model"]
+                                    .as_str()
+                                    .map(str::trim)
+                                    .filter(|m| !m.is_empty())
+                                    .map(ToOwned::to_owned)
+                            })
+                            .or_else(|| {
+                                crate::local_llm::load_live_server_state()
+                                    .filter(|s| crate::local_llm::endpoint_matches_managed(s, &base))
+                                    .map(|s| s.model_id)
+                                    .map(|m| m.trim().to_owned())
+                                    .filter(|m| !m.is_empty())
+                            });
+                        if let Some(model) = actor_model {
+                            set_env_var(
+                                &mut environment,
+                                "AI_PERSONAS_LOCAL_LLM_MODEL",
+                                OsString::from(model),
+                            );
+                        }
+                    }
+                }
+            }
+            if let Some(colab) = cfg
+                .colab_cli
+                .as_ref()
+                .filter(|_| !has_other_route && cfg.local_llm.is_none())
+            {
+                let trimmed = colab.endpoint_base.trim();
+                let raw_endpoint = if trimmed.is_empty() {
+                    crate::colab_cli::runtime::default_endpoint_base(
+                        crate::colab_cli::DEFAULT_COLAB_CLI_PORT,
+                    )
+                } else {
+                    trimmed.to_owned()
+                };
+                if let Ok(base) = crate::local_llm::normalize_loopback_endpoint_base(&raw_endpoint)
+                {
+                    let resolved_key =
+                        match crate::colab_cli::runtime::resolve_colab_api_key(&base) {
+                            crate::colab_cli::runtime::ResolvedColabApiKey::Managed(k)
+                            | crate::colab_cli::runtime::ResolvedColabApiKey::EnvOverride(k) => {
+                                Some(k)
+                            }
+                            crate::colab_cli::runtime::ResolvedColabApiKey::UnauthenticatedDefault => {
+                                Some(crate::colab_cli::DEFAULT_FALLBACK_COLAB_API_KEY.to_owned())
+                            }
+                            crate::colab_cli::runtime::ResolvedColabApiKey::ManagedKeyUnavailable
+                            | crate::colab_cli::runtime::ResolvedColabApiKey::InvalidEnvKey => None,
+                        };
+                    if let Some(key) = resolved_key {
+                        set_env_var(
+                            &mut environment,
+                            "AI_PERSONAS_COLAB_URL",
+                            OsString::from(&base),
+                        );
+                        set_env_var(
+                            &mut environment,
+                            "OPENAI_BASE_URL",
+                            OsString::from(&base),
+                        );
+                        set_env_var(&mut environment, "OPENAI_API_KEY", OsString::from(key));
+                        let actor_model = store::head(&db, "persona", origin.actor)
+                            .ok()
+                            .flatten()
+                            .and_then(|p| {
+                                p.body["provider"]["model"]
+                                    .as_str()
+                                    .map(str::trim)
+                                    .filter(|m| !m.is_empty())
+                                    .map(ToOwned::to_owned)
+                            })
+                            .or_else(|| {
+                                crate::colab_cli::runtime::load_live_colab_state()
+                                    .filter(|s| {
+                                        crate::colab_cli::runtime::endpoint_matches_managed(
+                                            s, &base,
+                                        )
+                                    })
+                                    .map(|s| s.model_id)
+                                    .map(|m| m.trim().to_owned())
+                                    .filter(|m| !m.is_empty())
+                            });
+                        if let Some(model) = actor_model {
+                            set_env_var(
+                                &mut environment,
+                                "AI_PERSONAS_COLAB_MODEL",
+                                OsString::from(model),
+                            );
+                        }
                     }
                 }
             }

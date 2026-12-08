@@ -65,7 +65,7 @@ impl InputHistory {
         include_current_input: bool,
     ) -> Result<Self, Failure> {
         let native_messages = transport_profile == AccessMode::AnthropicApiKey.profile();
-        let native_chat = transport_profile == AccessMode::LocalLlm.profile();
+        let native_chat = is_chat_completions_profile(transport_profile);
         if !include_current_input && (previous.is_some() || !supports_output_continuation(transport_profile)) {
             return Err(Failure::Configuration);
         }
@@ -165,7 +165,7 @@ impl InputHistory {
     pub(crate) fn validate(&self, model: &str) -> Result<(), Failure> {
         let expected = if self.transport_profile == AccessMode::AnthropicApiKey.profile() {
             "selected-messages-input-history-v1"
-        } else if self.transport_profile == AccessMode::LocalLlm.profile() {
+        } else if is_chat_completions_profile(&self.transport_profile) {
             "selected-chat-input-history-v1"
         } else {
             FORMAT
@@ -238,7 +238,9 @@ impl InputHistory {
 /// appear compatible.
 pub(crate) fn supports_output_continuation(profile: &str) -> bool {
     AccessMode::ALL.into_iter().any(|mode| {
-        !matches!(mode, AccessMode::AnthropicApiKey | AccessMode::LocalLlm)
-            && mode.profile() == profile
+        !matches!(
+            mode,
+            AccessMode::AnthropicApiKey | AccessMode::LocalLlm | AccessMode::ColabCli
+        ) && mode.profile() == profile
     })
 }

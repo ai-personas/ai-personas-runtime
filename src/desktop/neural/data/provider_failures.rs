@@ -53,6 +53,7 @@ fn failed_attempt(db: &Connection, call: &str, digest: &str) -> neural::Result<V
         .as_str()
         .unwrap_or("");
     let is_local_llm = transport_profile == "local_llm_chat_v1";
+    let is_colab_cli = transport_profile == "colab_cli_chat_v1";
     let connection = (!transport_profile.is_empty())
         .then_some(transport_profile)
         .and_then(crate::desktop::providers::transport_label)
@@ -95,7 +96,7 @@ fn failed_attempt(db: &Connection, call: &str, digest: &str) -> neural::Result<V
             stream["event_type"].as_str(),
             Some("error" | "response.error" | "response.failed")
         )
-        && (stream["rule"] == "local_llm_error" || is_local_llm);
+        && (stream["rule"] == "local_llm_error" || is_local_llm || is_colab_cli);
     let local_stream_overloaded = stream_err_lower.contains("overload")
         || stream_err_lower.contains("busy")
         || stream_err_lower.contains("loading");
@@ -153,7 +154,12 @@ fn failed_attempt(db: &Connection, call: &str, digest: &str) -> neural::Result<V
             None => format!("{connection}: rate limited (HTTP 429)"),
         })
     } else if overloaded_stream {
-        Some(if is_local_stream_error {
+        Some(if is_colab_cli {
+            match stream_err_msg {
+                Some(msg) => format!("Google Colab server overloaded: {}", short_msg(msg, 120)),
+                None => "Google Colab server overloaded (GPU/TPU busy or warming up)".to_owned(),
+            }
+        } else if is_local_stream_error {
             match stream_err_msg {
                 Some(msg) => format!("Local LLM server overloaded: {}", short_msg(msg, 120)),
                 None => format!("{connection}: provider reported an overloaded server"),
@@ -162,20 +168,36 @@ fn failed_attempt(db: &Connection, call: &str, digest: &str) -> neural::Result<V
             format!("{connection}: provider reported an overloaded server")
         })
     } else if is_local_stream_error {
-        Some(match stream_err_msg {
-            Some(msg) => format!("Local LLM stream error: {}", short_msg(msg, 140)),
-            None => "Local LLM stream error".to_owned(),
+        Some(if is_colab_cli {
+            match stream_err_msg {
+                Some(msg) => format!("Google Colab stream error: {}", short_msg(msg, 140)),
+                None => "Google Colab stream error".to_owned(),
+            }
+        } else {
+            match stream_err_msg {
+                Some(msg) => format!("Local LLM stream error: {}", short_msg(msg, 140)),
+                None => "Local LLM stream error".to_owned(),
+            }
         })
     } else if stream["rule"] == "finish_reason_length" {
-        Some(if is_local_llm {
+        Some(if is_colab_cli {
+            "Google Colab model hit output length limit".to_owned()
+        } else if is_local_llm {
             "Local LLM hit output length limit".to_owned()
         } else {
             format!("{connection}: response hit output length limit")
         })
     } else if stream["rule"] == "empty_local_response" {
-        Some("Local LLM returned an empty response".to_owned())
+        Some(if is_colab_cli {
+            "Google Colab returned an empty response".to_owned()
+        } else {
+            "Local LLM returned an empty response".to_owned()
+        })
     } else if stream["rule"] == "eof_unfinished_or_uncompleted" {
-        Some(if is_local_llm {
+        Some(if is_colab_cli {
+            "Google Colab bridge closed stream before completing response (VM or tunnel may have disconnected)"
+                .to_owned()
+        } else if is_local_llm {
             "Local LLM closed stream before completing response".to_owned()
         } else {
             format!("{connection}: stream ended before completing response")
@@ -210,18 +232,36 @@ fn failed_attempt(db: &Connection, call: &str, digest: &str) -> neural::Result<V
             || lower_msg.contains("loading")
             || http["error_type"] == "unavailable_error";
         Some(match status {
+            503 if is_colab_cli && loading_model => {
+                "Google Colab server is still loading model (HTTP 503)".to_owned()
+            }
             503 if is_local_llm && loading_model => {
                 "Local LLM server is still loading model (HTTP 503)".to_owned()
             }
+            502 | 503 | 504 if is_colab_cli => {
+                format!(
+                    "Google Colab tunnel or runtime unavailable (HTTP {status}) — check Colab status in Connection Settings"
+                )
+            }
+            401 | 403 if is_colab_cli => {
+                format!(
+                    "Google Colab bridge authentication failed (HTTP {status}) — reconnect Google Colab in Connection Settings"
+                )
+            }
             400 if context_limit => {
-                if is_local_llm {
+                if is_colab_cli {
+                    "Google Colab context limit exceeded (HTTP 400)".to_owned()
+                } else if is_local_llm {
                     "Local LLM context limit exceeded (HTTP 400)".to_owned()
                 } else {
                     format!("{connection}: context limit exceeded (HTTP 400)")
                 }
             }
             404 if http_msg.is_none() => {
-                if is_local_llm {
+                if is_colab_cli {
+                    "Google Colab model or endpoint not found (HTTP 404) — verify active model in Connection Settings"
+                        .to_owned()
+                } else if is_local_llm {
                     "Local LLM model or endpoint not found (HTTP 404)".to_owned()
                 } else {
                     format!("{connection}: model or endpoint not found (HTTP 404)")
@@ -242,7 +282,20 @@ fn failed_attempt(db: &Connection, call: &str, digest: &str) -> neural::Result<V
         let conn_reset = net_has_io_kind("ConnectionReset")
             || net_has_io_kind("BrokenPipe")
             || net_has_io_kind("UnexpectedEof");
-        Some(if is_local_llm {
+        Some(if is_colab_cli {
+            if is_connect || conn_refused {
+                "Google Colab bridge unreachable (connection refused) — start or reconnect Google Colab in Connection Settings"
+                    .to_owned()
+            } else if is_timeout || timed_out_io {
+                "Google Colab timed out waiting for response (remote VM load, prompt prefill, or bridge stall)"
+                    .to_owned()
+            } else if conn_reset || is_body || stage == "reading_response_body" {
+                "Google Colab bridge connection dropped while reading response stream (Colab VM or tunnel disconnected)"
+                    .to_owned()
+            } else {
+                "Google Colab network error while contacting local loopback bridge".to_owned()
+            }
+        } else if is_local_llm {
             if is_connect || conn_refused {
                 "Local LLM server unreachable (connection refused) — start it in Connection Settings"
                     .to_owned()

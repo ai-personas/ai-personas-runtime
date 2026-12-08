@@ -20,6 +20,44 @@ pub(super) enum Route {
         config: crate::local_llm::WorkspaceLocalLlmConfig,
         model: Option<String>,
     },
+    ColabCli {
+        endpoint_base: String,
+        accelerator: crate::colab_cli::accelerators::ColabAccelerator,
+        high_mem: bool,
+        engine: crate::colab_cli::accelerators::ColabServingEngine,
+        auth_mode: crate::colab_cli::accelerators::ColabAuthMode,
+        session_name: Option<String>,
+        colab_binary: Option<String>,
+        hf_repo: Option<String>,
+        hf_file: Option<String>,
+        auto_stop_on_exit: bool,
+        model: Option<String>,
+    },
+}
+
+fn validate_ollama_model_tag(tag: &str) -> std::result::Result<(), String> {
+    let trimmed = tag.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.starts_with('-')
+        || trimmed.starts_with('.')
+        || trimmed.starts_with('/')
+        || trimmed.ends_with('/')
+        || trimmed.starts_with(':')
+        || trimmed.ends_with(':')
+        || trimmed.contains("..")
+        || trimmed.contains("//")
+        || trimmed.contains("::")
+        || trimmed.split('/').any(|s| s.is_empty() || s == "." || s == "..")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':'))
+    {
+        return Err(format!(
+            "Invalid Ollama model tag '{tag}'. Expected an Ollama tag (e.g. qwen2.5:7b) or Hugging Face owner/repo."
+        ));
+    }
+    Ok(())
 }
 
 fn is_hf_model_slug(model: &str) -> bool {
@@ -35,28 +73,46 @@ fn looks_like_cloud_model_slug(model: &str) -> bool {
     if is_hf_model_slug(trimmed) {
         return false;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    lower.starts_with("gpt-")
-        || lower.starts_with("chatgpt-")
-        || lower.starts_with("codex-")
-        || lower == "o1"
-        || lower.starts_with("o1-")
-        || lower == "o3"
-        || lower.starts_with("o3-")
-        || lower == "o4"
-        || lower.starts_with("o4-")
-        || lower.starts_with("claude-")
-        || lower.starts_with("gemini-")
-        || lower.starts_with("openai/")
-        || lower.starts_with("anthropic/")
-        || lower.starts_with("google/")
-        || lower.starts_with("deepseek/")
-        || lower.starts_with("x-ai/")
-        || lower.starts_with("mistralai/")
-        || lower.starts_with("meta-llama/")
-        || lower.starts_with("qwen/")
-        || lower.starts_with("cohere/")
-        || lower.starts_with("openrouter/")
+    if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        return false;
+    }
+    let base = trimmed.split(':').next().unwrap_or(trimmed);
+    if base.ends_with(".gguf")
+        || base.ends_with("-gguf")
+        || base.ends_with("_gguf")
+        || base.ends_with("-awq")
+        || base.ends_with("_awq")
+        || base.ends_with("-gptq")
+        || base.ends_with("_gptq")
+        || base.ends_with("-fp8")
+        || base.ends_with("_fp8")
+        || base.ends_with("-bnb")
+        || base.ends_with("_bnb")
+        || base.contains("-bnb-")
+    {
+        return false;
+    }
+    trimmed.starts_with("gpt-")
+        || trimmed.starts_with("chatgpt-")
+        || trimmed.starts_with("codex-")
+        || trimmed == "o1"
+        || trimmed.starts_with("o1-")
+        || trimmed == "o3"
+        || trimmed.starts_with("o3-")
+        || trimmed == "o4"
+        || trimmed.starts_with("o4-")
+        || trimmed.starts_with("claude-")
+        || trimmed.starts_with("gemini-")
+        || trimmed.starts_with("openai/")
+        || trimmed.starts_with("anthropic/")
+        || trimmed.starts_with("google/")
+        || trimmed.starts_with("deepseek/")
+        || trimmed.starts_with("x-ai/")
+        || trimmed.starts_with("mistralai/")
+        || trimmed.starts_with("meta-llama/")
+        || trimmed.starts_with("qwen/")
+        || trimmed.starts_with("cohere/")
+        || trimmed.starts_with("openrouter/")
 }
 
 fn default_cloud_model(mode: AccessMode) -> Option<&'static str> {
@@ -78,15 +134,20 @@ fn resolve_target_model<'a>(
         return explicit;
     }
     let trimmed = current_model.trim();
-    if target_mode == AccessMode::LocalLlm {
+    if matches!(target_mode, AccessMode::LocalLlm | AccessMode::ColabCli) {
         if let Some(live) = live_local_model {
-            if previous_mode != AccessMode::LocalLlm || looks_like_cloud_model_slug(trimmed) {
+            if previous_mode != target_mode || looks_like_cloud_model_slug(trimmed) {
                 return live;
             }
         }
         return trimmed;
     }
     if previous_mode == AccessMode::LocalLlm && (trimmed.is_empty() || is_hf_model_slug(trimmed)) {
+        if let Some(default_model) = default_cloud_model(target_mode) {
+            return default_model;
+        }
+    }
+    if previous_mode == AccessMode::ColabCli {
         if let Some(default_model) = default_cloud_model(target_mode) {
             return default_model;
         }
@@ -103,7 +164,7 @@ fn resolve_target_effort<'a>(
         return explicit;
     }
     match target_mode {
-        AccessMode::LocalLlm => "default",
+        AccessMode::LocalLlm | AccessMode::ColabCli => "default",
         AccessMode::ChatgptOAuth => {
             let trimmed = current_effort.trim();
             if trimmed.is_empty() || trimmed == "default" {
@@ -217,7 +278,7 @@ fn bind_locked(
     // its route and account-bound settings, never key bytes or an OAuth bearer.
     let mut route_override_model: Option<String> = None;
     let mut live_local_model: Option<String> = None;
-    let (name, auth_route, key_file, openrouter_file, local_llm, bound) = match route {
+    let (name, auth_route, key_file, openrouter_file, local_llm, colab_cli, bound) = match route {
         Route::Codex(route) => {
             let route = route.canonical()?;
             let selected_model = resolve_target_model(
@@ -230,7 +291,7 @@ fn bind_locked(
             let selected_effort =
                 resolve_target_effort(AccessMode::ChatgptOAuth, effort, first_ov_effort);
             let bound = route.settings(selected_model, selected_effort)?;
-            ("codex_oauth", Some(route), None, None, None, bound)
+            ("codex_oauth", Some(route), None, None, None, None, bound)
         }
         Route::PlatformKeyFile(path) => {
             let path = platform_key::canonical(&path, &cfg.working_directory)?;
@@ -244,7 +305,15 @@ fn bind_locked(
             let selected_effort =
                 resolve_target_effort(AccessMode::PlatformApiKey, effort, first_ov_effort);
             let bound = platform_key::settings(&path, selected_model, selected_effort)?;
-            ("platform_key_file", None, Some(path), None, None, bound)
+            (
+                "platform_key_file",
+                None,
+                Some(path),
+                None,
+                None,
+                None,
+                bound,
+            )
         }
         Route::OpenRouterKeyFile(path) => {
             let path = platform_key::canonical(&path, &cfg.working_directory)?;
@@ -263,7 +332,15 @@ fn bind_locked(
                 selected_model,
                 selected_effort,
             )?;
-            ("openrouter_key_file", None, None, Some(path), None, bound)
+            (
+                "openrouter_key_file",
+                None,
+                None,
+                Some(path),
+                None,
+                None,
+                bound,
+            )
         }
         Route::LocalLlm { mut config, model: chosen_model } => {
             config.normalize();
@@ -296,13 +373,107 @@ fn bind_locked(
                 selected_model,
                 selected_effort,
             )?;
-            ("local_llm", None, None, None, Some(config), bound)
+            ("local_llm", None, None, None, Some(config), None, bound)
+        }
+        Route::ColabCli {
+            endpoint_base,
+            accelerator,
+            high_mem,
+            engine,
+            auth_mode,
+            session_name,
+            colab_binary,
+            hf_repo,
+            hf_file,
+            auto_stop_on_exit,
+            model: chosen_model,
+        } => {
+            let mut config = crate::colab_cli::WorkspaceColabConfig {
+                endpoint_base,
+                accelerator,
+                high_mem: high_mem && accelerator.supports_high_mem(),
+                engine,
+                auth_mode,
+                session_name,
+                colab_binary,
+                hf_repo,
+                hf_file,
+                auto_stop_on_exit,
+            };
+            config.normalize();
+            config.endpoint_base =
+                crate::colab_cli::normalize_colab_endpoint_base(&config.endpoint_base)
+                    .map_err(failure)?;
+            if !config.engine.supports_accelerator(config.accelerator) {
+                return Err(failure(format!(
+                    "Serving engine '{}' does not support Google Colab {}.",
+                    config.engine.label(),
+                    config.accelerator.display_label(config.high_mem)
+                )));
+            }
+            if let Some(session) = config.session_name.as_deref() {
+                crate::colab_cli::cli_bridge::validate_session_name(session).map_err(failure)?;
+            }
+            if config.hf_file.is_some() && config.hf_repo.is_none() {
+                return Err(failure(
+                    "Supply the Hugging Face repository together with the `.gguf` file.",
+                ));
+            }
+            if let Some(repo) = config.hf_repo.as_deref() {
+                if config.engine == crate::colab_cli::accelerators::ColabServingEngine::Ollama {
+                    validate_ollama_model_tag(repo).map_err(failure)?;
+                } else {
+                    crate::local_llm::validate_hf_repo(repo).map_err(failure)?;
+                }
+            }
+            if let Some(file) = config.hf_file.as_deref() {
+                crate::local_llm::catalog::validate_hf_file(file).map_err(failure)?;
+            }
+            route_override_model = chosen_model
+                .map(|m| m.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            if route_override_model.is_none() {
+                live_local_model = crate::colab_cli::runtime::load_live_colab_state()
+                    .filter(|s| {
+                        crate::colab_cli::runtime::endpoint_matches_managed(
+                            s,
+                            &config.endpoint_base,
+                        )
+                    })
+                    .map(|s| s.model_id)
+                    .map(|m| m.trim().to_owned())
+                    .filter(|m| !m.is_empty())
+                    .or_else(|| {
+                        config
+                            .hf_repo
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                    });
+            }
+            let selected_model = resolve_target_model(
+                AccessMode::ColabCli,
+                first_mode,
+                model,
+                first_ov_model.or(route_override_model.as_deref()),
+                live_local_model.as_deref(),
+            );
+            let selected_effort =
+                resolve_target_effort(AccessMode::ColabCli, effort, first_ov_effort);
+            let bound = crate::provider::DirectSettings::colab_cli(
+                &config.endpoint_base,
+                selected_model,
+                selected_effort,
+            )?;
+            ("colab_cli", None, None, None, None, Some(config), bound)
         }
     };
     let same_config = cfg.auth_route == auth_route
         && cfg.platform_key_file == key_file
         && cfg.openrouter_key_file == openrouter_file
-        && cfg.local_llm == local_llm;
+        && cfg.local_llm == local_llm
+        && cfg.colab_cli == colab_cli;
     let same_local_endpoint = match (&cfg.local_llm, &local_llm) {
         (Some(prev), Some(next)) => {
             crate::local_llm::normalize_loopback_endpoint_base(&prev.endpoint_base)
@@ -314,14 +485,27 @@ fn bind_locked(
         (None, None) => true,
         _ => false,
     };
+    let same_colab_endpoint = match (&cfg.colab_cli, &colab_cli) {
+        (Some(prev), Some(next)) => {
+            crate::colab_cli::normalize_colab_endpoint_base(&prev.endpoint_base)
+                .ok()
+                .as_deref()
+                == Some(next.endpoint_base.as_str())
+                || prev.endpoint_base == next.endpoint_base
+        }
+        (None, None) => true,
+        _ => false,
+    };
     let same_provider_route = cfg.auth_route == auth_route
         && cfg.platform_key_file == key_file
         && cfg.openrouter_key_file == openrouter_file
-        && same_local_endpoint;
+        && same_local_endpoint
+        && same_colab_endpoint;
     cfg.auth_route = auth_route;
     cfg.platform_key_file = key_file;
     cfg.openrouter_key_file = openrouter_file;
     cfg.local_llm = local_llm;
+    cfg.colab_cli = colab_cli;
     store.transaction(|db| {
         settled(db)?;
         let personas = store::list(db, "persona")?;

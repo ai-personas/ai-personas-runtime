@@ -3228,12 +3228,12 @@ fn persona(
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(6.0_f32, 2.0_f32);
                     if !route.is_empty() {
-                        let route_tone = if route == "Local LLM" {
-                            theme::GREEN
-                        } else {
-                            TEAL
+                        let (route_label, route_tone) = match route {
+                            "Local LLM" => ("Local LLM", theme::GREEN),
+                            "Google Colab CLI" | "Google Colab" => ("Google Colab", p.blue),
+                            other => (other, TEAL),
                         };
-                        mono_badge(ui, route, route_tone);
+                        mono_badge(ui, route_label, route_tone);
                     }
                     if !model_id.is_empty() {
                         ui.add(

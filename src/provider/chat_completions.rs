@@ -648,13 +648,8 @@ fn classify_local_error(
 
     let is_context_overflow = raw_type == Some("exceed_context_size_error")
         || raw_code == Some("context_length_exceeded")
-        || raw_msg.is_some_and(|m| {
-            let lower = m.to_ascii_lowercase();
-            lower.contains("exceeds the available context size")
-                || lower.contains("context_length_exceeded")
-                || lower.contains("context length exceeded")
-                || lower.contains("maximum context length")
-        });
+        || raw_code == Some("exceed_context_size_error")
+        || raw_msg.is_some_and(http_error::is_context_length_exceeded_message);
     if is_context_overflow {
         return (
             Some("invalid_request_error"),
@@ -664,8 +659,30 @@ fn classify_local_error(
         );
     }
 
-    let (error_type, error_type_sha256) = match raw_type {
-        Some("unavailable_error") => (Some("service_unavailable_error"), None),
+    let is_colab_quota_exhausted = raw_type == Some("compute_units_exhausted")
+        || raw_code == Some("compute_units_exhausted")
+        || raw_msg.is_some_and(http_error::is_colab_quota_exhausted_message);
+    if is_colab_quota_exhausted {
+        return (
+            Some("insufficient_quota"),
+            Some("insufficient_quota"),
+            None,
+            None,
+        );
+    }
+
+    let (mut error_type, mut error_type_sha256) = match raw_type {
+        Some(
+            "unavailable_error"
+            | "ServiceUnavailableError"
+            | "EngineDeadError"
+            | "runtime_disconnected"
+            | "colab_runtime_disconnected"
+            | "proxy_error",
+        ) => (Some("service_unavailable_error"), None),
+        Some("BadRequestError" | "bad_request_error") => (Some("invalid_request_error"), None),
+        Some("NotFoundError") => (Some("not_found_error"), None),
+        Some("InternalServerError") => (Some("server_error"), None),
         Some(t) => match LOCAL_ERROR_TYPES.iter().copied().find(|l| *l == t) {
             Some(label) => (Some(label), None),
             None => (Some("unrecognized"), Some(digest(t.as_bytes()))),
@@ -677,7 +694,7 @@ fn classify_local_error(
             Some(404) => (Some("not_found_error"), None),
             Some(413) => (Some("request_too_large"), None),
             Some(429) => (Some("rate_limit_error"), None),
-            Some(503) => (Some("service_unavailable_error"), None),
+            Some(502 | 503) => (Some("service_unavailable_error"), None),
             Some(500..=599) => (Some("server_error"), None),
             _ => (Some("unrecognized"), None),
         },
@@ -690,6 +707,22 @@ fn classify_local_error(
         },
         None => (None, None),
     };
+
+    if error_code != Some("insufficient_quota") && error_type != Some("insufficient_quota") {
+        if raw_msg.is_some_and(http_error::is_colab_auth_error_message) {
+            error_type = Some("authentication_error");
+            error_type_sha256 = None;
+        } else if raw_msg.is_some_and(http_error::is_colab_permission_error_message) {
+            error_type = Some("permission_error");
+            error_type_sha256 = None;
+        } else if error_type != Some("authentication_error")
+            && error_type != Some("permission_error")
+            && raw_msg.is_some_and(http_error::is_colab_runtime_disconnected_message)
+        {
+            error_type = Some("service_unavailable_error");
+            error_type_sha256 = None;
+        }
+    }
 
     (error_type, error_code, error_type_sha256, error_code_sha256)
 }

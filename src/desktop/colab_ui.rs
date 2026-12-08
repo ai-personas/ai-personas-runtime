@@ -1,0 +1,3731 @@
+//! Shared Persona Studio UI component for Google Colab CLI provider setup:
+//! asynchronous Colab CLI & Google OAuth2/ADC authentication + live Compute Units
+//! telemetry, GPU/TPU/CPU hardware & serving-engine selector, live SSH tunnel /
+//! kernel-proxy status strip, accelerator-ranked Hugging Face GGUF & TPU/vLLM
+//! model picker with live HF Hub search, 4-stage live provisioning stepper,
+//! structured Colab error diagnostics, and collapsible advanced runtime settings.
+use super::{design, theme};
+use ai_personas::{
+    colab_cli::{
+        self,
+        accelerators::{
+            self, ColabAccelerator, ColabAuthMode, ColabPresetModel, ColabServingEngine,
+        },
+        cli_bridge::{
+            self, ColabAuthStatus, ColabLoginPrompt, ColabLoginSession, ColabSessionEntry,
+            ColabUsageInfo,
+        },
+        runtime::{
+            self, ColabProgress, ColabServerStatus, ColabStartRequest, ManagedColabState,
+        },
+        WorkspaceColabConfig, DEFAULT_COLAB_CLI_PORT, DEFAULT_COLAB_SESSION_NAME,
+    },
+    local_llm::{self, ExecutionFit, LocalModelSpec, RankedLocalModel},
+};
+use eframe::egui::{self, Align, Color32, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
+use std::{
+    collections::BTreeSet,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender},
+        Arc,
+    },
+};
+
+const MAX_EXTRA_MODELS: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SortMode {
+    Recommended,
+    FastestTokS,
+    HighestQuality,
+    Smallest,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HardwareChoice {
+    accelerator: ColabAccelerator,
+    high_mem: bool,
+    label: &'static str,
+}
+
+const HARDWARE_CHOICES: [HardwareChoice; 9] = [
+    HardwareChoice {
+        accelerator: ColabAccelerator::T4,
+        high_mem: false,
+        label: "T4 (16G)",
+    },
+    HardwareChoice {
+        accelerator: ColabAccelerator::L4,
+        high_mem: false,
+        label: "L4 (24G)",
+    },
+    HardwareChoice {
+        accelerator: ColabAccelerator::G4,
+        high_mem: false,
+        label: "G4 (96G)",
+    },
+    HardwareChoice {
+        accelerator: ColabAccelerator::A100,
+        high_mem: false,
+        label: "A100 (40G)",
+    },
+    HardwareChoice {
+        accelerator: ColabAccelerator::A100,
+        high_mem: true,
+        label: "A100 (80G High-RAM)",
+    },
+    HardwareChoice {
+        accelerator: ColabAccelerator::H100,
+        high_mem: false,
+        label: "H100 (80G)",
+    },
+    HardwareChoice {
+        accelerator: ColabAccelerator::TpuV5e1,
+        high_mem: false,
+        label: "TPU v5e1 (16G)",
+    },
+    HardwareChoice {
+        accelerator: ColabAccelerator::TpuV6e1,
+        high_mem: false,
+        label: "TPU v6e1 (32G)",
+    },
+    HardwareChoice {
+        accelerator: ColabAccelerator::Cpu,
+        high_mem: false,
+        label: "CPU",
+    },
+];
+
+enum LoginWorkerCmd {
+    SubmitCode(String),
+    Cancel,
+}
+
+enum WorkerMsg {
+    Hydrated {
+        seq: u64,
+        auth_seq: u64,
+        auth: ColabAuthStatus,
+        usage: Option<ColabUsageInfo>,
+        sessions: Vec<ColabSessionEntry>,
+        detected_binary: Option<PathBuf>,
+        status: ColabServerStatus,
+        live_state: Option<ManagedColabState>,
+    },
+    AuthRefreshed {
+        seq: u64,
+        auth: ColabAuthStatus,
+        usage: Option<ColabUsageInfo>,
+        sessions: Vec<ColabSessionEntry>,
+        detected_binary: Option<PathBuf>,
+    },
+    Probed {
+        seq: u64,
+        status: ColabServerStatus,
+        live_state: Option<ManagedColabState>,
+    },
+    CliInstalled(Result<PathBuf, String>),
+    LoginPromptReady {
+        seq: u64,
+        prompt: ColabLoginPrompt,
+    },
+    LoginPromptFailed {
+        seq: u64,
+        error: String,
+    },
+    LoginFinished {
+        seq: u64,
+        result: Result<ColabAuthStatus, String>,
+    },
+    SearchFinished(String, Result<Vec<LocalModelSpec>, String>),
+    StartProgress(ColabProgress),
+    StartFinished(Result<ManagedColabState, String>),
+    StopFinished(Result<String, String>),
+}
+
+pub struct ColabPanel {
+    auth_status: Option<ColabAuthStatus>,
+    usage_info: Option<ColabUsageInfo>,
+    sessions: Vec<ColabSessionEntry>,
+    detected_binary: Option<PathBuf>,
+    server_status: Option<ColabServerStatus>,
+    cached_live_state: Option<ManagedColabState>,
+
+    accelerator: ColabAccelerator,
+    high_mem: bool,
+    engine: ColabServingEngine,
+    auth_mode: ColabAuthMode,
+    endpoint_base: String,
+    session_name: String,
+    colab_binary: String,
+    auto_stop_on_exit: bool,
+
+    selected_model_id: String,
+    selected_hf_repo: Option<String>,
+    selected_hf_file: Option<String>,
+    custom_model_input: String,
+
+    curated_presets: Vec<ColabPresetModel>,
+    ranked: Vec<RankedLocalModel>,
+    extra_models: Vec<LocalModelSpec>,
+    search_query: String,
+    last_search_query: String,
+    last_search_ids: BTreeSet<String>,
+    sort_mode: SortMode,
+    runnable_only: bool,
+
+    login_prompt: Option<ColabLoginPrompt>,
+    login_code_input: String,
+    login_cmd_tx: Option<Sender<LoginWorkerCmd>>,
+    busy_login_start: bool,
+    busy_login_submit: bool,
+
+    busy_auth: bool,
+    busy_installing: bool,
+    busy_searching: bool,
+    busy_starting: bool,
+    busy_stopping: bool,
+
+    progress: Option<ColabProgress>,
+    notice: Option<String>,
+    error: Option<String>,
+
+    hydrate_started: bool,
+    auth_needs_refresh: bool,
+    probed_once: bool,
+    workspace_cfg_applied: bool,
+    user_edited: bool,
+    auth_seq: u64,
+    probe_seq: u64,
+    login_seq: u64,
+
+    cancel: Arc<AtomicBool>,
+    tx: Sender<WorkerMsg>,
+    rx: Receiver<WorkerMsg>,
+}
+
+impl Drop for ColabPanel {
+    fn drop(&mut self) {
+        self.cancel_start();
+        self.cancel_login();
+    }
+}
+
+impl ColabPanel {
+    /// Zero-subprocess constructor: never blocks startup on CLI or HTTP probes.
+    /// Auth, Compute Units, remote sessions, and loopback bridge status hydrate
+    /// asynchronously on the first `poll(ctx)` call.
+    pub fn new() -> Self {
+        let accelerator = ColabAccelerator::default();
+        let high_mem = false;
+        let curated_presets = accelerators::curated_tpu_vllm_models();
+        let ranked =
+            accelerators::rank_models_for_colab_with_running(accelerator, high_mem, &[], None);
+        let (tx, rx) = mpsc::channel();
+        let mut panel = Self {
+            auth_status: None,
+            usage_info: None,
+            sessions: Vec::new(),
+            detected_binary: None,
+            server_status: None,
+            cached_live_state: None,
+            accelerator,
+            high_mem,
+            engine: ColabServingEngine::Auto,
+            auth_mode: ColabAuthMode::OAuth2,
+            endpoint_base: runtime::default_endpoint_base(DEFAULT_COLAB_CLI_PORT),
+            session_name: DEFAULT_COLAB_SESSION_NAME.to_owned(),
+            colab_binary: String::new(),
+            auto_stop_on_exit: true,
+            selected_model_id: String::new(),
+            selected_hf_repo: None,
+            selected_hf_file: None,
+            custom_model_input: String::new(),
+            curated_presets,
+            ranked,
+            extra_models: Vec::new(),
+            search_query: String::new(),
+            last_search_query: String::new(),
+            last_search_ids: BTreeSet::new(),
+            sort_mode: SortMode::Recommended,
+            runnable_only: false,
+            login_prompt: None,
+            login_code_input: String::new(),
+            login_cmd_tx: None,
+            busy_login_start: false,
+            busy_login_submit: false,
+            busy_auth: false,
+            busy_installing: false,
+            busy_searching: false,
+            busy_starting: false,
+            busy_stopping: false,
+            progress: None,
+            notice: None,
+            error: None,
+            hydrate_started: false,
+            auth_needs_refresh: false,
+            probed_once: false,
+            workspace_cfg_applied: false,
+            user_edited: false,
+            auth_seq: 0,
+            probe_seq: 0,
+            login_seq: 0,
+            cancel: Arc::new(AtomicBool::new(false)),
+            tx,
+            rx,
+        };
+        panel.pick_default_model_for_accelerator();
+        panel
+    }
+
+    pub fn apply_workspace_config(
+        &mut self,
+        cfg: &WorkspaceColabConfig,
+        active_model: Option<&str>,
+    ) {
+        self.workspace_cfg_applied = true;
+        let endpoint = cfg.endpoint_base.trim();
+        self.endpoint_base = if endpoint.is_empty() {
+            runtime::default_endpoint_base(DEFAULT_COLAB_CLI_PORT)
+        } else {
+            endpoint.to_owned()
+        };
+        self.accelerator = cfg.accelerator;
+        self.high_mem = cfg.high_mem && cfg.accelerator.supports_high_mem();
+        self.engine = if cfg.engine.supports_accelerator(self.accelerator) {
+            cfg.engine
+        } else {
+            ColabServingEngine::Auto
+        };
+        self.auth_mode = cfg.auth_mode;
+        self.session_name = cfg.effective_session_name().to_owned();
+        self.colab_binary = cfg
+            .colab_binary
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        self.auto_stop_on_exit = cfg.auto_stop_on_exit;
+
+        self.rebuild_ranked();
+
+        let active_trimmed = active_model.map(str::trim).filter(|s| !s.is_empty());
+        let cfg_repo = cfg
+            .hf_repo
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && local_llm::validate_hf_repo(s).is_ok());
+        let cfg_file = cfg
+            .hf_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        match cfg_repo {
+            None => {
+                self.selected_hf_repo = None;
+                self.selected_hf_file = None;
+                self.selected_model_id = active_trimmed.unwrap_or("").to_owned();
+                self.custom_model_input = self.selected_model_id.clone();
+            }
+            Some(repo) => {
+                let matched_preset = self
+                    .curated_presets
+                    .iter()
+                    .find(|m| {
+                        active_trimmed.is_some_and(|id| m.model_id == id)
+                            && m.hf_repo.eq_ignore_ascii_case(repo)
+                            && cfg_file == m.hf_file.as_deref()
+                    })
+                    .or_else(|| {
+                        self.curated_presets.iter().find(|m| {
+                            m.hf_repo.eq_ignore_ascii_case(repo)
+                                && cfg_file == m.hf_file.as_deref()
+                        })
+                    })
+                    .cloned();
+
+                if let Some(preset) = matched_preset {
+                    self.selected_model_id = preset.model_id;
+                    self.selected_hf_repo = Some(preset.hf_repo);
+                    self.selected_hf_file = preset.hf_file;
+                    self.custom_model_input.clear();
+                } else {
+                    let matched_gguf = self
+                        .ranked
+                        .iter()
+                        .find(|m| {
+                            active_trimmed.is_some_and(|id| m.spec.model_id == id)
+                                && m.spec.hf_repo.eq_ignore_ascii_case(repo)
+                                && cfg_file.is_none_or(|f| m.spec.hf_file == f)
+                        })
+                        .or_else(|| {
+                            self.ranked.iter().find(|m| {
+                                m.spec.hf_repo.eq_ignore_ascii_case(repo)
+                                    && cfg_file.is_none_or(|f| m.spec.hf_file == f)
+                            })
+                        })
+                        .map(|m| m.spec.clone());
+
+                    if let Some(spec) = matched_gguf {
+                        self.selected_model_id = spec.model_id;
+                        self.selected_hf_repo = Some(spec.hf_repo);
+                        self.selected_hf_file = Some(spec.hf_file);
+                        self.custom_model_input.clear();
+                    } else if let Some(file) = cfg_file {
+                        let spec = LocalModelSpec::custom_hf(
+                            active_trimmed,
+                            repo,
+                            file,
+                            "Configured Colab Hugging Face GGUF",
+                        );
+                        self.selected_model_id = spec.model_id.clone();
+                        self.selected_hf_repo = Some(repo.to_owned());
+                        self.selected_hf_file = Some(file.to_owned());
+                        self.custom_model_input.clear();
+                        if !self
+                            .extra_models
+                            .iter()
+                            .any(|e| e.model_id == spec.model_id)
+                        {
+                            self.extra_models.push(spec);
+                            self.cap_extra_models();
+                            self.rebuild_ranked();
+                        }
+                    } else {
+                        self.selected_hf_repo = Some(repo.to_owned());
+                        self.selected_hf_file = None;
+                        self.selected_model_id = active_trimmed.unwrap_or(repo).to_owned();
+                        self.custom_model_input = self.selected_model_id.clone();
+                    }
+                }
+            }
+        }
+
+        self.server_status = None;
+        self.probed_once = false;
+        self.probe_seq = self.probe_seq.wrapping_add(1);
+        if self.hydrate_started {
+            self.auth_needs_refresh = true;
+            self.auth_seq = self.auth_seq.wrapping_add(1);
+        }
+    }
+
+    fn managed_state_matches_target(
+        &self,
+        ms: &ManagedColabState,
+        hf_repo: Option<&str>,
+        hf_file: Option<&str>,
+    ) -> bool {
+        let desired_high_mem = self.high_mem && self.accelerator.supports_high_mem();
+        let desired_session = self.session_name().unwrap_or(DEFAULT_COLAB_SESSION_NAME);
+        ms.accelerator == self.accelerator
+            && ms.high_mem == desired_high_mem
+            && (self.engine == ColabServingEngine::Auto || ms.engine == self.engine)
+            && ms.auth_mode == self.auth_mode
+            && ms.colab_session_name == desired_session
+            && hf_repo.is_none_or(|r| ms.hf_repo.eq_ignore_ascii_case(r))
+            && hf_file.is_none_or(|f| {
+                ms.hf_file
+                    .as_deref()
+                    .is_some_and(|sf| sf.eq_ignore_ascii_case(f))
+            })
+    }
+
+    pub fn is_selected_running(&self) -> bool {
+        let selected = self.selected_model_id.trim();
+        if selected.is_empty() {
+            return false;
+        }
+        self.server_status.as_ref().is_some_and(|st| {
+            let model_matches = st.healthy
+                && (st.active_model.as_deref() == Some(selected)
+                    || st.served_models.iter().any(|m| m == selected));
+            if !model_matches {
+                return false;
+            }
+            if st.managed {
+                if let Some(ms) = st.managed_state.as_ref() {
+                    return self.managed_state_matches_target(ms, self.hf_repo(), self.hf_file());
+                }
+            }
+            true
+        })
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.busy_starting
+            || self.busy_stopping
+            || self.busy_installing
+            || self.busy_login_start
+            || self.busy_login_submit
+            || self.busy_searching
+    }
+
+    pub fn is_starting(&self) -> bool {
+        self.busy_starting
+    }
+
+    pub fn is_stopping(&self) -> bool {
+        self.busy_stopping
+    }
+
+    pub fn is_user_edited(&self) -> bool {
+        self.user_edited
+    }
+
+    pub fn has_error(&self) -> bool {
+        self.error.is_some()
+    }
+
+    pub fn is_signed_in(&self) -> bool {
+        self.auth_status
+            .as_ref()
+            .is_some_and(ColabAuthStatus::is_signed_in)
+    }
+
+    pub fn auth_probed(&self) -> bool {
+        self.auth_status.is_some()
+    }
+
+    pub fn cli_missing(&self) -> bool {
+        matches!(self.auth_status, Some(ColabAuthStatus::CliMissing { .. }))
+    }
+
+    pub fn selected_model_id(&self) -> &str {
+        self.selected_model_id.trim()
+    }
+
+    pub fn endpoint_base(&self) -> &str {
+        self.endpoint_base.trim()
+    }
+
+    pub fn accelerator(&self) -> ColabAccelerator {
+        self.accelerator
+    }
+
+    pub fn high_mem(&self) -> bool {
+        self.high_mem
+    }
+
+    pub fn engine(&self) -> ColabServingEngine {
+        self.engine
+    }
+
+    pub fn auth_mode(&self) -> ColabAuthMode {
+        self.auth_mode
+    }
+
+    pub fn session_name(&self) -> Option<&str> {
+        let s = self.session_name.trim();
+        (!s.is_empty()).then_some(s)
+    }
+
+    pub fn colab_binary(&self) -> Option<&str> {
+        let s = self.colab_binary.trim();
+        (!s.is_empty()).then_some(s)
+    }
+
+    pub fn colab_binary_raw(&self) -> &str {
+        self.colab_binary.as_str()
+    }
+
+    pub fn hf_repo(&self) -> Option<&str> {
+        self.selected_hf_repo
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn hf_file(&self) -> Option<&str> {
+        self.selected_hf_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn auto_stop_on_exit(&self) -> bool {
+        self.auto_stop_on_exit
+    }
+
+    pub fn set_selected_model_fallback(&mut self, model_id: &str) {
+        let trimmed = model_id.trim();
+        if !trimmed.is_empty() {
+            self.selected_model_id = trimmed.to_owned();
+            self.selected_hf_repo = None;
+            self.selected_hf_file = None;
+            self.custom_model_input = trimmed.to_owned();
+        }
+    }
+
+    pub fn reset_probe(&mut self) {
+        self.server_status = None;
+        self.probed_once = false;
+        self.probe_seq = self.probe_seq.wrapping_add(1);
+    }
+
+    pub fn selectable_models(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut push = |id: &str| {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+                out.push(trimmed.to_owned());
+            }
+        };
+
+        if let Some(st) = self.server_status.as_ref().filter(|s| s.healthy) {
+            if let Some(active) = st.active_model.as_deref() {
+                push(active);
+            }
+            for served in &st.served_models {
+                push(served);
+            }
+        }
+        push(&self.selected_model_id);
+        for preset in self.compatible_presets() {
+            push(&preset.model_id);
+        }
+        for m in &self.ranked {
+            if m.estimate.fit.runnable() {
+                push(&m.spec.model_id);
+            }
+        }
+        for m in &self.ranked {
+            if !m.estimate.fit.runnable() {
+                push(&m.spec.model_id);
+            }
+        }
+        out
+    }
+
+    fn compatible_presets(&self) -> Vec<&ColabPresetModel> {
+        self.curated_presets
+            .iter()
+            .filter(|p| {
+                if self.accelerator.is_tpu() {
+                    p.supports_tpu
+                } else if self.accelerator.is_gpu() {
+                    p.supports_gpu
+                } else {
+                    false
+                }
+            })
+            .collect()
+    }
+
+    fn rebuild_ranked(&mut self) {
+        let eff_high_mem = self.high_mem && self.accelerator.supports_high_mem();
+        let running_model_id = self
+            .cached_live_state
+            .as_ref()
+            .filter(|s| s.accelerator == self.accelerator && s.high_mem == eff_high_mem)
+            .map(|s| s.model_id.as_str());
+        self.ranked = accelerators::rank_models_for_colab_with_running(
+            self.accelerator,
+            self.high_mem,
+            &self.extra_models,
+            running_model_id,
+        );
+    }
+
+    fn pick_default_model_for_accelerator(&mut self) {
+        if self.accelerator.is_tpu() {
+            let mem = self.accelerator.accelerator_memory_gb(self.high_mem);
+            let pick = self
+                .curated_presets
+                .iter()
+                .find(|p| p.supports_tpu && p.min_memory_gb <= mem)
+                .or_else(|| self.curated_presets.iter().find(|p| p.supports_tpu))
+                .cloned();
+            if let Some(preset) = pick {
+                self.selected_model_id = preset.model_id;
+                self.selected_hf_repo = Some(preset.hf_repo);
+                self.selected_hf_file = preset.hf_file;
+                self.custom_model_input.clear();
+                return;
+            }
+        }
+        let pick = self
+            .ranked
+            .iter()
+            .find(|m| m.is_suggested_best)
+            .or_else(|| self.ranked.iter().find(|m| m.estimate.fit.runnable()))
+            .or_else(|| self.ranked.first())
+            .map(|m| m.spec.clone());
+        if let Some(spec) = pick {
+            self.selected_model_id = spec.model_id;
+            self.selected_hf_repo = Some(spec.hf_repo);
+            self.selected_hf_file = Some(spec.hf_file);
+            self.custom_model_input.clear();
+        }
+    }
+
+    fn select_gguf_spec(&mut self, spec: &LocalModelSpec, from_user: bool) {
+        self.selected_model_id = spec.model_id.clone();
+        self.selected_hf_repo = Some(spec.hf_repo.clone());
+        self.selected_hf_file = Some(spec.hf_file.clone());
+        self.custom_model_input.clear();
+        if from_user {
+            self.user_edited = true;
+        }
+    }
+
+    fn select_preset(&mut self, preset: &ColabPresetModel, from_user: bool) {
+        self.selected_model_id = preset.model_id.clone();
+        self.selected_hf_repo = Some(preset.hf_repo.clone());
+        self.selected_hf_file = preset.hf_file.clone();
+        self.custom_model_input.clear();
+        if self.engine != ColabServingEngine::Auto
+            && !self.engine.supports_accelerator(self.accelerator)
+        {
+            self.engine = ColabServingEngine::Auto;
+        }
+        if from_user {
+            self.user_edited = true;
+        }
+    }
+
+    fn select_served_model(&mut self, model_id: String, from_user: bool) {
+        if let Some(live) = self
+            .cached_live_state
+            .as_ref()
+            .filter(|s| s.model_id == model_id)
+        {
+            let valid_repo = Some(live.hf_repo.trim())
+                .filter(|r| !r.is_empty() && local_llm::validate_hf_repo(r).is_ok())
+                .map(ToOwned::to_owned);
+            self.selected_hf_file = valid_repo.as_ref().and_then(|_| {
+                live.hf_file
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|f| !f.is_empty())
+                    .map(ToOwned::to_owned)
+            });
+            self.selected_hf_repo = valid_repo;
+        } else {
+            self.selected_hf_repo = None;
+            self.selected_hf_file = None;
+        }
+        self.selected_model_id = model_id;
+        self.custom_model_input.clear();
+        if from_user {
+            self.user_edited = true;
+        }
+    }
+
+    fn select_custom_model(&mut self, raw: String) {
+        let trimmed = raw.trim().to_owned();
+        self.custom_model_input = raw;
+        self.selected_model_id = trimmed.clone();
+        if local_llm::validate_hf_repo(&trimmed).is_ok() {
+            self.selected_hf_repo = Some(trimmed);
+            self.selected_hf_file = None;
+        } else {
+            self.selected_hf_repo = None;
+            self.selected_hf_file = None;
+        }
+        self.user_edited = true;
+    }
+
+    fn on_accelerator_changed(&mut self, accel: ColabAccelerator, high_mem: bool) {
+        self.accelerator = accel;
+        self.high_mem = high_mem && accel.supports_high_mem();
+        if !self.engine.supports_accelerator(self.accelerator) {
+            self.engine = ColabServingEngine::Auto;
+        }
+        self.user_edited = true;
+        self.rebuild_ranked();
+        let has_custom_input = !self.custom_model_input.trim().is_empty();
+        if self.accelerator.is_tpu() {
+            let current_ok = self
+                .curated_presets
+                .iter()
+                .any(|p| p.supports_tpu && p.model_id == self.selected_model_id)
+                || has_custom_input;
+            if !current_ok {
+                self.pick_default_model_for_accelerator();
+            }
+        } else if self.accelerator.is_cpu() {
+            let is_curated_preset = self
+                .curated_presets
+                .iter()
+                .any(|p| p.model_id == self.selected_model_id);
+            if self.selected_hf_file.is_none() && is_curated_preset && !has_custom_input {
+                self.pick_default_model_for_accelerator();
+            }
+        } else if self.accelerator.is_gpu() {
+            let is_unsupported_preset = self
+                .curated_presets
+                .iter()
+                .any(|p| !p.supports_gpu && p.model_id == self.selected_model_id);
+            if is_unsupported_preset && !has_custom_input {
+                self.pick_default_model_for_accelerator();
+            }
+        }
+    }
+
+    fn start_background_hydration(&mut self, ctx: &egui::Context) {
+        if self.hydrate_started {
+            return;
+        }
+        self.hydrate_started = true;
+        self.probed_once = true;
+        self.busy_auth = true;
+        self.probe_seq = self.probe_seq.wrapping_add(1);
+        self.auth_seq = self.auth_seq.wrapping_add(1);
+        let seq = self.probe_seq;
+        let auth_seq = self.auth_seq;
+        let requested_endpoint = self.endpoint_base.clone();
+        let keep_endpoint = self.workspace_cfg_applied || self.user_edited;
+        let auth_mode = self.auth_mode;
+        let bin_override = self.colab_binary().map(str::to_owned);
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+
+        std::thread::spawn(move || {
+            let detected_binary = cli_bridge::find_colab_binary(bin_override.as_deref());
+            let auth = cli_bridge::probe_auth(bin_override.as_deref(), auth_mode);
+            let (usage, sessions) = if auth.is_signed_in() {
+                let u = cli_bridge::probe_usage(bin_override.as_deref(), auth_mode).ok();
+                let cfg_path = colab_cli::sessions_config_path();
+                let s = cli_bridge::list_sessions(
+                    bin_override.as_deref(),
+                    auth_mode,
+                    cfg_path.as_deref(),
+                )
+                .unwrap_or_default();
+                (u, s)
+            } else {
+                (None, Vec::new())
+            };
+            let live_state = runtime::load_live_colab_state();
+            let probe_target = if keep_endpoint {
+                requested_endpoint
+            } else {
+                live_state
+                    .as_ref()
+                    .map(|s| s.endpoint_base.clone())
+                    .unwrap_or(requested_endpoint)
+            };
+            let status = runtime::probe_colab_server_blocking(&probe_target);
+            let final_live = status.managed_state.clone().or(live_state);
+            let _ = tx.send(WorkerMsg::Hydrated {
+                seq,
+                auth_seq,
+                auth,
+                usage,
+                sessions,
+                detected_binary,
+                status,
+                live_state: final_live,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn trigger_refresh_all(&mut self, ctx: &egui::Context) {
+        self.trigger_auth_refresh(ctx);
+        self.trigger_probe(ctx);
+    }
+
+    pub fn trigger_auth_refresh(&mut self, ctx: &egui::Context) {
+        self.busy_auth = true;
+        self.auth_seq = self.auth_seq.wrapping_add(1);
+        let seq = self.auth_seq;
+        let auth_mode = self.auth_mode;
+        let bin_override = self.colab_binary().map(str::to_owned);
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let detected_binary = cli_bridge::find_colab_binary(bin_override.as_deref());
+            let auth = cli_bridge::probe_auth(bin_override.as_deref(), auth_mode);
+            let (usage, sessions) = if auth.is_signed_in() {
+                let u = cli_bridge::probe_usage(bin_override.as_deref(), auth_mode).ok();
+                let cfg_path = colab_cli::sessions_config_path();
+                let s = cli_bridge::list_sessions(
+                    bin_override.as_deref(),
+                    auth_mode,
+                    cfg_path.as_deref(),
+                )
+                .unwrap_or_default();
+                (u, s)
+            } else {
+                (None, Vec::new())
+            };
+            let _ = tx.send(WorkerMsg::AuthRefreshed {
+                seq,
+                auth,
+                usage,
+                sessions,
+                detected_binary,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn trigger_probe(&mut self, ctx: &egui::Context) {
+        self.probed_once = true;
+        self.probe_seq = self.probe_seq.wrapping_add(1);
+        let seq = self.probe_seq;
+        let endpoint = self.endpoint_base.clone();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let status = runtime::probe_colab_server_blocking(&endpoint);
+            let live_state = status
+                .managed_state
+                .clone()
+                .or_else(runtime::load_live_colab_state);
+            let _ = tx.send(WorkerMsg::Probed {
+                seq,
+                status,
+                live_state,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn trigger_install_cli(&mut self, ctx: &egui::Context) {
+        if self.busy_installing {
+            return;
+        }
+        self.busy_installing = true;
+        self.error = None;
+        self.notice = Some("Installing Google Colab CLI via uv…".into());
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let res = cli_bridge::install_colab_cli_via_uv();
+            let _ = tx.send(WorkerMsg::CliInstalled(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn trigger_begin_login(&mut self, ctx: &egui::Context) {
+        if self.busy_login_start || self.busy_login_submit {
+            return;
+        }
+        let needs_logout = matches!(
+            self.auth_status,
+            Some(ColabAuthStatus::SignedIn { .. } | ColabAuthStatus::ScopeIncomplete { .. })
+        );
+        self.cancel_login();
+        let login_seq = self.login_seq;
+        self.error = None;
+        self.notice = None;
+        self.login_code_input.clear();
+        self.busy_login_start = true;
+        let (cmd_tx, cmd_rx) = mpsc::channel::<LoginWorkerCmd>();
+        self.login_cmd_tx = Some(cmd_tx);
+        let bin_override = self.colab_binary().map(str::to_owned);
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let Some(colab_bin) = cli_bridge::find_colab_binary(bin_override.as_deref()) else {
+                let _ = tx.send(WorkerMsg::LoginPromptFailed {
+                    seq: login_seq,
+                    error: "Google Colab CLI (`colab`) not found. Click 'Install Colab CLI' first."
+                        .into(),
+                });
+                ctx.request_repaint();
+                return;
+            };
+            if needs_logout {
+                if let Err(err) = cli_bridge::logout(bin_override.as_deref()) {
+                    let _ = tx.send(WorkerMsg::LoginPromptFailed {
+                        seq: login_seq,
+                        error: err,
+                    });
+                    ctx.request_repaint();
+                    return;
+                }
+            }
+            match ColabLoginSession::start(&colab_bin) {
+                Ok((session, prompt)) => {
+                    let _ = tx.send(WorkerMsg::LoginPromptReady {
+                        seq: login_seq,
+                        prompt,
+                    });
+                    ctx.request_repaint();
+                    match cmd_rx.recv() {
+                        Ok(LoginWorkerCmd::SubmitCode(code)) => {
+                            let res = session.submit_code(&code);
+                            let _ = tx.send(WorkerMsg::LoginFinished {
+                                seq: login_seq,
+                                result: res,
+                            });
+                            ctx.request_repaint();
+                        }
+                        Ok(LoginWorkerCmd::Cancel) | Err(_) => {
+                            session.cancel();
+                        }
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(WorkerMsg::LoginPromptFailed {
+                        seq: login_seq,
+                        error: err,
+                    });
+                    ctx.request_repaint();
+                }
+            }
+        });
+    }
+
+    fn trigger_submit_login_code(&mut self) {
+        let code = self.login_code_input.trim().to_owned();
+        if code.is_empty() {
+            self.error = Some("Paste the Google authorization code from your browser first.".into());
+            return;
+        }
+        self.login_code_input.clear();
+        if let Some(cmd_tx) = self.login_cmd_tx.take() {
+            self.busy_login_submit = true;
+            self.error = None;
+            let _ = cmd_tx.send(LoginWorkerCmd::SubmitCode(code));
+        } else {
+            self.error = Some("Sign-in session expired. Click 'Sign in' to start again.".into());
+        }
+    }
+
+    fn cancel_login(&mut self) {
+        self.login_seq = self.login_seq.wrapping_add(1);
+        if let Some(cmd_tx) = self.login_cmd_tx.take() {
+            let _ = cmd_tx.send(LoginWorkerCmd::Cancel);
+        }
+        self.login_prompt = None;
+        self.login_code_input.clear();
+        self.busy_login_start = false;
+        self.busy_login_submit = false;
+    }
+
+    fn trigger_hf_search(&mut self, ctx: &egui::Context) {
+        let query = self.search_query.trim().to_owned();
+        if query.is_empty() {
+            return;
+        }
+        self.busy_searching = true;
+        self.error = None;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let query_for_msg = query.clone();
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())
+                .and_then(|rt| {
+                    rt.block_on(async move {
+                        let cleaned = strip_hf_prefix(&query);
+                        if cleaned.contains('/') && !cleaned.contains(char::is_whitespace) {
+                            local_llm::inspect_huggingface_repo(cleaned).await
+                        } else {
+                            local_llm::search_huggingface_gguf(&query, 8).await
+                        }
+                    })
+                });
+            let _ = tx.send(WorkerMsg::SearchFinished(query_for_msg, result));
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn trigger_start(&mut self, ctx: &egui::Context) {
+        if self.busy_starting {
+            return;
+        }
+        let norm_endpoint = match runtime::normalize_colab_endpoint_base(&self.endpoint_base) {
+            Ok(norm) => norm,
+            Err(err) => {
+                self.error = Some(err);
+                return;
+            }
+        };
+        let model_id = self.selected_model_id.trim().to_owned();
+        if model_id.is_empty() {
+            self.error = Some("Select a model or enter a custom model ID first.".into());
+            return;
+        }
+        let port = url::Url::parse(&norm_endpoint)
+            .ok()
+            .and_then(|u| u.port_or_known_default())
+            .unwrap_or(DEFAULT_COLAB_CLI_PORT);
+        let session_name = self
+            .session_name()
+            .unwrap_or(DEFAULT_COLAB_SESSION_NAME)
+            .to_owned();
+
+        let req = ColabStartRequest {
+            model_id: model_id.clone(),
+            hf_repo: self.hf_repo().map(str::to_owned),
+            hf_file: self.hf_file().map(str::to_owned),
+            accelerator: self.accelerator,
+            high_mem: self.high_mem,
+            engine: self.engine,
+            auth_mode: self.auth_mode,
+            session_name,
+            colab_binary: self.colab_binary().map(str::to_owned),
+            port,
+            auto_stop_on_exit: self.auto_stop_on_exit,
+        };
+
+        self.busy_starting = true;
+        self.error = None;
+        self.notice = None;
+        self.progress = Some(ColabProgress {
+            stage: "auth".into(),
+            message: format!(
+                "Verifying Colab CLI & provisioning {} for {model_id}…",
+                self.accelerator.short_label(self.high_mem)
+            ),
+            pct: Some(0.05_f32),
+            detail: None,
+        });
+        self.cancel = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::clone(&self.cancel);
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+
+        std::thread::spawn(move || {
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())
+                .and_then(|rt| {
+                    let tx_prog = tx.clone();
+                    let ctx_prog = ctx.clone();
+                    rt.block_on(runtime::ensure_colab_running(
+                        &req,
+                        move |prog| {
+                            let _ = tx_prog.send(WorkerMsg::StartProgress(prog));
+                            ctx_prog.request_repaint();
+                        },
+                        cancel,
+                    ))
+                });
+            let _ = tx.send(WorkerMsg::StartFinished(result));
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn trigger_stop(&mut self, ctx: &egui::Context) {
+        if self.busy_stopping {
+            return;
+        }
+        self.busy_stopping = true;
+        self.error = None;
+        self.notice = Some("Stopping Colab session and releasing remote VM…".into());
+        let sessions = self.sessions.clone();
+        let auth_mode = self.auth_mode;
+        let bin_override = self.colab_binary().map(str::to_owned);
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let res = if runtime::load_colab_state().is_some() {
+                runtime::stop_colab_session(true)
+            } else {
+                let mut seen = BTreeSet::new();
+                let stoppable_names: Vec<String> = sessions
+                    .iter()
+                    .filter(|s| !s.is_orphan)
+                    .map(|s| s.name.trim())
+                    .filter(|n| !n.is_empty() && seen.insert((*n).to_owned()))
+                    .map(ToOwned::to_owned)
+                    .collect();
+                if stoppable_names.is_empty() {
+                    if sessions.is_empty() {
+                        runtime::stop_colab_session(true)
+                    } else {
+                        Err("Remote Colab runtime(s) are not tracked in local colab-sessions.json (orphan sessions). Release them from Google Colab (colab.research.google.com → Manage sessions).".into())
+                    }
+                } else if let Some(cfg_path) = colab_cli::sessions_config_path() {
+                    let mut stopped = Vec::new();
+                    let mut errs = Vec::new();
+                    for name in &stoppable_names {
+                        match cli_bridge::stop_session(
+                            bin_override.as_deref(),
+                            auth_mode,
+                            &cfg_path,
+                            name,
+                        ) {
+                            Ok(_) => stopped.push(name.clone()),
+                            Err(err) => errs.push(format!("{name}: {err}")),
+                        }
+                    }
+                    if errs.is_empty() {
+                        Ok(format!(
+                            "Stopped remote Colab session(s): {}.",
+                            stopped.join(", ")
+                        ))
+                    } else if !stopped.is_empty() {
+                        Err(format!(
+                            "Stopped {}; failed to stop {}",
+                            stopped.join(", "),
+                            errs.join("; ")
+                        ))
+                    } else {
+                        Err(errs.join("; "))
+                    }
+                } else {
+                    Err("Could not locate local Colab sessions config path.".into())
+                }
+            };
+            let _ = tx.send(WorkerMsg::StopFinished(res));
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn cancel_start(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        if self.busy_starting {
+            if let Some(prog) = self.progress.as_mut() {
+                prog.stage = "cancelling".into();
+                prog.message = "Cancelling Colab provisioning…".into();
+            } else {
+                self.progress = Some(ColabProgress {
+                    stage: "cancelling".into(),
+                    message: "Cancelling Colab provisioning…".into(),
+                    pct: None,
+                    detail: None,
+                });
+            }
+            self.notice = Some("Cancelling Colab provisioning…".into());
+        }
+    }
+
+    fn cap_extra_models(&mut self) {
+        if self.extra_models.len() <= MAX_EXTRA_MODELS {
+            return;
+        }
+        let running_id = self
+            .server_status
+            .as_ref()
+            .and_then(|s| s.active_model.clone())
+            .or_else(|| self.cached_live_state.as_ref().map(|s| s.model_id.clone()));
+        let selected_id = self.selected_model_id.clone();
+        let last_ids = self.last_search_ids.clone();
+        let mut idx = 0usize;
+        while self.extra_models.len() > MAX_EXTRA_MODELS && idx < self.extra_models.len() {
+            let id = &self.extra_models[idx].model_id;
+            let pinned = id == &selected_id
+                || running_id.as_deref() == Some(id.as_str())
+                || last_ids.contains(id);
+            if !pinned {
+                self.extra_models.remove(idx);
+            } else {
+                idx += 1;
+            }
+        }
+        if self.extra_models.len() > MAX_EXTRA_MODELS {
+            let excess = self.extra_models.len() - MAX_EXTRA_MODELS;
+            self.extra_models.drain(0..excess);
+        }
+    }
+
+    pub fn poll(&mut self, ctx: &egui::Context) -> bool {
+        if !self.hydrate_started {
+            self.start_background_hydration(ctx);
+        } else {
+            if self.auth_needs_refresh {
+                self.auth_needs_refresh = false;
+                self.trigger_auth_refresh(ctx);
+            }
+            if !self.probed_once {
+                self.trigger_probe(ctx);
+            }
+        }
+
+        let mut selection_changed = false;
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                WorkerMsg::Hydrated {
+                    seq,
+                    auth_seq,
+                    auth,
+                    usage,
+                    sessions,
+                    detected_binary,
+                    status,
+                    live_state,
+                } => {
+                    if auth_seq == self.auth_seq {
+                        self.busy_auth = false;
+                        self.auth_status = Some(auth);
+                        self.usage_info = usage;
+                        self.sessions = sessions;
+                        self.detected_binary = detected_binary;
+                    }
+                    if seq == self.probe_seq {
+                        let prev_auth_mode = self.auth_mode;
+                        if let Some(live) = live_state.as_ref() {
+                            if !self.workspace_cfg_applied && !self.user_edited {
+                                self.endpoint_base = live.endpoint_base.clone();
+                                self.accelerator = live.accelerator;
+                                self.high_mem =
+                                    live.high_mem && live.accelerator.supports_high_mem();
+                                self.engine = live.engine;
+                                self.auth_mode = live.auth_mode;
+                                self.session_name = live.colab_session_name.clone();
+                                self.auto_stop_on_exit = live.auto_stop_on_exit;
+                            }
+                            let repo_trimmed = live.hf_repo.trim();
+                            if !repo_trimmed.is_empty()
+                                && local_llm::validate_hf_repo(repo_trimmed).is_ok()
+                            {
+                                if let Some(hf_file) =
+                                    live.hf_file.as_deref().map(str::trim).filter(|f| !f.is_empty())
+                                {
+                                    if !self.extra_models.iter().any(|e| e.model_id == live.model_id)
+                                    {
+                                        self.extra_models.push(LocalModelSpec::custom_hf(
+                                            Some(&live.model_id),
+                                            repo_trimmed,
+                                            hf_file,
+                                            "Currently running managed Colab model",
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        self.cached_live_state = live_state;
+                        self.server_status = Some(status.clone());
+                        self.rebuild_ranked();
+
+                        if !self.user_edited && !self.workspace_cfg_applied {
+                            if status.healthy {
+                                if let Some(active) = status
+                                    .active_model
+                                    .as_ref()
+                                    .or_else(|| status.served_models.first())
+                                {
+                                    self.select_served_model(active.clone(), false);
+                                    selection_changed = true;
+                                }
+                            } else if self.selected_model_id.trim().is_empty() {
+                                self.pick_default_model_for_accelerator();
+                                selection_changed = true;
+                            }
+                        }
+                        if self.auth_mode != prev_auth_mode {
+                            self.trigger_auth_refresh(ctx);
+                        }
+                    }
+                }
+                WorkerMsg::AuthRefreshed {
+                    seq,
+                    auth,
+                    usage,
+                    sessions,
+                    detected_binary,
+                } => {
+                    if seq != self.auth_seq {
+                        continue;
+                    }
+                    self.busy_auth = false;
+                    self.auth_status = Some(auth);
+                    self.usage_info = usage;
+                    self.sessions = sessions;
+                    self.detected_binary = detected_binary;
+                }
+                WorkerMsg::Probed {
+                    seq,
+                    status,
+                    live_state,
+                } => {
+                    if seq != self.probe_seq {
+                        continue;
+                    }
+                    self.cached_live_state = live_state;
+                    self.rebuild_ranked();
+                    if status.healthy
+                        && !self.user_edited
+                        && self.selected_model_id.trim().is_empty()
+                    {
+                        if let Some(first) = status
+                            .active_model
+                            .as_ref()
+                            .or_else(|| status.served_models.first())
+                        {
+                            self.select_served_model(first.clone(), false);
+                            selection_changed = true;
+                        }
+                    }
+                    self.server_status = Some(status);
+                }
+                WorkerMsg::CliInstalled(res) => {
+                    self.busy_installing = false;
+                    match res {
+                        Ok(path) => {
+                            self.detected_binary = Some(path.clone());
+                            self.error = None;
+                            self.notice = Some(format!(
+                                "Installed Google Colab CLI at {}",
+                                path.display()
+                            ));
+                            self.trigger_auth_refresh(ctx);
+                        }
+                        Err(err) => {
+                            self.notice = None;
+                            self.error = Some(err);
+                        }
+                    }
+                }
+                WorkerMsg::LoginPromptReady { seq, prompt } => {
+                    if seq != self.login_seq {
+                        continue;
+                    }
+                    self.busy_login_start = false;
+                    self.login_prompt = Some(prompt);
+                }
+                WorkerMsg::LoginPromptFailed { seq, error } => {
+                    if seq != self.login_seq {
+                        continue;
+                    }
+                    self.busy_login_start = false;
+                    self.login_cmd_tx = None;
+                    self.login_prompt = None;
+                    self.error = Some(error);
+                }
+                WorkerMsg::LoginFinished { seq, result } => {
+                    if seq != self.login_seq {
+                        continue;
+                    }
+                    self.busy_login_submit = false;
+                    self.login_cmd_tx = None;
+                    self.login_prompt = None;
+                    self.login_code_input.clear();
+                    match result {
+                        Ok(status) => {
+                            let summary = status.summary();
+                            self.auth_mode = ColabAuthMode::OAuth2;
+                            self.auth_status = Some(status);
+                            self.error = None;
+                            self.notice = Some(format!("Google Colab sign-in complete: {summary}"));
+                            self.trigger_auth_refresh(ctx);
+                        }
+                        Err(err) => {
+                            self.error = Some(err);
+                        }
+                    }
+                }
+                WorkerMsg::SearchFinished(searched_query, res) => {
+                    self.busy_searching = false;
+                    match res {
+                        Ok(found) => {
+                            let count = found.len();
+                            self.last_search_query = searched_query;
+                            self.last_search_ids =
+                                found.iter().map(|s| s.model_id.clone()).collect();
+                            for item in found {
+                                if !self
+                                    .extra_models
+                                    .iter()
+                                    .any(|e| e.model_id == item.model_id)
+                                {
+                                    self.extra_models.push(item);
+                                }
+                            }
+                            self.cap_extra_models();
+                            self.rebuild_ranked();
+                            self.notice = Some(if count == 0 {
+                                "No single-file GGUF models matched that Hugging Face query.".into()
+                            } else {
+                                format!(
+                                    "Added {count} Hugging Face GGUF option(s) ranked for {}.",
+                                    self.accelerator.short_label(self.high_mem)
+                                )
+                            });
+                        }
+                        Err(e) => self.error = Some(e),
+                    }
+                }
+                WorkerMsg::StartProgress(prog) => {
+                    if !self.cancel.load(Ordering::Acquire) {
+                        self.progress = Some(prog);
+                    }
+                }
+                WorkerMsg::StartFinished(res) => {
+                    self.busy_starting = false;
+                    match res {
+                        Ok(state) => {
+                            self.endpoint_base = state.endpoint_base.clone();
+                            self.accelerator = state.accelerator;
+                            self.high_mem = state.high_mem;
+                            self.engine = state.engine;
+                            self.auth_mode = state.auth_mode;
+                            self.session_name = state.colab_session_name.clone();
+                            self.auto_stop_on_exit = state.auto_stop_on_exit;
+                            self.selected_model_id = state.model_id.clone();
+                            let valid_repo = Some(state.hf_repo.trim())
+                                .filter(|r| !r.is_empty() && local_llm::validate_hf_repo(r).is_ok())
+                                .map(ToOwned::to_owned);
+                            self.selected_hf_file = valid_repo.as_ref().and_then(|_| {
+                                state
+                                    .hf_file
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|f| !f.is_empty())
+                                    .map(ToOwned::to_owned)
+                            });
+                            self.selected_hf_repo = valid_repo;
+                            self.custom_model_input.clear();
+                            self.progress = None;
+                            self.error = None;
+                            self.notice = Some(format!(
+                                "Live on Colab {}: {} via {} (:{})",
+                                state.accelerator.short_label(state.high_mem),
+                                state.model_id,
+                                state.bridge_kind.label(),
+                                state.port
+                            ));
+                            self.server_status = Some(ColabServerStatus {
+                                endpoint_base: state.endpoint_base.clone(),
+                                healthy: true,
+                                managed: true,
+                                active_model: Some(state.model_id.clone()),
+                                served_models: vec![state.model_id.clone()],
+                                managed_state: Some(state.clone()),
+                                detail: format!(
+                                    "{} live via {} on :{}",
+                                    state.engine.label(),
+                                    state.bridge_kind.label(),
+                                    state.port
+                                ),
+                            });
+                            self.cached_live_state = Some(state);
+                            self.rebuild_ranked();
+                            selection_changed = true;
+                            self.trigger_refresh_all(ctx);
+                        }
+                        Err(e) => {
+                            self.progress = None;
+                            if self.cancel.load(Ordering::Acquire)
+                                && e.to_ascii_lowercase().contains("cancel")
+                            {
+                                self.notice = Some("Cancelled Google Colab provisioning.".into());
+                                self.error = None;
+                            } else {
+                                self.error = Some(e);
+                            }
+                        }
+                    }
+                }
+                WorkerMsg::StopFinished(res) => {
+                    self.busy_stopping = false;
+                    match res {
+                        Ok(msg) => {
+                            self.cached_live_state = None;
+                            self.server_status = None;
+                            self.rebuild_ranked();
+                            self.error = None;
+                            self.notice = Some(if msg.trim().is_empty() {
+                                "Stopped Colab session and released remote VM.".into()
+                            } else {
+                                msg
+                            });
+                        }
+                        Err(e) => self.error = Some(e),
+                    }
+                    self.trigger_refresh_all(ctx);
+                }
+            }
+        }
+        selection_changed
+    }
+
+    /// Render the Google Colab CLI setup panel. Returns `true` if `selected_model_id`,
+    /// hardware/engine, or endpoint selection changed.
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &egui::Context,
+        editable: bool,
+        max_list_height: Option<f32>,
+        standalone_cta: bool,
+    ) -> bool {
+        let mut changed = self.poll(ctx);
+        let p = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
+        let can_edit = editable && !self.busy_starting && !self.busy_stopping;
+
+        // 1. Colab CLI & Google Account Auth Card + Compute Units Telemetry
+        let mut do_refresh_all = false;
+        let mut do_install_cli = false;
+        let mut do_begin_login = false;
+        let mut do_submit_code = false;
+        let mut do_cancel_login = false;
+        let mut do_stop = false;
+        let mut auth_mode_changed = false;
+
+        let auth_tone = match &self.auth_status {
+            Some(ColabAuthStatus::SignedIn { .. }) => p.green,
+            Some(ColabAuthStatus::CliMissing { .. } | ColabAuthStatus::Error { .. }) => p.coral,
+            Some(ColabAuthStatus::SignedOut { .. } | ColabAuthStatus::ScopeIncomplete { .. }) => {
+                p.amber
+            }
+            None => p.teal,
+        };
+
+        let auth_card = egui::Frame::new()
+            .fill(p.panel)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .corner_radius(9)
+            .inner_margin(egui::Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+
+                // Header row: emblem + auth pill + CU balance + right-pinned [Refresh] & [Auth: OAuth2|ADC]
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(7.0_f32, 4.0_f32);
+                    paint_colab_emblem(ui, auth_tone, p, dark);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0_f32;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+                            ui.label(
+                                RichText::new("Google Colab CLI")
+                                    .size(13.0_f32)
+                                    .strong()
+                                    .color(p.text),
+                            );
+                            match &self.auth_status {
+                                Some(ColabAuthStatus::SignedIn { email, .. }) => {
+                                    let lbl = match email.as_deref().filter(|e| !e.is_empty()) {
+                                        Some(e) => format!("SIGNED IN ({e})"),
+                                        None => "SIGNED IN".to_owned(),
+                                    };
+                                    design::pill_tag(ui, &lbl, p.green, true, true);
+                                }
+                                Some(ColabAuthStatus::SignedOut { .. }) => {
+                                    design::pill_tag(ui, "SIGN IN REQUIRED", p.amber, true, true);
+                                }
+                                Some(ColabAuthStatus::CliMissing { .. }) => {
+                                    design::pill_tag(ui, "CLI NOT FOUND", p.coral, true, true);
+                                }
+                                Some(ColabAuthStatus::ScopeIncomplete { .. }) => {
+                                    design::pill_tag(ui, "SCOPE INCOMPLETE", p.amber, true, true);
+                                }
+                                Some(ColabAuthStatus::Error { .. }) => {
+                                    design::pill_tag(ui, "AUTH ERROR", p.coral, true, true);
+                                }
+                                None => {
+                                    design::pill_tag(ui, "CHECKING AUTH…", p.teal, true, false);
+                                }
+                            }
+                            if let Some(usage) = &self.usage_info {
+                                let cu_text = format!(
+                                    "{:.1} CU · {:.2}/hr",
+                                    usage.balance_compute_units, usage.consumption_rate_hourly
+                                );
+                                let cu_tone = if usage.balance_compute_units < 5.0 {
+                                    p.coral
+                                } else if usage.balance_compute_units < 25.0 {
+                                    p.amber
+                                } else {
+                                    p.teal
+                                };
+                                design::pill_tag(ui, &cu_text, cu_tone, true, false).on_hover_text(
+                                    format!(
+                                        "Live Google Colab Compute Units balance: {:.2} CU\nCurrent burn rate: {:.2} CU/hr\nActive Colab assignments: {}",
+                                        usage.balance_compute_units,
+                                        usage.consumption_rate_hourly,
+                                        usage.active_assignments
+                                    ),
+                                );
+                            }
+                            if self.busy_auth || self.busy_installing || self.busy_login_start {
+                                design::inline_calm_spinner(ui, 12.0_f32, auth_tone);
+                            }
+                        });
+
+                        let subtitle = match &self.auth_status {
+                            Some(ColabAuthStatus::SignedIn {
+                                cli_version,
+                                expires_in_min,
+                                ..
+                            }) => {
+                                let mut parts = Vec::new();
+                                if let Some(v) = cli_version.as_deref().filter(|s| !s.is_empty()) {
+                                    parts.push(format!("colab {v}"));
+                                }
+                                if let Some(mins) = expires_in_min {
+                                    parts.push(format!("token valid ~{mins}m"));
+                                }
+                                if !self.sessions.is_empty() {
+                                    let n = self.sessions.len();
+                                    parts.push(format!(
+                                        "{n} remote {}",
+                                        if n == 1 { "session" } else { "sessions" }
+                                    ));
+                                }
+                                if parts.is_empty() {
+                                    "Authenticated with Google Colab CLI.".to_owned()
+                                } else {
+                                    parts.join(" · ")
+                                }
+                            }
+                            Some(ColabAuthStatus::SignedOut { hint, .. }) => hint.clone(),
+                            Some(ColabAuthStatus::CliMissing { install_hint }) => {
+                                install_hint.clone()
+                            }
+                            Some(ColabAuthStatus::ScopeIncomplete {
+                                missing_scopes,
+                                hint,
+                                ..
+                            }) => {
+                                if missing_scopes.is_empty() {
+                                    hint.clone()
+                                } else {
+                                    format!(
+                                        "{hint} (missing: {})",
+                                        missing_scopes.join(", ")
+                                    )
+                                }
+                            }
+                            Some(ColabAuthStatus::Error { detail, .. }) => detail.clone(),
+                            None => {
+                                "Probing local `colab` CLI, Google account auth, and Compute Units…"
+                                    .to_owned()
+                            }
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(subtitle).size(11.0_f32).color(p.muted),
+                            )
+                            .wrap(),
+                        );
+                    });
+                });
+
+                ui.add_space(7.0_f32);
+                // Action row: [Sign in] / [Install Colab CLI] + [Auth: OAuth2 | ADC] + [Refresh]
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                    if self.cli_missing() {
+                        let lbl = if self.busy_installing {
+                            "Installing Colab CLI…"
+                        } else {
+                            "Install Colab CLI"
+                        };
+                        if ui
+                            .add_enabled_ui(can_edit && !self.busy_installing, |ui| {
+                                theme::tinted_btn(ui, lbl, p.accent)
+                            })
+                            .inner
+                            .on_hover_text("Install official Google Colab CLI via `uv tool install`")
+                            .clicked()
+                        {
+                            do_install_cli = true;
+                        }
+                    } else if self.auth_mode == ColabAuthMode::OAuth2 {
+                        let sign_in_lbl = if self.busy_login_start {
+                            "Starting sign-in…"
+                        } else if self.is_signed_in() {
+                            "Re-sign in"
+                        } else {
+                            "Sign in"
+                        };
+                        let sign_tone = if self.is_signed_in() {
+                            p.teal
+                        } else {
+                            p.green
+                        };
+                        if ui
+                            .add_enabled_ui(
+                                can_edit && !self.busy_login_start && !self.busy_login_submit,
+                                |ui| theme::tinted_btn(ui, sign_in_lbl, sign_tone),
+                            )
+                            .inner
+                            .on_hover_text(
+                                "Start Google Colab CLI OAuth2 sign-in flow and paste the Google authorization code below.",
+                            )
+                            .clicked()
+                        {
+                            do_begin_login = true;
+                        }
+                    } else if !self.is_signed_in() {
+                        if theme::ghost_btn(ui, "Copy gcloud ADC cmd")
+                            .on_hover_text(
+                                "Copy the `gcloud auth application-default login` command with the required Google Colab scopes.",
+                            )
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(
+                                "gcloud auth application-default login --scopes=openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory"
+                                    .to_owned(),
+                            );
+                        }
+                    }
+
+                    // Auth mode toggle: [Auth: OAuth2 | ADC]
+                    ui.label(RichText::new("Auth:").size(11.0_f32).color(p.muted));
+                    let prev_mode = self.auth_mode;
+                    ui.add_enabled_ui(
+                        can_edit
+                            && !self.busy_auth
+                            && !self.busy_login_start
+                            && !self.busy_login_submit,
+                        |ui| {
+                            design::segmented_tabs(
+                                ui,
+                                "colab-auth-mode-tabs",
+                                &mut self.auth_mode,
+                                &[
+                                    (ColabAuthMode::OAuth2, "OAuth2", None),
+                                    (ColabAuthMode::Adc, "ADC", None),
+                                ],
+                                Some(p.teal),
+                            );
+                        },
+                    );
+                    if self.auth_mode != prev_mode {
+                        auth_mode_changed = true;
+                    }
+
+                    let refresh_lbl = if self.busy_auth {
+                        "Refreshing…"
+                    } else {
+                        "Refresh"
+                    };
+                    if ui
+                        .add_enabled_ui(can_edit && !self.busy_auth, |ui| {
+                            theme::ghost_btn(ui, refresh_lbl)
+                        })
+                        .inner
+                        .on_hover_text(
+                            "Re-check Colab CLI auth, Compute Units balance, active remote sessions, and local bridge status.",
+                        )
+                        .clicked()
+                    {
+                        do_refresh_all = true;
+                    }
+                });
+
+                // Interactive OAuth code-paste drawer when `ColabLoginSession` is awaiting code
+                if let Some(prompt) = self.login_prompt.clone() {
+                    ui.add_space(7.0_f32);
+                    egui::Frame::new()
+                        .fill(p.wash(p.teal))
+                        .stroke(Stroke::new(1.0_f32, p.border_for(p.teal)))
+                        .corner_radius(7)
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+                                design::pill_tag(ui, "GOOGLE SIGN-IN", p.teal, true, true);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&prompt.instructions)
+                                            .size(11.5_f32)
+                                            .color(p.text),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                            if !prompt.oauth_url.trim().is_empty() {
+                                ui.add_space(4.0_f32);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0_f32;
+                                    ui.hyperlink_to(
+                                        "Open Google authorization page ↗",
+                                        prompt.oauth_url.as_str(),
+                                    );
+                                    if theme::ghost_btn(ui, "Copy URL").clicked() {
+                                        ui.ctx().copy_text(prompt.oauth_url.clone());
+                                    }
+                                });
+                            }
+                            ui.add_space(6.0_f32);
+                            ui.horizontal(|ui| {
+                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                    if ui
+                                        .add_enabled_ui(!self.busy_login_submit, |ui| {
+                                            theme::ghost_btn(ui, "Cancel")
+                                        })
+                                        .inner
+                                        .clicked()
+                                    {
+                                        do_cancel_login = true;
+                                    }
+                                    let submit_lbl = if self.busy_login_submit {
+                                        "Verifying…"
+                                    } else {
+                                        "Submit code"
+                                    };
+                                    let has_code = !self.login_code_input.trim().is_empty();
+                                    if ui
+                                        .add_enabled_ui(
+                                            !self.busy_login_submit && has_code,
+                                            |ui| theme::tinted_btn(ui, submit_lbl, p.green),
+                                        )
+                                        .inner
+                                        .clicked()
+                                    {
+                                        do_submit_code = true;
+                                    }
+                                    if self.busy_login_submit {
+                                        design::inline_calm_spinner(ui, 12.0_f32, p.green);
+                                    }
+                                    let code_w = ui.available_width().max(100.0_f32);
+                                    let resp = ui.add_enabled(
+                                        !self.busy_login_submit,
+                                        egui::TextEdit::singleline(&mut self.login_code_input)
+                                            .password(true)
+                                            .hint_text("Paste Google authorization code…")
+                                            .desired_width(code_w),
+                                    );
+                                    if resp.lost_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                        && has_code
+                                        && !self.busy_login_submit
+                                    {
+                                        do_submit_code = true;
+                                    }
+                                });
+                            });
+                        });
+                }
+
+                // Bottom Live Session Status Strip inside the top instrument plate
+                ui.add_space(7.0_f32);
+                design::divider_h(ui);
+                ui.add_space(6.0_f32);
+                if paint_session_status_strip(
+                    ui,
+                    self.server_status.as_ref(),
+                    self.cached_live_state.as_ref(),
+                    &self.sessions,
+                    &self.endpoint_base,
+                    self.busy_starting,
+                    self.busy_stopping,
+                    can_edit,
+                    p,
+                ) {
+                    do_stop = true;
+                }
+            })
+            .response;
+        design::specimen_card_chrome(
+            ui.painter(),
+            auth_card.rect,
+            9.0_f32,
+            Some(auth_tone),
+            p,
+            dark,
+        );
+
+        if do_stop {
+            self.trigger_stop(ctx);
+        }
+        if do_install_cli {
+            self.trigger_install_cli(ctx);
+        }
+        if do_begin_login {
+            self.trigger_begin_login(ctx);
+        }
+        if do_submit_code {
+            self.trigger_submit_login_code();
+        }
+        if do_cancel_login {
+            self.cancel_login();
+        }
+        if auth_mode_changed {
+            if self.auth_mode != ColabAuthMode::OAuth2 {
+                self.cancel_login();
+            }
+            self.user_edited = true;
+            changed = true;
+            self.trigger_auth_refresh(ctx);
+        } else if do_refresh_all {
+            self.trigger_refresh_all(ctx);
+        }
+
+        // 2. GPU / TPU / CPU Hardware Selector + Serving Engine Selector
+        ui.add_space(7.0_f32);
+        let accel_tone = if self.accelerator.is_tpu() {
+            p.purple
+        } else if self.accelerator.is_gpu() {
+            p.green
+        } else {
+            p.teal
+        };
+        let hw_card = egui::Frame::new()
+            .fill(p.panel)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .corner_radius(9)
+            .inner_margin(egui::Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+                    ui.label(design::caption("Colab Hardware Accelerator", p.muted));
+                    let mem_gb = self.accelerator.accelerator_memory_gb(self.high_mem);
+                    let ram_gb = self.accelerator.system_ram_gb(self.high_mem);
+                    let cu_hr = self.accelerator.ref_cu_per_hour(self.high_mem);
+                    let mem_note = if self.accelerator.is_tpu() {
+                        format!("{mem_gb:.0} GB HBM · {ram_gb:.0} GB RAM · ~{cu_hr:.2} CU/hr")
+                    } else if self.accelerator.is_gpu() {
+                        format!("{mem_gb:.0} GB VRAM · {ram_gb:.0} GB RAM · ~{cu_hr:.2} CU/hr")
+                    } else {
+                        format!("{ram_gb:.0} GB RAM · ~{cu_hr:.2} CU/hr")
+                    };
+                    ui.label(
+                        RichText::new(mem_note)
+                            .monospace()
+                            .size(10.5_f32)
+                            .color(p.ink(accel_tone)),
+                    );
+                });
+
+                ui.add_space(5.0_f32);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 5.0_f32);
+                    for choice in HARDWARE_CHOICES {
+                        let active = self.accelerator == choice.accelerator
+                            && (choice.accelerator != ColabAccelerator::A100
+                                || self.high_mem == choice.high_mem);
+                        let tone = if choice.accelerator.is_tpu() {
+                            p.purple
+                        } else if choice.accelerator.is_gpu() {
+                            p.green
+                        } else {
+                            p.teal
+                        };
+                        let tip = format!(
+                            "{} · {:.0} GB {} · {:.0} GB system RAM · ~{:.2} CU/hr ({})",
+                            choice.accelerator.display_label(choice.high_mem),
+                            choice.accelerator.accelerator_memory_gb(choice.high_mem),
+                            if choice.accelerator.is_tpu() {
+                                "HBM"
+                            } else {
+                                "VRAM"
+                            },
+                            choice.accelerator.system_ram_gb(choice.high_mem),
+                            choice.accelerator.ref_cu_per_hour(choice.high_mem),
+                            choice.accelerator.capability_tier(choice.high_mem),
+                        );
+                        if toggle_chip(ui, choice.label, active, can_edit, tone, p)
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            self.on_accelerator_changed(choice.accelerator, choice.high_mem);
+                            changed = true;
+                        }
+                    }
+                    if self.accelerator.supports_high_mem()
+                        && self.accelerator != ColabAccelerator::A100
+                    {
+                        if toggle_chip(
+                            ui,
+                            if self.high_mem {
+                                "✓ High-RAM"
+                            } else {
+                                "High-RAM"
+                            },
+                            self.high_mem,
+                            can_edit,
+                            p.amber,
+                            p,
+                        )
+                        .on_hover_text("Request High-RAM Colab runtime shape for this accelerator")
+                        .clicked()
+                        {
+                            self.high_mem = !self.high_mem;
+                            self.user_edited = true;
+                            self.rebuild_ranked();
+                            changed = true;
+                        }
+                    }
+                });
+
+                ui.add_space(8.0_f32);
+                let resolved_engine = self.engine.resolve(
+                    self.accelerator,
+                    self.selected_hf_file.is_some(),
+                    &self.selected_model_id,
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
+                    ui.label(
+                        RichText::new("Serving engine:")
+                            .size(11.5_f32)
+                            .strong()
+                            .color(p.muted),
+                    );
+                    for eng in ColabServingEngine::ALL {
+                        let supported = eng.supports_accelerator(self.accelerator);
+                        let active = self.engine == eng;
+                        let eng_resp = toggle_chip(
+                            ui,
+                            engine_chip_label(eng),
+                            active,
+                            can_edit && supported,
+                            p.teal,
+                            p,
+                        )
+                        .on_hover_text(if supported {
+                            format!("Use {} on {}", eng.label(), self.accelerator.short_label(self.high_mem))
+                        } else {
+                            format!(
+                                "{} is not supported on {}",
+                                eng.label(),
+                                self.accelerator.short_label(self.high_mem)
+                            )
+                        });
+                        if eng_resp.clicked() && supported {
+                            self.engine = eng;
+                            self.user_edited = true;
+                            changed = true;
+                        }
+                    }
+                    if self.engine == ColabServingEngine::Auto {
+                        ui.label(
+                            RichText::new(format!("→ {}", resolved_engine.label()))
+                                .monospace()
+                                .size(10.5_f32)
+                                .color(p.muted),
+                        );
+                    }
+                });
+
+                // Accelerator VRAM/HBM readiness meter for selected model
+                let selected_req_gb = self.selected_required_memory_gb();
+                let mem_cap = self.accelerator.accelerator_memory_gb(self.high_mem);
+                if mem_cap > 0.5 && selected_req_gb > 0.0 {
+                    ui.add_space(6.0_f32);
+                    paint_accelerator_memory_bar(
+                        ui,
+                        if self.accelerator.is_tpu() {
+                            "TPU HBM"
+                        } else {
+                            "GPU VRAM"
+                        },
+                        selected_req_gb,
+                        mem_cap,
+                        accel_tone,
+                        p,
+                        dark,
+                    );
+                }
+            })
+            .response;
+        design::specimen_card_chrome(
+            ui.painter(),
+            hw_card.rect,
+            9.0_f32,
+            Some(accel_tone),
+            p,
+            dark,
+        );
+
+        // 3. Live Served Models Chips (when bridge is healthy and reports served models)
+        let live_served: Vec<String> = self
+            .server_status
+            .as_ref()
+            .filter(|st| st.healthy && !st.served_models.is_empty())
+            .map(|st| st.served_models.clone())
+            .unwrap_or_default();
+        if !live_served.is_empty() {
+            ui.add_space(7.0_f32);
+            egui::Frame::new()
+                .fill(p.wash(p.green))
+                .stroke(Stroke::new(1.0_f32, p.border_for(p.green)))
+                .corner_radius(7)
+                .inner_margin(egui::Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                        design::pill_tag(ui, "LIVE ON BRIDGE", p.green, true, true);
+                        ui.label(
+                            RichText::new("Served models (click to select):")
+                                .size(11.0_f32)
+                                .color(p.muted),
+                        );
+                    });
+                    ui.add_space(4.0_f32);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
+                        for served_id in &live_served {
+                            let active = self.selected_model_id == *served_id;
+                            if toggle_chip(ui, served_id, active, can_edit, p.green, p)
+                                .on_hover_text(format!(
+                                    "Use live served model '{served_id}' on {}",
+                                    self.endpoint_base
+                                ))
+                                .clicked()
+                            {
+                                self.select_served_model(served_id.clone(), true);
+                                changed = true;
+                            }
+                        }
+                    });
+                });
+        }
+
+        // 4. Accelerator-Ranked Model Picker (Curated TPU/vLLM Presets + Ranked GGUF + Live HF Search + Custom ID)
+        let endpoint_ok = runtime::normalize_colab_endpoint_base(&self.endpoint_base).is_ok();
+        let presets_for_accel: Vec<ColabPresetModel> = self
+            .compatible_presets()
+            .into_iter()
+            .cloned()
+            .collect();
+        if !presets_for_accel.is_empty() {
+            ui.add_space(7.0_f32);
+            let preset_tone = if self.accelerator.is_tpu() {
+                p.purple
+            } else {
+                p.teal
+            };
+            let mem_cap = self.accelerator.accelerator_memory_gb(self.high_mem);
+            let mut picked_preset: Option<ColabPresetModel> = None;
+            egui::Frame::new()
+                .fill(p.panel)
+                .stroke(Stroke::new(1.0_f32, p.border))
+                .corner_radius(8)
+                .inner_margin(egui::Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+                        let hdr_label = if self.accelerator.is_tpu() {
+                            "Curated TPU / vLLM Models"
+                        } else {
+                            "Curated vLLM / GPU Models"
+                        };
+                        ui.label(design::caption(hdr_label, p.ink(preset_tone)));
+                        ui.label(
+                            RichText::new(format!(
+                                "for {}",
+                                self.accelerator.short_label(self.high_mem)
+                            ))
+                            .size(11.0_f32)
+                            .color(p.muted),
+                        );
+                    });
+                    ui.add_space(5.0_f32);
+                    for preset in &presets_for_accel {
+                        let fits = preset.min_memory_gb <= mem_cap + 0.5;
+                        if self.runnable_only && !fits {
+                            continue;
+                        }
+                        let selected = self.selected_model_id == preset.model_id;
+                        if paint_preset_model_row(
+                            ui,
+                            preset,
+                            self.accelerator,
+                            selected,
+                            can_edit,
+                            fits,
+                            mem_cap,
+                            preset_tone,
+                            p,
+                        ) {
+                            picked_preset = Some(preset.clone());
+                        }
+                        ui.add_space(4.0_f32);
+                    }
+                });
+            if let Some(preset) = picked_preset {
+                self.select_preset(&preset, true);
+                changed = true;
+            }
+        }
+
+        // Suggested Best GGUF Spotlight (for GPU & CPU)
+        if !self.accelerator.is_tpu() {
+            if let Some(best) = self.ranked.iter().find(|m| m.is_suggested_best).cloned() {
+                ui.add_space(7.0_f32);
+                let mut use_and_start_best = false;
+                let mut select_best_only = false;
+                let best_repo =
+                    (!best.spec.hf_repo.trim().is_empty()).then_some(best.spec.hf_repo.trim());
+                let best_file =
+                    (!best.spec.hf_file.trim().is_empty()).then_some(best.spec.hf_file.trim());
+                let best_running = self.server_status.as_ref().is_some_and(|st| {
+                    if !(st.healthy
+                        && st.active_model.as_deref() == Some(best.spec.model_id.as_str()))
+                    {
+                        return false;
+                    }
+                    if st.managed {
+                        if let Some(ms) = st.managed_state.as_ref() {
+                            return self.managed_state_matches_target(ms, best_repo, best_file);
+                        }
+                    }
+                    true
+                });
+                let best_resp = egui::Frame::new()
+                    .fill(p.wash(p.green))
+                    .stroke(Stroke::new(1.0_f32, p.border_for(p.green)))
+                    .corner_radius(8)
+                    .inner_margin(egui::Margin::symmetric(11, 8))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                if best_running {
+                                    design::pill_tag(ui, "LIVE NOW", p.green, true, true);
+                                } else if self.is_signed_in() && endpoint_ok {
+                                    if ui
+                                        .add_enabled_ui(can_edit, |ui| {
+                                            theme::tinted_btn(ui, "Use & Start", p.green)
+                                        })
+                                        .inner
+                                        .on_hover_text(
+                                            "Select this accelerator-matched model and immediately provision & start on Google Colab.",
+                                        )
+                                        .clicked()
+                                    {
+                                        use_and_start_best = true;
+                                    }
+                                } else if self.selected_model_id != best.spec.model_id {
+                                    if ui
+                                        .add_enabled_ui(can_edit, |ui| {
+                                            theme::tinted_btn(ui, "Select best", p.green)
+                                        })
+                                        .inner
+                                        .clicked()
+                                    {
+                                        select_best_only = true;
+                                    }
+                                }
+                                ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                    design::pill_tag(ui, "SUGGESTED BEST", p.green, true, false);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&best.spec.display_name)
+                                                .size(12.5_f32)
+                                                .strong()
+                                                .color(p.text),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                            });
+                        });
+                        ui.add_space(2.0_f32);
+                        let tok_text = if let Some(m) = best.measured_decode_tok_s {
+                            format!("{m:.1} tok/s (measured)")
+                        } else {
+                            format!("~{:.1} tok/s", best.estimate.estimated_decode_tok_s)
+                        };
+                        let meta = format!(
+                            "{tok_text} · {:.1} GB weights · {:.1} GB mem · {} · {}K ctx",
+                            best.spec.size_gb(),
+                            best.estimate.required_memory_gb,
+                            best.estimate.fit.label(),
+                            best.estimate.recommended_ctx_size / 1024
+                        );
+                        ui.add(
+                            egui::Label::new(RichText::new(meta).size(11.0_f32).color(p.muted))
+                                .wrap(),
+                        );
+                    })
+                    .response;
+                design::specimen_card_chrome(
+                    ui.painter(),
+                    best_resp.rect,
+                    8.0_f32,
+                    Some(p.green),
+                    p,
+                    dark,
+                );
+                if use_and_start_best {
+                    self.select_gguf_spec(&best.spec, true);
+                    changed = true;
+                    self.trigger_start(ctx);
+                } else if select_best_only {
+                    self.select_gguf_spec(&best.spec, true);
+                    changed = true;
+                }
+            }
+        }
+
+        // Live HF GGUF Search + Sort Tabs + Runnable-only toggle
+        ui.add_space(7.0_f32);
+        let mut do_search = false;
+        let mut do_clear_search = false;
+        let has_query = !self.search_query.trim().is_empty();
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                if has_query
+                    && ui
+                        .add_enabled_ui(can_edit && !self.busy_searching, |ui| {
+                            theme::ghost_btn(ui, "Clear")
+                        })
+                        .inner
+                        .clicked()
+                {
+                    do_clear_search = true;
+                }
+                if self.busy_searching {
+                    design::inline_calm_spinner(ui, 13.0_f32, p.accent);
+                }
+                let search_lbl = if self.busy_searching {
+                    "Searching…"
+                } else {
+                    "Search HF Hub"
+                };
+                if ui
+                    .add_enabled_ui(can_edit && !self.busy_searching && has_query, |ui| {
+                        theme::tinted_btn(ui, search_lbl, p.teal)
+                    })
+                    .inner
+                    .clicked()
+                {
+                    do_search = true;
+                }
+                let edit_w = ui.available_width().max(80.0_f32);
+                let search_resp = ui.add_enabled(
+                    can_edit && !self.busy_searching,
+                    egui::TextEdit::singleline(&mut self.search_query)
+                        .hint_text("Filter gallery or search HF owner/repo / GGUF…")
+                        .desired_width(edit_w),
+                );
+                if search_resp.changed() && self.search_query.trim() != self.last_search_query {
+                    self.last_search_ids.clear();
+                }
+                if search_resp.lost_focus()
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    && has_query
+                {
+                    do_search = true;
+                }
+            });
+        });
+        if do_clear_search {
+            self.search_query.clear();
+            self.last_search_query.clear();
+            self.last_search_ids.clear();
+        } else if do_search {
+            self.trigger_hf_search(ctx);
+        }
+
+        ui.add_space(5.0_f32);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0_f32, 4.0_f32);
+            design::segmented_tabs(
+                ui,
+                "colab-model-sort-tabs",
+                &mut self.sort_mode,
+                &[
+                    (SortMode::Recommended, "Recommended", None),
+                    (SortMode::FastestTokS, "Fastest", None),
+                    (SortMode::HighestQuality, "Quality", None),
+                    (SortMode::Smallest, "Smallest", None),
+                ],
+                None,
+            );
+            if toggle_chip(
+                ui,
+                if self.runnable_only {
+                    "✓ Runnable only"
+                } else {
+                    "Runnable only"
+                },
+                self.runnable_only,
+                can_edit,
+                p.green,
+                p,
+            )
+            .on_hover_text("Hide models that exceed the chosen Colab accelerator's VRAM / HBM")
+            .clicked()
+            {
+                self.runnable_only = !self.runnable_only;
+            }
+        });
+
+        // Ranked GGUF Model Specimen Gallery
+        ui.add_space(6.0_f32);
+        let tokens = search_tokens(&self.search_query);
+        let match_live_search_ids = !self.last_search_ids.is_empty()
+            && self.search_query.trim() == self.last_search_query;
+        let mut indices: Vec<usize> = self
+            .ranked
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| !self.runnable_only || m.estimate.fit.runnable())
+            .filter(|(_, m)| {
+                tokens.is_empty()
+                    || (match_live_search_ids && self.last_search_ids.contains(&m.spec.model_id))
+                    || model_matches_tokens(&m.spec, &tokens)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        match self.sort_mode {
+            SortMode::Recommended => {}
+            SortMode::FastestTokS => {
+                indices.sort_by(|&a, &b| {
+                    self.ranked[b]
+                        .estimate
+                        .fit
+                        .runnable()
+                        .cmp(&self.ranked[a].estimate.fit.runnable())
+                        .then_with(|| {
+                            self.ranked[b]
+                                .effective_tok_s()
+                                .partial_cmp(&self.ranked[a].effective_tok_s())
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                });
+            }
+            SortMode::HighestQuality => {
+                indices.sort_by(|&a, &b| {
+                    self.ranked[b]
+                        .estimate
+                        .fit
+                        .runnable()
+                        .cmp(&self.ranked[a].estimate.fit.runnable())
+                        .then_with(|| {
+                            self.ranked[b]
+                                .spec
+                                .quality_tier
+                                .cmp(&self.ranked[a].spec.quality_tier)
+                        })
+                        .then_with(|| {
+                            self.ranked[b]
+                                .spec
+                                .total_params_b
+                                .partial_cmp(&self.ranked[a].spec.total_params_b)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                });
+            }
+            SortMode::Smallest => {
+                indices.sort_by(|&a, &b| {
+                    self.ranked[a]
+                        .spec
+                        .size_bytes
+                        .cmp(&self.ranked[b].spec.size_bytes)
+                });
+            }
+        }
+
+        let hw_mem_cap = self
+            .accelerator
+            .accelerator_memory_gb(self.high_mem)
+            .max(self.accelerator.system_ram_gb(self.high_mem))
+            .max(12.0);
+        let mut picked_spec: Option<LocalModelSpec> = None;
+        let render_rows = |ui: &mut Ui, picked: &mut Option<LocalModelSpec>| {
+            if indices.is_empty() {
+                design::state_card(
+                    ui,
+                    design::StateKind::Empty,
+                    "No matching GGUF models in gallery",
+                    "Click 'Search HF Hub' above to inspect any Hugging Face repository, or enter a custom model ID below.",
+                    |_| {},
+                );
+                return;
+            }
+            for &idx in &indices {
+                let m = &self.ranked[idx];
+                let selected = self.selected_model_id == m.spec.model_id;
+                if paint_gguf_specimen_row(ui, m, selected, can_edit, hw_mem_cap, p, dark) {
+                    *picked = Some(m.spec.clone());
+                }
+                ui.add_space(4.0_f32);
+            }
+        };
+
+        egui::Frame::new()
+            .fill(p.field)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .corner_radius(8)
+            .inner_margin(egui::Margin::same(6))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                if let Some(max_h) = max_list_height {
+                    let capped_height = max_h.clamp(190.0_f32, 300.0_f32);
+                    egui::ScrollArea::vertical()
+                        .id_salt(ui.id().with("colab-gguf-model-scroll"))
+                        .min_scrolled_height(capped_height)
+                        .max_height(capped_height)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| render_rows(ui, &mut picked_spec));
+                } else {
+                    render_rows(ui, &mut picked_spec);
+                }
+            });
+        if let Some(spec) = picked_spec {
+            self.select_gguf_spec(&spec, true);
+            changed = true;
+        }
+
+        // Custom Model ID input row
+        ui.add_space(6.0_f32);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0_f32;
+            ui.label(
+                RichText::new("Custom model ID:")
+                    .size(11.5_f32)
+                    .color(p.muted),
+            );
+            let mut custom = if !self.custom_model_input.is_empty() {
+                self.custom_model_input.clone()
+            } else if self.selected_hf_repo.is_none() {
+                self.selected_model_id.clone()
+            } else {
+                String::new()
+            };
+            if ui
+                .add_enabled(
+                    can_edit,
+                    egui::TextEdit::singleline(&mut custom)
+                        .hint_text("e.g. Qwen/Qwen2.5-14B-Instruct, llama3.2:latest, or served ID")
+                        .desired_width(ui.available_width().max(110.0_f32)),
+                )
+                .changed()
+            {
+                self.select_custom_model(custom);
+                changed = true;
+            }
+        });
+
+        // 5a. Standalone CTA row (used in Create Workspace; Settings modal uses unified footer)
+        if standalone_cta {
+            ui.add_space(7.0_f32);
+            let mut do_start = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0_f32, 4.0_f32);
+                let already_running = self.is_selected_running();
+                let btn_label = if self.busy_starting {
+                    if self.cancel.load(Ordering::Acquire) {
+                        "Cancelling…"
+                    } else {
+                        "Provisioning Colab…"
+                    }
+                } else if already_running {
+                    "Running on Colab ✓"
+                } else {
+                    "Start Colab Runtime"
+                };
+                let start_enabled = can_edit
+                    && self.is_signed_in()
+                    && !self.selected_model_id.trim().is_empty()
+                    && !already_running
+                    && endpoint_ok;
+                let hover_hint = if !self.is_signed_in() {
+                    "Sign in with Google Colab CLI above before provisioning a remote runtime."
+                } else if !endpoint_ok {
+                    "Enter a valid loopback URL (127.0.0.1 or localhost) under Advanced settings."
+                } else {
+                    "Allocates the selected Google Colab GPU/TPU runtime, boots the inference server, and opens a local loopback bridge."
+                };
+                let resp = ui
+                    .add_enabled_ui(start_enabled, |ui| {
+                        theme::tinted_btn(ui, btn_label, p.accent)
+                    })
+                    .inner
+                    .on_hover_text(hover_hint)
+                    .on_disabled_hover_text(hover_hint);
+                if resp.clicked() {
+                    do_start = true;
+                }
+                let selected_display = if self.selected_model_id.trim().is_empty() {
+                    "(none)".to_owned()
+                } else {
+                    self.selected_model_id.clone()
+                };
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "Selected: {selected_display} · {}",
+                            self.accelerator.short_label(self.high_mem)
+                        ))
+                        .monospace()
+                        .size(11.0_f32)
+                        .color(p.muted),
+                    )
+                    .wrap(),
+                );
+            });
+            if do_start {
+                self.trigger_start(ctx);
+            }
+        }
+
+        // 5b. 4-Stage Live Provisioning Progress Card
+        if let Some(prog) = self.progress.clone() {
+            ui.add_space(7.0_f32);
+            let cancelling = self.cancel.load(Ordering::Acquire);
+            if paint_provisioning_progress_card(ui, &prog, cancelling, p, dark) {
+                self.cancel_start();
+            }
+        }
+
+        // 5c. Calm Notice
+        if let Some(notice) = &self.notice {
+            ui.add_space(5.0_f32);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(notice)
+                        .size(11.5_f32)
+                        .color(p.ink(p.green)),
+                )
+                .wrap(),
+            );
+        }
+
+        // 5d. Structured Error Recovery Card
+        if let Some(err) = self.error.clone() {
+            ui.add_space(7.0_f32);
+            let (diag_title, diag_hint) = diagnose_colab_error(&err);
+            let detail_text = if diag_hint.is_empty() {
+                err.clone()
+            } else {
+                format!("{diag_hint}\n{err}")
+            };
+            let mut retry_clicked = false;
+            let mut refresh_clicked = false;
+            let mut dismiss_clicked = false;
+            let can_retry = can_edit
+                && self.is_signed_in()
+                && endpoint_ok
+                && !self.selected_model_id.trim().is_empty();
+            design::state_card(
+                ui,
+                design::StateKind::Error,
+                diag_title,
+                &detail_text,
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                    if ui
+                        .add_enabled_ui(can_retry, |ui| theme::tinted_btn(ui, "Retry", p.coral))
+                        .inner
+                        .clicked()
+                    {
+                        retry_clicked = true;
+                    }
+                    if ui
+                        .add_enabled_ui(can_edit, |ui| theme::ghost_btn(ui, "Refresh status"))
+                        .inner
+                        .clicked()
+                    {
+                        refresh_clicked = true;
+                    }
+                    if theme::ghost_btn(ui, "Copy").clicked() {
+                        ui.ctx().copy_text(err.clone());
+                    }
+                    if theme::ghost_btn(ui, "Dismiss").clicked() {
+                        dismiss_clicked = true;
+                    }
+                },
+            );
+            if retry_clicked {
+                self.trigger_start(ctx);
+            } else if refresh_clicked {
+                self.error = None;
+                self.trigger_refresh_all(ctx);
+            } else if dismiss_clicked {
+                self.error = None;
+            }
+        }
+
+        // 5e. Collapsible Advanced Colab Runtime Settings
+        ui.add_space(7.0_f32);
+        ui.collapsing(
+            "Advanced Colab settings (loopback port, session name, CLI binary, exit policy)",
+            |ui| {
+                ui.add_space(3.0_f32);
+                let mut do_probe = false;
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                        if ui
+                            .add_enabled_ui(can_edit, |ui| theme::ghost_btn(ui, "Probe"))
+                            .inner
+                            .clicked()
+                        {
+                            do_probe = true;
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0_f32;
+                            ui.label(
+                                RichText::new("Loopback URL")
+                                    .size(11.5_f32)
+                                    .color(p.muted),
+                            );
+                            let url_resp = ui.add_enabled(
+                                can_edit,
+                                egui::TextEdit::singleline(&mut self.endpoint_base)
+                                    .hint_text("http://127.0.0.1:18081/v1")
+                                    .desired_width(ui.available_width().max(110.0_f32)),
+                            );
+                            if url_resp.changed() {
+                                self.user_edited = true;
+                                self.server_status = None;
+                                self.probe_seq = self.probe_seq.wrapping_add(1);
+                                changed = true;
+                            }
+                            if url_resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            {
+                                do_probe = true;
+                            }
+                        });
+                    });
+                });
+                if do_probe {
+                    self.trigger_probe(ctx);
+                }
+
+                if let Err(err) = runtime::normalize_colab_endpoint_base(&self.endpoint_base) {
+                    ui.add_space(2.0_f32);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(err).size(11.0_f32).color(p.ink(p.coral)),
+                        )
+                        .wrap(),
+                    );
+                }
+
+                ui.add_space(5.0_f32);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                    ui.label(
+                        RichText::new("Session name")
+                            .size(11.5_f32)
+                            .color(p.muted),
+                    );
+                    if ui
+                        .add_enabled(
+                            can_edit,
+                            egui::TextEdit::singleline(&mut self.session_name)
+                                .hint_text(DEFAULT_COLAB_SESSION_NAME)
+                                .desired_width(ui.available_width().max(100.0_f32)),
+                        )
+                        .changed()
+                    {
+                        self.user_edited = true;
+                        changed = true;
+                    }
+                });
+
+                ui.add_space(5.0_f32);
+                let detected_hint = self
+                    .detected_binary
+                    .as_ref()
+                    .map(|p| format!("Auto-detected: {}", p.display()))
+                    .unwrap_or_else(|| "Optional custom path to `colab` binary".to_owned());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                    ui.label(
+                        RichText::new("Colab binary")
+                            .size(11.5_f32)
+                            .color(p.muted),
+                    );
+                    let bin_resp = ui.add_enabled(
+                        can_edit,
+                        egui::TextEdit::singleline(&mut self.colab_binary)
+                            .hint_text(detected_hint)
+                            .desired_width(ui.available_width().max(100.0_f32)),
+                    );
+                    if bin_resp.changed() {
+                        self.user_edited = true;
+                        changed = true;
+                    }
+                });
+
+                ui.add_space(5.0_f32);
+                if ui
+                    .add_enabled(
+                        can_edit,
+                        egui::Checkbox::new(
+                            &mut self.auto_stop_on_exit,
+                            "Stop Colab VM when Studio closes",
+                        ),
+                    )
+                    .on_hover_text(
+                        "Automatically release the Studio-owned Google Colab VM and SSH/proxy bridge on exit to prevent idle Compute Unit burn.",
+                    )
+                    .changed()
+                {
+                    self.user_edited = true;
+                    changed = true;
+                }
+            },
+        );
+
+        changed
+    }
+
+    fn selected_required_memory_gb(&self) -> f64 {
+        let sel = self.selected_model_id.trim();
+        if sel.is_empty() {
+            return 0.0;
+        }
+        if let Some(p) = self.curated_presets.iter().find(|p| p.model_id == sel) {
+            return p.min_memory_gb;
+        }
+        if let Some(m) = self.ranked.iter().find(|m| m.spec.model_id == sel) {
+            return m.estimate.required_memory_gb;
+        }
+        0.0
+    }
+}
+
+/// Vector Google Colab dual-infinity/cloud-compute emblem.
+fn paint_colab_emblem(ui: &mut Ui, tone: Color32, p: theme::Palette, dark: bool) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(30.0_f32), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let painter = ui.painter();
+    let well = p.wash(tone);
+    let ink = p.ink_on(tone, well);
+    painter.rect(
+        rect,
+        7.0_f32,
+        well,
+        Stroke::new(1.0_f32, p.border_for(tone)),
+        egui::StrokeKind::Inside,
+    );
+    let c = rect.center();
+    let r = 4.6_f32;
+    let left_c = Pos2::new(c.x - 3.6_f32, c.y);
+    let right_c = Pos2::new(c.x + 3.6_f32, c.y);
+    let fill = ink.gamma_multiply(if dark { 0.22_f32 } else { 0.14_f32 });
+    painter.circle(left_c, r, fill, Stroke::new(1.4_f32, ink));
+    painter.circle(right_c, r, fill, Stroke::new(1.4_f32, ink));
+    painter.circle_filled(c, 1.8_f32, ink);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_session_status_strip(
+    ui: &mut Ui,
+    status: Option<&ColabServerStatus>,
+    live_state: Option<&ManagedColabState>,
+    sessions: &[ColabSessionEntry],
+    endpoint_base: &str,
+    busy_starting: bool,
+    busy_stopping: bool,
+    can_edit: bool,
+    p: theme::Palette,
+) -> bool {
+    let mut stop_clicked = false;
+    let (dot_tone, label, items): (Color32, &str, Vec<String>) = if busy_starting {
+        (
+            p.accent,
+            "STARTING",
+            vec!["Provisioning Colab runtime & local bridge…".to_owned()],
+        )
+    } else {
+        match status {
+            Some(st) if st.healthy => {
+                let mut parts = Vec::new();
+                if let Some(ms) = st.managed_state.as_ref().or(live_state) {
+                    let hw_lbl = ms
+                        .remote_gpu_name
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| ms.accelerator.short_label(ms.high_mem).to_owned());
+                    parts.push(hw_lbl);
+                    parts.push(ms.bridge_kind.label().to_owned());
+                }
+                parts.push(st.endpoint_base.clone());
+                if let Some(model) = st
+                    .active_model
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| live_state.map(|m| m.model_id.as_str()))
+                {
+                    parts.push(model.to_owned());
+                }
+                (p.green, "LIVE", parts)
+            }
+            Some(st) => {
+                let mut parts = vec![endpoint_base.to_owned()];
+                if !st.detail.trim().is_empty() {
+                    parts.push(st.detail.clone());
+                }
+                (p.amber, "STOPPED", parts)
+            }
+            None => (
+                p.teal,
+                "PROBING",
+                vec![format!("Checking loopback bridge at {endpoint_base}…")],
+            ),
+        }
+    };
+
+    let has_stoppable = status.is_some_and(|st| st.healthy && st.managed)
+        || live_state.is_some()
+        || sessions.iter().any(|s| !s.is_orphan);
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+        let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0_f32), Sense::hover());
+        let dot_ink = p.ink(dot_tone);
+        ui.painter()
+            .circle_filled(dot_rect.center(), 4.5_f32, dot_ink.gamma_multiply(0.24_f32));
+        ui.painter().circle_filled(dot_rect.center(), 2.6_f32, dot_ink);
+        ui.label(
+            RichText::new(label)
+                .monospace()
+                .size(10.5_f32)
+                .strong()
+                .color(dot_ink),
+        );
+        for item in items {
+            ui.label(RichText::new("·").size(11.0_f32).color(p.muted));
+            ui.add(
+                egui::Label::new(
+                    RichText::new(item)
+                        .monospace()
+                        .size(10.5_f32)
+                        .color(p.muted),
+                )
+                .wrap(),
+            );
+        }
+        if !sessions.is_empty() {
+            let hover = sessions
+                .iter()
+                .map(|s| {
+                    let orphan = if s.is_orphan { " [orphan]" } else { "" };
+                    format!(
+                        "{} · {} ({}){} — {}",
+                        s.name,
+                        s.hardware,
+                        s.variant,
+                        orphan,
+                        s.status.as_deref().unwrap_or("active")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let tag = format!(
+                "{} VM{}",
+                sessions.len(),
+                if sessions.len() == 1 { "" } else { "s" }
+            );
+            design::pill_tag(ui, &tag, p.teal, true, false).on_hover_text(hover);
+        }
+        if has_stoppable {
+            let stop_lbl = if busy_stopping {
+                "Stopping VM…"
+            } else {
+                "Stop Session & Release VM"
+            };
+            if ui
+                .add_enabled_ui(can_edit && !busy_stopping, |ui| {
+                    theme::tinted_btn(ui, stop_lbl, p.coral)
+                })
+                .inner
+                .on_hover_text(
+                    "Terminate the local SSH tunnel / kernel proxy and release the Google Colab remote runtime to stop Compute Unit consumption.",
+                )
+                .clicked()
+            {
+                stop_clicked = true;
+            }
+        }
+    });
+    stop_clicked
+}
+
+fn paint_accelerator_memory_bar(
+    ui: &mut Ui,
+    label: &str,
+    req_gb: f64,
+    cap_gb: f64,
+    tone: Color32,
+    p: theme::Palette,
+    dark: bool,
+) {
+    let ratio = if cap_gb > 0.05 {
+        (req_gb / cap_gb) as f32
+    } else {
+        0.0_f32
+    };
+    let overflow = ratio > 1.0_f32;
+    let bar_col = if overflow { p.coral } else { tone };
+    let note = format!("{req_gb:.1} / {cap_gb:.0} GB");
+
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 3.0_f32;
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(note)
+                        .monospace()
+                        .size(10.5_f32)
+                        .color(if overflow { p.ink(p.coral) } else { p.muted }),
+                );
+                ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(label)
+                            .monospace()
+                            .size(10.5_f32)
+                            .strong()
+                            .color(p.text),
+                    );
+                });
+            });
+        });
+        let w = ui.available_width().max(40.0_f32);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 6.0_f32), Sense::hover());
+        let track_bg = if dark { p.plinth } else { p.header };
+        ui.painter().rect(
+            rect,
+            3.0_f32,
+            track_bg,
+            Stroke::new(0.75_f32, p.hairline),
+            egui::StrokeKind::Inside,
+        );
+        let fill_frac = ratio.clamp(0.0_f32, 1.0_f32);
+        if fill_frac > 0.005_f32 {
+            let fill_w = (rect.width() * fill_frac).max(6.0_f32).min(rect.width());
+            ui.painter().rect_filled(
+                Rect::from_min_size(rect.min, egui::vec2(fill_w, rect.height())),
+                3.0_f32,
+                p.ink(bar_col),
+            );
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_preset_model_row(
+    ui: &mut Ui,
+    preset: &ColabPresetModel,
+    accelerator: ColabAccelerator,
+    selected: bool,
+    editable: bool,
+    fits: bool,
+    mem_cap: f64,
+    tone: Color32,
+    p: theme::Palette,
+) -> bool {
+    let base_fill = if selected {
+        p.wash(tone)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let base_stroke = if selected {
+        Stroke::new(1.1_f32, p.border_for(tone))
+    } else {
+        Stroke::new(0.75_f32, p.hairline)
+    };
+
+    ui.push_id(("colab-preset", &preset.model_id), |ui| {
+        let mut prepared = egui::Frame::new()
+            .fill(base_fill)
+            .stroke(base_stroke)
+            .corner_radius(6)
+            .inner_margin(egui::Margin::symmetric(9, 6))
+            .begin(ui);
+        {
+            let ui = &mut prepared.content_ui;
+            ui.set_min_width(ui.available_width());
+            ui.style_mut().interaction.selectable_labels = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 2.0_f32);
+                ui.label(
+                    RichText::new(if selected { "●" } else { "○" })
+                        .strong()
+                        .color(if selected { p.ink(tone) } else { p.muted }),
+                );
+                ui.label(
+                    RichText::new(&preset.display_name)
+                        .size(12.0_f32)
+                        .strong()
+                        .color(if fits { p.text } else { p.muted }),
+                );
+                let resolved_engine = preset.recommended_engine.resolve(
+                    accelerator,
+                    preset.hf_file.is_some(),
+                    &preset.model_id,
+                );
+                design::pill_tag(
+                    ui,
+                    resolved_engine.label(),
+                    if fits { tone } else { p.coral },
+                    true,
+                    false,
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "{:.1}B · {} · ~{:.1} GB (min {:.0}G/{:.0}G)",
+                        preset.params_b, preset.quant, preset.size_gb, preset.min_memory_gb, mem_cap
+                    ))
+                    .monospace()
+                    .size(10.0_f32)
+                    .color(if fits { p.muted } else { p.ink(p.coral) }),
+                );
+            });
+            if !preset.notes.trim().is_empty() {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&preset.notes)
+                            .size(10.5_f32)
+                            .color(p.muted),
+                    )
+                    .wrap()
+                    .selectable(false),
+                );
+            }
+        }
+        let row_resp = prepared.allocate_space(ui);
+        let mut interact = ui.interact(
+            row_resp.rect,
+            ui.id().with("colab-preset-click"),
+            Sense::click(),
+        );
+        if editable {
+            interact = interact.on_hover_cursor(egui::CursorIcon::PointingHand);
+            if !selected && (interact.hovered() || ui.rect_contains_pointer(row_resp.rect)) {
+                prepared.frame.fill = p.hover;
+                prepared.frame.stroke = Stroke::new(
+                    1.0_f32,
+                    p.border.lerp_to_gamma(p.muted, 0.45_f32),
+                );
+            }
+        }
+        prepared.paint(ui);
+        editable && interact.clicked()
+    })
+    .inner
+}
+
+fn paint_gguf_specimen_row(
+    ui: &mut Ui,
+    m: &RankedLocalModel,
+    selected: bool,
+    editable: bool,
+    hw_mem_cap: f64,
+    p: theme::Palette,
+    dark: bool,
+) -> bool {
+    let runnable = m.estimate.fit.runnable();
+    let fit_tone = match m.estimate.fit {
+        ExecutionFit::GpuOptimal => p.green,
+        ExecutionFit::CpuOptimal => p.teal,
+        ExecutionFit::GpuPartial | ExecutionFit::CpuTight => p.amber,
+        ExecutionFit::TooLarge => p.coral,
+    };
+    let fit_short = match m.estimate.fit {
+        ExecutionFit::GpuOptimal => "100% GPU",
+        ExecutionFit::GpuPartial => "Hybrid GPU",
+        ExecutionFit::CpuOptimal => "CPU RAM",
+        ExecutionFit::CpuTight => "Tight RAM",
+        ExecutionFit::TooLarge => "Too large",
+    };
+
+    let base_fill = if selected {
+        p.wash(p.teal)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let base_stroke = if selected {
+        Stroke::new(1.1_f32, p.border_for(p.teal))
+    } else {
+        Stroke::new(0.75_f32, p.hairline)
+    };
+
+    ui.push_id(("colab-gguf", &m.spec.model_id), |ui| {
+        let mut prepared = egui::Frame::new()
+            .fill(base_fill)
+            .stroke(base_stroke)
+            .corner_radius(6)
+            .inner_margin(egui::Margin::symmetric(9, 7))
+            .begin(ui);
+        {
+            let ui = &mut prepared.content_ui;
+            ui.set_min_width(ui.available_width());
+            ui.style_mut().interaction.selectable_labels = false;
+
+            let show_two_col = ui.available_width() >= 330.0_f32;
+            let right_col_w = 104.0_f32;
+            let draw_telemetry_lane = |ui: &mut Ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0_f32;
+                    let (tps_text, tps_col) = if !runnable {
+                        ("Exceeds mem".to_owned(), p.ink(p.coral))
+                    } else if let Some(meas) = m.measured_decode_tok_s {
+                        (format!("{meas:.1} tok/s ✓"), p.ink(p.green))
+                    } else {
+                        (
+                            format!("~{:.1} tok/s", m.estimate.estimated_decode_tok_s),
+                            p.text,
+                        )
+                    };
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(tps_text)
+                                .monospace()
+                                .size(11.5_f32)
+                                .strong()
+                                .color(tps_col),
+                        );
+                    });
+                    let bar_w = ui.available_width().max(48.0_f32);
+                    let (bar_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(bar_w, 4.0_f32), Sense::hover());
+                    let track_bg = if dark { p.plinth } else { p.header };
+                    ui.painter().rect_filled(bar_rect, 2.0_f32, track_bg);
+                    let ratio = if hw_mem_cap > 0.1 {
+                        (m.estimate.required_memory_gb / hw_mem_cap) as f32
+                    } else {
+                        0.0_f32
+                    };
+                    let fill_w = (bar_rect.width() * ratio.clamp(0.08_f32, 1.0_f32))
+                        .min(bar_rect.width());
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(bar_rect.min, egui::vec2(fill_w, bar_rect.height())),
+                        2.0_f32,
+                        p.ink(fit_tone),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{fit_short} · {:.1} GB",
+                                m.estimate.required_memory_gb
+                            ))
+                            .monospace()
+                            .size(9.5_f32)
+                            .color(if runnable { p.muted } else { p.ink(p.coral) }),
+                        );
+                    });
+                });
+            };
+
+            let draw_identity_lane = |ui: &mut Ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0_f32;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
+                        ui.label(
+                            RichText::new(if selected { "●" } else { "○" })
+                                .strong()
+                                .color(if selected { p.ink(p.teal) } else { p.muted }),
+                        );
+                        ui.label(
+                            RichText::new(&m.spec.display_name)
+                                .size(12.5_f32)
+                                .strong()
+                                .color(if runnable { p.text } else { p.muted }),
+                        );
+                        if m.running {
+                            design::pill_tag(ui, "LIVE", p.green, true, true);
+                        } else if m.is_suggested_best {
+                            design::pill_tag(ui, "BEST", p.green, true, false);
+                        }
+                    });
+                    let params = if m.spec.is_moe() {
+                        format!(
+                            "{:.1}B ({:.1}B MoE)",
+                            m.spec.total_params_b, m.spec.active_params_b
+                        )
+                    } else {
+                        format!("{:.1}B", m.spec.total_params_b)
+                    };
+                    let mut detail = format!(
+                        "{} · {} · {} · {:.1} GB · {}K ctx",
+                        m.spec.hf_repo,
+                        m.spec.quant,
+                        params,
+                        m.spec.size_gb(),
+                        m.estimate.recommended_ctx_size / 1024
+                    );
+                    if !runnable && !m.estimate.fit_note.is_empty() {
+                        detail.push_str(" · ");
+                        detail.push_str(&m.estimate.fit_note);
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(detail)
+                                .size(10.5_f32)
+                                .color(if runnable { p.muted } else { p.ink(p.coral) }),
+                        )
+                        .wrap()
+                        .selectable(false),
+                    );
+                });
+            };
+
+            if show_two_col {
+                let avail = ui.available_width();
+                let left_w = (avail - right_col_w - 10.0_f32).max(120.0_f32);
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0_f32;
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(left_w, 0.0_f32),
+                        egui::Layout::top_down(Align::LEFT),
+                        draw_identity_lane,
+                    );
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(right_col_w, 0.0_f32),
+                        egui::Layout::top_down(Align::RIGHT),
+                        draw_telemetry_lane,
+                    );
+                });
+            } else {
+                draw_identity_lane(ui);
+                ui.add_space(4.0_f32);
+                draw_telemetry_lane(ui);
+            }
+        }
+        let row_resp = prepared.allocate_space(ui);
+        let mut interact = ui.interact(
+            row_resp.rect,
+            ui.id().with("colab-gguf-click"),
+            Sense::click(),
+        );
+        if editable {
+            interact = interact.on_hover_cursor(egui::CursorIcon::PointingHand);
+            if !selected && (interact.hovered() || ui.rect_contains_pointer(row_resp.rect)) {
+                prepared.frame.fill = p.hover;
+                prepared.frame.stroke = Stroke::new(
+                    1.0_f32,
+                    p.border.lerp_to_gamma(p.muted, 0.45_f32),
+                );
+            }
+        }
+        prepared.paint(ui);
+        editable && interact.clicked()
+    })
+    .inner
+}
+
+/// 4-stage live Colab provisioning progress card (`01 Auth & CLI -> 02 Allocate GPU/TPU -> 03 Load Model -> 04 Bridge Live`).
+/// Returns `true` when Cancel is clicked.
+fn paint_provisioning_progress_card(
+    ui: &mut Ui,
+    prog: &ColabProgress,
+    cancelling: bool,
+    p: theme::Palette,
+    dark: bool,
+) -> bool {
+    let stage_l = prog.stage.to_ascii_lowercase();
+    let msg_l = prog.message.to_ascii_lowercase();
+    let active_stage: usize = if stage_l == "ready"
+        || stage_l.starts_with("bridge")
+        || stage_l.contains("tunnel")
+        || stage_l.contains("proxy")
+        || stage_l.contains("live")
+        || msg_l.contains("bridge")
+        || msg_l.contains("tunnel")
+    {
+        3
+    } else if stage_l == "model_resolve"
+        || stage_l == "remote_bootstrap"
+        || stage_l == "remote_ready"
+        || stage_l.contains("bootstrap")
+        || stage_l.contains("load")
+        || stage_l.contains("server")
+        || stage_l.contains("download")
+        || msg_l.contains("loading model")
+    {
+        2
+    } else if stage_l == "session"
+        || stage_l == "tpu_prepare"
+        || stage_l.contains("alloc")
+        || stage_l.contains("vm")
+        || stage_l.contains("gpu")
+        || stage_l.contains("tpu")
+        || stage_l.contains("runtime")
+    {
+        1
+    } else {
+        0
+    };
+
+    let mut cancel_clicked = false;
+    let card_resp = egui::Frame::new()
+        .fill(p.wash(p.accent))
+        .stroke(Stroke::new(1.0_f32, p.border_for(p.accent)))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+
+            let stages = [
+                ("01", "Auth & CLI"),
+                ("02", "Allocate GPU/TPU"),
+                ("03", "Load Model"),
+                ("04", "Bridge Live"),
+            ];
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+                for (idx, (num, title)) in stages.iter().enumerate() {
+                    if idx > 0 {
+                        ui.label(RichText::new("→").size(10.5_f32).color(p.muted));
+                    }
+                    if idx < active_stage {
+                        ui.label(
+                            RichText::new(format!("✓ {title}"))
+                                .monospace()
+                                .size(10.5_f32)
+                                .strong()
+                                .color(p.ink(p.green)),
+                        );
+                    } else if idx == active_stage {
+                        design::inline_calm_spinner(ui, 11.0_f32, p.accent);
+                        ui.label(
+                            RichText::new(format!("{num} {title}"))
+                                .monospace()
+                                .size(10.5_f32)
+                                .strong()
+                                .color(p.ink(p.accent)),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(format!("{num} {title}"))
+                                .monospace()
+                                .size(10.5_f32)
+                                .color(p.muted),
+                        );
+                    }
+                }
+            });
+
+            ui.add_space(7.0_f32);
+
+            let track_w = ui.available_width().max(60.0_f32);
+            let (track_rect, _) =
+                ui.allocate_exact_size(egui::vec2(track_w, 8.0_f32), Sense::hover());
+            let painter = ui.painter();
+            let track_bg = if dark { p.plinth } else { p.panel };
+            painter.rect(
+                track_rect,
+                4.0_f32,
+                track_bg,
+                Stroke::new(0.75_f32, p.hairline),
+                egui::StrokeKind::Inside,
+            );
+            let fill_col = p.ink(if cancelling { p.amber } else { p.accent });
+            let frac = prog.pct.filter(|v| v.is_finite()).map(|v| {
+                if v > 1.0_f32 {
+                    (v / 100.0_f32).clamp(0.0_f32, 1.0_f32)
+                } else {
+                    v.clamp(0.0_f32, 1.0_f32)
+                }
+            });
+            if let Some(pct) = frac {
+                let fill_w = (track_rect.width() * pct)
+                    .max(6.0_f32)
+                    .min(track_rect.width());
+                let fill_rect =
+                    Rect::from_min_size(track_rect.min, egui::vec2(fill_w, track_rect.height()));
+                painter.rect_filled(fill_rect, 4.0_f32, fill_col);
+            } else {
+                let stage_frac = ((active_stage as f32) + 0.5_f32) / 4.0_f32;
+                let fill_w = (track_rect.width() * stage_frac).clamp(16.0_f32, track_rect.width());
+                let fill_rect =
+                    Rect::from_min_size(track_rect.min, egui::vec2(fill_w, track_rect.height()));
+                painter.rect_filled(fill_rect, 4.0_f32, fill_col.gamma_multiply(0.75_f32));
+            }
+
+            ui.add_space(6.0_f32);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add_enabled_ui(!cancelling, |ui| {
+                            theme::ghost_btn(ui, if cancelling { "Cancelling…" } else { "Cancel" })
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        cancel_clicked = true;
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                        let line = match prog.detail.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                            Some(d) => format!("{} — {d}", prog.message),
+                            None => prog.message.clone(),
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(line)
+                                    .monospace()
+                                    .size(11.0_f32)
+                                    .color(p.text),
+                            )
+                            .wrap(),
+                        );
+                    });
+                });
+            });
+        })
+        .response;
+    design::specimen_card_chrome(
+        ui.painter(),
+        card_resp.rect,
+        8.0_f32,
+        Some(p.accent),
+        p,
+        dark,
+    );
+    cancel_clicked
+}
+
+fn diagnose_colab_error(err: &str) -> (&'static str, &'static str) {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("colab") && (lower.contains("not found") || lower.contains("no such file")) {
+        (
+            "Google Colab CLI not installed",
+            "Click 'Install Colab CLI' above or specify a custom `colab` binary path in Advanced settings.",
+        )
+    } else if lower.contains("scope") || lower.contains("oauth") || lower.contains("sign in") || lower.contains("401") {
+        (
+            "Google Colab authentication required",
+            "Click 'Sign in' above (or switch between OAuth2 and ADC) to refresh your Google Colab credentials.",
+        )
+    } else if lower.contains("compute unit")
+        || lower.contains("quota")
+        || lower.contains("unavailable")
+        || lower.contains("capacity")
+        || lower.contains("cannot assign")
+    {
+        (
+            "Colab GPU/TPU capacity or Compute Units exhausted",
+            "Choose a more available accelerator (e.g. T4 or L4) or check your Google Colab Compute Units balance.",
+        )
+    } else if lower.contains("ssh") || lower.contains("tunnel") || lower.contains("proxy") {
+        (
+            "Colab loopback bridge failed",
+            "Verify your Colab session is still active, or click 'Stop Session & Release VM' and retry.",
+        )
+    } else if lower.contains("403") || lower.contains("gated") {
+        (
+            "Hugging Face repository requires authentication",
+            "Set HF_TOKEN in your environment for gated repositories, or select an open-access model.",
+        )
+    } else if lower.contains("loopback") {
+        (
+            "Endpoint must remain on loopback",
+            "Use http://127.0.0.1:<port>/v1 or http://localhost:<port>/v1.",
+        )
+    } else if lower.contains("out of memory") || lower.contains("oom") || lower.contains("cuda") && lower.contains("alloc") {
+        (
+            "Model exceeded Colab accelerator memory",
+            "Pick a larger Colab GPU/TPU (e.g. L4, A100, or H100) or enable 'Runnable only' for a smaller quantization.",
+        )
+    } else {
+        ("Google Colab setup failed", "")
+    }
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len()
+        && s.is_char_boundary(prefix.len())
+        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn strip_hf_prefix(raw: &str) -> &str {
+    let mut s = raw.trim();
+    for prefix in [
+        "https://huggingface.co/",
+        "http://huggingface.co/",
+        "huggingface.co/",
+        "hf/",
+    ] {
+        if let Some(rest) = strip_prefix_ignore_ascii_case(s, prefix) {
+            s = rest;
+        }
+    }
+    if let Some((head, _)) = s.split_once(['?', '#']) {
+        s = head;
+    }
+    for marker in ["/tree/", "/blob/", "/resolve/"] {
+        if let Some(idx) = s.to_ascii_lowercase().find(marker) {
+            s = &s[..idx];
+        }
+    }
+    s.trim_matches('/')
+}
+
+fn search_tokens(query: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    for raw in query.split_whitespace() {
+        let cleaned = strip_hf_prefix(raw).to_ascii_lowercase();
+        if !cleaned.is_empty() {
+            tokens.push(cleaned);
+        }
+    }
+    tokens
+}
+
+fn model_matches_tokens(spec: &LocalModelSpec, tokens: &[String]) -> bool {
+    if tokens.is_empty() {
+        return true;
+    }
+    let display = spec.display_name.to_ascii_lowercase();
+    let model_id = spec.model_id.to_ascii_lowercase();
+    let hf_repo = spec.hf_repo.to_ascii_lowercase();
+    let hf_file = spec.hf_file.to_ascii_lowercase();
+    let quant = spec.quant.to_ascii_lowercase();
+    let notes = spec.notes.to_ascii_lowercase();
+
+    tokens.iter().all(|tok| {
+        display.contains(tok)
+            || model_id.contains(tok)
+            || hf_repo.contains(tok)
+            || hf_file.contains(tok)
+            || quant.contains(tok)
+            || notes.contains(tok)
+    })
+}
+
+fn engine_chip_label(engine: ColabServingEngine) -> &'static str {
+    match engine {
+        ColabServingEngine::Auto => "Auto",
+        ColabServingEngine::LlamaServer => "llama-server",
+        ColabServingEngine::Vllm => "vLLM",
+        ColabServingEngine::VllmTpu => "vLLM TPU",
+        ColabServingEngine::Ollama => "Ollama",
+    }
+}
+
+fn toggle_chip(
+    ui: &mut Ui,
+    label: &str,
+    selected: bool,
+    enabled: bool,
+    tone: Color32,
+    p: theme::Palette,
+) -> egui::Response {
+    let fill = if selected {
+        p.panel
+            .lerp_to_gamma(tone, if p.dark { 0.28 } else { 0.18 })
+    } else {
+        p.header
+    };
+    let ink = if selected {
+        p.ink_on(tone, fill)
+    } else {
+        p.text
+    };
+    let border = if selected {
+        p.border
+            .lerp_to_gamma(ink, if p.dark { 0.55 } else { 0.45 })
+    } else {
+        p.border
+    };
+    let btn = egui::Button::new(RichText::new(label).size(11.0).strong().color(ink))
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(5)
+        .wrap_mode(egui::TextWrapMode::Extend);
+    let resp = ui.add_enabled(enabled, btn);
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}

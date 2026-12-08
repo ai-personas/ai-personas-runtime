@@ -367,12 +367,15 @@ pub struct App {
     openrouter_model_filter: String,
     local_llm: super::local_llm_ui::LocalLlmPanel,
     pending_create_after_local_llm: bool,
+    colab: super::colab_ui::ColabPanel,
+    pending_create_after_colab: bool,
     personas: Vec<PersonaDraft>,
     initial_brief: String,
     auto_run_brief: bool,
     create_mode: bool,
     was_create_mode: bool,
     local_llm_needs_probe: bool,
+    colab_needs_probe: bool,
     library_dark: bool,
     open_path: bool,
     open_path_focus: bool,
@@ -717,6 +720,7 @@ struct SavedSummaryData {
 fn route_tag_from_mode(mode: &str) -> Option<&'static str> {
     match mode.trim() {
         "local_llm" => Some("Local"),
+        "colab_cli" => Some("Colab"),
         "chatgpt_oauth" | "siwc_oauth" => Some("Codex"),
         "open_router_api_key" => Some("OpenRouter"),
         "platform_api_key" | "anthropic_api_key" | "open_code_api_key" => Some("API"),
@@ -1072,6 +1076,8 @@ impl App {
             openrouter_model_filter: String::new(),
             local_llm: super::local_llm_ui::LocalLlmPanel::new(),
             pending_create_after_local_llm: false,
+            colab: super::colab_ui::ColabPanel::new(),
+            pending_create_after_colab: false,
             personas: drafts_from_preset(&PRESET_FOUR_DIVERSE),
             initial_brief: String::new(),
             auto_run_brief: true,
@@ -1087,6 +1093,7 @@ impl App {
             create_mode: explicit_new_state,
             was_create_mode: explicit_new_state,
             local_llm_needs_probe: false,
+            colab_needs_probe: false,
             llm_tracker: super::llm_tracker::TrackerController::new(None, None),
             show_global_tracker: false,
         };
@@ -1324,6 +1331,16 @@ impl App {
             self.local_llm.trigger_pull_and_start(ctx);
             return;
         }
+        let route_is_colab = self.provider_route == 5;
+        if route_is_colab && self.colab.is_stopping() {
+            return;
+        }
+        if route_is_colab && !self.colab.is_selected_running() {
+            self.error = None;
+            self.pending_create_after_colab = true;
+            self.colab.trigger_start(ctx);
+            return;
+        }
         self.create_now(ctx, false);
     }
 
@@ -1336,6 +1353,7 @@ impl App {
         let directory = journal::expand(&PathBuf::from(self.working_directory.trim()));
         let route_is_openrouter = self.provider_route == 3;
         let route_is_local_llm = self.provider_route == 4;
+        let route_is_colab = self.provider_route == 5;
         let persona_ids = persona_slug_ids(&self.personas);
         let seeds = json!({"personas": self.personas.iter().zip(persona_ids.iter()).map(|(p, id)| {
             let mut obj = json!({"id": id, "label": p.name.trim(), "seed": p.profile});
@@ -1375,12 +1393,42 @@ impl App {
         let local_llm_hf_file = route_is_local_llm
             .then(|| self.local_llm.selected_hf_file.clone())
             .flatten();
+        let colab_endpoint = route_is_colab
+            .then(|| self.colab.endpoint_base().to_owned())
+            .filter(|s| !s.is_empty());
+        let (colab_gpu, colab_tpu) = if route_is_colab {
+            match self.colab.accelerator().cli_flag_pair() {
+                Some(("--gpu", v)) => (Some(v.to_owned()), None),
+                Some(("--tpu", v)) => (None, Some(v.to_owned())),
+                _ => (Some("cpu".to_owned()), None),
+            }
+        } else {
+            (None, None)
+        };
+        let colab_high_mem = route_is_colab && self.colab.high_mem();
+        let colab_no_auto_stop = route_is_colab && !self.colab.auto_stop_on_exit();
+        let colab_engine = route_is_colab.then(|| self.colab.engine().as_str().to_owned());
+        let colab_auth = route_is_colab.then(|| self.colab.auth_mode().cli_value().to_owned());
+        let colab_session = route_is_colab
+            .then(|| self.colab.session_name().map(str::to_owned))
+            .flatten();
+        let colab_bin = route_is_colab
+            .then(|| self.colab.colab_binary().map(str::to_owned))
+            .flatten();
+        let colab_hf_repo = route_is_colab
+            .then(|| self.colab.hf_repo().map(str::to_owned))
+            .flatten();
+        let colab_hf_file = route_is_colab
+            .then(|| self.colab.hf_file().map(str::to_owned))
+            .flatten();
         let effective_model = if route_is_local_llm {
             self.local_llm.selected_model_id.trim().to_owned()
+        } else if route_is_colab {
+            self.colab.selected_model_id().to_owned()
         } else {
             model
         };
-        let effective_effort = if route_is_local_llm {
+        let effective_effort = if route_is_local_llm || route_is_colab {
             "default".to_owned()
         } else {
             effort
@@ -1422,7 +1470,8 @@ impl App {
                 let codex = provider.is_none()
                     && platform_key_file.is_none()
                     && openrouter_key_file.is_none()
-                    && !route_is_local_llm;
+                    && !route_is_local_llm
+                    && !route_is_colab;
                 let choose_model = provider.is_none();
                 let command = cli::Command::Init {
                     seeds: file.path().into(),
@@ -1435,6 +1484,19 @@ impl App {
                     local_llm_hf_repo,
                     local_llm_hf_file,
                     local_llm_auto_setup,
+                    colab: route_is_colab,
+                    colab_endpoint,
+                    colab_gpu,
+                    colab_tpu,
+                    colab_high_mem,
+                    colab_engine,
+                    colab_auth,
+                    colab_session,
+                    colab_bin,
+                    colab_hf_repo,
+                    colab_hf_file,
+                    colab_auto_setup: false,
+                    colab_no_auto_stop,
                     codex_executable: codex.then(|| PathBuf::from(c.executable)),
                     host_home: codex.then(|| PathBuf::from(c.host_home)),
                     codex_home: codex.then(|| PathBuf::from(c.codex_home)),
@@ -1762,6 +1824,42 @@ impl App {
                 }
                 has_model && endpoint_ok && !self.local_llm.busy_pulling
             }
+            5 => {
+                let has_model = !self.colab.selected_model_id().is_empty();
+                if !has_model {
+                    missing.push("Google Colab model".into());
+                }
+                let endpoint_ok = match ai_personas::colab_cli::normalize_colab_endpoint_base(
+                    self.colab.endpoint_base(),
+                ) {
+                    Ok(_) => true,
+                    Err(err) => {
+                        missing.push(err.into());
+                        false
+                    }
+                };
+                let auth_ok = self.colab.is_selected_running() || self.colab.is_signed_in();
+                if !auth_ok {
+                    if !self.colab.auth_probed() {
+                        missing.push("checking Google Colab CLI auth".into());
+                    } else if self.colab.cli_missing() {
+                        missing.push("Google Colab CLI installation".into());
+                    } else {
+                        missing.push("Google Colab sign-in".into());
+                    }
+                }
+                if self.colab.is_starting() {
+                    missing.push("Google Colab runtime provisioning is still in progress".into());
+                }
+                if self.colab.is_stopping() {
+                    missing.push("Google Colab VM release is still in progress".into());
+                }
+                has_model
+                    && endpoint_ok
+                    && auth_ok
+                    && !self.colab.is_starting()
+                    && !self.colab.is_stopping()
+            }
             _ => {
                 if self.codex.executable.trim().is_empty() {
                     missing.push("Codex executable".into());
@@ -1839,7 +1937,8 @@ impl App {
         };
 
         let codex_connected = self.provider_route == 0 && self.account["connected"] == true;
-        let (step2_status, step2_color) = if codex_connected && progress.connection_ready {
+        let colab_live = self.provider_route == 5 && self.colab.is_selected_running();
+        let (step2_status, step2_color) = if (codex_connected || colab_live) && progress.connection_ready {
             ("Connected", theme::GREEN)
         } else if progress.connection_ready {
             ("Configured", theme::GREEN)
@@ -1899,6 +1998,19 @@ impl App {
                     format!("Local LLM ({accel}) · select a Hugging Face model")
                 } else {
                     format!("Local LLM ({accel}) · {m}")
+                }
+            }
+            5 => {
+                let m = self.colab.selected_model_id();
+                let accel = self.colab.accelerator().short_label(self.colab.high_mem());
+                if self.colab.is_starting() {
+                    format!("Google Colab ({accel}) · provisioning runtime")
+                } else if !self.colab.is_selected_running() && !self.colab.is_signed_in() {
+                    format!("Google Colab ({accel}) · sign in with Colab CLI")
+                } else if m.is_empty() {
+                    format!("Google Colab ({accel}) · select a model")
+                } else {
+                    format!("Google Colab ({accel}) · {m}")
                 }
             }
             _ => {
@@ -2006,6 +2118,7 @@ impl App {
         if !self.was_create_mode {
             self.was_create_mode = true;
             self.local_llm_needs_probe = true;
+            self.colab_needs_probe = true;
         }
         let progress = self.setup_progress();
         self.setup_onboarding_strip(ui, &progress);
@@ -2161,6 +2274,18 @@ impl App {
                                             format!("Local LLM ({accel}) · {m}")
                                         }
                                     }
+                                    5 => {
+                                        let m = self.colab.selected_model_id();
+                                        let accel = self
+                                            .colab
+                                            .accelerator()
+                                            .short_label(self.colab.high_mem());
+                                        if m.is_empty() {
+                                            format!("Google Colab ({accel})")
+                                        } else {
+                                            format!("Google Colab ({accel}) · {m}")
+                                        }
+                                    }
                                     _ => {
                                         let f = self.provider_file.trim();
                                         if f.is_empty() {
@@ -2259,7 +2384,15 @@ impl App {
                                     });
                             }
                             if valid {
-                                let ready_copy = if has_brief && self.auto_run_brief {
+                                let ready_copy = if self.provider_route == 5
+                                    && !self.colab.is_selected_running()
+                                {
+                                    if has_brief && self.auto_run_brief {
+                                        "All steps ready — provisions Google Colab runtime, creates workspace, and starts personas."
+                                    } else {
+                                        "All steps ready — provisions Google Colab runtime, then creates workspace."
+                                    }
+                                } else if has_brief && self.auto_run_brief {
                                     "All steps ready — creates workspace, issues brief, and starts personas immediately."
                                 } else if has_brief {
                                     "All steps ready — creates workspace and records your brief (paused until you start)."
@@ -2294,8 +2427,12 @@ impl App {
         if back {
             self.create_mode = false;
             self.pending_create_after_local_llm = false;
+            self.pending_create_after_colab = false;
             if self.local_llm.busy_pulling {
                 self.local_llm.cancel_pull();
+            }
+            if self.colab.is_starting() {
+                self.colab.cancel_start();
             }
         } else if launch {
             self.create(ctx);
@@ -2417,6 +2554,9 @@ impl App {
             });
         ui.add_space(10.0_f32);
         let persona_ids = persona_slug_ids(&self.personas);
+        let colab_models = (self.provider_route == 5)
+            .then(|| self.colab.selectable_models())
+            .unwrap_or_default();
         let mut remove = None;
         let can_remove = self.personas.len() > 1;
         for (i, persona) in self.personas.iter_mut().enumerate() {
@@ -2672,7 +2812,9 @@ impl App {
                         )
                         .labelled_by(char_label.id);
                         if self.provider_route != 4
-                            && (self.provider_route == 3 || !persona.model.trim().is_empty())
+                            && (self.provider_route == 3
+                                || self.provider_route == 5
+                                || !persona.model.trim().is_empty())
                         {
                             ui.add_space(6.0_f32);
                             let or_models = (self.provider_route == 3)
@@ -2717,6 +2859,29 @@ impl App {
                                                         label,
                                                     );
                                                 }
+                                            }
+                                        });
+                                } else if self.provider_route == 5 && !colab_models.is_empty() {
+                                    let selected = if persona.model.trim().is_empty() {
+                                        "Workspace default"
+                                    } else {
+                                        persona.model.trim()
+                                    };
+                                    egui::ComboBox::from_id_salt(("persona-colab-model", i))
+                                        .selected_text(selected)
+                                        .width(260.0_f32)
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(
+                                                &mut persona.model,
+                                                String::new(),
+                                                "Workspace default",
+                                            );
+                                            for slug in &colab_models {
+                                                ui.selectable_value(
+                                                    &mut persona.model,
+                                                    slug.clone(),
+                                                    slug.as_str(),
+                                                );
                                             }
                                         });
                                 }
@@ -2857,7 +3022,9 @@ impl App {
     }
 
     fn setup_connection(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, route_ready: bool) {
-        let badge = if self.provider_route == 0 && self.account["connected"] == true && route_ready
+        let badge = if ((self.provider_route == 0 && self.account["connected"] == true)
+            || (self.provider_route == 5 && self.colab.is_selected_running()))
+            && route_ready
         {
             ("Connected", theme::GREEN)
         } else if route_ready {
@@ -2898,6 +3065,7 @@ impl App {
                     ui.selectable_value(&mut self.provider_route, 1, "OpenAI API key");
                     ui.selectable_value(&mut self.provider_route, 3, "OpenRouter");
                     ui.selectable_value(&mut self.provider_route, 4, "Local LLM");
+                    ui.selectable_value(&mut self.provider_route, 5, "Google Colab");
                     ui.selectable_value(&mut self.provider_route, 2, "Configuration file");
                     if self.provider_route != prev_route {
                         self.error = None;
@@ -2907,6 +3075,11 @@ impl App {
                         }
                         if prev_route == 4 && self.local_llm.busy_pulling {
                             self.local_llm.cancel_pull();
+                            self.pending_create_after_local_llm = false;
+                        }
+                        if prev_route == 5 && self.colab.is_starting() {
+                            self.colab.cancel_start();
+                            self.pending_create_after_colab = false;
                         }
                         match self.provider_route {
                             0 | 1 => {
@@ -2931,7 +3104,33 @@ impl App {
                 });
             });
         ui.add_space(10.0_f32);
-        if self.provider_route == 4 {
+        if self.provider_route == 5 {
+            if self.colab_needs_probe {
+                self.colab_needs_probe = false;
+                if !self.colab.is_starting() && self.colab.auth_probed() {
+                    self.colab.reset_probe();
+                    self.colab.trigger_refresh_all(ctx);
+                }
+            }
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Run open-weight models on Google Colab GPUs and TPUs (T4, L4, G4, A100, H100, v5e1, v6e1) through the official Colab CLI and a local loopback bridge.",
+                    )
+                    .size(12.5_f32)
+                    .color(p.muted),
+                )
+                .wrap(),
+            );
+            ui.add_space(6.0_f32);
+            let _ = self.colab.show(
+                ui,
+                ctx,
+                !self.busy && !self.closing,
+                Some(280.0_f32),
+                true,
+            );
+        } else if self.provider_route == 4 {
             if self.local_llm_needs_probe {
                 self.local_llm_needs_probe = false;
                 if !self.local_llm.busy_pulling {
@@ -3947,6 +4146,9 @@ impl Drop for App {
         if self.local_llm.busy_pulling {
             self.local_llm.cancel_pull();
         }
+        if self.colab.is_starting() {
+            self.colab.cancel_start();
+        }
     }
 }
 
@@ -3955,22 +4157,31 @@ impl eframe::App for App {
         self.cancellation.cancel();
         self.openrouter_cancel.store(true, Ordering::Release);
         self.pending_create_after_local_llm = false;
+        self.pending_create_after_colab = false;
         if self.local_llm.busy_pulling {
             self.local_llm.cancel_pull();
+        }
+        if self.colab.is_starting() {
+            self.colab.cancel_start();
         }
         if let Some(mut workspace) = self.workspace.take() {
             workspace.on_exit(gl);
             drop(workspace);
         }
         ai_personas::local_llm::runtime::stop_if_owned_by_pid(std::process::id());
+        let _ = ai_personas::colab_cli::runtime::stop_if_owned_by_pid(std::process::id());
     }
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if self.signal_close.swap(false, Ordering::AcqRel) {
             self.cancellation.cancel();
             self.openrouter_cancel.store(true, Ordering::Release);
             self.pending_create_after_local_llm = false;
+            self.pending_create_after_colab = false;
             if self.local_llm.busy_pulling {
                 self.local_llm.cancel_pull();
+            }
+            if self.colab.is_starting() {
+                self.colab.cancel_start();
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -3998,8 +4209,10 @@ impl eframe::App for App {
                 self.create_mode = false;
                 self.was_create_mode = false;
                 self.pending_create_after_local_llm = false;
+                self.pending_create_after_colab = false;
                 self.local_llm_needs_probe = true;
                 self.local_llm.server_status = None;
+                self.colab_needs_probe = true;
                 self.error = None;
                 self.codex_models_hint = None;
                 self.library_dark = ctx.style().visuals.dark_mode;
@@ -4008,6 +4221,12 @@ impl eframe::App for App {
             return;
         }
         let _ = self.local_llm.poll(ctx);
+        if (self.create_mode && self.provider_route == 5)
+            || self.colab.is_busy()
+            || self.pending_create_after_colab
+        {
+            let _ = self.colab.poll(ctx);
+        }
         if self.pending_create_after_local_llm && !self.local_llm.busy_pulling {
             self.pending_create_after_local_llm = false;
             if !self.closing
@@ -4019,21 +4238,44 @@ impl eframe::App for App {
                 self.create_now(ctx, false);
             }
         }
+        if self.pending_create_after_colab && !self.colab.is_starting() {
+            self.pending_create_after_colab = false;
+            if !self.closing
+                && self.create_mode
+                && self.provider_route == 5
+                && !self.colab.has_error()
+                && self.colab.is_selected_running()
+            {
+                self.create_now(ctx, false);
+            }
+        }
         if ctx.input(|i| i.viewport().close_requested())
-            && (self.busy || self.local_llm.busy_pulling)
+            && (self.busy
+                || self.local_llm.busy_pulling
+                || self.colab.is_starting()
+                || self.colab.is_stopping())
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if !self.closing {
                 self.closing = true;
                 self.pending_create_after_local_llm = false;
+                self.pending_create_after_colab = false;
                 self.cancellation.cancel();
                 self.openrouter_cancel.store(true, Ordering::Release);
                 if self.local_llm.busy_pulling {
                     self.local_llm.cancel_pull();
                 }
+                if self.colab.is_starting() {
+                    self.colab.cancel_start();
+                }
             }
         }
-        if self.closing && !self.busy && !self.local_llm.busy_pulling {
+        if self.closing
+            && !self.busy
+            && !self.local_llm.busy_pulling
+            && !self.colab.is_starting()
+            && !self.colab.is_stopping()
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         if self.llm_tracker.poll(false, self.show_global_tracker) {
@@ -4044,8 +4286,12 @@ impl eframe::App for App {
         if self.was_create_mode && !self.create_mode {
             self.was_create_mode = false;
             self.pending_create_after_local_llm = false;
+            self.pending_create_after_colab = false;
             if self.local_llm.busy_pulling {
                 self.local_llm.cancel_pull();
+            }
+            if self.colab.is_starting() {
+                self.colab.cancel_start();
             }
         }
     }
@@ -4111,6 +4357,10 @@ impl App {
                     if self.closing {
                         let msg = if self.local_llm.busy_pulling {
                             "Closing… cancelling active Local LLM download / startup…"
+                        } else if self.colab.is_starting() {
+                            "Closing… cancelling active Google Colab provisioning…"
+                        } else if self.colab.is_stopping() {
+                            "Closing… waiting for Google Colab VM release to finish…"
                         } else if self.cancellable {
                             "Closing… cancelling active connection…"
                         } else {
@@ -4129,6 +4379,9 @@ impl App {
                                 self.openrouter_cancel.store(true, Ordering::Release);
                                 if self.local_llm.busy_pulling {
                                     self.local_llm.cancel_pull();
+                                }
+                                if self.colab.is_starting() {
+                                    self.colab.cancel_start();
                                 }
                             }
                         });

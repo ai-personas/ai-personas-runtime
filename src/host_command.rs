@@ -265,7 +265,7 @@ impl Drop for RunningCommand {
 
 fn is_stripped_env_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
-    if upper.starts_with("PERSONAS_SIWC_") {
+    if upper.starts_with("PERSONAS_SIWC_") || upper.starts_with("COLAB_CLI_") {
         return true;
     }
     if matches!(
@@ -283,6 +283,28 @@ fn is_stripped_env_key(key: &str) -> bool {
             | "AI_PERSONAS_LOCAL_LLM_URL"
             | "AI_PERSONAS_LOCAL_LLM_MODEL"
             | "AI_PERSONAS_LOCAL_LLM_API_KEY"
+            | "PERSONAS_COLAB_CLI_API_KEY"
+            | "PERSONAS_COLAB_CLI_BINDING"
+            | "AI_PERSONAS_COLAB_URL"
+            | "AI_PERSONAS_COLAB_MODEL"
+            | "AI_PERSONAS_COLAB_API_KEY"
+            | "AI_PERSONAS_COLAB_BIN"
+            | "GOOGLE_APPLICATION_CREDENTIALS"
+            | "GOOGLE_APPLICATION_CREDENTIALS_JSON"
+            | "GOOGLE_CREDENTIALS"
+            | "GOOGLE_AUTH_CREDENTIALS"
+            | "GOOGLE_IMPERSONATE_SERVICE_ACCOUNT"
+            | "GOOGLE_API_CERTIFICATE_CONFIG"
+            | "GOOGLE_CLOUD_QUOTA_PROJECT"
+            | "GOOGLE_CLOUD_PROJECT"
+            | "GCLOUD_PROJECT"
+            | "CLOUDSDK_CONFIG"
+            | "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE"
+            | "CLOUDSDK_CONTEXT_AWARE_CERTIFICATE_CONFIG_FILE_PATH"
+            | "CLOUDSDK_CORE_ACCOUNT"
+            | "PYTHON_KEYRING_BACKEND"
+            | "COLAB_CLI_PUBLIC_API"
+            | "COLAB_RELEASE_TAG"
             | "OPENAI_API_KEY"
             | "OPENAI_BASE_URL"
             | "OPENROUTER_API_KEY"

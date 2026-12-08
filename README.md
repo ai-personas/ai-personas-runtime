@@ -22,7 +22,7 @@ In a graphical session, `./personas` builds **Persona Studio** if needed and ope
 
 - **OS**: Linux or macOS
 - **Rust 1.88+**: install via [rustup.rs](https://rustup.rs) (`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`)
-- **Model provider**: OpenAI / Codex, Anthropic, or a compatible API (configured inside Studio on launch)
+- **Model provider**: OpenAI / Codex, Anthropic, OpenRouter, Local LLM, or Google Colab GPU/TPU via `google-colab-cli` (configured inside Studio on launch)
 
 <details>
 <summary>Linux build dependencies (Ubuntu / Debian)</summary>
@@ -48,10 +48,33 @@ sudo apt-get update && sudo apt-get install -y build-essential pkg-config libgtk
 | `./personas --gui [DIR \| FILE]` | Open Persona Studio on a workspace folder or open a file directly in the native viewer |
 | `./personas --terminal` | Open the interactive terminal UI |
 | `./personas --neural --help` | Run individual CLI commands |
+| `ai-personas colab --help` | Manage Google Colab CLI auth, GPU/TPU runtimes, models, Compute Units, and loopback inference bridge |
+
+## Google Colab GPU & TPU Inference (`google-colab-cli`)
+
+Google Gemini and Colab subscribers can run open-weight persona models on remote NVIDIA GPUs (`T4`, `L4`, `G4`, `A100` 40 GB / 80 GB High-RAM, `H100`) and Google Cloud TPUs (`v5e1`, `v6e1`) via the official `google-colab-cli` (`AccessMode::ColabCli` / `colab_cli_chat_v1`):
+
+```sh
+# 1. Install google-colab-cli (optional) and sign in via official OAuth2 / ADC
+ai-personas colab install-cli
+ai-personas colab login
+ai-personas colab usage
+
+# 2. Browse runnable models for a Colab GPU or TPU and start the loopback bridge
+ai-personas colab models --gpu a100 --high-mem --runnable-only
+ai-personas colab start --gpu a100 --high-mem --model <model-id>
+
+# 3. Or initialize a workspace directly against Google Colab CLI
+ai-personas --state-root <DIR> neural init --seeds <SEEDS_JSON> --working-directory <DIR> --colab --colab-gpu l4 --colab-engine auto --colab-auto-setup
+```
+
+- **Dual loopback bridge**: forwards the remote OpenAI-compatible serving engine (`llama_server`, `vllm`, `vllm_tpu`, or `ollama`) over an `0o600` ed25519 SSH tunnel (`colab ssh`) with automatic Jupyter kernel-proxy fallback (`http://127.0.0.1:18081/v1`) and zero Google OAuth secret exposure.
+- **Persona Studio UI**: configure Google Colab directly in **New workspace → Model connection → Google Colab** or **Workspace settings → Model connection**, assign per-persona models, and monitor live Compute Units (`COLAB CU`), GPU/TPU runtime cards, decode speed, and commercial API equivalents in the **LLM Tracker Observatory** (**Economics → Cloud & Credits**).
 
 ## Documentation
 
 - [Desktop Guide](docs/desktop.md) — Stage UI, Living Mind Stream, visual deltas, and extensible file renderers
+- [Direct Model Provider](docs/direct-provider.md#google-colab-cli-colab_cli) — Access modes, wire contracts, and Google Colab CLI (`colab_cli`) GPU/TPU bridge
 - [Examples & Trials](docs/examples-and-trials.md) — Recorded multi-persona projects and downloadable artifacts
 - [Runtime Reference](RUNTIME-REFERENCE.md) — CLI commands, state format, and provider setup
 - [Contributing](CONTRIBUTING.md)

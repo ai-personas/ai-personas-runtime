@@ -198,6 +198,7 @@ fn build_builtin_community_benchmarks() -> Vec<HardwareBenchmarkProfile> {
     const SRC_AMD: &str = "Community llama.cpp ROCm/Vulkan benchmarks (llama-bench Q4_K_M)";
     const SRC_INTEL: &str = "Community llama.cpp Vulkan/SYCL benchmarks (llama-bench Q4_K_M)";
     const SRC_APPLE: &str = "Community llama.cpp Apple Metal benchmarks (ggml-org discussions)";
+    const SRC_TPU: &str = "Google Cloud TPU vLLM / XLA serving benchmarks (Q4/INT8 equivalent)";
     const SRC_CPU: &str = "Community llama.cpp CPU benchmarks (llama-bench Q4_K_M)";
 
     vec![
@@ -413,6 +414,23 @@ fn build_builtin_community_benchmarks() -> Vec<HardwareBenchmarkProfile> {
                 anchor("8B Q4_K_M", 4.7, 8.0, false, 118.0, 7200.0),
                 anchor("14B Q4_K_M", 8.6, 14.8, false, 76.0, 4100.0),
                 anchor("32B Q4_K_M", 19.0, 32.8, false, 44.0, 2050.0),
+            ],
+        ),
+        profile(
+            "nvidia-rtx-pro-6000-blackwell",
+            "NVIDIA RTX PRO 6000 Blackwell (96GB GDDR7)",
+            "gpu",
+            &[&["rtx pro 6000"], &["colab g4"], &["pro 6000", "blackwell"]],
+            1792.0,
+            0,
+            SRC_CUDA,
+            vec![
+                anchor("4B Q4_K_M", 2.4, 4.0, false, 215.0, 14500.0),
+                anchor("8B Q4_K_M", 4.7, 8.0, false, 130.0, 8800.0),
+                anchor("14B Q4_K_M", 8.6, 14.8, false, 92.0, 5100.0),
+                anchor("30B-A3B MoE Q4_K_M", 2.0, 3.3, true, 190.0, 6800.0),
+                anchor("32B Q4_K_M", 19.0, 32.8, false, 54.0, 2500.0),
+                anchor("70B Q4_K_M", 40.5, 70.6, false, 30.0, 1250.0),
             ],
         ),
         profile(
@@ -1160,6 +1178,37 @@ fn build_builtin_community_benchmarks() -> Vec<HardwareBenchmarkProfile> {
                 anchor("4B Q4_K_M", 2.4, 4.0, false, 62.0, 1850.0),
                 anchor("8B Q4_K_M", 4.7, 8.0, false, 36.0, 1050.0),
                 anchor("14B Q4_K_M", 8.6, 14.8, false, 20.0, 560.0),
+            ],
+        ),
+        // ==================== GOOGLE CLOUD TPUs (COLAB) ====================
+        profile(
+            "google-tpu-v6e1",
+            "Google Cloud TPU v6e-1 Trillium (31.25GB HBM)",
+            "gpu",
+            &[&["tpu v6e"], &["v6e1"], &["trillium"]],
+            1600.0,
+            0,
+            SRC_TPU,
+            vec![
+                anchor("4B Q4_K_M", 2.4, 4.0, false, 225.0, 15000.0),
+                anchor("8B Q4_K_M", 4.7, 8.0, false, 140.0, 9200.0),
+                anchor("14B Q4_K_M", 8.6, 14.8, false, 88.0, 5200.0),
+                anchor("30B-A3B MoE Q4_K_M", 2.0, 3.3, true, 175.0, 6600.0),
+                anchor("32B Q4_K_M", 19.0, 32.8, false, 48.0, 2450.0),
+            ],
+        ),
+        profile(
+            "google-tpu-v5e1",
+            "Google Cloud TPU v5e-1 (16GB HBM)",
+            "gpu",
+            &[&["tpu v5e"], &["v5e1"]],
+            819.0,
+            0,
+            SRC_TPU,
+            vec![
+                anchor("4B Q4_K_M", 2.4, 4.0, false, 160.0, 7800.0),
+                anchor("8B Q4_K_M", 4.7, 8.0, false, 95.0, 4600.0),
+                anchor("14B Q4_K_M", 8.6, 14.8, false, 56.0, 2550.0),
             ],
         ),
         // ==================== APPLE SILICON (METAL UNIFIED MEMORY) ====================

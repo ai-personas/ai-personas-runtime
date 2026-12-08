@@ -1,0 +1,3196 @@
+//! Subprocess bridge to the official `google-colab-cli` (`colab`) binary.
+//!
+//! Invokes only official `colab` CLI subcommands (`version`, `whoami`, `logout`,
+//! `usage`, `sessions`, `new`, `stop`, `restart-kernel`, `exec`) with strict
+//! timeouts, process-group cleanup, non-interactive `Stdio::null()` stdin
+//! (except for interactive login flows), and zero secret leakage in errors or
+//! logs.
+
+use super::accelerators::{ColabAccelerator, ColabAuthMode};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::{
+    ffi::OsString,
+    fmt,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, Command, ExitStatus, Output, Stdio},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Condvar, Mutex, OnceLock,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const REQUIRED_COLAB_SCOPE: &str = "https://www.googleapis.com/auth/colaboratory";
+const REQUIRED_EMAIL_SCOPE: &str = "https://www.googleapis.com/auth/userinfo.email";
+const ADC_LOGIN_CMD: &str = "gcloud auth application-default login \
+--scopes=openid,https://www.googleapis.com/auth/cloud-platform,\
+https://www.googleapis.com/auth/userinfo.email,\
+https://www.googleapis.com/auth/colaboratory";
+const OAUTH_URL_PREFIX: &str = "https://accounts.google.com/o/oauth2/";
+
+const PROBE_VERSION_TIMEOUT: Duration = Duration::from_secs(10);
+const PROBE_AUTH_TIMEOUT: Duration = Duration::from_secs(35);
+const LOGOUT_TIMEOUT: Duration = Duration::from_secs(35);
+const PROBE_USAGE_TIMEOUT: Duration = Duration::from_secs(30);
+const LIST_SESSIONS_TIMEOUT: Duration = Duration::from_secs(30);
+const CREATE_SESSION_TIMEOUT: Duration = Duration::from_secs(180);
+const STOP_SESSION_TIMEOUT: Duration = Duration::from_secs(60);
+const RESTART_KERNEL_TIMEOUT: Duration = Duration::from_secs(60);
+const SSH_KEYGEN_TIMEOUT: Duration = Duration::from_secs(30);
+const UV_INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
+const LOGIN_PROMPT_TIMEOUT: Duration = Duration::from_secs(35);
+const LOGIN_SUBMIT_TIMEOUT: Duration = Duration::from_secs(45);
+const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+
+const SMALL_OUTPUT_CAP: u64 = 4 * 1024 * 1024;
+const EXEC_OUTPUT_CAP: u64 = 16 * 1024 * 1024;
+const LOGIN_STREAM_CAP: usize = 512 * 1024;
+const MAX_AUTH_CODE_LEN: usize = 4096;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ColabAuthStatus {
+    CliMissing {
+        install_hint: String,
+    },
+    SignedOut {
+        auth_mode: ColabAuthMode,
+        cli_version: Option<String>,
+        oauth_url: Option<String>,
+        hint: String,
+    },
+    ScopeIncomplete {
+        auth_mode: ColabAuthMode,
+        cli_version: Option<String>,
+        email: Option<String>,
+        missing_scopes: Vec<String>,
+        hint: String,
+    },
+    SignedIn {
+        auth_mode: ColabAuthMode,
+        cli_version: Option<String>,
+        email: Option<String>,
+        expires_in_min: Option<u64>,
+        scopes: Vec<String>,
+    },
+    Error {
+        auth_mode: ColabAuthMode,
+        cli_version: Option<String>,
+        detail: String,
+    },
+}
+
+impl ColabAuthStatus {
+    pub fn is_signed_in(&self) -> bool {
+        matches!(self, Self::SignedIn { .. })
+    }
+
+    pub fn email(&self) -> Option<&str> {
+        match self {
+            Self::SignedIn { email, .. } | Self::ScopeIncomplete { email, .. } => email.as_deref(),
+            Self::CliMissing { .. } | Self::SignedOut { .. } | Self::Error { .. } => None,
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        match self {
+            Self::CliMissing { install_hint } => {
+                format!("Google Colab CLI not installed ({install_hint})")
+            }
+            Self::SignedOut { auth_mode, .. } => {
+                format!("Signed out of Google Colab ({})", auth_mode.label())
+            }
+            Self::ScopeIncomplete {
+                auth_mode,
+                email,
+                missing_scopes,
+                ..
+            } => {
+                let short_missing: Vec<&str> = missing_scopes
+                    .iter()
+                    .map(|s| s.rsplit('/').next().unwrap_or(s.as_str()))
+                    .collect();
+                let who = email
+                    .as_deref()
+                    .map(|e| format!(" as {e}"))
+                    .unwrap_or_default();
+                format!(
+                    "Google Colab credentials{who} ({}) missing required scope(s): {}",
+                    auth_mode.label(),
+                    short_missing.join(", ")
+                )
+            }
+            Self::SignedIn {
+                auth_mode,
+                email,
+                expires_in_min,
+                ..
+            } => {
+                let who = email.as_deref().unwrap_or("authenticated user");
+                let expiry = expires_in_min
+                    .map(|m| format!(", expires in {m}m"))
+                    .unwrap_or_default();
+                format!("Signed in as {who} ({}{expiry})", auth_mode.label())
+            }
+            Self::Error { detail, .. } => format!("Google Colab auth error: {detail}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ColabUsageInfo {
+    pub balance_compute_units: f64,
+    pub consumption_rate_hourly: f64,
+    pub active_assignments: u32,
+    pub probed_unix: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ColabSessionEntry {
+    pub name: String,
+    pub endpoint: String,
+    pub hardware: String,
+    pub shape: String,
+    pub variant: String,
+    pub status: Option<String>,
+    pub is_orphan: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ColabLoginPrompt {
+    pub oauth_url: String,
+    pub instructions: String,
+}
+
+struct PipeCapture {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    stdout_eof: bool,
+    stderr_eof: bool,
+}
+
+/// Interactive GUI/programmatic sign-in session backed by `colab --auth oauth2 whoami`.
+pub struct ColabLoginSession {
+    colab_bin: PathBuf,
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    pipe_state: Arc<(Mutex<PipeCapture>, Condvar)>,
+    stdout_reader: Option<JoinHandle<()>>,
+    stderr_reader: Option<JoinHandle<()>>,
+}
+
+impl fmt::Debug for ColabLoginSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ColabLoginSession")
+            .field("colab_bin", &self.colab_bin)
+            .field("active", &self.child.is_some())
+            .finish()
+    }
+}
+
+impl ColabLoginSession {
+    pub fn start(colab_bin: &Path) -> Result<(Self, ColabLoginPrompt), String> {
+        let mut cmd = Command::new(colab_bin);
+        cmd.args(["--auth", ColabAuthMode::OAuth2.cli_value(), "whoami"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        apply_noninteractive_env(&mut cmd);
+        crate::platform::configure_process_group(&mut cmd);
+
+        let mut child = cmd.spawn().map_err(|e| {
+            format!(
+                "Failed to launch Google Colab CLI at {}: {e}",
+                colab_bin.display()
+            )
+        })?;
+
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        let pipe_state = Arc::new((
+            Mutex::new(PipeCapture {
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                stdout_eof: stdout.is_none(),
+                stderr_eof: stderr.is_none(),
+            }),
+            Condvar::new(),
+        ));
+
+        let stdout_reader = stdout.map(|pipe| {
+            let shared = Arc::clone(&pipe_state);
+            thread::spawn(move || pump_login_pipe(pipe, shared, false))
+        });
+        let stderr_reader = stderr.map(|pipe| {
+            let shared = Arc::clone(&pipe_state);
+            thread::spawn(move || pump_login_pipe(pipe, shared, true))
+        });
+
+        let mut session = Self {
+            colab_bin: colab_bin.to_path_buf(),
+            child: Some(child),
+            stdin,
+            pipe_state,
+            stdout_reader,
+            stderr_reader,
+        };
+
+        let deadline = Instant::now() + LOGIN_PROMPT_TIMEOUT;
+        let mut captured_url: Option<String> = None;
+        let mut timed_out = false;
+
+        loop {
+            let (lock, cvar) = &*session.pipe_state;
+            let guard = lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+            let stderr_text = strip_ansi(&String::from_utf8_lossy(&guard.stderr));
+            if let Some(url) = extract_complete_oauth_url_line(&stderr_text) {
+                captured_url = Some(url);
+                break;
+            }
+            let stdout_text = strip_ansi(&String::from_utf8_lossy(&guard.stdout));
+            if let Some(url) = extract_complete_oauth_url_line(&stdout_text) {
+                captured_url = Some(url);
+                break;
+            }
+
+            if guard.stdout_eof && guard.stderr_eof {
+                break;
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                timed_out = true;
+                break;
+            }
+            let wait_for = (deadline - now).min(Duration::from_millis(200));
+            let _ = cvar.wait_timeout(guard, wait_for);
+        }
+
+        if let Some(oauth_url) = captured_url {
+            let prompt = ColabLoginPrompt {
+                oauth_url,
+                instructions: "Open the Google authorization URL in your browser, approve Google Colab access, then paste the authorization code displayed on Google's page.".to_owned(),
+            };
+            return Ok((session, prompt));
+        }
+
+        let mut exit_code = None;
+        if let Some(child) = session.child.as_mut() {
+            if !timed_out {
+                let reap_deadline = Instant::now() + Duration::from_millis(200);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            exit_code = status.code();
+                            break;
+                        }
+                        Ok(None) if Instant::now() < reap_deadline => {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        _ => break,
+                    }
+                }
+            } else {
+                exit_code = child.try_wait().ok().flatten().and_then(|s| s.code());
+            }
+        }
+        session.cleanup();
+
+        let (stdout_text, stderr_text) = session.snapshot_output();
+        if let Some(parsed) = parse_whoami_output(&stdout_text) {
+            let who = parsed
+                .email
+                .as_deref()
+                .map(|e| format!(" as {e}"))
+                .unwrap_or_default();
+            return Err(format!(
+                "Already signed in to Google Colab{who}. Run `colab logout` first if you want to sign in with a different account."
+            ));
+        }
+        if is_keyring_locked_message(&stderr_text) {
+            return Err(
+                "OS keyring is locked or unavailable and blocked Google Colab OAuth2 sign-in. Unlock your keyring or switch to ADC (--auth adc)."
+                    .to_owned(),
+            );
+        }
+        if timed_out {
+            return Err(format!(
+                "Timed out after {}s waiting for `colab whoami` to emit the Google OAuth2 sign-in URL.",
+                LOGIN_PROMPT_TIMEOUT.as_secs()
+            ));
+        }
+        Err(format!(
+            "Google Colab sign-in exited before emitting an OAuth URL: {}",
+            summarize_cli_error(&stderr_text, &stdout_text, exit_code)
+        ))
+    }
+
+    pub fn submit_code(mut self, code: &str) -> Result<ColabAuthStatus, String> {
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            self.cleanup();
+            return Err("Authorization code cannot be empty.".to_owned());
+        }
+        if trimmed.len() > MAX_AUTH_CODE_LEN {
+            self.cleanup();
+            return Err(format!(
+                "Authorization code is too long (maximum {MAX_AUTH_CODE_LEN} bytes)."
+            ));
+        }
+        if trimmed.contains('\n') || trimmed.contains('\r') {
+            self.cleanup();
+            return Err("Authorization code must be a single line.".to_owned());
+        }
+
+        let Some(mut stdin) = self.stdin.take() else {
+            self.cleanup();
+            return Err("Colab login session stdin is no longer open.".to_owned());
+        };
+
+        let mut payload = Vec::with_capacity(trimmed.len() + 1);
+        payload.extend_from_slice(trimmed.as_bytes());
+        payload.push(b'\n');
+
+        let write_res = stdin.write_all(&payload).and_then(|()| stdin.flush());
+        drop(stdin);
+        if let Err(err) = write_res {
+            self.cleanup();
+            return Err(format!(
+                "Failed to deliver authorization code to `colab` CLI: {err}"
+            ));
+        }
+
+        let Some(mut child) = self.child.take() else {
+            self.cleanup();
+            return Err("Colab login process already terminated.".to_owned());
+        };
+
+        let deadline = Instant::now() + LOGIN_SUBMIT_TIMEOUT;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        crate::platform::kill_process_tree(&mut child);
+                        let _ = child.wait();
+                        break None;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => {
+                    crate::platform::kill_process_tree(&mut child);
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+
+        self.join_readers();
+        let (stdout_text, stderr_text) = self.snapshot_output();
+
+        let Some(exit_status) = status else {
+            if is_keyring_locked_message(&stderr_text) {
+                return Err(
+                    "Timed out waiting to store the OAuth token in a locked or unavailable OS keyring. Unlock your keyring or switch to ADC (--auth adc)."
+                        .to_owned(),
+                );
+            }
+            return Err(format!(
+                "Timed out after {}s exchanging the Google authorization code.",
+                LOGIN_SUBMIT_TIMEOUT.as_secs()
+            ));
+        };
+
+        let combined_lower = format!("{stdout_text}\n{stderr_text}").to_ascii_lowercase();
+        let keyring_save_failed =
+            combined_lower.contains("could not save the oauth token to the os keyring");
+
+        if !exit_status.success() {
+            if combined_lower.contains("invalid_grant") {
+                return Err(
+                    "Google rejected the authorization code (invalid or expired). Start sign-in again and paste a fresh code."
+                        .to_owned(),
+                );
+            }
+            if combined_lower.contains("access_denied") {
+                return Err("Google Colab authorization was denied or cancelled.".to_owned());
+            }
+            if combined_lower.contains("redirect_uri_mismatch") {
+                return Err(
+                    "Google OAuth redirect URI mismatch. Verify your `google-colab-cli` installation and OAuth config."
+                        .to_owned(),
+                );
+            }
+            return Err(format!(
+                "Google Colab sign-in failed: {}",
+                summarize_cli_error(&stderr_text, &stdout_text, exit_status.code())
+            ));
+        }
+
+        let probed = probe_auth_with_bin(&self.colab_bin, ColabAuthMode::OAuth2);
+        if keyring_save_failed && !probed.is_signed_in() {
+            return Err(
+                "Google sign-in succeeded, but `google-colab-cli` could not save the token to your OS keyring. Unlock/configure your OS keyring or switch to ADC (--auth adc)."
+                    .to_owned(),
+            );
+        }
+        Ok(probed)
+    }
+
+    pub fn cancel(mut self) {
+        self.cleanup();
+    }
+
+    fn join_readers(&mut self) {
+        if self.stdout_reader.is_none() && self.stderr_reader.is_none() {
+            return;
+        }
+        let (lock, cvar) = &*self.pipe_state;
+        let deadline = Instant::now() + PIPE_DRAIN_TIMEOUT;
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !(guard.stdout_eof && guard.stderr_eof) {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (next_guard, wait_res) = cvar
+                .wait_timeout(guard, deadline - now)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = next_guard;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+        let stdout_eof = guard.stdout_eof;
+        let stderr_eof = guard.stderr_eof;
+        drop(guard);
+
+        let stdout_handle = self.stdout_reader.take();
+        let stderr_handle = self.stderr_reader.take();
+        if stdout_eof {
+            if let Some(handle) = stdout_handle {
+                let _ = handle.join();
+            }
+        }
+        if stderr_eof {
+            if let Some(handle) = stderr_handle {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn snapshot_output(&self) -> (String, String) {
+        let (lock, _) = &*self.pipe_state;
+        let guard = lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let stdout = strip_ansi(&String::from_utf8_lossy(&guard.stdout));
+        let stderr = strip_ansi(&String::from_utf8_lossy(&guard.stderr));
+        (stdout, stderr)
+    }
+
+    fn cleanup(&mut self) {
+        let _ = self.stdin.take();
+        if let Some(mut child) = self.child.take() {
+            if child.try_wait().ok().flatten().is_none() {
+                crate::platform::kill_process_tree(&mut child);
+                let _ = child.wait();
+            }
+        }
+        self.join_readers();
+    }
+}
+
+impl Drop for ColabLoginSession {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+fn pump_login_pipe(
+    mut pipe: impl Read,
+    shared: Arc<(Mutex<PipeCapture>, Condvar)>,
+    is_stderr: bool,
+) {
+    let mut buf = [0u8; 4096];
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let (lock, cvar) = &*shared;
+                let mut guard = lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let target = if is_stderr {
+                    &mut guard.stderr
+                } else {
+                    &mut guard.stdout
+                };
+                if target.len() < LOGIN_STREAM_CAP {
+                    let keep = n.min(LOGIN_STREAM_CAP - target.len());
+                    target.extend_from_slice(&buf[..keep]);
+                }
+                cvar.notify_all();
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let (lock, cvar) = &*shared;
+    let mut guard = lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if is_stderr {
+        guard.stderr_eof = true;
+    } else {
+        guard.stdout_eof = true;
+    }
+    cvar.notify_all();
+}
+
+/// Locate the `colab` CLI binary (`google-colab-cli`).
+///
+/// Search order:
+/// 1. Explicit `override_path`
+/// 2. `AI_PERSONAS_COLAB_BIN` environment variable
+/// 3. `PATH`
+/// 4. `~/.local/bin/colab`
+/// 5. `~/.local/share/uv/tools/google-colab-cli/bin/colab` (and `UV_TOOL_BIN_DIR` / `UV_TOOL_DIR`)
+/// 6. `/opt/homebrew/bin/colab` (and `/usr/local/bin/colab`)
+pub fn find_colab_binary(override_path: Option<&str>) -> Option<PathBuf> {
+    if let Some(raw) = override_path.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(found) = resolve_explicit_binary(raw) {
+            return Some(found);
+        }
+    }
+
+    if let Ok(env_val) = std::env::var(super::COLAB_CLI_BIN_ENV) {
+        let trimmed = env_val.trim();
+        if !trimmed.is_empty() {
+            if let Some(found) = resolve_explicit_binary(trimmed) {
+                return Some(found);
+            }
+        }
+    }
+
+    if let Some(found) = find_on_path("colab") {
+        return Some(found);
+    }
+
+    let mut fallback_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(uv_bin_dir) = std::env::var_os("UV_TOOL_BIN_DIR").filter(|v| !v.is_empty()) {
+        fallback_dirs.push(PathBuf::from(uv_bin_dir));
+    }
+    if let Some(uv_tool_dir) = std::env::var_os("UV_TOOL_DIR").filter(|v| !v.is_empty()) {
+        let tool_root = PathBuf::from(uv_tool_dir).join("google-colab-cli");
+        fallback_dirs.push(tool_root.join("bin"));
+        #[cfg(windows)]
+        fallback_dirs.push(tool_root.join("Scripts"));
+    }
+    if let Some(home) = crate::platform::home_dir() {
+        fallback_dirs.push(home.join(".local").join("bin"));
+        fallback_dirs.push(
+            home.join(".local")
+                .join("share")
+                .join("uv")
+                .join("tools")
+                .join("google-colab-cli")
+                .join("bin"),
+        );
+        #[cfg(windows)]
+        fallback_dirs.push(
+            home.join(".local")
+                .join("share")
+                .join("uv")
+                .join("tools")
+                .join("google-colab-cli")
+                .join("Scripts"),
+        );
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            fallback_dirs.push(
+                PathBuf::from(local_app_data)
+                    .join("uv")
+                    .join("tools")
+                    .join("google-colab-cli")
+                    .join("Scripts"),
+            );
+        }
+        if let Some(app_data) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            fallback_dirs.push(
+                PathBuf::from(app_data)
+                    .join("uv")
+                    .join("tools")
+                    .join("google-colab-cli")
+                    .join("Scripts"),
+            );
+        }
+    }
+    fallback_dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    fallback_dirs.push(PathBuf::from("/usr/local/bin"));
+
+    for dir in fallback_dirs {
+        for candidate in crate::platform::executable_candidates(&dir, "colab") {
+            if crate::platform::is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+
+    None
+}
+
+/// Locate the Python interpreter belonging to `google-colab-cli`'s own venv so
+/// `kernel_proxy.py` can import `colab_cli`, `jupyter_kernel_client`, etc.
+pub fn find_colab_python(colab_bin: &Path) -> Option<PathBuf> {
+    if let Some(shebang_py) = inspect_shebang_python(colab_bin) {
+        return Some(shebang_py);
+    }
+
+    let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |dir: PathBuf| {
+        if !candidate_dirs.iter().any(|existing| existing == &dir) {
+            candidate_dirs.push(dir);
+        }
+    };
+
+    if let Ok(canonical) = crate::platform::canonicalize(colab_bin) {
+        if let Some(parent) = canonical.parent() {
+            push_unique(parent.to_path_buf());
+        }
+    }
+    if let Some(parent) = colab_bin.parent() {
+        push_unique(parent.to_path_buf());
+    }
+
+    // Fallback to standard `uv tool install google-colab-cli` tool venv directories
+    // (required on Windows where `%USERPROFILE%\.local\bin\colab.exe` is a native PE
+    // launcher rather than a symlink or `#!` script).
+    if let Some(uv_tool_dir) = std::env::var_os("UV_TOOL_DIR").filter(|v| !v.is_empty()) {
+        let tool_root = PathBuf::from(uv_tool_dir).join("google-colab-cli");
+        #[cfg(windows)]
+        push_unique(tool_root.join("Scripts"));
+        push_unique(tool_root.join("bin"));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            let tool_root = PathBuf::from(local_app_data)
+                .join("uv")
+                .join("tools")
+                .join("google-colab-cli");
+            push_unique(tool_root.join("Scripts"));
+            push_unique(tool_root.join("bin"));
+        }
+        if let Some(app_data) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            let tool_root = PathBuf::from(app_data)
+                .join("uv")
+                .join("tools")
+                .join("google-colab-cli");
+            push_unique(tool_root.join("Scripts"));
+            push_unique(tool_root.join("bin"));
+        }
+    }
+    if let Some(home) = crate::platform::home_dir() {
+        let tool_root = home
+            .join(".local")
+            .join("share")
+            .join("uv")
+            .join("tools")
+            .join("google-colab-cli");
+        #[cfg(windows)]
+        push_unique(tool_root.join("Scripts"));
+        push_unique(tool_root.join("bin"));
+    }
+
+    for dir in candidate_dirs {
+        for py_name in ["python3", "python"] {
+            for candidate in crate::platform::executable_candidates(&dir, py_name) {
+                if crate::platform::is_executable_file(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Verify that OpenSSH client binaries (`ssh` and `ssh-keygen`) are available on `PATH`.
+pub fn has_openssh_client() -> bool {
+    find_on_path("ssh").is_some() && find_on_path("ssh-keygen").is_some()
+}
+
+/// Run `colab version` (10s timeout, `Stdio::null()` stdin) and return the version string.
+pub fn probe_cli_version(colab_bin: &Path) -> Option<String> {
+    let mut cmd = Command::new(colab_bin);
+    cmd.arg("version");
+    let out = match run_command_guarded(
+        &mut cmd,
+        None,
+        PROBE_VERSION_TIMEOUT,
+        SMALL_OUTPUT_CAP,
+        None,
+    ) {
+        CmdRunOutcome::Completed(output) if output.status.success() => output,
+        _ => return None,
+    };
+    let stdout = strip_ansi(&String::from_utf8_lossy(&out.stdout));
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || is_colab_status_line(trimmed) {
+            continue;
+        }
+        if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "version:") {
+            let ver = rest.trim();
+            if !ver.is_empty() {
+                return Some(ver.to_owned());
+            }
+        }
+    }
+    stdout
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !is_colab_status_line(line))
+        .map(|line| {
+            strip_ascii_prefix_ignore_case(line, "colab ")
+                .unwrap_or(line)
+                .trim()
+                .to_owned()
+        })
+        .filter(|v| !v.is_empty())
+}
+
+/// Non-interactive authentication probe (`colab --auth <mode> whoami`, 35s timeout, `Stdio::null()`).
+pub fn probe_auth(colab_bin_override: Option<&str>, auth_mode: ColabAuthMode) -> ColabAuthStatus {
+    let Some(colab_bin) = find_colab_binary(colab_bin_override) else {
+        return ColabAuthStatus::CliMissing {
+            install_hint: "Run `ai-personas colab install-cli` or `uv tool install --python 3.12 google-colab-cli`.".to_owned(),
+        };
+    };
+    probe_auth_with_bin(&colab_bin, auth_mode)
+}
+
+fn probe_auth_with_bin(colab_bin: &Path, auth_mode: ColabAuthMode) -> ColabAuthStatus {
+    let cli_version = probe_cli_version(colab_bin);
+    let mut cmd = Command::new(colab_bin);
+    cmd.args(["--auth", auth_mode.cli_value(), "whoami"]);
+
+    let output = match run_command_guarded(
+        &mut cmd,
+        None,
+        PROBE_AUTH_TIMEOUT,
+        SMALL_OUTPUT_CAP,
+        None,
+    ) {
+        CmdRunOutcome::Completed(out) => out,
+        CmdRunOutcome::SpawnError(err) => {
+            return ColabAuthStatus::Error {
+                auth_mode,
+                cli_version,
+                detail: format!("Failed to launch `colab` CLI: {err}"),
+            };
+        }
+        CmdRunOutcome::Cancelled => {
+            return ColabAuthStatus::Error {
+                auth_mode,
+                cli_version,
+                detail: "Google Colab authentication probe was cancelled.".to_owned(),
+            };
+        }
+        CmdRunOutcome::TimedOut { stdout, stderr } => {
+            let stdout_text = strip_ansi(&String::from_utf8_lossy(&stdout));
+            let stderr_text = strip_ansi(&String::from_utf8_lossy(&stderr));
+            let combined = format!("{stdout_text}\n{stderr_text}");
+            if let Some(oauth_url) = extract_oauth_url(&combined) {
+                return ColabAuthStatus::SignedOut {
+                    auth_mode,
+                    cli_version,
+                    oauth_url: Some(oauth_url),
+                    hint: oauth_sign_in_hint(),
+                };
+            }
+            if is_keyring_locked_message(&stderr_text) {
+                return ColabAuthStatus::Error {
+                    auth_mode,
+                    cli_version,
+                    detail: "Timed out waiting for a locked or unavailable OS keyring while probing Google Colab auth. Unlock your keyring or use --auth adc.".to_owned(),
+                };
+            }
+            return ColabAuthStatus::Error {
+                auth_mode,
+                cli_version,
+                detail: format!(
+                    "Timed out after {}s running `colab --auth {} whoami`.",
+                    PROBE_AUTH_TIMEOUT.as_secs(),
+                    auth_mode.cli_value()
+                ),
+            };
+        }
+    };
+
+    let stdout_text = strip_ansi(&String::from_utf8_lossy(&output.stdout));
+    let stderr_text = strip_ansi(&String::from_utf8_lossy(&output.stderr));
+    let combined = format!("{stdout_text}\n{stderr_text}");
+
+    if output.status.success() {
+        if let Some(parsed) = parse_whoami_output(&stdout_text) {
+            let missing_scopes = compute_missing_scopes(&parsed.scopes);
+            if !missing_scopes.is_empty() {
+                let hint = match auth_mode {
+                    ColabAuthMode::OAuth2 => {
+                        "Run `colab logout` and sign in again (`ai-personas colab login`), approving all requested Google Colab scopes.".to_owned()
+                    }
+                    ColabAuthMode::Adc => format!("Re-authenticate ADC with Colab scopes: {ADC_LOGIN_CMD}"),
+                };
+                return ColabAuthStatus::ScopeIncomplete {
+                    auth_mode,
+                    cli_version,
+                    email: parsed.email,
+                    missing_scopes,
+                    hint,
+                };
+            }
+            return ColabAuthStatus::SignedIn {
+                auth_mode,
+                cli_version,
+                email: parsed.email,
+                expires_in_min: parsed.expires_in_min,
+                scopes: parsed.scopes,
+            };
+        }
+        return ColabAuthStatus::Error {
+            auth_mode,
+            cli_version,
+            detail: format!(
+                "`colab whoami` succeeded but returned unexpected output: {}",
+                summarize_cli_error(&stderr_text, &stdout_text, output.status.code())
+            ),
+        };
+    }
+
+    let combined_lower = combined.to_ascii_lowercase();
+    let oauth_url = extract_oauth_url(&combined);
+    if oauth_url.is_some()
+        || combined_lower.contains("to authorize colab-cli")
+        || combined_lower.contains("enter the authorization code")
+    {
+        return ColabAuthStatus::SignedOut {
+            auth_mode,
+            cli_version,
+            oauth_url,
+            hint: oauth_sign_in_hint(),
+        };
+    }
+
+    if combined_lower.contains("no valid default credentials found")
+        || combined_lower.contains("gcloud auth application-default login")
+        || combined_lower.contains("defaultcredentialserror")
+    {
+        return ColabAuthStatus::SignedOut {
+            auth_mode,
+            cli_version,
+            oauth_url: None,
+            hint: format!("Run: {ADC_LOGIN_CMD}"),
+        };
+    }
+
+    if combined_lower.contains("invalid_token")
+        || combined_lower.contains("invalid_grant")
+        || combined_lower.contains("token has been expired or revoked")
+    {
+        let hint = match auth_mode {
+            ColabAuthMode::OAuth2 => {
+                "Your Google Colab OAuth2 token expired or was revoked. Run `colab logout` and `ai-personas colab login`.".to_owned()
+            }
+            ColabAuthMode::Adc => format!(
+                "Your Google ADC credentials expired or were revoked. Run: {ADC_LOGIN_CMD}"
+            ),
+        };
+        return ColabAuthStatus::SignedOut {
+            auth_mode,
+            cli_version,
+            oauth_url: None,
+            hint,
+        };
+    }
+
+    if is_keyring_locked_message(&stderr_text) {
+        return ColabAuthStatus::Error {
+            auth_mode,
+            cli_version,
+            detail: format!(
+                "OS keyring is locked or unavailable ({}). Unlock your keyring or use --auth adc.",
+                summarize_cli_error(&stderr_text, &stdout_text, output.status.code())
+            ),
+        };
+    }
+
+    ColabAuthStatus::Error {
+        auth_mode,
+        cli_version,
+        detail: summarize_cli_error(&stderr_text, &stdout_text, output.status.code()),
+    }
+}
+
+/// Clear cached Google Colab OAuth2 credentials via `colab logout` (`Stdio::null()` stdin).
+pub fn logout(colab_bin_override: Option<&str>) -> Result<(), String> {
+    let colab_bin = require_colab_binary(colab_bin_override)?;
+    let mut cmd = Command::new(&colab_bin);
+    cmd.arg("logout");
+
+    let output = run_colab_command_or_err(
+        &mut cmd,
+        None,
+        LOGOUT_TIMEOUT,
+        SMALL_OUTPUT_CAP,
+        "sign out of Google Colab",
+        ColabAuthMode::OAuth2,
+        None,
+        false,
+        None,
+    )?;
+
+    if !output.status.success() {
+        let stdout_text = strip_ansi(&String::from_utf8_lossy(&output.stdout));
+        let stderr_text = strip_ansi(&String::from_utf8_lossy(&output.stderr));
+        return Err(classify_colab_error(
+            "sign out of Google Colab",
+            &stderr_text,
+            &stdout_text,
+            output.status.code(),
+            ColabAuthMode::OAuth2,
+            None,
+            false,
+        ));
+    }
+
+    Ok(())
+}
+
+/// Probe account compute-unit balance, hourly burn rate, and active assignments via `colab usage`.
+pub fn probe_usage(
+    colab_bin_override: Option<&str>,
+    auth_mode: ColabAuthMode,
+) -> Result<ColabUsageInfo, String> {
+    let colab_bin = require_colab_binary(colab_bin_override)?;
+    let mut cmd = Command::new(&colab_bin);
+    cmd.args(["--auth", auth_mode.cli_value(), "usage"]);
+
+    let output = run_colab_command_or_err(
+        &mut cmd,
+        None,
+        PROBE_USAGE_TIMEOUT,
+        SMALL_OUTPUT_CAP,
+        "fetch Colab compute-unit usage",
+        auth_mode,
+        None,
+        false,
+        None,
+    )?;
+
+    let stdout_text = strip_ansi(&String::from_utf8_lossy(&output.stdout));
+    let stderr_text = strip_ansi(&String::from_utf8_lossy(&output.stderr));
+
+    if looks_like_auth_prompt(&stdout_text, &stderr_text) {
+        return Err(auth_required_message(auth_mode));
+    }
+
+    if !output.status.success() {
+        return Err(classify_colab_error(
+            "fetch Colab compute-unit usage",
+            &stderr_text,
+            &stdout_text,
+            output.status.code(),
+            auth_mode,
+            None,
+            false,
+        ));
+    }
+
+    let mut balance_compute_units: Option<f64> = None;
+    let mut consumption_rate_hourly: Option<f64> = None;
+    let mut active_assignments: Option<u32> = None;
+
+    for line in stdout_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || is_colab_status_line(trimmed) {
+            continue;
+        }
+        if let Some(val) = strip_ascii_prefix_ignore_case(trimmed, "current balance:") {
+            if let Some(num) = parse_leading_f64(val) {
+                balance_compute_units = Some(num);
+            }
+        } else if let Some(val) = strip_ascii_prefix_ignore_case(trimmed, "usage rate:") {
+            if let Some(num) = parse_leading_f64(val) {
+                consumption_rate_hourly = Some(num);
+            }
+        } else if let Some(val) = strip_ascii_prefix_ignore_case(trimmed, "active assignments:") {
+            if let Some(num) = parse_leading_u32(val) {
+                active_assignments = Some(num);
+            }
+        }
+    }
+
+    match (
+        balance_compute_units,
+        consumption_rate_hourly,
+        active_assignments,
+    ) {
+        (Some(balance), Some(rate), Some(active)) => Ok(ColabUsageInfo {
+            balance_compute_units: balance,
+            consumption_rate_hourly: rate,
+            active_assignments: active,
+            probed_unix: unix_now_secs(),
+        }),
+        _ => Err(format!(
+            "Unable to parse `colab usage` output: {}",
+            summarize_cli_error(&stderr_text, &stdout_text, output.status.code())
+        )),
+    }
+}
+
+/// List active Colab assignments via `colab --auth <mode> [--config <path>] sessions`.
+pub fn list_sessions(
+    colab_bin_override: Option<&str>,
+    auth_mode: ColabAuthMode,
+    config_path: Option<&Path>,
+) -> Result<Vec<ColabSessionEntry>, String> {
+    let colab_bin = require_colab_binary(colab_bin_override)?;
+    if let Some(cfg) = config_path {
+        ensure_safe_config_path(cfg)?;
+    }
+    let _cfg_perms = config_path.map(ConfigPermsGuard);
+
+    let mut cmd = Command::new(&colab_bin);
+    cmd.args(["--auth", auth_mode.cli_value()]);
+    if let Some(cfg) = config_path {
+        cmd.arg("--config").arg(cfg);
+    }
+    cmd.arg("sessions");
+
+    let output = run_colab_command_or_err(
+        &mut cmd,
+        None,
+        LIST_SESSIONS_TIMEOUT,
+        SMALL_OUTPUT_CAP,
+        "list Colab sessions",
+        auth_mode,
+        None,
+        false,
+        None,
+    )?;
+
+    let stdout_text = strip_ansi(&String::from_utf8_lossy(&output.stdout));
+    let stderr_text = strip_ansi(&String::from_utf8_lossy(&output.stderr));
+
+    // Note: in google-colab-cli 0.8.1, `sync_sessions()` catches `SystemExit` from ADC auth
+    // failures when local state is empty and exits 0; inspect stderr before trusting exit 0.
+    if looks_like_auth_prompt(&stdout_text, &stderr_text) {
+        return Err(auth_required_message(auth_mode));
+    }
+
+    if !output.status.success() {
+        return Err(classify_colab_error(
+            "list Colab sessions",
+            &stderr_text,
+            &stdout_text,
+            output.status.code(),
+            auth_mode,
+            None,
+            false,
+        ));
+    }
+
+    let mut entries = Vec::new();
+    for line in stdout_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || is_colab_status_line(trimmed) {
+            continue;
+        }
+        if let Some(entry) = parse_session_line(trimmed) {
+            entries.push(entry);
+        }
+    }
+    Ok(entries)
+}
+
+/// Allocate a new Colab runtime via `colab --auth <mode> --config <path> new -s <name> ...`.
+pub fn create_session(
+    colab_bin_override: Option<&str>,
+    auth_mode: ColabAuthMode,
+    config_path: &Path,
+    session_name: &str,
+    accelerator: ColabAccelerator,
+    high_mem: bool,
+) -> Result<String, String> {
+    let clean_name = normalize_session_name(session_name)?;
+    let colab_bin = require_colab_binary(colab_bin_override)?;
+    ensure_safe_config_path(config_path)?;
+    let _cfg_perms = ConfigPermsGuard(config_path);
+
+    let effective_high_mem = high_mem && accelerator.supports_high_mem();
+
+    let mut cmd = Command::new(&colab_bin);
+    cmd.args(["--auth", auth_mode.cli_value()])
+        .arg("--config")
+        .arg(config_path)
+        .args(["new", "-s", clean_name]);
+    if let Some((flag, value)) = accelerator.cli_flag_pair() {
+        cmd.args([flag, value]);
+    }
+    if effective_high_mem {
+        cmd.arg("--high-mem");
+    }
+
+    let output = run_colab_command_or_err(
+        &mut cmd,
+        None,
+        CREATE_SESSION_TIMEOUT,
+        SMALL_OUTPUT_CAP,
+        &format!("allocate Colab {} runtime", accelerator.colab_name()),
+        auth_mode,
+        Some(accelerator),
+        effective_high_mem,
+        None,
+    )?;
+
+    let stdout_text = strip_ansi(&String::from_utf8_lossy(&output.stdout));
+    let stderr_text = strip_ansi(&String::from_utf8_lossy(&output.stderr));
+
+    if !output.status.success() {
+        return Err(classify_colab_error(
+            &format!("allocate Colab {} runtime", accelerator.colab_name()),
+            &stderr_text,
+            &stdout_text,
+            output.status.code(),
+            auth_mode,
+            Some(accelerator),
+            effective_high_mem,
+        ));
+    }
+
+    enforce_owner_only_file_if_regular(config_path);
+
+    if let Some(endpoint) = read_session_endpoint_from_config(config_path, clean_name) {
+        return Ok(endpoint);
+    }
+
+    let cleaned = strip_leading_auto_update_banner(&stdout_text);
+    let summary = cleaned.trim();
+    if summary.is_empty() {
+        Ok(clean_name.to_owned())
+    } else {
+        Ok(summary.to_owned())
+    }
+}
+
+/// Terminate a Colab session via `colab --auth <mode> --config <path> stop -s <name>`.
+pub fn stop_session(
+    colab_bin_override: Option<&str>,
+    auth_mode: ColabAuthMode,
+    config_path: &Path,
+    session_name: &str,
+) -> Result<String, String> {
+    let clean_name = normalize_session_name(session_name)?;
+    let colab_bin = require_colab_binary(colab_bin_override)?;
+    ensure_safe_config_path(config_path)?;
+    let _cfg_perms = ConfigPermsGuard(config_path);
+
+    let mut cmd = Command::new(&colab_bin);
+    cmd.args(["--auth", auth_mode.cli_value()])
+        .arg("--config")
+        .arg(config_path)
+        .args(["stop", "-s", clean_name]);
+
+    let output = run_colab_command_or_err(
+        &mut cmd,
+        None,
+        STOP_SESSION_TIMEOUT,
+        SMALL_OUTPUT_CAP,
+        &format!("stop Colab session '{clean_name}'"),
+        auth_mode,
+        None,
+        false,
+        None,
+    )?;
+
+    let stdout_text = strip_ansi(&String::from_utf8_lossy(&output.stdout));
+    let stderr_text = strip_ansi(&String::from_utf8_lossy(&output.stderr));
+
+    if !output.status.success() {
+        return Err(classify_colab_error(
+            &format!("stop Colab session '{clean_name}'"),
+            &stderr_text,
+            &stdout_text,
+            output.status.code(),
+            auth_mode,
+            None,
+            false,
+        ));
+    }
+
+    let cleaned = strip_leading_auto_update_banner(&stdout_text);
+    let summary = cleaned.trim();
+    if summary.is_empty() {
+        Ok(format!("Stopped Colab session '{clean_name}'."))
+    } else {
+        Ok(summary.to_owned())
+    }
+}
+
+/// Restart the Jupyter kernel for an active Colab session.
+pub fn restart_kernel(
+    colab_bin_override: Option<&str>,
+    auth_mode: ColabAuthMode,
+    config_path: &Path,
+    session_name: &str,
+) -> Result<(), String> {
+    let clean_name = normalize_session_name(session_name)?;
+    let colab_bin = require_colab_binary(colab_bin_override)?;
+    ensure_safe_config_path(config_path)?;
+    let _cfg_perms = ConfigPermsGuard(config_path);
+
+    let mut cmd = Command::new(&colab_bin);
+    cmd.args(["--auth", auth_mode.cli_value()])
+        .arg("--config")
+        .arg(config_path)
+        .args(["restart-kernel", "-s", clean_name]);
+
+    let output = run_colab_command_or_err(
+        &mut cmd,
+        None,
+        RESTART_KERNEL_TIMEOUT,
+        SMALL_OUTPUT_CAP,
+        &format!("restart Colab kernel for '{clean_name}'"),
+        auth_mode,
+        None,
+        false,
+        None,
+    )?;
+
+    if !output.status.success() {
+        let stdout_text = strip_ansi(&String::from_utf8_lossy(&output.stdout));
+        let stderr_text = strip_ansi(&String::from_utf8_lossy(&output.stderr));
+        return Err(classify_colab_error(
+            &format!("restart Colab kernel for '{clean_name}'"),
+            &stderr_text,
+            &stdout_text,
+            output.status.code(),
+            auth_mode,
+            None,
+            false,
+        ));
+    }
+
+    Ok(())
+}
+
+/// Execute Python source in a Colab session by writing it to an owner-only temporary `.py`
+/// file inside the private Colab state directory and invoking
+/// `colab --auth <mode> --config <path> exec -s <name> -f <tmp_py> --timeout 0` with
+/// `Stdio::null()` stdin, guarded by a local wall-clock timeout.
+pub fn exec_python(
+    colab_bin_override: Option<&str>,
+    auth_mode: ColabAuthMode,
+    config_path: &Path,
+    session_name: &str,
+    python_code: &str,
+    timeout_secs: u64,
+) -> Result<String, String> {
+    exec_python_cancellable(
+        colab_bin_override,
+        auth_mode,
+        config_path,
+        session_name,
+        python_code,
+        timeout_secs,
+        None,
+    )
+}
+
+/// Cancellable variant of [`exec_python`]: when `cancel` becomes `true`, the child process
+/// group is terminated immediately via `kill_process_tree`.
+pub fn exec_python_cancellable(
+    colab_bin_override: Option<&str>,
+    auth_mode: ColabAuthMode,
+    config_path: &Path,
+    session_name: &str,
+    python_code: &str,
+    timeout_secs: u64,
+    cancel: Option<&AtomicBool>,
+) -> Result<String, String> {
+    let clean_name = normalize_session_name(session_name)?;
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(format!(
+            "Cancelled trying to execute Python in Colab session '{clean_name}'."
+        ));
+    }
+    let colab_bin = require_colab_binary(colab_bin_override)?;
+    ensure_safe_config_path(config_path)?;
+    let _cfg_perms = ConfigPermsGuard(config_path);
+
+    let script_dir = super::state_dir()
+        .or_else(|| {
+            config_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+        })
+        .ok_or_else(|| {
+            "Unable to determine private Colab state directory for temporary script.".to_owned()
+        })?;
+    let temp_script = TempPrivateFile::create(
+        &script_dir,
+        ".colab-exec",
+        ".py",
+        python_code.as_bytes(),
+    )?;
+
+    let effective_timeout = if timeout_secs == 0 {
+        Duration::from_secs(600)
+    } else {
+        Duration::from_secs(timeout_secs)
+    };
+
+    let mut cmd = Command::new(&colab_bin);
+    cmd.args(["--auth", auth_mode.cli_value()])
+        .arg("--config")
+        .arg(config_path)
+        .args(["exec", "-s", clean_name, "-f"])
+        .arg(temp_script.path())
+        .args(["--timeout", "0"]);
+
+    let output = run_colab_command_or_err(
+        &mut cmd,
+        None,
+        effective_timeout,
+        EXEC_OUTPUT_CAP,
+        &format!("execute Python in Colab session '{clean_name}'"),
+        auth_mode,
+        None,
+        false,
+        cancel,
+    )?;
+
+    let stdout_raw = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stdout_clean = strip_leading_auto_update_banner(&stdout_raw);
+    let stderr_text = strip_ansi(&String::from_utf8_lossy(&output.stderr));
+
+    if !output.status.success() {
+        let stdout_ansi_stripped = strip_ansi(&stdout_clean);
+        return Err(classify_colab_error(
+            &format!("execute Python in Colab session '{clean_name}'"),
+            &stderr_text,
+            &stdout_ansi_stripped,
+            output.status.code(),
+            auth_mode,
+            None,
+            false,
+        ));
+    }
+
+    Ok(stdout_clean)
+}
+
+/// Ensure a dedicated `ed25519` SSH keypair exists in `data_dir()` with `0o700` dir / `0o600` key.
+pub fn ensure_ssh_key() -> Result<PathBuf, String> {
+    let dir = super::data_dir()
+        .ok_or_else(|| "Unable to determine AI Personas Colab data directory.".to_owned())?;
+    let key_path = super::ssh_key_path()
+        .ok_or_else(|| "Unable to determine AI Personas Colab SSH key path.".to_owned())?;
+
+    ensure_private_directory(&dir)?;
+    if let Some(parent) = key_path.parent() {
+        if parent != dir {
+            ensure_private_directory(parent)?;
+        }
+    }
+
+    let pub_path = append_suffix(&key_path, ".pub");
+
+    let key_exists = match fs::symlink_metadata(&key_path) {
+        Ok(meta) => {
+            if crate::platform::is_reparse_or_symlink(&meta) {
+                return Err(format!(
+                    "Refusing to use symlinked SSH private key path: {}",
+                    key_path.display()
+                ));
+            }
+            if !meta.is_file() {
+                return Err(format!(
+                    "Colab SSH private key path is not a regular file: {}",
+                    key_path.display()
+                ));
+            }
+            meta.len() > 0
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) => {
+            return Err(format!(
+                "Failed to inspect Colab SSH private key {}: {err}",
+                key_path.display()
+            ));
+        }
+    };
+
+    let pub_exists = match fs::symlink_metadata(&pub_path) {
+        Ok(meta) => {
+            if crate::platform::is_reparse_or_symlink(&meta) {
+                return Err(format!(
+                    "Refusing to use symlinked SSH public key path: {}",
+                    pub_path.display()
+                ));
+            }
+            if !meta.is_file() {
+                return Err(format!(
+                    "Colab SSH public key path is not a regular file: {}",
+                    pub_path.display()
+                ));
+            }
+            meta.len() > 0
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) => {
+            return Err(format!(
+                "Failed to inspect Colab SSH public key {}: {err}",
+                pub_path.display()
+            ));
+        }
+    };
+
+    if key_exists {
+        enforce_owner_only_file(&key_path)?;
+        if !pub_exists {
+            regenerate_public_key(&key_path, &pub_path)?;
+        }
+        return Ok(key_path);
+    }
+
+    // Remove empty/stale key files so `ssh-keygen` never prompts for overwrite.
+    remove_regular_file_if_exists(&key_path).map_err(|err| {
+        format!(
+            "Failed to remove stale Colab SSH private key {}: {err}",
+            key_path.display()
+        )
+    })?;
+    remove_regular_file_if_exists(&pub_path).map_err(|err| {
+        format!(
+            "Failed to remove stale Colab SSH public key {}: {err}",
+            pub_path.display()
+        )
+    })?;
+
+    let ssh_keygen = find_on_path("ssh-keygen").ok_or_else(|| {
+        "OpenSSH `ssh-keygen` was not found on PATH. Install OpenSSH client or use the Jupyter kernel proxy fallback.".to_owned()
+    })?;
+
+    let mut cmd = Command::new(&ssh_keygen);
+    cmd.args(["-t", "ed25519", "-N", "", "-C", "ai-personas-colab", "-f"])
+        .arg(&key_path);
+
+    match run_command_guarded(&mut cmd, None, SSH_KEYGEN_TIMEOUT, SMALL_OUTPUT_CAP, None) {
+        CmdRunOutcome::Completed(out) if out.status.success() => {}
+        CmdRunOutcome::Completed(out) => {
+            let stdout_text = strip_ansi(&String::from_utf8_lossy(&out.stdout));
+            let stderr_text = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+            return Err(format!(
+                "Failed to generate Colab SSH keypair via `ssh-keygen`: {}",
+                summarize_cli_error(&stderr_text, &stdout_text, out.status.code())
+            ));
+        }
+        CmdRunOutcome::SpawnError(err) => {
+            return Err(format!("Failed to launch `ssh-keygen`: {err}"));
+        }
+        CmdRunOutcome::TimedOut { .. } => {
+            return Err(format!(
+                "Timed out after {}s generating Colab SSH keypair.",
+                SSH_KEYGEN_TIMEOUT.as_secs()
+            ));
+        }
+        CmdRunOutcome::Cancelled => {
+            return Err("Cancelled generating Colab SSH keypair.".to_owned());
+        }
+    }
+
+    let created_meta = fs::symlink_metadata(&key_path).map_err(|err| {
+        format!(
+            "`ssh-keygen` succeeded but private key {} was not created: {err}",
+            key_path.display()
+        )
+    })?;
+    if crate::platform::is_reparse_or_symlink(&created_meta) || !created_meta.is_file() {
+        return Err(format!(
+            "Generated SSH private key at {} is not a regular file.",
+            key_path.display()
+        ));
+    }
+
+    let created_pub_meta = fs::symlink_metadata(&pub_path).map_err(|err| {
+        format!(
+            "`ssh-keygen` succeeded but public key {} was not created: {err}",
+            pub_path.display()
+        )
+    })?;
+    if crate::platform::is_reparse_or_symlink(&created_pub_meta) || !created_pub_meta.is_file() {
+        return Err(format!(
+            "Generated SSH public key at {} is not a regular file.",
+            pub_path.display()
+        ));
+    }
+
+    enforce_owner_only_file(&key_path)?;
+    enforce_owner_only_file(&pub_path)?;
+    Ok(key_path)
+}
+
+/// Interactive terminal login (`ai-personas colab login`): runs `colab --auth <mode> whoami`
+/// inheriting stdin/stdout/stderr, then re-probes auth status.
+pub fn login_interactive(
+    colab_bin_override: Option<&str>,
+    auth_mode: ColabAuthMode,
+) -> Result<ColabAuthStatus, String> {
+    login_interactive_impl(colab_bin_override, auth_mode, false)
+}
+
+/// Interactive terminal login for `--json` CLI commands: runs `colab --auth <mode> whoami`
+/// with stdin/stderr inherited and child stdout redirected to stderr so parent stdout stays
+/// pure JSON, then re-probes auth status.
+pub fn login_interactive_to_stderr(
+    colab_bin_override: Option<&str>,
+    auth_mode: ColabAuthMode,
+) -> Result<ColabAuthStatus, String> {
+    login_interactive_impl(colab_bin_override, auth_mode, true)
+}
+
+fn login_interactive_impl(
+    colab_bin_override: Option<&str>,
+    auth_mode: ColabAuthMode,
+    redirect_stdout_to_stderr: bool,
+) -> Result<ColabAuthStatus, String> {
+    let colab_bin = require_colab_binary(colab_bin_override)?;
+    let mut cmd = Command::new(&colab_bin);
+    cmd.args(["--auth", auth_mode.cli_value(), "whoami"])
+        .stdin(Stdio::inherit())
+        .stderr(Stdio::inherit());
+
+    if !redirect_stdout_to_stderr {
+        cmd.stdout(Stdio::inherit());
+        let _status: ExitStatus = cmd.status().map_err(|err| {
+            format!(
+                "Failed to launch interactive Google Colab login ({}): {err}",
+                colab_bin.display()
+            )
+        })?;
+        return Ok(probe_auth_with_bin(&colab_bin, auth_mode));
+    }
+
+    if let Some(stderr_stdio) = duplicate_stderr_stdio() {
+        cmd.stdout(stderr_stdio);
+        let _status: ExitStatus = cmd.status().map_err(|err| {
+            format!(
+                "Failed to launch interactive Google Colab login ({}): {err}",
+                colab_bin.display()
+            )
+        })?;
+        return Ok(probe_auth_with_bin(&colab_bin, auth_mode));
+    }
+
+    cmd.stdout(Stdio::piped()).env("PYTHONUNBUFFERED", "1");
+    let mut child = cmd.spawn().map_err(|err| {
+        format!(
+            "Failed to launch interactive Google Colab login ({}): {err}",
+            colab_bin.display()
+        )
+    })?;
+
+    let forward_done = Arc::new((Mutex::new(false), Condvar::new()));
+    let forward_handle = child.stdout.take().map(|mut pipe| {
+        let shared = Arc::clone(&forward_done);
+        thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let mut err_out = io::stderr().lock();
+                        let _ = err_out.write_all(&buf[..n]);
+                        let _ = err_out.flush();
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            let (lock, cvar) = &*shared;
+            let mut done = lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *done = true;
+            cvar.notify_all();
+        })
+    });
+
+    let _status: ExitStatus = child.wait().map_err(|err| {
+        format!(
+            "Failed waiting for interactive Google Colab login ({}): {err}",
+            colab_bin.display()
+        )
+    })?;
+
+    if let Some(handle) = forward_handle {
+        let (lock, cvar) = &*forward_done;
+        let deadline = Instant::now() + PIPE_DRAIN_TIMEOUT;
+        let mut done = lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !*done {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (next_done, wait_res) = cvar
+                .wait_timeout(done, deadline - now)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            done = next_done;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+        let finished = *done;
+        drop(done);
+        if finished {
+            let _ = handle.join();
+        }
+    }
+
+    Ok(probe_auth_with_bin(&colab_bin, auth_mode))
+}
+
+fn duplicate_stderr_stdio() -> Option<Stdio> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        io::stderr()
+            .as_fd()
+            .try_clone_to_owned()
+            .ok()
+            .map(Stdio::from)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// Install `google-colab-cli` in an isolated Python 3.12 tool environment via `uv`.
+pub fn install_colab_cli_via_uv() -> Result<PathBuf, String> {
+    let uv_bin = find_uv_binary().ok_or_else(|| {
+        "Could not locate `uv` on PATH or in `~/.local/bin/uv`. Install `uv` (https://docs.astral.sh/uv/) or install `google-colab-cli` via `pip install google-colab-cli`.".to_owned()
+    })?;
+
+    let mut cmd = Command::new(&uv_bin);
+    cmd.args(["tool", "install", "--python", "3.12", "google-colab-cli"]);
+
+    match run_command_guarded(&mut cmd, None, UV_INSTALL_TIMEOUT, SMALL_OUTPUT_CAP, None) {
+        CmdRunOutcome::Completed(out) if out.status.success() => {}
+        CmdRunOutcome::Completed(out) => {
+            let stdout_text = strip_ansi(&String::from_utf8_lossy(&out.stdout));
+            let stderr_text = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+            return Err(format!(
+                "`uv tool install --python 3.12 google-colab-cli` failed: {}",
+                summarize_cli_error(&stderr_text, &stdout_text, out.status.code())
+            ));
+        }
+        CmdRunOutcome::SpawnError(err) => {
+            return Err(format!(
+                "Failed to launch `uv` at {}: {err}",
+                uv_bin.display()
+            ));
+        }
+        CmdRunOutcome::TimedOut { .. } => {
+            return Err(format!(
+                "Timed out after {}s installing `google-colab-cli` via `uv`.",
+                UV_INSTALL_TIMEOUT.as_secs()
+            ));
+        }
+        CmdRunOutcome::Cancelled => {
+            return Err("Cancelled installing `google-colab-cli` via `uv`.".to_owned());
+        }
+    }
+
+    find_colab_binary(None).ok_or_else(|| {
+        "`uv tool install --python 3.12 google-colab-cli` succeeded, but the `colab` binary was not found on PATH or standard uv tool directories. Add `~/.local/bin` to PATH or set `AI_PERSONAS_COLAB_BIN`."
+            .to_owned()
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+enum CmdRunOutcome {
+    Completed(Output),
+    SpawnError(io::Error),
+    TimedOut { stdout: Vec<u8>, stderr: Vec<u8> },
+    Cancelled,
+}
+
+enum WaitOutcome {
+    Exited(ExitStatus),
+    TimedOut,
+    Cancelled,
+}
+
+struct GuardedPipeState {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    stdout_done: bool,
+    stderr_done: bool,
+    stdin_done: bool,
+    detached: bool,
+}
+
+fn drain_pipe_bounded(
+    mut pipe: impl Read,
+    cap: usize,
+    shared: Arc<(Mutex<GuardedPipeState>, Condvar)>,
+    is_stderr: bool,
+) {
+    let mut buf = [0u8; 8192];
+    let mut captured: usize = 0;
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if captured < cap {
+                    let keep = n.min(cap - captured);
+                    let (lock, _) = &*shared;
+                    let mut guard = lock
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if guard.detached {
+                        captured = cap;
+                    } else {
+                        let target = if is_stderr {
+                            &mut guard.stderr
+                        } else {
+                            &mut guard.stdout
+                        };
+                        target.extend_from_slice(&buf[..keep]);
+                        captured += keep;
+                    }
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let (lock, cvar) = &*shared;
+    let mut guard = lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if is_stderr {
+        guard.stderr_done = true;
+    } else {
+        guard.stdout_done = true;
+    }
+    cvar.notify_all();
+}
+
+fn apply_noninteractive_env(cmd: &mut Command) {
+    cmd.env("PYTHONUNBUFFERED", "1")
+        .env("NO_COLOR", "1")
+        .env("TERM", "dumb")
+        .env_remove("FORCE_COLOR")
+        .env_remove("CLICOLOR_FORCE");
+}
+
+fn run_command_guarded(
+    cmd: &mut Command,
+    stdin_payload: Option<&[u8]>,
+    timeout: Duration,
+    output_cap: u64,
+    cancel: Option<&AtomicBool>,
+) -> CmdRunOutcome {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return CmdRunOutcome::Cancelled;
+    }
+
+    if stdin_payload.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    apply_noninteractive_env(cmd);
+    crate::platform::configure_process_group(cmd);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => return CmdRunOutcome::SpawnError(err),
+    };
+
+    let stdin_pipe = child.stdin.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let has_stdin_writer = stdin_payload.is_some() && stdin_pipe.is_some();
+
+    let pipe_state = Arc::new((
+        Mutex::new(GuardedPipeState {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            stdout_done: stdout_pipe.is_none(),
+            stderr_done: stderr_pipe.is_none(),
+            stdin_done: !has_stdin_writer,
+            detached: false,
+        }),
+        Condvar::new(),
+    ));
+
+    let stdin_thread = if let (Some(payload), Some(mut stdin)) = (stdin_payload, stdin_pipe) {
+        let owned = payload.to_vec();
+        let shared = Arc::clone(&pipe_state);
+        Some(thread::spawn(move || {
+            let _ = stdin.write_all(&owned);
+            let _ = stdin.flush();
+            drop(stdin);
+            let (lock, cvar) = &*shared;
+            let mut guard = lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.stdin_done = true;
+            cvar.notify_all();
+        }))
+    } else {
+        None
+    };
+
+    let cap = usize::try_from(output_cap).unwrap_or(usize::MAX);
+    let stdout_thread = stdout_pipe.map(|pipe| {
+        let shared = Arc::clone(&pipe_state);
+        thread::spawn(move || drain_pipe_bounded(pipe, cap, shared, false))
+    });
+    let stderr_thread = stderr_pipe.map(|pipe| {
+        let shared = Arc::clone(&pipe_state);
+        thread::spawn(move || drain_pipe_bounded(pipe, cap, shared, true))
+    });
+
+    let deadline = Instant::now() + timeout;
+    let wait_outcome = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break WaitOutcome::Exited(status),
+            Ok(None) => {
+                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    crate::platform::kill_process_tree(&mut child);
+                    let _ = child.wait();
+                    break WaitOutcome::Cancelled;
+                }
+                if Instant::now() >= deadline {
+                    crate::platform::kill_process_tree(&mut child);
+                    let _ = child.wait();
+                    break WaitOutcome::TimedOut;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                crate::platform::kill_process_tree(&mut child);
+                let _ = child.wait();
+                break WaitOutcome::TimedOut;
+            }
+        }
+    };
+
+    let (lock, cvar) = &*pipe_state;
+    let drain_deadline = Instant::now() + PIPE_DRAIN_TIMEOUT;
+    let mut guard = lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    while !(guard.stdout_done && guard.stderr_done && guard.stdin_done) {
+        let now = Instant::now();
+        if now >= drain_deadline {
+            break;
+        }
+        let (next_guard, wait_res) = cvar
+            .wait_timeout(guard, drain_deadline - now)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard = next_guard;
+        if wait_res.timed_out() {
+            break;
+        }
+    }
+    guard.detached = true;
+    let stdin_done = guard.stdin_done;
+    let stdout_done = guard.stdout_done;
+    let stderr_done = guard.stderr_done;
+    let stdout = std::mem::take(&mut guard.stdout);
+    let stderr = std::mem::take(&mut guard.stderr);
+    drop(guard);
+
+    if stdin_done {
+        if let Some(handle) = stdin_thread {
+            let _ = handle.join();
+        }
+    }
+    if stdout_done {
+        if let Some(handle) = stdout_thread {
+            let _ = handle.join();
+        }
+    }
+    if stderr_done {
+        if let Some(handle) = stderr_thread {
+            let _ = handle.join();
+        }
+    }
+
+    match wait_outcome {
+        WaitOutcome::Exited(status) => CmdRunOutcome::Completed(Output {
+            status,
+            stdout,
+            stderr,
+        }),
+        WaitOutcome::TimedOut => CmdRunOutcome::TimedOut { stdout, stderr },
+        WaitOutcome::Cancelled => CmdRunOutcome::Cancelled,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_colab_command_or_err(
+    cmd: &mut Command,
+    stdin_payload: Option<&[u8]>,
+    timeout: Duration,
+    output_cap: u64,
+    action: &str,
+    auth_mode: ColabAuthMode,
+    accelerator: Option<ColabAccelerator>,
+    high_mem: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<Output, String> {
+    match run_command_guarded(cmd, stdin_payload, timeout, output_cap, cancel) {
+        CmdRunOutcome::Completed(out) => Ok(out),
+        CmdRunOutcome::SpawnError(err) => {
+            Err(format!("Failed to launch `colab` CLI to {action}: {err}"))
+        }
+        CmdRunOutcome::Cancelled => Err(format!("Cancelled trying to {action}.")),
+        CmdRunOutcome::TimedOut { stdout, stderr } => {
+            let stdout_text = strip_ansi(&String::from_utf8_lossy(&stdout));
+            let stderr_text = strip_ansi(&String::from_utf8_lossy(&stderr));
+            if looks_like_auth_prompt(&stdout_text, &stderr_text) {
+                return Err(auth_required_message(auth_mode));
+            }
+            if is_keyring_locked_message(&stderr_text) {
+                return Err(format!(
+                    "Timed out after {}s trying to {action} because the OS keyring is locked or unavailable. Unlock your keyring or switch to --auth adc.",
+                    timeout.as_secs()
+                ));
+            }
+            if let Some(accel) = accelerator {
+                let shape_note = if high_mem { " (high-RAM)" } else { "" };
+                return Err(format!(
+                    "Timed out after {}s waiting for Google Colab to allocate {}{shape_note}. Run `ai-personas colab sessions` to check if an assignment succeeded on the server.",
+                    timeout.as_secs(),
+                    accel.colab_name()
+                ));
+            }
+            let tail = summarize_cli_error(&stderr_text, &stdout_text, None);
+            if tail.is_empty() || tail == "command failed with no output" {
+                Err(format!("Timed out after {}s trying to {action}.", timeout.as_secs()))
+            } else {
+                Err(format!(
+                    "Timed out after {}s trying to {action} ({tail}).",
+                    timeout.as_secs()
+                ))
+            }
+        }
+    }
+}
+
+fn require_colab_binary(override_path: Option<&str>) -> Result<PathBuf, String> {
+    find_colab_binary(override_path).ok_or_else(|| {
+        "Google Colab CLI (`colab`) not found. Install it with `ai-personas colab install-cli` or `uv tool install --python 3.12 google-colab-cli`.".to_owned()
+    })
+}
+
+fn resolve_explicit_binary(raw: &str) -> Option<PathBuf> {
+    let expanded = expand_tilde(raw);
+    let has_separator = raw.contains('/') || raw.contains('\\');
+    if has_separator || expanded.is_absolute() {
+        if crate::platform::is_executable_file(&expanded) {
+            return Some(expanded);
+        }
+        if let (Some(parent), Some(name)) = (expanded.parent(), expanded.file_name().and_then(|s| s.to_str())) {
+            for candidate in crate::platform::executable_candidates(parent, name) {
+                if crate::platform::is_executable_file(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+        return None;
+    }
+    find_on_path(raw)
+}
+
+fn expand_tilde(raw: &str) -> PathBuf {
+    if raw == "~" {
+        if let Some(home) = crate::platform::home_dir() {
+            return home;
+        }
+    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        if let Some(home) = crate::platform::home_dir() {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(raw)
+}
+
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    let path_env = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_env) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        for candidate in crate::platform::executable_candidates(&dir, name) {
+            if crate::platform::is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn find_uv_binary() -> Option<PathBuf> {
+    if let Some(found) = find_on_path("uv") {
+        return Some(found);
+    }
+    let mut dirs = Vec::new();
+    if let Some(home) = crate::platform::home_dir() {
+        dirs.push(home.join(".local").join("bin"));
+        dirs.push(home.join(".cargo").join("bin"));
+    }
+    dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    dirs.push(PathBuf::from("/usr/local/bin"));
+    for dir in dirs {
+        for candidate in crate::platform::executable_candidates(&dir, "uv") {
+            if crate::platform::is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn inspect_shebang_python(colab_bin: &Path) -> Option<PathBuf> {
+    let mut file = File::open(colab_bin).ok()?;
+    let mut buf = [0u8; 1024];
+    let n = file.read(&mut buf).ok()?;
+    if n < 2 || &buf[..2] != b"#!" {
+        return None;
+    }
+    let header = String::from_utf8_lossy(&buf[..n]);
+    let mut lines = header.lines();
+    let first_line = lines.next()?;
+    let shebang = first_line.strip_prefix("#!")?.trim();
+    if shebang.is_empty() {
+        return None;
+    }
+
+    // Handle pip/uv `#!/bin/sh` trampoline scripts used when the venv path has spaces or >127 chars:
+    // `'''exec' "/path/to/python" "$0" "$@"`
+    if shebang == "/bin/sh" || shebang.starts_with("/bin/sh ") {
+        for line in lines.take(4) {
+            if let Some(idx) = line.find("exec'") {
+                let after = line[idx + "exec'".len()..].trim_start();
+                if let Some(extracted) = extract_quoted_or_first_token(after) {
+                    let path = PathBuf::from(extracted);
+                    if crate::platform::is_executable_file(&path) && looks_like_python_path(&path) {
+                        return Some(path);
+                    }
+                }
+            }
+        }
+        return None;
+    }
+
+    // Direct shebang path (works even if the path itself contains spaces with no args).
+    let whole_path = PathBuf::from(shebang);
+    if crate::platform::is_executable_file(&whole_path) && looks_like_python_path(&whole_path) {
+        return Some(whole_path);
+    }
+
+    let mut tokens = shebang.split_whitespace();
+    let interp = tokens.next()?;
+    let interp_path = Path::new(interp);
+
+    // Handle `#!/usr/bin/env [-S] python3`
+    if interp_path.file_name().and_then(|s| s.to_str()) == Some("env") {
+        for tok in tokens {
+            if tok.starts_with('-') {
+                continue;
+            }
+            if looks_like_python_name(tok) {
+                return find_on_path(tok);
+            }
+            break;
+        }
+        return None;
+    }
+
+    let direct = PathBuf::from(interp);
+    if crate::platform::is_executable_file(&direct) && looks_like_python_path(&direct) {
+        return Some(direct);
+    }
+
+    None
+}
+
+fn extract_quoted_or_first_token(s: &str) -> Option<&str> {
+    if let Some(rest) = s.strip_prefix('"') {
+        let end = rest.find('"')?;
+        return Some(&rest[..end]);
+    }
+    if let Some(rest) = s.strip_prefix('\'') {
+        let end = rest.find('\'')?;
+        return Some(&rest[..end]);
+    }
+    s.split_whitespace().next()
+}
+
+fn looks_like_python_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "python"
+        || lower == "python3"
+        || lower == "python.exe"
+        || lower == "python3.exe"
+        || lower.starts_with("python3.")
+}
+
+fn looks_like_python_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(looks_like_python_name)
+}
+
+struct ParsedWhoami {
+    email: Option<String>,
+    expires_in_min: Option<u64>,
+    scopes: Vec<String>,
+}
+
+fn parse_whoami_output(stdout: &str) -> Option<ParsedWhoami> {
+    let mut saw_provider = false;
+    let mut email: Option<String> = None;
+    let mut expires_in_min: Option<u64> = None;
+    let mut scopes: Vec<String> = Vec::new();
+    let mut in_scopes = false;
+
+    for raw_line in stdout.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || is_colab_status_line(trimmed) {
+            continue;
+        }
+
+        if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "auth provider:") {
+            in_scopes = false;
+            if !rest.trim().is_empty() {
+                saw_provider = true;
+            }
+        } else if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "email:") {
+            in_scopes = false;
+            let val = rest.trim();
+            if !val.is_empty()
+                && !val.starts_with('<')
+                && !val.eq_ignore_ascii_case("none")
+                && !val.eq_ignore_ascii_case("null")
+            {
+                email = Some(val.to_owned());
+            }
+        } else if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "expires in:") {
+            in_scopes = false;
+            expires_in_min = parse_expires_in_minutes(rest.trim());
+        } else if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "scopes:") {
+            in_scopes = true;
+            let val = rest.trim();
+            if !val.is_empty() && !val.starts_with('<') && !val.eq_ignore_ascii_case("none") {
+                for tok in val.split_whitespace() {
+                    let s = tok.trim_matches(',');
+                    if !s.is_empty() {
+                        scopes.push(s.to_owned());
+                    }
+                }
+            }
+        } else if strip_ascii_prefix_ignore_case(trimmed, "audience:").is_some() {
+            in_scopes = false;
+        } else if in_scopes {
+            if let Some(item) = trimmed.strip_prefix("- ") {
+                let s = item.trim();
+                if !s.is_empty() {
+                    scopes.push(s.to_owned());
+                }
+            } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                scopes.push(trimmed.to_owned());
+            } else {
+                in_scopes = false;
+            }
+        }
+    }
+
+    if saw_provider {
+        Some(ParsedWhoami {
+            email,
+            expires_in_min,
+            scopes,
+        })
+    } else {
+        None
+    }
+}
+
+fn compute_missing_scopes(scopes: &[String]) -> Vec<String> {
+    let has_scope = |required: &str, short_name: &str| -> bool {
+        scopes.iter().any(|s| {
+            s == required
+                || s.ends_with(&format!("/{short_name}"))
+                || s.eq_ignore_ascii_case(short_name)
+        })
+    };
+
+    let mut missing = Vec::new();
+    if !has_scope(REQUIRED_COLAB_SCOPE, "colaboratory") {
+        missing.push(REQUIRED_COLAB_SCOPE.to_owned());
+    }
+    if !has_scope(REQUIRED_EMAIL_SCOPE, "userinfo.email") {
+        missing.push(REQUIRED_EMAIL_SCOPE.to_owned());
+    }
+    missing
+}
+
+fn parse_expires_in_minutes(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with('<') {
+        return None;
+    }
+    if let Some(mins) = s.strip_suffix('m').and_then(|v| v.trim().parse::<u64>().ok()) {
+        return Some(mins);
+    }
+    if let Some(secs) = s.strip_suffix('s').and_then(|v| v.trim().parse::<u64>().ok()) {
+        return Some(secs / 60);
+    }
+    if let Some(hours) = s.strip_suffix('h').and_then(|v| v.trim().parse::<u64>().ok()) {
+        return Some(hours.saturating_mul(60));
+    }
+    // Support composite forms like "1h 15m"
+    let mut total_min: u64 = 0;
+    let mut matched_any = false;
+    for part in s.split_whitespace() {
+        if let Some(h) = part.strip_suffix('h').and_then(|v| v.parse::<u64>().ok()) {
+            total_min = total_min.saturating_add(h.saturating_mul(60));
+            matched_any = true;
+        } else if let Some(m) = part.strip_suffix('m').and_then(|v| v.parse::<u64>().ok()) {
+            total_min = total_min.saturating_add(m);
+            matched_any = true;
+        } else if let Some(sec) = part.strip_suffix('s').and_then(|v| v.parse::<u64>().ok()) {
+            total_min = total_min.saturating_add(sec / 60);
+            matched_any = true;
+        }
+    }
+    if matched_any {
+        return Some(total_min);
+    }
+    s.parse::<u64>().ok()
+}
+
+fn parse_session_line(line: &str) -> Option<ColabSessionEntry> {
+    let rest_after_open = line.strip_prefix('[')?;
+    let close_idx = rest_after_open.find(']')?;
+    let name = rest_after_open[..close_idx].trim();
+    if name.is_empty() || name.eq_ignore_ascii_case("colab") {
+        return None;
+    }
+
+    let remainder = rest_after_open[close_idx + 1..].trim();
+    if remainder.is_empty() || !remainder.contains('|') {
+        return None;
+    }
+
+    let mut segments = remainder.split('|');
+    let endpoint = segments.next()?.trim();
+    if endpoint.is_empty() || endpoint.contains(char::is_whitespace) {
+        return None;
+    }
+
+    let mut hardware: Option<String> = None;
+    let mut shape: Option<String> = None;
+    let mut variant: Option<String> = None;
+    let mut status: Option<String> = None;
+
+    for seg in segments {
+        let Some((key, val)) = seg.split_once(':') else {
+            continue;
+        };
+        let key_trim = key.trim();
+        let val_trim = val.trim();
+        if val_trim.is_empty() {
+            continue;
+        }
+        if key_trim.eq_ignore_ascii_case("hardware") {
+            hardware = Some(val_trim.to_owned());
+        } else if key_trim.eq_ignore_ascii_case("shape") {
+            shape = Some(val_trim.to_owned());
+        } else if key_trim.eq_ignore_ascii_case("variant") {
+            variant = Some(val_trim.to_owned());
+        } else if key_trim.eq_ignore_ascii_case("status") {
+            status = Some(val_trim.to_owned());
+        }
+    }
+
+    if hardware.is_none() && variant.is_none() && shape.is_none() {
+        return None;
+    }
+
+    Some(ColabSessionEntry {
+        name: name.to_owned(),
+        endpoint: endpoint.to_owned(),
+        hardware: hardware.unwrap_or_else(|| "CPU".to_owned()),
+        shape: shape.unwrap_or_else(|| "Standard".to_owned()),
+        variant: variant.unwrap_or_else(|| "DEFAULT".to_owned()),
+        status,
+        is_orphan: name == "?",
+    })
+}
+
+fn extract_oauth_url(text: &str) -> Option<String> {
+    let start = text.find(OAUTH_URL_PREFIX)?;
+    let tail = &text[start..];
+    let end = tail
+        .find(|c: char| c.is_whitespace())
+        .unwrap_or(tail.len());
+    let candidate = tail[..end].trim_end_matches([')', ']', '.', ',', '"', '\'']);
+    if candidate.len() > OAUTH_URL_PREFIX.len() {
+        Some(candidate.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Extract an OAuth URL only once its line has finished (`\n`), preventing truncated reads
+/// across streaming pipe chunks during `ColabLoginSession::start`.
+fn extract_complete_oauth_url_line(text: &str) -> Option<String> {
+    let start = text.find(OAUTH_URL_PREFIX)?;
+    let tail = &text[start..];
+    let nl = tail.find('\n')?;
+    extract_oauth_url(&tail[..nl])
+}
+
+fn oauth_sign_in_hint() -> String {
+    "Not signed in to Google Colab. Run `ai-personas colab login` (or use the Sign In button in Studio) to authorize.".to_owned()
+}
+
+fn auth_required_message(auth_mode: ColabAuthMode) -> String {
+    match auth_mode {
+        ColabAuthMode::OAuth2 => {
+            "Not signed in to Google Colab (OAuth2). Run `ai-personas colab login` to authenticate."
+                .to_owned()
+        }
+        ColabAuthMode::Adc => format!(
+            "No valid Google Application Default Credentials found. Run: {ADC_LOGIN_CMD}"
+        ),
+    }
+}
+
+fn looks_like_auth_prompt(stdout: &str, stderr: &str) -> bool {
+    let lower = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+    lower.contains("to authorize colab-cli")
+        || lower.contains("enter the authorization code")
+        || lower.contains("no valid default credentials found")
+        || lower.contains("gcloud auth application-default login")
+        || lower.contains("defaultcredentialserror")
+}
+
+fn is_keyring_locked_message(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    (lower.contains("keyring") && lower.contains("locked"))
+        || lower.contains("could not read the oauth token from the os keyring")
+}
+
+fn classify_colab_error(
+    action: &str,
+    stderr: &str,
+    stdout: &str,
+    exit_code: Option<i32>,
+    auth_mode: ColabAuthMode,
+    accelerator: Option<ColabAccelerator>,
+    high_mem: bool,
+) -> String {
+    let combined = format!("{stderr}\n{stdout}");
+    let lower = combined.to_ascii_lowercase();
+
+    if looks_like_auth_prompt(stdout, stderr) {
+        return auth_required_message(auth_mode);
+    }
+
+    if is_keyring_locked_message(stderr) {
+        let detail = summarize_cli_error(stderr, stdout, exit_code);
+        return format!(
+            "Failed to {action}: OS keyring is locked or unavailable ({detail}). Unlock your keyring or switch to --auth adc."
+        );
+    }
+
+    if lower.contains("http 401")
+        || lower.contains("status 401")
+        || lower.contains("401 unauthorized")
+        || lower.contains(": unauthorized")
+        || lower.contains("http 403")
+        || lower.contains("status 403")
+        || lower.contains("403 forbidden")
+        || lower.contains(": forbidden")
+        || lower.contains("permission_denied")
+        || lower.contains("invalid_grant")
+        || lower.contains("invalid_token")
+        || lower.contains("access denied")
+    {
+        let hint = match auth_mode {
+            ColabAuthMode::OAuth2 => {
+                "Re-authenticate with `ai-personas colab login` and verify scopes with `ai-personas colab auth`."
+            }
+            ColabAuthMode::Adc => {
+                "Verify ADC includes `colaboratory` and `userinfo.email` scopes via `ai-personas colab auth --auth-mode adc`."
+            }
+        };
+        let detail = summarize_cli_error(stderr, stdout, exit_code);
+        return format!("Google Colab authentication/authorization failed while trying to {action} ({detail}). {hint}");
+    }
+
+    if lower.contains("http 412")
+        || lower.contains("status 412")
+        || lower.contains("412 precondition")
+        || lower.contains("precondition failed")
+        || lower.contains("toomanyassignments")
+        || lower.contains("too many active sessions")
+    {
+        let detail = summarize_cli_error(stderr, stdout, exit_code);
+        return format!(
+            "Google Colab refused allocation (HTTP 412 / precondition failed) while trying to {action} ({detail}): too many active sessions or temporary usage/capacity limit. Stop unused sessions (`ai-personas colab stop` / `ai-personas colab sessions`), wait and retry, or choose a different accelerator."
+        );
+    }
+
+    if lower.contains("http 400")
+        || lower.contains("status 400")
+        || lower.contains("400 bad request")
+        || lower.contains("backend rejected accelerator")
+        || lower.contains("invalid_argument")
+    {
+        let accel_hint = accelerator
+            .map(|a| {
+                format!(
+                    " Accelerator '{}' may require Colab Pro/Pro+ entitlement or compute units; try `--gpu T4` or CPU.",
+                    a.colab_name()
+                )
+            })
+            .unwrap_or_default();
+        let detail = summarize_cli_error(stderr, stdout, exit_code);
+        return format!(
+            "Google Colab rejected the request (HTTP 400) while trying to {action} ({detail}).{accel_hint}"
+        );
+    }
+
+    if lower.contains("http 502")
+        || lower.contains("http 503")
+        || lower.contains("http 504")
+        || lower.contains("502 bad gateway")
+        || lower.contains("503 service unavailable")
+        || lower.contains("504 gateway timeout")
+        || lower.contains("terms of service")
+    {
+        let code_tag = if lower.contains("502") {
+            "502"
+        } else if lower.contains("503") {
+            "503"
+        } else if lower.contains("504") {
+            "504"
+        } else {
+            "5xx"
+        };
+        let shape_hint = if high_mem {
+            " or disable --high-mem"
+        } else {
+            ""
+        };
+        return format!(
+            "Google Colab backend returned HTTP {code_tag} while trying to {action}. If this is a first-time Colab account, open https://colab.research.google.com/ once in a browser to accept the Terms of Service; otherwise capacity may be temporarily unavailable — wait and retry, pick another accelerator{shape_hint}, or check `ai-personas colab sessions`."
+        );
+    }
+
+    if lower.contains("appears to be lost") || lower.contains("not found") {
+        let detail = summarize_cli_error(stderr, stdout, exit_code);
+        return format!("Colab session unavailable while trying to {action}: {detail}");
+    }
+
+    let detail = summarize_cli_error(stderr, stdout, exit_code);
+    format!("Failed to {action}: {detail}")
+}
+
+fn summarize_cli_error(stderr: &str, stdout: &str, exit_code: Option<i32>) -> String {
+    let pick_lines = |src: &str| -> Vec<String> {
+        src.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !is_auto_update_banner_line(l))
+            .map(redact_secrets)
+            .collect()
+    };
+
+    let mut lines = pick_lines(stderr);
+    if lines.is_empty() {
+        lines = pick_lines(stdout);
+    }
+    if lines.is_empty() {
+        return match exit_code {
+            Some(code) => format!("exit status {code}"),
+            None => "command failed with no output".to_owned(),
+        };
+    }
+
+    let tail_start = lines.len().saturating_sub(4);
+    let joined = lines[tail_start..].join(" | ");
+    let clipped = if joined.len() > 600 {
+        let mut end = 600;
+        while end > 0 && !joined.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &joined[..end])
+    } else {
+        joined
+    };
+
+    match exit_code {
+        Some(code) => format!("{clipped} (exit {code})"),
+        None => clipped,
+    }
+}
+
+fn redact_secrets(text: &str) -> String {
+    static SECRET_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let regex = SECRET_RE.get_or_init(|| {
+        Regex::new(concat!(
+            r#"(?i)"#,
+            // 1. Quoted key/value in JSON, escaped JSON, Python dict/tuple repr, or quoted kwargs.
+            r#"((?:^|[^A-Za-z0-9_-])(?:authorization|cookie|set-cookie|x-colab-runtime-proxy-token|colab-runtime-proxy-token|x-goog-colab-token|access_token|refresh_token|client_secret|id_token|proxy_token|api_key|hf_token|code_verifier|code)(?:\\?['"]\s*[:=,]\s*|\s*[:=]\s*)b?\\?['"](?:(?:bearer|basic)\s+)?)(?:[^'"\\\r\n]|\\[^'"\r\n])+"#,
+            r#"|"#,
+            // 2. Raw HTTP Cookie / Set-Cookie header (may contain spaces, semicolons, or quotes).
+            r#"((?:^|[^A-Za-z0-9_-])(?:cookie|set-cookie)\s*:\s*)[^\r\n]+"#,
+            r#"|"#,
+            // 3. Unquoted header or key: value for token/secret fields (excluding bare `code: 403`).
+            r#"((?:^|[^A-Za-z0-9_-])(?:authorization|x-colab-runtime-proxy-token|colab-runtime-proxy-token|x-goog-colab-token|access_token|refresh_token|client_secret|id_token|proxy_token|api_key|hf_token|code_verifier)\s*:\s*(?:(?:bearer|basic)\s+)?)[^\s&'",;#)}\]]+"#,
+            r#"|"#,
+            // 4. URL query param, form body, unquoted kwarg, or percent-/unicode-escaped (=, %3D, %253D, \u003d).
+            r#"((?:^|[^A-Za-z0-9_-]|%(?:25)?[0-9a-f]{2}|\\u[0-9a-f]{4})(?:x-colab-runtime-proxy-token|colab-runtime-proxy-token|x-goog-colab-token|access_token|refresh_token|client_secret|id_token|proxy_token|api_key|hf_token|code_verifier|code|cookie|set-cookie)(?:\s*=\s*|%(?:25)?3d|\\u003d)(?:(?:bearer|basic)\s+)?)[^\s&'",;#)}\]]+"#,
+            r#"|"#,
+            // 5. Standalone Bearer / Basic credential anywhere in free text.
+            r#"(\b(?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]{8,}"#,
+        ))
+        .ok()
+    });
+
+    match regex {
+        Some(re) => re
+            .replace_all(text, |caps: &regex::Captures| {
+                let prefix = (1..caps.len())
+                    .find_map(|i| caps.get(i))
+                    .map(|m| m.as_str())
+                    .unwrap_or("");
+                format!("{prefix}[REDACTED]")
+            })
+            .into_owned(),
+        None => text.to_owned(),
+    }
+}
+
+/// Validate a Google Colab session name:
+/// - 1..=64 ASCII characters from `[A-Za-z0-9._-]`
+/// - Must not start with `-` or `.`
+/// - Must not contain `..`
+/// - Must not be `"colab"` (case-insensitive, reserved by CLI status lines)
+pub fn validate_session_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("Colab session name cannot be empty.".to_owned());
+    }
+    if name.len() > 64 {
+        return Err("Invalid Colab session name: must be at most 64 characters.".to_owned());
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(
+            "Invalid Colab session name: only ASCII letters, digits, '.', '_', and '-' are allowed."
+                .to_owned(),
+        );
+    }
+    if name.starts_with('-') || name.starts_with('.') {
+        return Err(format!(
+            "Invalid Colab session name '{name}': must not start with '-' or '.'."
+        ));
+    }
+    if name.contains("..") {
+        return Err(format!(
+            "Invalid Colab session name '{name}': must not contain '..'."
+        ));
+    }
+    if name.eq_ignore_ascii_case("colab") {
+        return Err(
+            "Invalid Colab session name 'colab': reserved by `google-colab-cli` status output."
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn normalize_session_name(raw: &str) -> Result<&str, String> {
+    let trimmed = raw.trim();
+    validate_session_name(trimmed)?;
+    Ok(trimmed)
+}
+
+fn ensure_safe_config_path(config_path: &Path) -> Result<(), String> {
+    ensure_config_parent_dir(config_path)?;
+    validate_regular_or_missing(config_path, "Colab session config")?;
+    let lock_path = append_suffix(config_path, ".lock");
+    validate_regular_or_missing(&lock_path, "Colab session config lock")?;
+    Ok(())
+}
+
+fn validate_regular_or_missing(path: &Path, label: &str) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if crate::platform::is_reparse_or_symlink(&meta) {
+                return Err(format!(
+                    "Refusing to use symlinked {label} path: {}",
+                    path.display()
+                ));
+            }
+            if !meta.is_file() {
+                return Err(format!(
+                    "{label} path is not a regular file: {}",
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!(
+            "Failed to inspect {label} path {}: {err}",
+            path.display()
+        )),
+    }
+}
+
+struct ConfigPermsGuard<'a>(&'a Path);
+
+impl Drop for ConfigPermsGuard<'_> {
+    fn drop(&mut self) {
+        enforce_owner_only_file_if_regular(self.0);
+        let lock_path = append_suffix(self.0, ".lock");
+        enforce_owner_only_file_if_regular(&lock_path);
+    }
+}
+
+struct TempPrivateFile {
+    path: PathBuf,
+}
+
+impl TempPrivateFile {
+    fn create(dir: &Path, prefix: &str, suffix: &str, contents: &[u8]) -> Result<Self, String> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        ensure_private_directory(dir)?;
+        let pid = std::process::id();
+        for _ in 0..16 {
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = dir.join(format!("{prefix}-{pid}-{}-{seq}{suffix}", unix_now_nanos()));
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            }
+            match opts.open(&candidate) {
+                Ok(mut file) => {
+                    let guard = Self { path: candidate };
+                    if let Err(err) = file.write_all(contents).and_then(|()| file.flush()) {
+                        return Err(format!(
+                            "Failed to write temporary Colab script {}: {err}",
+                            guard.path.display()
+                        ));
+                    }
+                    drop(file);
+                    return Ok(guard);
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(format!(
+                        "Failed to create temporary Colab script {}: {err}",
+                        candidate.display()
+                    ));
+                }
+            }
+        }
+        Err(format!(
+            "Failed to allocate a unique temporary Colab script in {}.",
+            dir.display()
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempPrivateFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn ensure_config_parent_dir(config_path: &Path) -> Result<(), String> {
+    if let Some(parent) = config_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        ensure_private_directory(parent)?;
+    }
+    Ok(())
+}
+
+fn ensure_private_directory(dir: &Path) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if crate::platform::is_reparse_or_symlink(&meta) {
+            return Err(format!(
+                "Refusing to use symlinked private directory: {}",
+                dir.display()
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(format!(
+                "Expected directory at {}, found non-directory.",
+                dir.display()
+            ));
+        }
+    } else {
+        crate::platform::create_private_dir_all(dir).map_err(|err| {
+            format!(
+                "Failed to create private directory {}: {err}",
+                dir.display()
+            )
+        })?;
+        let created_meta = fs::symlink_metadata(dir).map_err(|err| {
+            format!(
+                "Failed to inspect created private directory {}: {err}",
+                dir.display()
+            )
+        })?;
+        if crate::platform::is_reparse_or_symlink(&created_meta) || !created_meta.is_dir() {
+            return Err(format!(
+                "Created path {} is not a regular directory.",
+                dir.display()
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let dir_file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_NONBLOCK)
+            .open(dir)
+            .map_err(|err| {
+                format!(
+                    "Failed to open private directory {} without following symlinks: {err}",
+                    dir.display()
+                )
+            })?;
+        dir_file
+            .set_permissions(fs::Permissions::from_mode(0o700))
+            .map_err(|err| {
+                format!(
+                    "Failed to set 0o700 permissions on {}: {err}",
+                    dir.display()
+                )
+            })?;
+    }
+
+    Ok(())
+}
+
+fn enforce_owner_only_file(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|err| {
+                format!(
+                    "Failed to open {} without following symlinks to enforce 0o600 permissions: {err}",
+                    path.display()
+                )
+            })?;
+        let meta = file.metadata().map_err(|err| {
+            format!(
+                "Failed to inspect {} before enforcing 0o600 permissions: {err}",
+                path.display()
+            )
+        })?;
+        if !meta.is_file() {
+            return Err(format!(
+                "Refusing to enforce 0o600 permissions on non-regular file: {}",
+                path.display()
+            ));
+        }
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|err| {
+                format!(
+                    "Failed to enforce 0o600 permissions on {}: {err}",
+                    path.display()
+                )
+            })?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+fn enforce_owner_only_file_if_regular(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if !crate::platform::is_reparse_or_symlink(&meta) && meta.is_file() {
+            let _ = enforce_owner_only_file(path);
+        }
+    }
+}
+
+fn remove_regular_file_if_exists(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !crate::platform::is_reparse_or_symlink(&meta) && meta.is_file() => {
+            fs::remove_file(path)
+        }
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to remove non-regular or symlinked path {}",
+                path.display()
+            ),
+        )),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os: OsString = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn regenerate_public_key(key_path: &Path, pub_path: &Path) -> Result<(), String> {
+    let ssh_keygen = find_on_path("ssh-keygen").ok_or_else(|| {
+        "OpenSSH `ssh-keygen` was not found on PATH to regenerate missing public key.".to_owned()
+    })?;
+    let mut cmd = Command::new(&ssh_keygen);
+    cmd.args(["-y", "-P", "", "-f"]).arg(key_path);
+
+    let out = match run_command_guarded(&mut cmd, None, SSH_KEYGEN_TIMEOUT, SMALL_OUTPUT_CAP, None)
+    {
+        CmdRunOutcome::Completed(out) if out.status.success() => out,
+        CmdRunOutcome::Completed(out) => {
+            let stdout_text = strip_ansi(&String::from_utf8_lossy(&out.stdout));
+            let stderr_text = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+            return Err(format!(
+                "Failed to derive SSH public key via `ssh-keygen -y`: {}",
+                summarize_cli_error(&stderr_text, &stdout_text, out.status.code())
+            ));
+        }
+        CmdRunOutcome::SpawnError(err) => {
+            return Err(format!("Failed to launch `ssh-keygen`: {err}"));
+        }
+        CmdRunOutcome::TimedOut { .. } => {
+            return Err("Timed out deriving SSH public key via `ssh-keygen -y`.".to_owned());
+        }
+        CmdRunOutcome::Cancelled => {
+            return Err("Cancelled deriving SSH public key via `ssh-keygen -y`.".to_owned());
+        }
+    };
+
+    let pub_line = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if pub_line.is_empty() {
+        return Err("`ssh-keygen -y` produced an empty public key.".to_owned());
+    }
+    let content = format!("{pub_line} ai-personas-colab\n");
+    write_private_file_nofollow(pub_path, content.as_bytes())
+}
+
+fn write_private_file_nofollow(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("Path {} has no parent directory.", path.display()))?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("tmp");
+    let pid = std::process::id();
+
+    let mut opened = None;
+    for _ in 0..16 {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(
+            ".{file_name}.tmp.{pid}.{}.{seq}",
+            unix_now_nanos()
+        ));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => {
+                opened = Some((candidate, file));
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!(
+                    "Failed to create temporary file {}: {err}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+
+    let (tmp_path, mut file) = opened.ok_or_else(|| {
+        format!(
+            "Failed to allocate a unique temporary file in {}.",
+            parent.display()
+        )
+    })?;
+
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed writing {}: {err}", path.display()));
+    }
+    drop(file);
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        #[cfg(windows)]
+        {
+            let replaced = match fs::symlink_metadata(path) {
+                Ok(meta) if !crate::platform::is_reparse_or_symlink(&meta) && meta.is_file() => {
+                    let _ = fs::remove_file(path);
+                    fs::rename(&tmp_path, path)
+                }
+                Ok(_) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(format!(
+                        "Refusing to replace non-regular or symlinked file {}",
+                        path.display()
+                    ));
+                }
+                Err(_) => Err(err),
+            };
+            if let Err(retry_err) = replaced {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "Failed to atomically place {}: {retry_err}",
+                    path.display()
+                ));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "Failed to atomically place {}: {err}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn read_session_endpoint_from_config(config_path: &Path, session_name: &str) -> Option<String> {
+    let meta = fs::symlink_metadata(config_path).ok()?;
+    if crate::platform::is_reparse_or_symlink(&meta) || !meta.is_file() {
+        return None;
+    }
+    let raw = fs::read_to_string(config_path).ok()?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    parsed
+        .get(session_name)
+        .and_then(|entry| entry.get("endpoint"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn is_colab_status_line(trimmed: &str) -> bool {
+    strip_ascii_prefix_ignore_case(trimmed, "[colab]").is_some()
+}
+
+fn is_auto_update_banner_line(trimmed: &str) -> bool {
+    let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "[colab]") else {
+        return false;
+    };
+    let msg = rest.trim();
+    msg.starts_with("A new version of Colab CLI is available:")
+        || msg.starts_with("You can run 'colab update --install'")
+        || (msg.starts_with("Run '") && msg.ends_with("' to update."))
+        || msg.starts_with("To silence this check, set \"enable_update_check\"")
+        || msg.starts_with("Notice:")
+}
+
+/// Remove any unsolicited leading auto-update / notice banner injected by `colab_cli/auto_update.py`
+/// while preserving all actual command/Python stdout verbatim.
+fn strip_leading_auto_update_banner(stdout: &str) -> String {
+    let lines: Vec<&str> = stdout.split_inclusive('\n').collect();
+    let mut idx = 0;
+    let mut saw_banner = false;
+
+    while idx < lines.len() {
+        let stripped = strip_ansi(lines[idx]);
+        let trimmed = stripped.trim();
+        if trimmed.is_empty() {
+            idx += 1;
+            continue;
+        }
+        if is_auto_update_banner_line(trimmed) {
+            saw_banner = true;
+            idx += 1;
+            continue;
+        }
+        break;
+    }
+
+    if !saw_banner {
+        return stdout.to_owned();
+    }
+
+    let mut out = String::new();
+    for line in &lines[idx..] {
+        out.push_str(line);
+    }
+    out
+}
+
+fn strip_ascii_prefix_ignore_case<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    if input.len() < prefix.len() || !input.is_char_boundary(prefix.len()) {
+        return None;
+    }
+    if input[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&input[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn parse_leading_f64(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    let end = trimmed
+        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+'))
+        .unwrap_or(trimmed.len());
+    if end == 0 {
+        return None;
+    }
+    let val = trimmed[..end].parse::<f64>().ok()?;
+    val.is_finite().then_some(val)
+}
+
+fn parse_leading_u32(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    let end = trimmed
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    if end == 0 {
+        return None;
+    }
+    trimmed[..end].parse::<u32>().ok()
+}
+
+fn strip_ansi(input: &str) -> String {
+    if !input.as_bytes().contains(&0x1b) {
+        return input.to_owned();
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            match bytes[i] {
+                b'[' => {
+                    // CSI sequence: ESC [ ... final byte 0x40..=0x7E
+                    i += 1;
+                    while i < bytes.len() {
+                        let b = bytes[i];
+                        i += 1;
+                        if (0x40..=0x7e).contains(&b) {
+                            break;
+                        }
+                    }
+                }
+                b']' => {
+                    // OSC sequence: ESC ] ... BEL (0x07) or ST (ESC \)
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn unix_now_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}

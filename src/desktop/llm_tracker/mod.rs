@@ -4,11 +4,14 @@
 //! & purpose attribution, calendar/time provenance, HTTP 429 / provider quota
 //! diagnostics, actual spend, and transparent hypothetical market-equivalent
 //! economics across Pay-per-token, Free API, OAuth Subscription, Local LLM,
-//! and Cloud GPU self-hosted instances (hourly rate + claimed/purchased credits).
+//! Cloud GPU self-hosted instances (hourly rate + claimed/purchased credits),
+//! and Google Colab CLI Compute Units (GPU/TPU).
 pub mod hardware;
 pub mod pricing;
 pub mod store;
 pub mod ui;
+
+pub use pricing::ColabLiveSnapshot;
 
 use crate::desktop::providers::{
     fetch_openrouter_key_quota, fetch_openrouter_market_pricing, locate_openrouter_keys,
@@ -172,6 +175,7 @@ enum LocalCmd {
         config: EconomicsConfig,
         plan_store: AccountPlanStore,
         openrouter_quotas: Vec<OpenRouterKeyQuota>,
+        colab_live: Option<ColabLiveSnapshot>,
     },
     SaveConfig(EconomicsConfig),
     SavePlanStore(AccountPlanStore),
@@ -187,6 +191,10 @@ enum NetCmd {
     },
     FetchCodexAccounts {
         seen_routes: BTreeSet<(PathBuf, PathBuf, PathBuf)>,
+    },
+    FetchColabAccounts {
+        auth_mode: String,
+        account_hashes: Vec<String>,
     },
 }
 
@@ -206,6 +214,7 @@ enum WorkerEvent {
     PricingLoaded(Option<PricingCatalogCache>),
     QuotaLoaded(Vec<OpenRouterKeyQuota>),
     CodexAccountLoaded(Vec<CodexAccountInfo>),
+    ColabAccountLoaded(Option<ColabLiveSnapshot>),
     VitalsSampled(hardware::LiveVitalsSnapshot),
 }
 
@@ -330,6 +339,7 @@ fn spawn_local_worker(
                         config,
                         plan_store,
                         openrouter_quotas,
+                        colab_live,
                     } => {
                         let mut resolved_scope = None;
                         if !console_open {
@@ -345,6 +355,7 @@ fn spawn_local_worker(
                                         &config,
                                         &plan_store,
                                         &openrouter_quotas,
+                                        colab_live.as_ref(),
                                     );
                                     (None, Some(summary_from_rollup(&ws_rollup)), None)
                                 } else {
@@ -358,6 +369,7 @@ fn spawn_local_worker(
                                         &config,
                                         &plan_store,
                                         &openrouter_quotas,
+                                        colab_live.as_ref(),
                                     );
                                     let summary = summary_from_rollup(&gl_rollup);
                                     let keep = scope == TrackerScope::Global
@@ -412,6 +424,7 @@ fn spawn_local_worker(
                             &config,
                             &plan_store,
                             &openrouter_quotas,
+                            colab_live.as_ref(),
                         ));
 
                         let mut workspace_summary = None;
@@ -434,6 +447,7 @@ fn spawn_local_worker(
                                     &config,
                                     &plan_store,
                                     &openrouter_quotas,
+                                    colab_live.as_ref(),
                                 );
                                 workspace_summary = Some(summary_from_rollup(&ws_rollup));
                             }
@@ -461,6 +475,7 @@ fn spawn_local_worker(
                                 &config,
                                 &plan_store,
                                 &openrouter_quotas,
+                                colab_live.as_ref(),
                             );
                             global_summary = Some(summary_from_rollup(&gl_rollup));
                         }
@@ -506,6 +521,16 @@ fn spawn_net_worker(
     let _ = std::thread::Builder::new()
         .name("llm-tracker-net".into())
         .spawn(move || {
+            type ColabProbeState = (
+                bool,
+                bool,
+                Option<String>,
+                Option<u64>,
+                Option<u64>,
+                Option<u32>,
+                String,
+            );
+            let mut last_colab_state: Option<ColabProbeState> = None;
             while let Ok(cmd) = cmd_rx.recv() {
                 match cmd {
                     NetCmd::FetchPricing => {
@@ -578,6 +603,121 @@ fn spawn_net_worker(
                             request_tracker_repaint(&repaint_ctx);
                         }
                     }
+                    NetCmd::FetchColabAccounts {
+                        auth_mode,
+                        account_hashes,
+                    } => {
+                        let parsed_mode =
+                            ai_personas::colab_cli::accelerators::ColabAuthMode::parse(&auth_mode)
+                                .unwrap_or_default();
+                        // Never execute a `colab_binary` path read out of workspace SQLite in
+                        // passive background telemetry; resolve strictly from host-trusted locations.
+                        let auth =
+                            ai_personas::colab_cli::cli_bridge::probe_auth(None, parsed_mode);
+                        let ts = now_unix();
+                        let snap = match &auth {
+                            ai_personas::colab_cli::cli_bridge::ColabAuthStatus::CliMissing {
+                                ..
+                            } => Some(ColabLiveSnapshot {
+                                connected: false,
+                                cli_available: false,
+                                auth_mode: parsed_mode.cli_value().to_owned(),
+                                cli_version: None,
+                                email: None,
+                                status_summary: auth.summary(),
+                                balance_compute_units: None,
+                                consumption_rate_hourly: None,
+                                active_assignments: None,
+                                account_hashes,
+                                retrieved_unix: ts,
+                            }),
+                            ai_personas::colab_cli::cli_bridge::ColabAuthStatus::SignedIn {
+                                cli_version,
+                                email,
+                                ..
+                            } => {
+                                let usage = ai_personas::colab_cli::cli_bridge::probe_usage(
+                                    None,
+                                    parsed_mode,
+                                )
+                                .ok();
+                                Some(ColabLiveSnapshot {
+                                    connected: true,
+                                    cli_available: true,
+                                    auth_mode: parsed_mode.cli_value().to_owned(),
+                                    cli_version: cli_version.clone(),
+                                    email: email.clone(),
+                                    status_summary: auth.summary(),
+                                    balance_compute_units: usage
+                                        .as_ref()
+                                        .map(|u| u.balance_compute_units),
+                                    consumption_rate_hourly: usage
+                                        .as_ref()
+                                        .map(|u| u.consumption_rate_hourly),
+                                    active_assignments: usage
+                                        .as_ref()
+                                        .map(|u| u.active_assignments),
+                                    account_hashes,
+                                    retrieved_unix: usage
+                                        .as_ref()
+                                        .map(|u| u.probed_unix)
+                                        .unwrap_or(ts),
+                                })
+                            }
+                            ai_personas::colab_cli::cli_bridge::ColabAuthStatus::SignedOut {
+                                cli_version,
+                                ..
+                            }
+                            | ai_personas::colab_cli::cli_bridge::ColabAuthStatus::ScopeIncomplete {
+                                cli_version,
+                                ..
+                            }
+                            | ai_personas::colab_cli::cli_bridge::ColabAuthStatus::Error {
+                                cli_version,
+                                ..
+                            } => Some(ColabLiveSnapshot {
+                                connected: false,
+                                cli_available: true,
+                                auth_mode: parsed_mode.cli_value().to_owned(),
+                                cli_version: cli_version.clone(),
+                                email: auth.email().map(ToOwned::to_owned),
+                                status_summary: auth.summary(),
+                                balance_compute_units: None,
+                                consumption_rate_hourly: None,
+                                active_assignments: None,
+                                account_hashes,
+                                retrieved_unix: ts,
+                            }),
+                        };
+                        let norm_bits = |v: f64| -> u64 {
+                            if v == 0.0 {
+                                0.0_f64.to_bits()
+                            } else {
+                                v.to_bits()
+                            }
+                        };
+                        let next_state = snap.as_ref().map(|s| {
+                            (
+                                s.connected,
+                                s.cli_available,
+                                s.email.clone(),
+                                s.balance_compute_units.map(norm_bits),
+                                s.consumption_rate_hourly.map(norm_bits),
+                                s.active_assignments,
+                                s.status_summary.clone(),
+                            )
+                        });
+                        let state_changed = next_state != last_colab_state;
+                        if state_changed {
+                            last_colab_state = next_state;
+                        }
+                        let has_fresh = snap.as_ref().is_some_and(|s| s.connected);
+                        if ev_tx.send(WorkerEvent::ColabAccountLoaded(snap)).is_ok()
+                            && (has_fresh || state_changed)
+                        {
+                            request_tracker_repaint(&repaint_ctx);
+                        }
+                    }
                 }
             }
         });
@@ -603,6 +743,8 @@ pub struct TrackerController {
     pub plan_store: AccountPlanStore,
     /// All live-fetched OpenRouter key quotas (matched to accounts via `account_sha256`).
     pub openrouter_quotas: Vec<OpenRouterKeyQuota>,
+    /// Live Google Colab CLI auth & Compute Units snapshot (probed ONLY when a scanned workspace uses Colab CLI).
+    pub colab_live: Option<ColabLiveSnapshot>,
     pub workspaces: Vec<Arc<WorkspaceTelemetry>>,
     pub rollup: Option<Arc<TrackerRollup>>,
     /// Monotonic sequence bumped whenever `rollup` changes (keys `CallFilterCache`).
@@ -650,21 +792,26 @@ pub struct TrackerController {
     pricing_in_flight: bool,
     quota_in_flight: bool,
     codex_account_in_flight: bool,
+    colab_account_in_flight: bool,
     vitals_in_flight: bool,
     last_scan: Option<Instant>,
     last_pricing_attempt: Option<Instant>,
     pricing_failure_streak: u32,
     last_quota_fetch: Option<Instant>,
     last_codex_fetch: Option<Instant>,
+    last_colab_fetch: Option<Instant>,
     last_vitals_sample: Option<Instant>,
     quota_attempted_once: bool,
     codex_attempted_once: bool,
+    colab_attempted_once: bool,
     was_console_open: bool,
     has_full_scan: bool,
     needs_full_scan: bool,
     force_emit_next_scan: bool,
     seen_or_key_files: BTreeSet<PathBuf>,
     seen_codex_routes: BTreeSet<(PathBuf, PathBuf, PathBuf)>,
+    seen_colab_routes: BTreeSet<store::ColabRouteInfo>,
+    seen_colab_account_hashes: BTreeSet<String>,
     dirty_rollup: bool,
     rollup_gen: u64,
     rollup_gen_applied: u64,
@@ -730,6 +877,7 @@ impl TrackerController {
             catalog,
             plan_store,
             openrouter_quotas: Vec::new(),
+            colab_live: None,
             workspaces: Vec::new(),
             rollup: None,
             rollup_seq: 0,
@@ -771,21 +919,26 @@ impl TrackerController {
             pricing_in_flight: false,
             quota_in_flight: false,
             codex_account_in_flight: false,
+            colab_account_in_flight: false,
             vitals_in_flight: false,
             last_scan: None,
             last_pricing_attempt: None,
             pricing_failure_streak: 0,
             last_quota_fetch: None,
             last_codex_fetch: None,
+            last_colab_fetch: None,
             last_vitals_sample: None,
             quota_attempted_once: false,
             codex_attempted_once: false,
+            colab_attempted_once: false,
             was_console_open: false,
             has_full_scan: false,
             needs_full_scan: false,
             force_emit_next_scan: false,
             seen_or_key_files: BTreeSet::new(),
             seen_codex_routes: BTreeSet::new(),
+            seen_colab_routes: BTreeSet::new(),
+            seen_colab_account_hashes: BTreeSet::new(),
             dirty_rollup: true,
             rollup_gen: 0,
             rollup_gen_applied: 0,
@@ -864,6 +1017,7 @@ impl TrackerController {
         self.pricing_failure_streak = 0;
         self.last_quota_fetch = None;
         self.last_codex_fetch = None;
+        self.last_colab_fetch = None;
         self.needs_full_scan = true;
         self.force_emit_next_scan = true;
         if !self.scan_in_flight {
@@ -876,16 +1030,62 @@ impl TrackerController {
         self.trigger_quota_fetch(true);
         self.codex_attempted_once = true;
         self.trigger_codex_account_fetch();
+        if self.has_colab_workspace() {
+            self.colab_attempted_once = true;
+            self.trigger_colab_account_fetch();
+        }
     }
 
     pub fn refresh_live_plans(&mut self) {
         self.last_quota_fetch = None;
         self.last_codex_fetch = None;
+        self.last_colab_fetch = None;
         self.quota_attempted_once = true;
         self.codex_attempted_once = true;
         self.trigger_quota_fetch(true);
         self.trigger_codex_account_fetch();
+        if self.has_colab_workspace() {
+            self.colab_attempted_once = true;
+            self.trigger_colab_account_fetch();
+        }
         self.status_notice = Some("Refreshing live account plans from providers…".to_owned());
+    }
+
+    pub fn has_colab_workspace(&self) -> bool {
+        !self.seen_colab_routes.is_empty()
+            || !self.seen_colab_account_hashes.is_empty()
+            || self.workspaces.iter().any(|w| w.is_colab_cli_configured)
+    }
+
+    fn record_colab_workspace(&mut self, ws: &WorkspaceTelemetry) -> bool {
+        let mut discovered = false;
+        if let Some(route) = &ws.colab_route {
+            if self.seen_colab_routes.insert(route.clone()) {
+                discovered = true;
+            }
+        }
+        if let Some(h) = ws
+            .colab_account_sha256
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            if self.seen_colab_account_hashes.insert(h.to_owned()) {
+                discovered = true;
+            }
+        }
+        for c in &ws.calls {
+            let is_colab = c.transport_profile.to_ascii_lowercase().contains("colab")
+                || c.provider_label.to_ascii_lowercase().contains("colab");
+            if is_colab && !c.account_sha256.is_empty() {
+                if self
+                    .seen_colab_account_hashes
+                    .insert(c.account_sha256.clone())
+                {
+                    discovered = true;
+                }
+            }
+        }
+        discovered
     }
 
     pub fn poll(&mut self, live_activity: bool, console_open: bool) -> bool {
@@ -921,6 +1121,7 @@ impl TrackerController {
                     self.has_full_scan = true;
                     let mut new_or_files = false;
                     let mut new_codex_routes = false;
+                    let mut new_colab_routes = false;
                     for ws in &list {
                         if let Some(p) = &ws.openrouter_key_file {
                             if self.seen_or_key_files.insert(p.clone()) {
@@ -932,6 +1133,9 @@ impl TrackerController {
                                 new_codex_routes = true;
                             }
                         }
+                        if self.record_colab_workspace(ws) {
+                            new_colab_routes = true;
+                        }
                     }
                     self.workspaces = list;
                     if new_or_files && !self.quota_in_flight {
@@ -941,6 +1145,10 @@ impl TrackerController {
                     if new_codex_routes && !self.codex_account_in_flight {
                         self.last_codex_fetch = None;
                         self.codex_attempted_once = false;
+                    }
+                    if new_colab_routes && !self.colab_account_in_flight {
+                        self.last_colab_fetch = None;
+                        self.colab_attempted_once = false;
                     }
                     self.dirty_rollup = true;
                     changed = true;
@@ -959,6 +1167,7 @@ impl TrackerController {
                             new_codex_routes = true;
                         }
                     }
+                    let new_colab_routes = self.record_colab_workspace(&ws);
                     if let Some(slot) = self.workspaces.iter_mut().find(|w| w.dir == ws.dir) {
                         *slot = ws;
                     } else {
@@ -971,6 +1180,10 @@ impl TrackerController {
                     if new_codex_routes && !self.codex_account_in_flight {
                         self.last_codex_fetch = None;
                         self.codex_attempted_once = false;
+                    }
+                    if new_colab_routes && !self.colab_account_in_flight {
+                        self.last_colab_fetch = None;
+                        self.colab_attempted_once = false;
                     }
                     self.dirty_rollup = true;
                     changed = true;
@@ -1059,6 +1272,9 @@ impl TrackerController {
                                 plan_slug,
                                 plan_label,
                                 list_monthly_usd: list_monthly,
+                                included_monthly_cu: None,
+                                remaining_cu: None,
+                                payg_remaining_cu: None,
                                 billing_month: utc_billing_month(ts),
                                 retrieved_unix: ts,
                                 source: "OpenRouter /api/v1/key".to_owned(),
@@ -1096,6 +1312,9 @@ impl TrackerController {
                                 },
                                 plan_label,
                                 list_monthly_usd: list_monthly,
+                                included_monthly_cu: None,
+                                remaining_cu: None,
+                                payg_remaining_cu: None,
                                 billing_month: utc_billing_month(info.retrieved_unix),
                                 retrieved_unix: info.retrieved_unix,
                                 source: "Codex account/read".to_owned(),
@@ -1107,6 +1326,50 @@ impl TrackerController {
                         let _ = self
                             .local_cmd_tx
                             .send(LocalCmd::SavePlanStore(self.plan_store.clone()));
+                        self.dirty_rollup = true;
+                        changed = true;
+                    }
+                }
+                WorkerEvent::ColabAccountLoaded(maybe_snap) => {
+                    self.colab_account_in_flight = false;
+                    self.last_colab_fetch = Some(Instant::now());
+                    if let Some(snap) = maybe_snap {
+                        if snap.connected {
+                            let mut hashes: Vec<String> =
+                                self.seen_colab_account_hashes.iter().cloned().collect();
+                            for h in &snap.account_hashes {
+                                if !h.is_empty() && !hashes.contains(h) {
+                                    hashes.push(h.clone());
+                                }
+                            }
+                            // Store ONLY live-probed Colab CLI metadata here; user-selected plan
+                            // pricing / CU tiers are applied dynamically in `compute_rollup` so
+                            // switching plans (including back to "Auto / Live") takes effect at once.
+                            let base_snap = AccountPlanSnapshot {
+                                provider_kind: "google_colab".to_owned(),
+                                account_hashes: Vec::new(),
+                                account_identity: snap.email.clone(),
+                                plan_slug: "colab_cli".to_owned(),
+                                plan_label: "Google Colab CLI".to_owned(),
+                                list_monthly_usd: None,
+                                included_monthly_cu: None,
+                                remaining_cu: snap.balance_compute_units,
+                                payg_remaining_cu: None,
+                                billing_month: utc_billing_month(snap.retrieved_unix),
+                                retrieved_unix: snap.retrieved_unix,
+                                source: "Google Colab CLI (whoami + usage)".to_owned(),
+                            };
+                            self.plan_store.record_in_memory(base_snap.clone());
+                            if !hashes.is_empty() {
+                                let mut bound = base_snap;
+                                bound.account_hashes = hashes;
+                                self.plan_store.record_in_memory(bound);
+                            }
+                            let _ = self
+                                .local_cmd_tx
+                                .send(LocalCmd::SavePlanStore(self.plan_store.clone()));
+                        }
+                        self.colab_live = Some(snap);
                         self.dirty_rollup = true;
                         changed = true;
                     }
@@ -1178,6 +1441,20 @@ impl TrackerController {
             self.trigger_codex_account_fetch();
         }
 
+        // Probe Google Colab CLI auth & Compute Units on a 90s TTL ONLY when a scanned
+        // workspace uses Colab CLI — zero subprocess spawn if user has no Colab workspaces!
+        if self.has_colab_workspace() {
+            let colab_due = self
+                .last_colab_fetch
+                .is_none_or(|t| t.elapsed() >= QUOTA_REFRESH_TTL);
+            let colab_needs_initial = !self.colab_attempted_once
+                && !self.plan_store.has_any_for_provider("google_colab");
+            if (console_open || colab_needs_initial) && colab_due && !self.colab_account_in_flight {
+                self.colab_attempted_once = true;
+                self.trigger_colab_account_fetch();
+            }
+        }
+
         // Poll live host vitals at 0.5 Hz ONLY while the console is open on the Local Rig tab.
         // Strictly 0 Hz when console is closed or another tab is active.
         let local_rig_visible = console_open
@@ -1230,6 +1507,7 @@ impl TrackerController {
             config: self.config.clone(),
             plan_store: self.plan_store.clone(),
             openrouter_quotas: self.openrouter_quotas.clone(),
+            colab_live: self.colab_live.clone(),
         });
     }
 
@@ -1273,6 +1551,28 @@ impl TrackerController {
         let _ = self
             .net_cmd_tx
             .send(NetCmd::FetchCodexAccounts { seen_routes });
+    }
+
+    fn trigger_colab_account_fetch(&mut self) {
+        if !self.has_colab_workspace() || self.colab_account_in_flight {
+            return;
+        }
+        self.colab_account_in_flight = true;
+        self.last_colab_fetch = Some(Instant::now());
+        let active_route = self
+            .current_workspace
+            .as_ref()
+            .and_then(|dir| self.workspaces.iter().find(|w| &w.dir == dir))
+            .and_then(|w| w.colab_route.as_ref())
+            .or_else(|| self.seen_colab_routes.iter().next());
+        let auth_mode = active_route
+            .map(|r| r.auth_mode.clone())
+            .unwrap_or_else(|| "oauth2".to_owned());
+        let account_hashes: Vec<String> = self.seen_colab_account_hashes.iter().cloned().collect();
+        let _ = self.net_cmd_tx.send(NetCmd::FetchColabAccounts {
+            auth_mode,
+            account_hashes,
+        });
     }
 }
 

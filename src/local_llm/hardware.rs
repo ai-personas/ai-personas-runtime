@@ -33,12 +33,13 @@ pub enum AcceleratorKind {
     Rocm,
     Metal,
     Vulkan,
+    Tpu,
     Cpu,
 }
 
 impl AcceleratorKind {
     pub fn is_gpu(&self) -> bool {
-        !matches!(self, Self::Cpu)
+        !matches!(self, Self::Cpu | Self::Tpu)
     }
 
     pub fn label(&self) -> String {
@@ -50,6 +51,7 @@ impl AcceleratorKind {
             Self::Rocm => "AMD ROCm GPU".to_owned(),
             Self::Metal => "Apple Metal GPU".to_owned(),
             Self::Vulkan => "Vulkan GPU".to_owned(),
+            Self::Tpu => "Google Cloud TPU".to_owned(),
             Self::Cpu => "CPU (llama.cpp)".to_owned(),
         }
     }
@@ -60,6 +62,7 @@ impl AcceleratorKind {
             Self::Rocm => "ROCm GPU",
             Self::Metal => "Metal GPU",
             Self::Vulkan => "Vulkan GPU",
+            Self::Tpu => "TPU",
             Self::Cpu => "CPU",
         }
     }
@@ -526,6 +529,19 @@ impl LocalHardwareProfile {
     }
 
     pub fn gpu_headline(&self) -> String {
+        if matches!(self.accelerator, AcceleratorKind::Tpu) {
+            if let Some(g) = self.gpus.first() {
+                return format!(
+                    "{} · {:.0} GB HBM (~{:.0}W TDP)",
+                    g.name, g.vram_gb, g.tdp_watts
+                );
+            }
+            return format!(
+                "{} · {:.0} GB HBM",
+                self.accelerator.label(),
+                self.total_vram_gb
+            );
+        }
         if self.gpus.is_empty() {
             if let Some(first) = self.unexposed_host_gpus.first() {
                 if self.unexposed_host_gpus.len() == 1 {
@@ -572,7 +588,14 @@ impl LocalHardwareProfile {
     }
 
     pub fn summary_line(&self) -> String {
-        if self.has_gpu() {
+        if matches!(self.accelerator, AcceleratorKind::Tpu) {
+            format!(
+                "{} · {:.0} GB HBM · {:.0} GB RAM",
+                self.accelerator.label(),
+                self.total_vram_gb,
+                self.ram_total_gb
+            )
+        } else if self.has_gpu() {
             format!(
                 "{} · {:.0} GB VRAM · {} ({}c/{}t) · {:.0} GB RAM",
                 self.accelerator.label(),
@@ -2721,6 +2744,14 @@ fn lookup_gpu_specs_opt(name: &str) -> Option<(f64, f64, f64, f64, f64)> {
         ),
         (&[&["a100"]], 40.0, 400.0, 118.0, 9000.0, 1555.0),
         (
+            &[&["rtx pro 6000"], &["colab g4"], &["pro 6000", "blackwell"]],
+            96.0,
+            300.0,
+            130.0,
+            8500.0,
+            1792.0,
+        ),
+        (
             &[&["rtx 6000 ada"], &["6000 ada"]],
             48.0,
             300.0,
@@ -2827,6 +2858,16 @@ fn lookup_gpu_specs_opt(name: &str) -> Option<(f64, f64, f64, f64, f64)> {
         (&[&["b570"]], 10.0, 150.0, 36.0, 300.0, 380.0),
         (&[&["a770"]], 16.0, 225.0, 36.0, 400.0, 560.0),
         (&[&["a750"]], 8.0, 225.0, 35.0, 320.0, 512.0),
+        // ---- Google Cloud TPUs (Colab) ----
+        (
+            &[&["tpu v6e"], &["v6e1"], &["trillium"]],
+            31.25,
+            200.0,
+            140.0,
+            0.0,
+            1600.0,
+        ),
+        (&[&["tpu v5e"], &["v5e1"]], 16.0, 150.0, 95.0, 0.0, 819.0),
         // ---- Apple Silicon (gated on "apple") ----
         (&[&["apple", "m3 ultra"]], 96.0, 140.0, 112.0, 5000.0, 800.0),
         (
@@ -3139,7 +3180,7 @@ fn parse_first_u64(s: &str) -> u64 {
         .unwrap_or(0)
 }
 
-pub(super) fn run_cmd_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<Output> {
+pub(crate) fn run_cmd_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<Output> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

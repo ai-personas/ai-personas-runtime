@@ -1070,12 +1070,17 @@ impl App {
                                     }
                                 }
 
-                                // Secondary Local LLM route pill (hidden gracefully when tight).
+                                // Secondary Local LLM / Google Colab route pill (hidden gracefully when tight).
                                 if viewport_w >= 1060.0_f32 && ui.available_width() >= 96.0_f32 {
                                     if let Some(route) = model
                                         .workspace_route_label
                                         .as_deref()
-                                        .filter(|r| *r == "Local LLM")
+                                        .filter(|r| {
+                                            matches!(
+                                                *r,
+                                                "Local LLM" | "Google Colab CLI" | "Google Colab"
+                                            )
+                                        })
                                     {
                                         if paint_route_pill(ui, route, model, p, dark) {
                                             actions.push(Action::Settings);
@@ -3096,9 +3101,11 @@ fn paint_route_pill(
     p: theme::Palette,
     dark: bool,
 ) -> bool {
-    let tone = theme::GREEN;
+    let is_colab = matches!(route, "Google Colab CLI" | "Google Colab");
+    let display_label = if is_colab { "Google Colab" } else { route };
+    let tone = if is_colab { p.blue } else { theme::GREEN };
     let galley = egui::WidgetText::from(
-        RichText::new(route)
+        RichText::new(display_label)
             .size(11.5_f32)
             .strong()
             .color(p.text),
@@ -3114,7 +3121,7 @@ fn paint_route_pill(
     let pill_w = (dot_zone + gsz.x + 16.0_f32).ceil();
     let pill_h = 24.0_f32;
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(pill_w, pill_h), egui::Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, route));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, display_label));
     let hovered = resp.hovered() || resp.has_focus();
     let mix = if hovered {
         if dark { 0.21_f32 } else { 0.14_f32 }
@@ -3162,8 +3169,10 @@ fn paint_route_pill(
         }
     };
     let tip = match local_model {
-        Some(m) => format!("Connected to {route} ({m}) — click to open Connection Settings"),
-        None => format!("Connected to {route} — click to open Connection Settings"),
+        Some(m) => {
+            format!("Connected to {display_label} ({m}) — click to open Connection Settings")
+        }
+        None => format!("Connected to {display_label} — click to open Connection Settings"),
     };
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(tip)

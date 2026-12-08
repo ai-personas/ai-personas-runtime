@@ -22,15 +22,18 @@ pub enum BillingMode {
     SubscriptionOAuth,
     LocalSelfHosted,
     CloudSelfHosted,
+    #[serde(rename = "colab_compute")]
+    ColabCompute,
 }
 
 impl BillingMode {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::PayPerToken,
         Self::FreeApi,
         Self::SubscriptionOAuth,
         Self::LocalSelfHosted,
         Self::CloudSelfHosted,
+        Self::ColabCompute,
     ];
 
     pub fn short_badge(self) -> &'static str {
@@ -40,6 +43,7 @@ impl BillingMode {
             Self::SubscriptionOAuth => "OAUTH SUB",
             Self::LocalSelfHosted => "LOCAL",
             Self::CloudSelfHosted => "CLOUD GPU",
+            Self::ColabCompute => "COLAB CU",
         }
     }
 
@@ -50,6 +54,7 @@ impl BillingMode {
             Self::SubscriptionOAuth => "Subscription / OAuth",
             Self::LocalSelfHosted => "Local self-hosted LLM",
             Self::CloudSelfHosted => "Cloud GPU self-hosted",
+            Self::ColabCompute => "Colab Compute Units",
         }
     }
 }
@@ -212,6 +217,15 @@ pub struct AccountPlanSnapshot {
     /// Published monthly list price if applicable to this retrieved plan (`Some(0.0)` for Free, `Some(20.0)` for Plus, `Some(200.0)` for Pro, `None` for pay-per-token / enterprise / unknown).
     #[serde(default)]
     pub list_monthly_usd: Option<f64>,
+    /// Optional monthly Compute Units included in this plan (e.g. Google Colab Pro / Pro+ / AI Pro / AI Ultra).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub included_monthly_cu: Option<f64>,
+    /// Optional live remaining Compute Units reported by the provider (e.g. `colab usage`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_cu: Option<f64>,
+    /// Optional remaining Pay-As-You-Go Compute Units balance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payg_remaining_cu: Option<f64>,
     /// Billing month (`YYYY-MM` UTC) when this plan was observed so plan changes never overwrite past months.
     pub billing_month: String,
     /// UTC unix timestamp when this snapshot was retrieved live from the provider.
@@ -230,6 +244,22 @@ pub struct CodexAccountInfo {
     pub retrieved_unix: u64,
 }
 
+/// Live metadata returned by `google-colab-cli` (`colab whoami` + `colab usage`, zero secrets).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ColabLiveSnapshot {
+    pub connected: bool,
+    pub cli_available: bool,
+    pub auth_mode: String,
+    pub cli_version: Option<String>,
+    pub email: Option<String>,
+    pub status_summary: String,
+    pub balance_compute_units: Option<f64>,
+    pub consumption_rate_hourly: Option<f64>,
+    pub active_assignments: Option<u32>,
+    pub account_hashes: Vec<String>,
+    pub retrieved_unix: u64,
+}
+
 /// Official published plan label & monthly list price for a retrieved ChatGPT/Codex `planType`.
 /// Returns `None` for monthly price whenever the plan is custom/enterprise/unknown (never guesses!).
 pub fn chatgpt_plan_details(plan_slug: &str) -> (String, Option<f64>) {
@@ -244,6 +274,35 @@ pub fn chatgpt_plan_details(plan_slug: &str) -> (String, Option<f64>) {
         "enterprise" => ("ChatGPT Enterprise".to_owned(), None),
         "" => ("ChatGPT OAuth (plan unknown)".to_owned(), None),
         other => (format!("ChatGPT ({other})"), None),
+    }
+}
+
+/// Official published Google Colab / Google AI subscriber plan label, monthly list price (USD),
+/// and monthly included Compute Units (`(label, monthly_usd, included_cu)`).
+/// Returns `None` for monthly price and included CU whenever the plan is custom, PAYG, or live-probed without a declared tier.
+pub fn google_colab_plan_details(plan_slug: &str) -> (String, Option<f64>, Option<f64>) {
+    match plan_slug.trim().to_ascii_lowercase().as_str() {
+        "free" | "colab_free" => ("Google Colab Free".to_owned(), Some(0.0), Some(0.0)),
+        "payg" | "pay_as_you_go" | "colab_payg" => {
+            ("Colab Pay As You Go".to_owned(), None, None)
+        }
+        "pro" | "colab_pro" => ("Colab Pro".to_owned(), Some(9.99), Some(100.0)),
+        "pro_plus" | "pro+" | "colab_pro_plus" => {
+            ("Colab Pro+".to_owned(), Some(49.99), Some(500.0))
+        }
+        "ai_pro" | "google_ai_pro" | "gemini_pro" | "google_one_ai_pro" => (
+            "Google AI Pro (Colab Pro)".to_owned(),
+            Some(19.99),
+            Some(100.0),
+        ),
+        "ai_ultra" | "google_ai_ultra" | "gemini_ultra" | "google_one_ai_ultra" => (
+            "Google AI Ultra (Colab Pro+)".to_owned(),
+            Some(249.99),
+            Some(500.0),
+        ),
+        "enterprise" | "colab_enterprise" => ("Colab Enterprise".to_owned(), None, None),
+        "" | "colab_cli" | "live" | "auto" => ("Google Colab CLI".to_owned(), None, None),
+        other => (format!("Google Colab ({other})"), None, None),
     }
 }
 
@@ -606,6 +665,310 @@ pub struct CloudUsageSummary {
     pub instances: Vec<DeployedInstanceUsage>,
 }
 
+/// Reference hardware specification & Compute Unit burn-rate preset for Google Colab GPUs, TPUs, and CPUs.
+#[derive(Clone, Copy, Debug)]
+pub struct ColabAcceleratorPreset {
+    pub code: &'static str,
+    pub label: &'static str,
+    pub variant: &'static str,
+    pub high_mem: bool,
+    pub memory_gb: f64,
+    pub system_ram_gb: f64,
+    pub ref_cu_per_hour: f64,
+}
+
+/// Reference Colab accelerator catalog covering T4, L4, G4, A100 40GB/80GB, H100, TPU v5e-1, TPU v6e-1, and CPU.
+pub const COLAB_ACCELERATOR_PRESETS: &[ColabAcceleratorPreset] = &[
+    ColabAcceleratorPreset {
+        code: "T4",
+        label: "NVIDIA T4 16GB",
+        variant: "GPU",
+        high_mem: false,
+        memory_gb: 16.0,
+        system_ram_gb: 12.7,
+        ref_cu_per_hour: 1.96,
+    },
+    ColabAcceleratorPreset {
+        code: "T4",
+        label: "NVIDIA T4 16GB (High-RAM)",
+        variant: "GPU",
+        high_mem: true,
+        memory_gb: 16.0,
+        system_ram_gb: 51.0,
+        ref_cu_per_hour: 2.51,
+    },
+    ColabAcceleratorPreset {
+        code: "L4",
+        label: "NVIDIA L4 24GB",
+        variant: "GPU",
+        high_mem: false,
+        memory_gb: 24.0,
+        system_ram_gb: 53.0,
+        ref_cu_per_hour: 4.82,
+    },
+    ColabAcceleratorPreset {
+        code: "G4",
+        label: "NVIDIA G4 96GB",
+        variant: "GPU",
+        high_mem: false,
+        memory_gb: 96.0,
+        system_ram_gb: 96.0,
+        ref_cu_per_hour: 7.00,
+    },
+    ColabAcceleratorPreset {
+        code: "A100",
+        label: "NVIDIA A100 40GB",
+        variant: "GPU",
+        high_mem: false,
+        memory_gb: 40.0,
+        system_ram_gb: 83.5,
+        ref_cu_per_hour: 11.77,
+    },
+    ColabAcceleratorPreset {
+        code: "A100",
+        label: "NVIDIA A100 80GB (High-RAM)",
+        variant: "GPU",
+        high_mem: true,
+        memory_gb: 80.0,
+        system_ram_gb: 167.0,
+        ref_cu_per_hour: 13.08,
+    },
+    ColabAcceleratorPreset {
+        code: "H100",
+        label: "NVIDIA H100 80GB",
+        variant: "GPU",
+        high_mem: false,
+        memory_gb: 80.0,
+        system_ram_gb: 167.0,
+        ref_cu_per_hour: 15.50,
+    },
+    ColabAcceleratorPreset {
+        code: "V5E1",
+        label: "Google TPU v5e-1 (16GB HBM)",
+        variant: "TPU",
+        high_mem: false,
+        memory_gb: 16.0,
+        system_ram_gb: 48.0,
+        ref_cu_per_hour: 2.15,
+    },
+    ColabAcceleratorPreset {
+        code: "V6E1",
+        label: "Google TPU v6e-1 (31.25GB HBM)",
+        variant: "TPU",
+        high_mem: false,
+        memory_gb: 31.25,
+        system_ram_gb: 172.0,
+        ref_cu_per_hour: 4.50,
+    },
+    ColabAcceleratorPreset {
+        code: "CPU",
+        label: "Colab Cloud CPU",
+        variant: "CPU",
+        high_mem: false,
+        memory_gb: 0.0,
+        system_ram_gb: 12.7,
+        ref_cu_per_hour: 0.07,
+    },
+    ColabAcceleratorPreset {
+        code: "CPU",
+        label: "Colab Cloud CPU (High-RAM)",
+        variant: "CPU",
+        high_mem: true,
+        memory_gb: 0.0,
+        system_ram_gb: 51.0,
+        ref_cu_per_hour: 0.11,
+    },
+];
+
+/// Look up a reference Google Colab accelerator preset by code/name and `high_mem` flag.
+pub fn colab_preset_for(
+    accelerator: &str,
+    high_mem: bool,
+) -> Option<&'static ColabAcceleratorPreset> {
+    let norm = accelerator
+        .trim()
+        .to_ascii_lowercase()
+        .replace(['-', ' '], "_");
+    let canonical = if norm.contains("h100") {
+        "H100"
+    } else if norm.contains("a100") {
+        "A100"
+    } else if norm.contains("g4")
+        || norm.contains("rtx_pro_6000")
+        || norm.contains("rtx_6000_pro")
+    {
+        "G4"
+    } else if !norm.contains("l40") && norm.contains("l4") {
+        "L4"
+    } else if norm.contains("t4") {
+        "T4"
+    } else if norm.contains("v6e") {
+        "V6E1"
+    } else if norm.contains("v5e") {
+        "V5E1"
+    } else if norm == "cpu" || norm == "default" || norm == "none" {
+        "CPU"
+    } else {
+        return None;
+    };
+    COLAB_ACCELERATOR_PRESETS
+        .iter()
+        .find(|p| p.code == canonical && p.high_mem == high_mem)
+        .or_else(|| COLAB_ACCELERATOR_PRESETS.iter().find(|p| p.code == canonical))
+}
+
+fn default_colab_usd_per_cu() -> f64 {
+    0.10
+}
+
+/// User-configured Google Colab Compute Units economics preferences (persisted in `EconomicsConfig`, zero secrets).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ColabHostingConfig {
+    /// Selected plan slug (`""` / `"colab_cli"` = auto/live, `"free"`, `"payg"`, `"pro"`, `"pro_plus"`, `"ai_pro"`, `"ai_ultra"`, `"enterprise"`).
+    #[serde(default)]
+    pub plan_slug: String,
+    /// USD valuation per Compute Unit (default `$0.10/CU`, matching published 100 CU / $9.99 PAYG rate).
+    #[serde(default = "default_colab_usd_per_cu")]
+    pub usd_per_cu: f64,
+    /// Optional user override for monthly included Compute Units.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub included_monthly_cu_override: Option<f64>,
+    /// Optional user override for monthly subscription cost in USD.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monthly_plan_usd_override: Option<f64>,
+    /// If true, use `manual_runtime_hours` for Colab CU burn calculation; if false, use active hours from Colab calls.
+    #[serde(default)]
+    pub use_manual_hours: bool,
+    #[serde(default)]
+    pub manual_runtime_hours: f64,
+}
+
+impl Default for ColabHostingConfig {
+    fn default() -> Self {
+        Self {
+            plan_slug: String::new(),
+            usd_per_cu: default_colab_usd_per_cu(),
+            included_monthly_cu_override: None,
+            monthly_plan_usd_override: None,
+            use_manual_hours: false,
+            manual_runtime_hours: 0.0,
+        }
+    }
+}
+
+impl ColabHostingConfig {
+    pub fn effective_usd_per_cu(&self) -> f64 {
+        if self.usd_per_cu.is_finite() {
+            self.usd_per_cu.max(0.0)
+        } else {
+            default_colab_usd_per_cu()
+        }
+    }
+
+    pub fn has_explicit_plan(&self) -> bool {
+        let slug = self.plan_slug.trim().to_ascii_lowercase();
+        !matches!(slug.as_str(), "" | "colab_cli" | "live" | "auto")
+            || self
+                .monthly_plan_usd_override
+                .is_some_and(|v| v.is_finite() && v >= 0.0)
+            || self
+                .included_monthly_cu_override
+                .is_some_and(|v| v.is_finite() && v >= 0.0)
+    }
+
+    pub fn effective_plan_details(&self) -> (String, Option<f64>, Option<f64>) {
+        let (label, monthly_usd, included_cu) = google_colab_plan_details(&self.plan_slug);
+        (
+            label,
+            self.monthly_plan_usd_override
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .or(monthly_usd),
+            self.included_monthly_cu_override
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .or(included_cu),
+        )
+    }
+}
+
+/// Per-accelerator / per-engine Google Colab runtime usage rollup.
+#[derive(Clone, Debug, Default)]
+pub struct ColabRuntimeUsage {
+    pub accelerator: String,
+    pub variant: String,
+    pub high_mem: bool,
+    pub memory_gb: Option<f64>,
+    pub system_ram_gb: Option<f64>,
+    pub gpu_name: Option<String>,
+    pub engine: String,
+    pub bridge_kind: Option<String>,
+    pub session_names: Vec<String>,
+    pub calls: u64,
+    pub total_tokens: u64,
+    pub input_tokens: u64,
+    pub cached_tokens: u64,
+    pub cache_reported_input_tokens: u64,
+    pub cache_reported_calls: u64,
+    pub output_tokens: u64,
+    pub elapsed_ms_total: u64,
+    pub active_hours: f64,
+    pub cu_rate_per_hour: f64,
+    pub cu_rate_is_live: bool,
+    pub estimated_cu_burned: f64,
+    pub estimated_cu_cost_usd: f64,
+    pub hypothetical_api_usd: f64,
+    pub avg_measured_decode_tok_s: Option<f64>,
+    pub effective_output_tok_s: Option<f64>,
+    pub models_observed: Vec<String>,
+}
+
+impl ColabRuntimeUsage {
+    pub fn cache_hit_ratio(&self) -> Option<f64> {
+        (self.cache_reported_calls > 0 && self.cache_reported_input_tokens > 0).then_some(
+            (self.cached_tokens as f64 / self.cache_reported_input_tokens as f64).clamp(0.0, 1.0),
+        )
+    }
+}
+
+/// Strictly actual Google Colab CLI compute, token, and live CU quota rollup.
+#[derive(Clone, Debug, Default)]
+pub struct ColabUsageSummary {
+    pub calls: u64,
+    pub total_tokens: u64,
+    pub input_tokens: u64,
+    pub cached_tokens: u64,
+    pub cache_reported_input_tokens: u64,
+    pub cache_reported_calls: u64,
+    pub output_tokens: u64,
+    pub elapsed_ms_total: u64,
+    pub active_hours: f64,
+    pub billed_hours: f64,
+    pub estimated_cu_burned: f64,
+    pub estimated_cu_cost_usd: f64,
+    pub hypothetical_api_usd: f64,
+    pub net_cache_savings_usd: f64,
+    pub savings_vs_api_usd: f64,
+    pub effective_usd_per_m_tokens: Option<f64>,
+    pub avg_measured_decode_tok_s: Option<f64>,
+    pub effective_output_tok_s: Option<f64>,
+    pub live_account_email: Option<String>,
+    pub live_balance_cu: Option<f64>,
+    pub live_consumption_rate_hourly: Option<f64>,
+    pub live_active_assignments: Option<u32>,
+    pub live_probed_unix: Option<u64>,
+    pub included_monthly_cu: Option<f64>,
+    pub plan_label: Option<String>,
+    pub plan_monthly_usd: Option<f64>,
+    pub runtimes: Vec<ColabRuntimeUsage>,
+}
+
+impl ColabUsageSummary {
+    pub fn cache_hit_ratio(&self) -> Option<f64> {
+        (self.cache_reported_calls > 0 && self.cache_reported_input_tokens > 0).then_some(
+            (self.cached_tokens as f64 / self.cache_reported_input_tokens as f64).clamp(0.0, 1.0),
+        )
+    }
+}
+
 /// Persisted user economics & hosting preferences (no secrets).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EconomicsConfig {
@@ -622,6 +985,8 @@ pub struct EconomicsConfig {
     pub local_hosting: LocalHostingConfig,
     #[serde(default)]
     pub cloud_hosting: CloudHostingConfig,
+    #[serde(default)]
+    pub colab_hosting: ColabHostingConfig,
 }
 
 pub fn billing_override_key(provider_label: &str, model: &str) -> String {
@@ -729,6 +1094,13 @@ fn write_atomic_json(path: &Path, data: &[u8]) -> Result<(), String> {
     tmp.as_file_mut()
         .write_all(data)
         .map_err(|e| format!("Failed writing temp file: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tmp
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600));
+    }
     let _ = tmp.as_file().sync_all();
     tmp.persist(path)
         .map_err(|e| format!("Failed persisting {}: {}", path.display(), e.error))?;
@@ -769,8 +1141,12 @@ pub fn infer_billing_mode_for_call(
         return mode;
     }
     let lower_prof = transport_profile.to_ascii_lowercase();
+    let lower_provider = provider_label.to_ascii_lowercase();
     let lower_model = model.to_ascii_lowercase();
 
+    if lower_prof.contains("colab") || lower_provider.contains("colab") {
+        return BillingMode::ColabCompute;
+    }
     if lower_prof.contains("chatgpt") || lower_prof.contains("siwc") || lower_prof.contains("oauth") {
         return BillingMode::SubscriptionOAuth;
     }

@@ -1,0 +1,2764 @@
+//! Remote Colab VM inference server bootstrapper, lifecycle scripts, and
+//! embedded loopback kernel-proxy deployment.
+//!
+//! Generates self-contained Python 3 scripts executed on a Google Colab VM via
+//! `colab exec` to probe remote accelerators (T4/L4/G4/A100/H100/TPU/CPU),
+//! provision and launch one of four OpenAI-compatible serving engines
+//! (`llama-server`, `vllm`, `vllm-tpu`, or `ollama`) bound strictly to
+//! `127.0.0.1:<remote_port>`, verify `/health` and authenticated `/v1/models`,
+//! and emit a structured `AI_PERSONAS_COLAB_READY_JSON:` readiness report.
+
+use super::accelerators::{ColabAccelerator, ColabServingEngine};
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+/// Embedded standalone Python 3.12 loopback HTTP-to-Colab-Kernel streaming proxy.
+pub const KERNEL_PROXY_PY: &str = include_str!("kernel_proxy.py");
+
+/// Single-line stdout prefix emitted by the remote bootstrap script upon readiness.
+pub const READY_MARKER_PREFIX: &str = "AI_PERSONAS_COLAB_READY_JSON:";
+
+/// Remote working directory on the Colab VM for binaries, models, keys, and logs.
+pub const REMOTE_WORK_DIR: &str = "/tmp/ai-personas-colab";
+
+/// Remote `0o600` Bearer API key file written atomically on the Colab VM.
+pub const REMOTE_KEY_FILE: &str = "/tmp/ai-personas-colab/server.key";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RemoteServerLaunchSpec {
+    pub engine: ColabServingEngine,
+    pub accelerator: ColabAccelerator,
+    pub high_mem: bool,
+    pub model_id: String,
+    pub hf_repo: String,
+    pub hf_file: Option<String>,
+    pub hf_extra_files: Vec<String>,
+    pub sha256: Option<String>,
+    pub remote_port: u16,
+    pub api_key: String,
+    pub ctx_size: u32,
+    pub parallel_slots: u32,
+    pub hf_token: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RemoteServerLaunchReport {
+    pub engine: String,
+    pub remote_pid: u32,
+    pub remote_port: u16,
+    pub model_id: String,
+    pub ctx_size: u32,
+    pub parallel_slots: u32,
+    pub gpu_name: Option<String>,
+    pub vram_gb: Option<f64>,
+    pub driver_version: Option<String>,
+    pub tpu_detected: bool,
+    pub cpu_cores: Option<u32>,
+    pub ram_gb: Option<f64>,
+    pub fallback_note: Option<String>,
+}
+
+#[derive(Serialize)]
+struct BootstrapPayload {
+    engine: String,
+    accelerator: String,
+    accelerator_is_gpu: bool,
+    accelerator_is_tpu: bool,
+    high_mem: bool,
+    model_id: String,
+    hf_repo: String,
+    hf_file: Option<String>,
+    hf_extra_files: Vec<String>,
+    sha256: Option<String>,
+    remote_port: u16,
+    api_key: String,
+    ctx_size: u32,
+    parallel_slots: u32,
+    hf_token: Option<String>,
+    pinned_llama_cpp_tag: String,
+}
+
+fn is_valid_api_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 512
+        && !key.starts_with('#')
+        && key.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn validate_no_control_chars(label: &str, value: &str, max_len: usize) -> Result<(), String> {
+    if value.is_empty() {
+        return Err(format!("{label} must not be empty."));
+    }
+    if value.len() > max_len {
+        return Err(format!("{label} exceeds maximum length ({max_len})."));
+    }
+    if value.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(format!("{label} contains invalid control characters."));
+    }
+    Ok(())
+}
+
+fn has_leading_dash_arg(value: &str) -> bool {
+    if value.starts_with('-') {
+        return true;
+    }
+    if value.len() >= 7 && value.as_bytes()[..7].eq_ignore_ascii_case(b"ollama:") {
+        return value[7..].trim_start().starts_with('-');
+    }
+    false
+}
+
+fn validate_repo_id(repo: &str) -> Result<(), String> {
+    validate_no_control_chars("hf_repo", repo, 256)?;
+    if has_leading_dash_arg(repo)
+        || repo.chars().any(char::is_whitespace)
+        || repo.contains("..")
+        || repo.starts_with('/')
+        || repo.ends_with('/')
+        || repo.contains('\\')
+        || repo.contains('?')
+        || repo.contains('#')
+    {
+        return Err(format!("Invalid model repository identifier: '{repo}'."));
+    }
+    Ok(())
+}
+
+fn validate_relative_file_path(label: &str, path: &str) -> Result<(), String> {
+    validate_no_control_chars(label, path, 512)?;
+    if path.starts_with('/')
+        || path.starts_with('\\')
+        || path.contains('\\')
+        || path.contains('?')
+        || path.contains('#')
+        || path
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(format!("Invalid relative model file path for {label}: '{path}'."));
+    }
+    Ok(())
+}
+
+fn validate_optional_sha256(sha256: Option<&str>) -> Result<Option<String>, String> {
+    let Some(raw) = sha256.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "Invalid SHA-256 digest (expected 64 hex characters): '{raw}'."
+        ));
+    }
+    Ok(Some(raw.to_ascii_lowercase()))
+}
+
+/// Build a self-contained, injection-safe Python 3 bootstrap script for the
+/// Colab VM from `spec`.
+///
+/// The spec is validated and embedded strictly as base64-encoded JSON (never
+/// interpolated into shell commands or raw string templates).
+pub fn build_bootstrap_python_script(spec: &RemoteServerLaunchSpec) -> Result<String, String> {
+    if spec.remote_port == 0 {
+        return Err("remote_port must be non-zero.".into());
+    }
+    let model_id = spec.model_id.trim();
+    validate_no_control_chars("model_id", model_id, 256)?;
+    if has_leading_dash_arg(model_id) {
+        return Err(format!(
+            "Invalid model_id (must not start with '-'): '{model_id}'."
+        ));
+    }
+
+    let hf_repo = spec.hf_repo.trim();
+    validate_repo_id(hf_repo)?;
+
+    if !is_valid_api_key(&spec.api_key) {
+        return Err("Refusing to build bootstrap script with invalid API key.".into());
+    }
+
+    let hf_file = spec
+        .hf_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(ref file) = hf_file {
+        validate_relative_file_path("hf_file", file)?;
+    }
+
+    let mut hf_extra_files = Vec::with_capacity(spec.hf_extra_files.len());
+    for extra in &spec.hf_extra_files {
+        let trimmed = extra.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        validate_relative_file_path("hf_extra_files", trimmed)?;
+        hf_extra_files.push(trimmed.to_owned());
+    }
+
+    let sha256 = validate_optional_sha256(spec.sha256.as_deref())?;
+
+    let hf_token = spec
+        .hf_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(ref tok) = hf_token {
+        validate_no_control_chars("hf_token", tok, 1024)?;
+    }
+
+    let resolved_engine = spec
+        .engine
+        .resolve(spec.accelerator, hf_file.is_some(), model_id);
+
+    let ctx_size = if spec.ctx_size == 0 {
+        8192
+    } else {
+        spec.ctx_size.max(2048)
+    };
+    let parallel_slots = spec.parallel_slots.max(1);
+
+    let payload = BootstrapPayload {
+        engine: resolved_engine.as_str().to_owned(),
+        accelerator: spec.accelerator.colab_name().to_owned(),
+        accelerator_is_gpu: spec.accelerator.is_gpu(),
+        accelerator_is_tpu: spec.accelerator.is_tpu(),
+        high_mem: spec.high_mem,
+        model_id: model_id.to_owned(),
+        hf_repo: hf_repo.to_owned(),
+        hf_file,
+        hf_extra_files,
+        sha256,
+        remote_port: spec.remote_port,
+        api_key: spec.api_key.clone(),
+        ctx_size,
+        parallel_slots,
+        hf_token,
+        pinned_llama_cpp_tag: crate::local_llm::runtime::PINNED_LLAMA_CPP_TAG.to_owned(),
+    };
+
+    let json_bytes = serde_json::to_vec(&payload)
+        .map_err(|e| format!("Failed serializing remote launch spec: {e}"))?;
+    let spec_b64 = BASE64_STANDARD.encode(json_bytes);
+
+    Ok(BOOTSTRAP_PYTHON_TEMPLATE.replace("__SPEC_B64__", &spec_b64))
+}
+
+/// Extract and parse the `AI_PERSONAS_COLAB_READY_JSON:<json>` line emitted by
+/// the remote bootstrap script.
+pub fn parse_bootstrap_report(stdout: &str) -> Result<RemoteServerLaunchReport, String> {
+    let mut matched_json: Option<&str> = None;
+
+    for raw_line in stdout.lines() {
+        let trimmed = raw_line.trim();
+        if let Some(rest) = trimmed.strip_prefix(READY_MARKER_PREFIX) {
+            matched_json = Some(rest.trim());
+        } else if let Some(idx) = trimmed.find(READY_MARKER_PREFIX) {
+            matched_json = Some(trimmed[idx + READY_MARKER_PREFIX.len()..].trim());
+        }
+    }
+
+    let Some(json_str) = matched_json else {
+        let tail_lines: Vec<&str> = stdout
+            .lines()
+            .map(str::trim_end)
+            .filter(|l| !l.is_empty())
+            .collect();
+        let start = tail_lines.len().saturating_sub(15);
+        let mut snippet = tail_lines[start..].join("\n");
+        if snippet.len() > 1200 {
+            let cut = snippet.len().saturating_sub(1200);
+            let safe_cut = snippet
+                .char_indices()
+                .find(|&(i, _)| i >= cut)
+                .map_or(0, |(i, _)| i);
+            snippet = format!("…{}", &snippet[safe_cut..]);
+        }
+        if snippet.is_empty() {
+            return Err(
+                "Remote Colab bootstrap did not emit readiness marker (empty output).".into(),
+            );
+        }
+        return Err(format!(
+            "Remote Colab bootstrap did not emit readiness marker. Output tail:\n{snippet}"
+        ));
+    };
+
+    let report: RemoteServerLaunchReport = serde_json::from_str(json_str)
+        .map_err(|e| format!("Failed parsing remote Colab readiness JSON: {e}"))?;
+    if report.remote_pid == 0 {
+        return Err("Remote Colab bootstrap reported invalid PID 0.".into());
+    }
+    if report.remote_port == 0 {
+        return Err("Remote Colab bootstrap reported invalid port 0.".into());
+    }
+    if report.model_id.trim().is_empty() {
+        return Err("Remote Colab bootstrap reported empty model_id.".into());
+    }
+    Ok(report)
+}
+
+/// Build a Python 3 script that cleanly stops the remote inference process
+/// listening on `remote_port` and removes `/tmp/ai-personas-colab/server.key`.
+pub fn build_remote_stop_script(remote_port: u16) -> String {
+    REMOTE_STOP_PYTHON_TEMPLATE.replace("__REMOTE_PORT__", &remote_port.to_string())
+}
+
+/// Build a Python 3 script that queries remote VM vitals (`nvidia-smi`,
+/// `/proc/meminfo`, `/proc/loadavg`, TPU presence, `/tmp` disk headroom, and
+/// managed inference server liveness) and prints a single JSON object.
+pub fn build_remote_vitals_script() -> String {
+    REMOTE_VITALS_PYTHON_SCRIPT.to_owned()
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    crate::platform::create_private_dir_all(dir)
+        .map_err(|e| format!("Failed creating directory {}: {e}", dir.display()))?;
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|e| format!("Failed inspecting directory {}: {e}", dir.display()))?;
+    if crate::platform::is_reparse_or_symlink(&meta) || !meta.is_dir() {
+        return Err(format!("Path {} is not a real directory.", dir.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("Failed setting 0700 permissions on {}: {e}", dir.display()))?;
+    }
+    Ok(())
+}
+
+/// Atomically write the embedded `kernel_proxy.py` script into `dir/kernel_proxy.py`
+/// with owner-only permissions (`0o700` on Unix) and `O_NOFOLLOW` protection.
+pub fn write_kernel_proxy_script(dir: &Path) -> Result<PathBuf, String> {
+    ensure_private_dir(dir)?;
+    let target = dir.join("kernel_proxy.py");
+
+    let mut suffix = [0u8; 8];
+    getrandom::fill(&mut suffix)
+        .map_err(|e| format!("Failed generating temporary file suffix: {e}"))?;
+    let tmp = dir.join(format!(".kernel_proxy.py.{}.tmp", hex::encode(suffix)));
+
+    let open_result = {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o700).custom_flags(libc::O_NOFOLLOW);
+        }
+        opts.open(&tmp)
+    };
+    let mut file = open_result
+        .map_err(|e| format!("Failed creating temporary kernel_proxy.py file: {e}"))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o700)) {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("Failed setting 0700 permissions on kernel_proxy.py: {e}"));
+        }
+    }
+
+    if let Err(e) = file
+        .write_all(KERNEL_PROXY_PY.as_bytes())
+        .and_then(|()| file.flush())
+    {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Failed writing {}: {e}", target.display()));
+    }
+    drop(file);
+
+    if let Err(e) = fs::rename(&tmp, &target) {
+        #[cfg(windows)]
+        {
+            let _ = e;
+            let _ = fs::remove_file(&target);
+            if let Err(e2) = fs::rename(&tmp, &target) {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("Failed saving {}: {e2}", target.display()));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("Failed saving {}: {e}", target.display()));
+        }
+    }
+
+    Ok(target)
+}
+
+const BOOTSTRAP_PYTHON_TEMPLATE: &str = r##"import base64
+import glob
+import hashlib
+import http.client
+import json
+import os
+import platform
+import re
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+_SPEC = json.loads(base64.b64decode("__SPEC_B64__").decode("utf-8"))
+
+WORK_DIR = "/tmp/ai-personas-colab"
+BIN_ROOT = os.path.join(WORK_DIR, "bin")
+CURRENT_BIN_DIR = os.path.join(BIN_ROOT, "current")
+MODELS_DIR = os.path.join(WORK_DIR, "models")
+KEY_FILE = os.path.join(WORK_DIR, "server.key")
+LOG_FILE = os.path.join(WORK_DIR, "server.log")
+PID_FILE = os.path.join(WORK_DIR, "server.pid")
+READY_PREFIX = "AI_PERSONAS_COLAB_READY_JSON:"
+
+_SECRETS_TO_REDACT = [
+    s for s in (_SPEC.get("api_key"), _SPEC.get("hf_token")) if isinstance(s, str) and len(s) >= 4
+]
+
+
+def _redact(text):
+    if not text:
+        return ""
+    out = str(text)
+    for secret in _SECRETS_TO_REDACT:
+        out = out.replace(secret, "[REDACTED]")
+    return out
+
+
+def _log(msg):
+    print(f"[ai-personas-colab] {_redact(msg)}", flush=True)
+
+
+def _ensure_work_dirs():
+    os.makedirs(WORK_DIR, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(WORK_DIR, 0o700)
+    except OSError:
+        pass
+    os.makedirs(BIN_ROOT, mode=0o700, exist_ok=True)
+    os.makedirs(MODELS_DIR, mode=0o700, exist_ok=True)
+
+
+def _write_key_atomic(api_key):
+    tmp = os.path.join(WORK_DIR, f".server.key.{secrets.token_hex(8)}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(api_key + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, KEY_FILE)
+        try:
+            os.chmod(KEY_FILE, 0o600)
+        except OSError:
+            pass
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _read_log_tail(max_lines=35):
+    try:
+        with open(LOG_FILE, "r", encoding="utf-8", errors="replace") as fh:
+            lines = fh.readlines()
+        return _redact("".join(lines[-max_lines:]).strip()) or "(no log output)"
+    except OSError:
+        return "(no log output)"
+
+
+def _run_cmd(args, timeout=15, env=None):
+    try:
+        return subprocess.run(
+            args,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+            env=env,
+        )
+    except Exception:
+        return None
+
+
+def _run_long_cmd_with_heartbeat(args, label, timeout=900, env=None):
+    _log(f"{label}...")
+    start = time.monotonic()
+    last_beat = start
+    log_path = os.path.join(WORK_DIR, "bootstrap-step.log")
+    with open(log_path, "wb") as lf:
+        proc = subprocess.Popen(
+            args,
+            stdin=subprocess.DEVNULL,
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+            env=env,
+            start_new_session=True,
+        )
+        try:
+            while True:
+                rc = proc.poll()
+                if rc is not None:
+                    break
+                now = time.monotonic()
+                if now - start > timeout:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                    try:
+                        proc.wait(timeout=5)
+                    except Exception:
+                        pass
+                    raise RuntimeError(f"{label} timed out after {int(timeout)}s")
+                if now - last_beat >= 10.0:
+                    _log(f"{label} still running ({int(now - start)}s elapsed)...")
+                    last_beat = now
+                time.sleep(0.5)
+        except BaseException:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+            raise
+    try:
+        with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
+            tail = _redact("".join(fh.readlines()[-25:]).strip())
+    except OSError:
+        tail = ""
+    if rc != 0:
+        raise RuntimeError(f"{label} failed (exit {rc}): {tail}")
+    return tail
+
+
+def _has_google_tpu_pci():
+    for vpath in glob.glob("/sys/bus/pci/devices/*/vendor"):
+        try:
+            with open(vpath, "r", encoding="utf-8") as fh:
+                if fh.read().strip().lower() == "0x1ae0":
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def _detect_tpu_hardware(has_nvidia_gpu=False):
+    if glob.glob("/dev/accel*"):
+        return True
+    if (
+        os.environ.get("TPU_NAME")
+        or os.environ.get("COLAB_TPU_ADDR")
+        or os.environ.get("TPU_ACCELERATOR_TYPE")
+        or os.environ.get("PJRT_DEVICE", "").upper() == "TPU"
+    ):
+        return True
+    if _has_google_tpu_pci():
+        return True
+    if not has_nvidia_gpu:
+        vfio_devs = [p for p in glob.glob("/dev/vfio/*") if os.path.basename(p) != "vfio"]
+        if vfio_devs:
+            return True
+    return False
+
+
+def _probe_hardware():
+    hw = {
+        "gpu_name": None,
+        "vram_gb": None,
+        "driver_version": None,
+        "cuda_version": None,
+        "compute_cap": None,
+        "tpu_detected": False,
+        "cpu_cores": os.cpu_count(),
+        "ram_gb": None,
+    }
+
+    # Probe NVIDIA GPU via nvidia-smi
+    res = _run_cmd(
+        [
+            "nvidia-smi",
+            "--query-gpu=name,memory.total,driver_version",
+            "--format=csv,noheader,nounits",
+        ],
+        timeout=10,
+    )
+    if res and res.returncode == 0 and res.stdout.strip():
+        lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+        total_mib = 0.0
+        for idx, ln in enumerate(lines):
+            parts = [p.strip() for p in ln.split(",")]
+            if len(parts) >= 3:
+                if idx == 0:
+                    hw["gpu_name"] = parts[0] or None
+                    hw["driver_version"] = parts[2] or None
+                try:
+                    total_mib += float(parts[1])
+                except ValueError:
+                    pass
+        if total_mib > 0.0:
+            hw["vram_gb"] = round(total_mib / 1024.0, 2)
+
+        cc_res = _run_cmd(
+            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+            timeout=10,
+        )
+        if cc_res and cc_res.returncode == 0 and cc_res.stdout.strip():
+            first_cc = cc_res.stdout.splitlines()[0].strip()
+            try:
+                hw["compute_cap"] = float(first_cc)
+            except ValueError:
+                pass
+
+        smi_plain = _run_cmd(["nvidia-smi"], timeout=10)
+        if smi_plain and smi_plain.returncode == 0:
+            m = re.search(r"CUDA Version:\s*([0-9]+(?:\.[0-9]+)?)", smi_plain.stdout)
+            if m:
+                hw["cuda_version"] = m.group(1)
+
+    # Probe TPU presence (require actual TPU device, TPU env, Google TPU PCI 0x1ae0,
+    # or VFIO device on a non-GPU VM; never treat installed libtpu alone as TPU hardware).
+    hw["tpu_detected"] = _detect_tpu_hardware(has_nvidia_gpu=bool(hw["gpu_name"]))
+
+    # Probe RAM from /proc/meminfo
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for ln in fh:
+                if ln.startswith("MemTotal:"):
+                    kb = int(ln.split()[1])
+                    hw["ram_gb"] = round(kb / (1024.0 * 1024.0), 2)
+                    break
+    except Exception:
+        pass
+
+    return hw
+
+
+def _pid_alive(pid):
+    if pid <= 1:
+        return False
+    try:
+        reaped_pid, _ = os.waitpid(pid, os.WNOHANG)
+        if reaped_pid == pid:
+            return False
+    except (ChildProcessError, OSError):
+        pass
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    except OSError:
+        return False
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as fh:
+            stat_txt = fh.read()
+        rparen = stat_txt.rfind(")")
+        if rparen != -1:
+            rest = stat_txt[rparen + 1 :].lstrip()
+            if rest and rest[0] in ("Z", "X", "x"):
+                return False
+    except FileNotFoundError:
+        return False
+    except OSError:
+        pass
+    return True
+
+
+def _find_pids_listening_on_port(port):
+    target_hex = f"{int(port):04X}"
+    inodes = set()
+    for tcp_file in ("/proc/net/tcp", "/proc/net/tcp6"):
+        if not os.path.isfile(tcp_file):
+            continue
+        try:
+            with open(tcp_file, "r", encoding="utf-8") as fh:
+                next(fh, None)
+                for ln in fh:
+                    cols = ln.split()
+                    if len(cols) < 10:
+                        continue
+                    local_addr = cols[1]
+                    state = cols[3]
+                    inode = cols[9]
+                    if state == "0A" and ":" in local_addr:
+                        if local_addr.rsplit(":", 1)[1].upper() == target_hex:
+                            inodes.add(inode)
+        except OSError:
+            pass
+    if not inodes:
+        return []
+
+    my_pid = os.getpid()
+    parent_pid = os.getppid()
+    pids = set()
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid in (my_pid, parent_pid, 1):
+            continue
+        fd_dir = f"/proc/{pid}/fd"
+        try:
+            for fd_name in os.listdir(fd_dir):
+                try:
+                    target = os.readlink(os.path.join(fd_dir, fd_name))
+                except OSError:
+                    continue
+                if target.startswith("socket:[") and target.endswith("]"):
+                    if target[8:-1] in inodes:
+                        pids.add(pid)
+                        break
+        except OSError:
+            continue
+    return sorted(pids)
+
+
+def _terminate_pid(pid, wait_secs=4.0):
+    if pid <= 1 or pid in (os.getpid(), os.getppid()):
+        return
+    try:
+        pgid = os.getpgid(pid)
+        if pgid != os.getpgrp():
+            os.killpg(pgid, signal.SIGTERM)
+        else:
+            os.kill(pid, signal.SIGTERM)
+    except OSError:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            return
+    deadline = time.monotonic() + wait_secs
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            return
+        time.sleep(0.15)
+    try:
+        pgid = os.getpgid(pid)
+        if pgid != os.getpgrp():
+            os.killpg(pgid, signal.SIGKILL)
+        else:
+            os.kill(pid, signal.SIGKILL)
+    except OSError:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    reap_deadline = time.monotonic() + 1.5
+    while time.monotonic() < reap_deadline:
+        if not _pid_alive(pid):
+            return
+        time.sleep(0.05)
+
+
+def _tpu_lock_holders(include_vfio=True):
+    holders = set()
+    try:
+        proc_entries = os.listdir("/proc")
+    except OSError:
+        return []
+    for entry in proc_entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid <= 1 or not _pid_alive(pid):
+            continue
+        fd_dir = f"/proc/{pid}/fd"
+        try:
+            fd_names = os.listdir(fd_dir)
+        except OSError:
+            continue
+        for fd_name in fd_names:
+            try:
+                target = os.readlink(os.path.join(fd_dir, fd_name))
+            except OSError:
+                continue
+            clean = target[:-10] if target.endswith(" (deleted)") else target
+            if (
+                clean == "/tmp/libtpu_lockfile"
+                or clean.startswith("/dev/accel")
+                or (
+                    include_vfio
+                    and clean.startswith("/dev/vfio/")
+                    and os.path.basename(clean) != "vfio"
+                )
+            ):
+                holders.add(pid)
+                break
+    return sorted(holders)
+
+
+def _release_tpu_lock(include_vfio=True):
+    my_pid = os.getpid()
+    parent_pid = os.getppid()
+    holders = _tpu_lock_holders(include_vfio=include_vfio)
+    if my_pid in holders:
+        raise RuntimeError(
+            "TPU device (/tmp/libtpu_lockfile or /dev/accel*) is currently held by "
+            "the active Colab Jupyter kernel process. Restart the Colab kernel "
+            "(e.g., via 'colab restart') before launching vLLM TPU."
+        )
+    for pid in holders:
+        if pid in (my_pid, parent_pid, 1):
+            continue
+        _log(f"Releasing TPU device lock held by PID {pid}...")
+        _terminate_pid(pid, wait_secs=4.0)
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        remaining = _tpu_lock_holders(include_vfio=include_vfio)
+        if not remaining:
+            break
+        if my_pid in remaining:
+            raise RuntimeError(
+                "TPU device lock is held by the active Colab Jupyter kernel process. "
+                "Restart the Colab kernel before launching vLLM TPU."
+            )
+        time.sleep(0.2)
+
+    remaining = _tpu_lock_holders(include_vfio=include_vfio)
+    if remaining:
+        raise RuntimeError(
+            f"TPU device lock is still held by PID(s) {remaining}; restart the Colab runtime to release it."
+        )
+    if os.path.lexists("/tmp/libtpu_lockfile"):
+        try:
+            os.unlink("/tmp/libtpu_lockfile")
+        except OSError:
+            pass
+
+
+def _stop_prior_listener(port):
+    pids = []
+    if os.path.isfile(PID_FILE):
+        try:
+            with open(PID_FILE, "r", encoding="utf-8") as fh:
+                old_pid = int(fh.read().strip())
+            if old_pid > 1:
+                pids.append(old_pid)
+        except Exception:
+            pass
+        try:
+            os.unlink(PID_FILE)
+        except OSError:
+            pass
+
+    for p in _find_pids_listening_on_port(port):
+        if p not in pids:
+            pids.append(p)
+
+    for pid in pids:
+        _log(f"Stopping previous remote listener PID {pid} on port {port}...")
+        _terminate_pid(pid)
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.bind(("127.0.0.1", int(port)))
+                return
+            except OSError:
+                time.sleep(0.2)
+
+
+def _is_hf_https_url(url):
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except Exception:
+        return False
+    if (parsed.scheme or "").lower() != "https":
+        return False
+    host = (parsed.hostname or "").lower().rstrip(".")
+    return (
+        host in ("huggingface.co", "hf.co")
+        or host.endswith(".huggingface.co")
+        or host.endswith(".hf.co")
+    )
+
+
+class _SafeHfRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strip Authorization header when redirecting off Hugging Face HTTPS hosts so
+    signed CDN/LFS URLs never reject conflicting credentials and tokens never leak."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None:
+            resolved_url = urllib.parse.urljoin(req.full_url, newurl)
+            if not _is_hf_https_url(resolved_url):
+                new_req.remove_header("Authorization")
+                new_req.remove_header("authorization")
+                if hasattr(new_req, "unredirected_hdrs"):
+                    new_req.unredirected_hdrs.pop("Authorization", None)
+                    new_req.unredirected_hdrs.pop("authorization", None)
+        return new_req
+
+
+_URL_OPENER = urllib.request.build_opener(_SafeHfRedirectHandler())
+
+
+def _file_has_gguf_magic(path):
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(4) == b"GGUF"
+    except OSError:
+        return False
+
+
+def _file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            blk = fh.read(1024 * 1024)
+            if not blk:
+                break
+            h.update(blk)
+    return h.hexdigest().lower()
+
+
+def _download_file(url, dest_path, hf_token=None, expected_sha256=None, check_gguf_magic=False, label=None):
+    os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+    nice_label = label or os.path.basename(dest_path)
+
+    if os.path.isfile(dest_path) and os.path.getsize(dest_path) > 0:
+        magic_ok = (not check_gguf_magic) or _file_has_gguf_magic(dest_path)
+        sha_ok = (not expected_sha256) or (_file_sha256(dest_path) == expected_sha256.lower())
+        if magic_ok and sha_ok:
+            _log(f"Reusing cached {nice_label}")
+            return dest_path
+        try:
+            os.unlink(dest_path)
+        except OSError:
+            pass
+
+    part_path = dest_path + ".part"
+    for attempt in range(3):
+        existing = os.path.getsize(part_path) if os.path.isfile(part_path) else 0
+        headers = {"User-Agent": "ai-personas-colab/0.3"}
+        if hf_token and _is_hf_https_url(url):
+            headers["Authorization"] = f"Bearer {hf_token}"
+        if existing > 0:
+            headers["Range"] = f"bytes={existing}-"
+
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with _URL_OPENER.open(req, timeout=60) as resp:
+                status = getattr(resp, "status", 200)
+                if status == 206 and existing > 0:
+                    mode = "ab"
+                    downloaded = existing
+                    cr = resp.headers.get("Content-Range", "")
+                    total = None
+                    if "/" in cr:
+                        try:
+                            total = int(cr.rsplit("/", 1)[1])
+                        except ValueError:
+                            total = None
+                else:
+                    mode = "wb"
+                    downloaded = 0
+                    cl = resp.headers.get("Content-Length")
+                    total = int(cl) if (cl and cl.isdigit()) else None
+
+                _log(f"Downloading {nice_label}...")
+                last_log = time.monotonic()
+                with open(part_path, mode) as out_fh:
+                    while True:
+                        chunk = resp.read(1024 * 512)
+                        if not chunk:
+                            break
+                        out_fh.write(chunk)
+                        downloaded += len(chunk)
+                        now = time.monotonic()
+                        if now - last_log >= 5.0:
+                            if total and total > 0:
+                                pct = (downloaded * 100.0) / total
+                                _log(
+                                    f"Downloading {nice_label}: "
+                                    f"{downloaded / (1024*1024):.1f}/{total / (1024*1024):.1f} MiB ({pct:.0f}%)"
+                                )
+                            else:
+                                _log(f"Downloading {nice_label}: {downloaded / (1024*1024):.1f} MiB")
+                            last_log = now
+                break
+        except urllib.error.HTTPError as err:
+            if err.code == 416 and existing > 0:
+                try:
+                    os.unlink(part_path)
+                except OSError:
+                    pass
+                continue
+            if err.code in (401, 403, 404):
+                raise RuntimeError(f"Download failed for {nice_label} (HTTP {err.code})") from err
+            if attempt == 2:
+                raise RuntimeError(f"Download failed for {nice_label} (HTTP {err.code})") from err
+            time.sleep(2 ** attempt)
+        except Exception as exc:
+            if attempt == 2:
+                raise RuntimeError(f"Download failed for {nice_label}: {exc}") from exc
+            time.sleep(2 ** attempt)
+
+    if not os.path.isfile(part_path) or os.path.getsize(part_path) == 0:
+        raise RuntimeError(f"Downloaded file {nice_label} is empty")
+    if check_gguf_magic and not _file_has_gguf_magic(part_path):
+        try:
+            os.unlink(part_path)
+        except OSError:
+            pass
+        raise RuntimeError(f"Downloaded file {nice_label} failed GGUF header magic verification")
+    if expected_sha256:
+        actual = _file_sha256(part_path)
+        if actual != expected_sha256.lower():
+            try:
+                os.unlink(part_path)
+            except OSError:
+                pass
+            raise RuntimeError(
+                f"SHA-256 mismatch for {nice_label}: expected {expected_sha256.lower()}, got {actual}"
+            )
+    os.replace(part_path, dest_path)
+    return dest_path
+
+
+def _safe_extract_tar_gz(archive_path, dest_dir):
+    shutil.rmtree(dest_dir, ignore_errors=True)
+    os.makedirs(dest_dir, exist_ok=True)
+    real_dest = os.path.realpath(dest_dir)
+    with tarfile.open(archive_path, "r:gz") as tf:
+        for member in tf.getmembers():
+            name = member.name.lstrip("/")
+            if not name or name.startswith(".."):
+                continue
+            parts = [p for p in name.split("/") if p not in ("", ".")]
+            if any(p == ".." for p in parts):
+                continue
+            target_path = os.path.realpath(os.path.join(real_dest, *parts))
+            if not (target_path == real_dest or target_path.startswith(real_dest + os.sep)):
+                continue
+            if member.isdir():
+                os.makedirs(target_path, exist_ok=True)
+            elif member.issym():
+                link = member.linkname
+                if os.path.isabs(link) or ".." in link.split("/"):
+                    continue
+                os.makedirs(os.path.dirname(target_path), exist_ok=True)
+                try:
+                    if os.path.lexists(target_path):
+                        os.unlink(target_path)
+                    os.symlink(link, target_path)
+                except OSError:
+                    pass
+            elif member.isfile():
+                os.makedirs(os.path.dirname(target_path), exist_ok=True)
+                src = tf.extractfile(member)
+                if src is not None:
+                    with src, open(target_path, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    try:
+                        mode = member.mode & 0o755
+                        os.chmod(target_path, mode if mode else 0o644)
+                    except OSError:
+                        pass
+
+
+def _copy_shared_libs(src_dir, dst_dir):
+    copied = 0
+    for root, _, files in os.walk(src_dir):
+        for fname in files:
+            low = fname.lower()
+            if not (low.endswith(".so") or ".so." in low):
+                continue
+            src = os.path.join(root, fname)
+            dst = os.path.join(dst_dir, fname)
+            if os.path.abspath(src) == os.path.abspath(dst):
+                continue
+            if os.path.lexists(dst):
+                try:
+                    os.unlink(dst)
+                except OSError:
+                    pass
+            if os.path.islink(src):
+                link_target = os.readlink(src)
+                if "/" not in link_target and link_target not in ("", ".", ".."):
+                    os.symlink(link_target, dst)
+                    copied += 1
+                    continue
+            if os.path.isfile(src):
+                shutil.copy2(src, dst)
+                try:
+                    os.chmod(dst, 0o755)
+                except OSError:
+                    pass
+                copied += 1
+    return copied
+
+
+def _llama_env(lib_dir):
+    env = os.environ.copy()
+    env.pop("LLAMA_API_KEY", None)
+    env.pop("LLAMA_ARG_API_KEY_FILE", None)
+    ld_parts = []
+    if lib_dir:
+        ld_parts.append(lib_dir)
+    for extra in (
+        "/usr/local/cuda/compat",
+        "/usr/local/cuda/lib64",
+        "/usr/local/cuda/targets/x86_64-linux/lib",
+    ):
+        if os.path.isdir(extra):
+            ld_parts.append(extra)
+    if env.get("LD_LIBRARY_PATH"):
+        ld_parts.append(env["LD_LIBRARY_PATH"])
+    env["LD_LIBRARY_PATH"] = ":".join(ld_parts)
+    return env
+
+
+def _verify_llama_binary(bin_path, lib_dir):
+    res = _run_cmd([bin_path, "--version"], timeout=10, env=_llama_env(lib_dir))
+    return bool(res and res.returncode == 0)
+
+
+def _probe_llama_gpu_devices(bin_path, lib_dir):
+    res = _run_cmd([bin_path, "--list-devices"], timeout=10, env=_llama_env(lib_dir))
+    if not res or res.returncode != 0:
+        return []
+    devices = []
+    for stream in (res.stdout, res.stderr):
+        in_section = False
+        for line in stream.splitlines():
+            trimmed = line.strip()
+            if not in_section:
+                if trimmed.lower().startswith("available devices:"):
+                    in_section = True
+                continue
+            if not trimmed:
+                break
+            if not (line.startswith(" ") or line.startswith("\t")):
+                break
+            low = trimmed.lower()
+            if (
+                low in ("(none)", "none")
+                or "llvmpipe" in low
+                or "lavapipe" in low
+                or "swiftshader" in low
+                or "softpipe" in low
+            ):
+                continue
+            if ":" not in low:
+                continue
+            prefix = low.split(":", 1)[0].strip()
+            if any(prefix.startswith(b) for b in ("cuda", "rocm", "hip", "vulkan", "sycl", "opencl")):
+                if trimmed not in devices:
+                    devices.append(trimmed)
+    return devices
+
+
+def _llama_help_text(bin_path, lib_dir):
+    res = _run_cmd([bin_path, "--help"], timeout=10, env=_llama_env(lib_dir))
+    if not res:
+        return ""
+    return (res.stdout or "") + "\n" + (res.stderr or "")
+
+
+def _cuda_at_least(ver_str, req_major, req_minor):
+    if not ver_str:
+        return False
+    parts = ver_str.strip().split(".")
+    try:
+        major = int(parts[0])
+        minor = int(parts[1]) if len(parts) > 1 else 0
+    except ValueError:
+        return False
+    return major > req_major or (major == req_major and minor >= req_minor)
+
+
+def _parse_cuda_asset_version(asset_name):
+    m = re.search(r"-cuda-(\d+)\.(\d+)-", asset_name)
+    if not m:
+        return None
+    try:
+        return int(m.group(1)), int(m.group(2))
+    except ValueError:
+        return None
+
+
+def _fetch_latest_llama_release_candidates(want_gpu, cuda_ver=None):
+    url = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "ai-personas-colab/0.3",
+            "Accept": "application/vnd.github+json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception:
+        return []
+
+    tag = str(data.get("tag_name") or "").strip()
+    assets = data.get("assets") or []
+    by_name = {}
+    for a in assets:
+        if isinstance(a, dict) and a.get("name") and a.get("browser_download_url"):
+            by_name[str(a["name"])] = str(a["browser_download_url"])
+
+    candidates = []
+    if want_gpu:
+        cuda_assets = sorted(
+            [
+                n
+                for n in by_name
+                if n.startswith("llama-")
+                and "-bin-ubuntu-cuda-" in n
+                and n.endswith("-x64.tar.gz")
+            ],
+            reverse=True,
+        )
+        cuda_13_compat = []
+        cuda_12_compat = []
+        cuda_12_other = []
+        cuda_other = []
+        for name in cuda_assets:
+            ver = _parse_cuda_asset_version(name)
+            if ver is not None:
+                maj, minor = ver
+                if maj >= 13:
+                    # Filter CUDA 13.x+ assets by probed driver version.
+                    if cuda_ver and not _cuda_at_least(cuda_ver, maj, minor):
+                        continue
+                    cuda_13_compat.append((ver, name))
+                elif maj == 12:
+                    if cuda_ver and _cuda_at_least(cuda_ver, maj, minor):
+                        cuda_12_compat.append((ver, name))
+                    else:
+                        cuda_12_other.append((ver, name))
+                else:
+                    cuda_other.append((ver, name))
+            else:
+                cuda_other.append(((0, 0), name))
+
+        cuda_13_names = [n for _, n in sorted(cuda_13_compat, reverse=True)]
+        cuda_12_names = [n for _, n in sorted(cuda_12_compat, reverse=True)] + [
+            n for _, n in sorted(cuda_12_other, reverse=True)
+        ]
+        cuda_other_names = [n for _, n in sorted(cuda_other, reverse=True)]
+
+        if cuda_ver and _cuda_at_least(cuda_ver, 13, 0):
+            ordered_cuda = cuda_13_names + cuda_12_names + cuda_other_names
+        else:
+            ordered_cuda = cuda_12_names + cuda_13_names + cuda_other_names
+
+        for name in ordered_cuda:
+            cudart_name = "cudart-" + name
+            cudart_pair = (cudart_name, by_name[cudart_name]) if cudart_name in by_name else None
+            candidates.append((tag, name, by_name[name], True, cudart_pair))
+
+        for name in sorted(by_name):
+            if name.startswith("llama-") and name.endswith("-bin-ubuntu-vulkan-x64.tar.gz"):
+                candidates.append((tag, name, by_name[name], True, None))
+                break
+
+    for name in sorted(by_name):
+        if name.startswith("llama-") and name.endswith("-bin-ubuntu-x64.tar.gz"):
+            candidates.append((tag, name, by_name[name], False, None))
+            break
+    return candidates
+
+
+def _ensure_llama_server(hw):
+    pinned_tag = _SPEC.get("pinned_llama_cpp_tag") or "b13033"
+    want_gpu = bool(hw.get("gpu_name"))
+    cuda_ver = hw.get("cuda_version")
+    meta_path = os.path.join(CURRENT_BIN_DIR, "install-meta.json")
+    cached_bin = os.path.join(CURRENT_BIN_DIR, "llama-server")
+
+    if os.path.isfile(cached_bin) and _verify_llama_binary(cached_bin, CURRENT_BIN_DIR):
+        gpu_devs = _probe_llama_gpu_devices(cached_bin, CURRENT_BIN_DIR) if want_gpu else []
+        if (not want_gpu) or gpu_devs:
+            _log(f"Reusing cached llama-server (GPU devices: {len(gpu_devs)})")
+            return cached_bin, CURRENT_BIN_DIR, bool(gpu_devs), None
+
+    def rel_url(tag, fname):
+        return f"https://github.com/ggml-org/llama.cpp/releases/download/{tag}/{fname}"
+
+    candidates = []
+    if want_gpu:
+        c135 = (
+            pinned_tag,
+            f"llama-{pinned_tag}-bin-ubuntu-cuda-13.5-x64.tar.gz",
+            rel_url(pinned_tag, f"llama-{pinned_tag}-bin-ubuntu-cuda-13.5-x64.tar.gz"),
+            True,
+            (
+                f"cudart-llama-{pinned_tag}-bin-ubuntu-cuda-13.5-x64.tar.gz",
+                rel_url(pinned_tag, f"cudart-llama-{pinned_tag}-bin-ubuntu-cuda-13.5-x64.tar.gz"),
+            ),
+        )
+        c128 = (
+            pinned_tag,
+            f"llama-{pinned_tag}-bin-ubuntu-cuda-12.8-x64.tar.gz",
+            rel_url(pinned_tag, f"llama-{pinned_tag}-bin-ubuntu-cuda-12.8-x64.tar.gz"),
+            True,
+            (
+                f"cudart-llama-{pinned_tag}-bin-ubuntu-cuda-12.8-x64.tar.gz",
+                rel_url(pinned_tag, f"cudart-llama-{pinned_tag}-bin-ubuntu-cuda-12.8-x64.tar.gz"),
+            ),
+        )
+        vulkan_pinned = (
+            pinned_tag,
+            f"llama-{pinned_tag}-bin-ubuntu-vulkan-x64.tar.gz",
+            rel_url(pinned_tag, f"llama-{pinned_tag}-bin-ubuntu-vulkan-x64.tar.gz"),
+            True,
+            None,
+        )
+        if _cuda_at_least(cuda_ver, 13, 5):
+            candidates.append(c135)
+            candidates.append(c128)
+        else:
+            candidates.append(c128)
+            if not cuda_ver:
+                candidates.append(c135)
+        candidates.append(vulkan_pinned)
+
+    cpu_pinned = (
+        pinned_tag,
+        f"llama-{pinned_tag}-bin-ubuntu-x64.tar.gz",
+        rel_url(pinned_tag, f"llama-{pinned_tag}-bin-ubuntu-x64.tar.gz"),
+        False,
+        None,
+    )
+    candidates.append(cpu_pinned)
+
+    tried_latest = False
+    idx = 0
+    last_err = "no llama.cpp release candidate succeeded"
+    fallback_note = None
+
+    while idx < len(candidates):
+        tag, asset_name, url, is_gpu_build, cudart_pair = candidates[idx]
+        idx += 1
+
+        # Before dropping all the way to CPU on a GPU VM, try querying latest GitHub release.
+        if want_gpu and not is_gpu_build and not tried_latest:
+            tried_latest = True
+            latest = _fetch_latest_llama_release_candidates(want_gpu=True, cuda_ver=cuda_ver)
+            seen = {c[1] for c in candidates}
+            extra_gpu = [c for c in latest if c[3] and c[1] not in seen]
+            extra_cpu = [c for c in latest if (not c[3]) and c[1] not in seen]
+            if extra_gpu:
+                candidates[idx - 1 : idx - 1] = extra_gpu
+                candidates.extend(extra_cpu)
+                idx -= 1
+                continue
+            candidates.extend(extra_cpu)
+
+        archive_path = os.path.join(BIN_ROOT, asset_name)
+        extract_dir = os.path.join(BIN_ROOT, f"extract-{secrets.token_hex(4)}")
+        try:
+            _download_file(url, archive_path, label=asset_name)
+            _safe_extract_tar_gz(archive_path, extract_dir)
+
+            found_bin = None
+            for root, _, files in os.walk(extract_dir):
+                if "llama-server" in files:
+                    found_bin = os.path.join(root, "llama-server")
+                    break
+            if not found_bin:
+                raise RuntimeError(f"Archive {asset_name} did not contain llama-server")
+            os.chmod(found_bin, 0o755)
+            bin_dir = os.path.dirname(found_bin)
+            _copy_shared_libs(extract_dir, bin_dir)
+
+            if cudart_pair:
+                cu_name, cu_url = cudart_pair
+                cu_archive = os.path.join(BIN_ROOT, cu_name)
+                cu_extract = os.path.join(BIN_ROOT, f"extract-cudart-{secrets.token_hex(4)}")
+                try:
+                    _download_file(cu_url, cu_archive, label=cu_name)
+                    _safe_extract_tar_gz(cu_archive, cu_extract)
+                    _copy_shared_libs(cu_extract, bin_dir)
+                except Exception as cu_exc:
+                    _log(f"Optional companion {cu_name} skipped: {cu_exc}")
+                finally:
+                    shutil.rmtree(cu_extract, ignore_errors=True)
+                    try:
+                        os.unlink(cu_archive)
+                    except OSError:
+                        pass
+
+            if not _verify_llama_binary(found_bin, bin_dir):
+                raise RuntimeError(f"{asset_name} failed --version check")
+
+            gpu_devs = _probe_llama_gpu_devices(found_bin, bin_dir) if is_gpu_build else []
+            if is_gpu_build and not gpu_devs:
+                raise RuntimeError(
+                    f"{asset_name} passed --version but --list-devices reported no GPU device"
+                )
+
+            # Promote to CURRENT_BIN_DIR atomically
+            shutil.rmtree(CURRENT_BIN_DIR, ignore_errors=True)
+            shutil.move(bin_dir, CURRENT_BIN_DIR)
+            shutil.rmtree(extract_dir, ignore_errors=True)
+            try:
+                os.unlink(archive_path)
+            except OSError:
+                pass
+            with open(meta_path, "w", encoding="utf-8") as mf:
+                json.dump({"tag": tag, "asset": asset_name, "gpu_capable": bool(gpu_devs)}, mf)
+
+            if want_gpu and not gpu_devs:
+                fallback_note = (
+                    f"GPU llama-server unavailable on remote driver ({hw.get('driver_version')}); "
+                    f"fell back to CPU binary ({asset_name})"
+                )
+            elif want_gpu and gpu_devs and "vulkan" in asset_name.lower():
+                fallback_note = (
+                    f"CUDA llama-server unavailable on remote driver ({hw.get('driver_version')}); "
+                    f"using Vulkan GPU binary ({asset_name})"
+                )
+            elif tag != pinned_tag:
+                fallback_note = f"Used latest llama.cpp release {tag} ({asset_name})"
+
+            _log(f"Installed llama-server ({asset_name}, gpu_devices={len(gpu_devs)})")
+            return os.path.join(CURRENT_BIN_DIR, "llama-server"), CURRENT_BIN_DIR, bool(gpu_devs), fallback_note
+        except Exception as exc:
+            last_err = str(exc)
+            _log(f"Candidate {asset_name} unusable: {last_err}")
+            shutil.rmtree(extract_dir, ignore_errors=True)
+            try:
+                os.unlink(archive_path)
+            except OSError:
+                pass
+            if idx >= len(candidates) and not tried_latest:
+                tried_latest = True
+                latest = _fetch_latest_llama_release_candidates(
+                    want_gpu=want_gpu, cuda_ver=cuda_ver
+                )
+                seen = {c[1] for c in candidates}
+                candidates.extend([c for c in latest if c[1] not in seen])
+
+    raise RuntimeError(f"Failed provisioning llama-server: {last_err}")
+
+
+_SPLIT_GGUF_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})(\.gguf)$", re.IGNORECASE)
+
+
+def _is_safe_hf_rel_path(rel_path):
+    if not isinstance(rel_path, str) or not rel_path:
+        return False
+    if rel_path.startswith("/") or "\\" in rel_path or "?" in rel_path or "#" in rel_path:
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in rel_path):
+        return False
+    segs = rel_path.split("/")
+    return not any(seg in ("", ".", "..") for seg in segs)
+
+
+def _safe_repo_dest_path(repo_dir, rel_path):
+    if not _is_safe_hf_rel_path(rel_path):
+        raise RuntimeError(f"Unsafe Hugging Face file path: {rel_path!r}")
+    real_repo = os.path.realpath(repo_dir)
+    dest = os.path.join(real_repo, *rel_path.split("/"))
+    real_dest = os.path.realpath(dest)
+    if not real_dest.startswith(real_repo + os.sep):
+        raise RuntimeError(f"Path escapes model repository directory: {rel_path!r}")
+    return real_dest
+
+
+def _discover_gguf_file(hf_repo, hf_token):
+    encoded_repo = "/".join(urllib.parse.quote(seg, safe="") for seg in hf_repo.split("/"))
+    url = f"https://huggingface.co/api/models/{encoded_repo}/tree/main?recursive=true"
+    headers = {"User-Agent": "ai-personas-colab/0.3"}
+    if hf_token and _is_hf_https_url(url):
+        headers["Authorization"] = f"Bearer {hf_token}"
+    req = urllib.request.Request(url, headers=headers)
+    with _URL_OPENER.open(req, timeout=30) as resp:
+        items = json.loads(resp.read().decode("utf-8", errors="replace"))
+    ggufs = [
+        item.get("path")
+        for item in items
+        if isinstance(item, dict)
+        and isinstance(item.get("path"), str)
+        and _is_safe_hf_rel_path(item["path"])
+        and item["path"].lower().endswith(".gguf")
+        and "mmproj" not in item["path"].lower()
+    ]
+    if not ggufs:
+        raise RuntimeError(f"No .gguf files found in Hugging Face repository '{hf_repo}'")
+
+    # Group single-file GGUFs and multi-shard split GGUF sets (*-00001-of-NNNNN.gguf).
+    single_units = []
+    split_groups = {}
+    for g in ggufs:
+        m = _SPLIT_GGUF_RE.match(g)
+        if m:
+            prefix, shard_str, total_str, _ext = m.groups()
+            shard_idx = int(shard_str)
+            total_shards = int(total_str)
+            if total_shards >= 1 and 1 <= shard_idx <= total_shards:
+                key = (prefix.lower(), total_shards)
+                split_groups.setdefault(key, {})[shard_idx] = g
+                continue
+        single_units.append((g, []))
+
+    complete_units = list(single_units)
+    incomplete_units = []
+    for (_prefix_low, total_shards), shard_map in split_groups.items():
+        ordered = [shard_map[i] for i in sorted(shard_map)]
+        if 1 in shard_map and len(shard_map) == total_shards:
+            complete_units.append((shard_map[1], [shard_map[i] for i in range(2, total_shards + 1)]))
+        elif 1 in shard_map:
+            incomplete_units.append((shard_map[1], [p for p in ordered if p != shard_map[1]]))
+        else:
+            incomplete_units.append((ordered[0], ordered[1:]))
+
+    pool = complete_units if complete_units else incomplete_units
+    for pref in ("q4_k_m", "q4_k_s", "q5_k_m", "q8_0", "q4_0"):
+        for primary, siblings in pool:
+            if pref in primary.lower():
+                return primary, siblings
+    return pool[0]
+
+
+def _hf_resolve_url(hf_repo, hf_file):
+    encoded_repo = "/".join(urllib.parse.quote(seg, safe="") for seg in hf_repo.split("/"))
+    encoded_file = "/".join(urllib.parse.quote(seg, safe="") for seg in hf_file.split("/"))
+    return f"https://huggingface.co/{encoded_repo}/resolve/main/{encoded_file}"
+
+
+def _download_gguf_files(hf_repo, hf_file, extra_files, sha256, hf_token):
+    discovered_siblings = []
+    if hf_file:
+        primary_file = hf_file
+        m = _SPLIT_GGUF_RE.match(primary_file)
+        if m:
+            prefix, shard_str, total_str, ext = m.groups()
+            shard_idx = int(shard_str)
+            total_shards = int(total_str)
+            if total_shards > 1 and 1 <= shard_idx <= total_shards:
+                for i in range(1, total_shards + 1):
+                    if i != shard_idx:
+                        discovered_siblings.append(f"{prefix}-{i:05d}-of-{total_shards:05d}{ext}")
+    else:
+        primary_file, discovered_siblings = _discover_gguf_file(hf_repo, hf_token)
+
+    safe_repo = re.sub(r"[^A-Za-z0-9._-]+", "_", hf_repo)
+    repo_dir = os.path.join(MODELS_DIR, safe_repo)
+    os.makedirs(repo_dir, exist_ok=True)
+
+    primary_dest = _safe_repo_dest_path(repo_dir, primary_file)
+    _download_file(
+        _hf_resolve_url(hf_repo, primary_file),
+        primary_dest,
+        hf_token=hf_token,
+        expected_sha256=sha256,
+        check_gguf_magic=True,
+        label=primary_file,
+    )
+    all_extras = []
+    seen_extras = {primary_file}
+    for extra in list(discovered_siblings) + list(extra_files or []):
+        if extra and extra not in seen_extras:
+            seen_extras.add(extra)
+            all_extras.append(extra)
+    for extra in all_extras:
+        extra_dest = _safe_repo_dest_path(repo_dir, extra)
+        _download_file(
+            _hf_resolve_url(hf_repo, extra),
+            extra_dest,
+            hf_token=hf_token,
+            expected_sha256=None,
+            check_gguf_magic=True,
+            label=extra,
+        )
+    return primary_dest
+
+
+def _http_get_json(port, path, api_key=None, timeout=5):
+    conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=timeout)
+    try:
+        headers = {}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        conn.request("GET", path, headers=headers)
+        resp = conn.getresponse()
+        body = resp.read()
+        data = None
+        try:
+            data = json.loads(body.decode("utf-8", errors="replace"))
+        except Exception:
+            pass
+        return resp.status, data
+    except Exception:
+        return None, None
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _wait_for_ready(
+    proc,
+    port,
+    api_key,
+    model_id,
+    timeout_secs,
+    check_health=True,
+    check_models=True,
+    require_model_match=True,
+    label="server",
+):
+    start = time.monotonic()
+    deadline = start + float(timeout_secs)
+    last_beat = start
+    health_ok = not check_health
+
+    while time.monotonic() < deadline:
+        rc = proc.poll()
+        if rc is not None:
+            return False, f"{label} exited prematurely (code {rc}). Log tail:\n{_read_log_tail()}"
+
+        if not health_ok:
+            status, _ = _http_get_json(port, "/health", api_key=None, timeout=3)
+            if status is not None and 200 <= status < 300:
+                health_ok = True
+
+        if health_ok:
+            if not check_models:
+                return True, ""
+            status, data = _http_get_json(port, "/v1/models", api_key=api_key, timeout=5)
+            if status in (401, 403):
+                return (
+                    False,
+                    f"{label} rejected Bearer API key on /v1/models (HTTP {status}).",
+                )
+            if status is not None and 200 <= status < 300 and isinstance(data, dict):
+                arr = data.get("data")
+                if isinstance(arr, list) and arr:
+                    ids = [
+                        str(item.get("id"))
+                        for item in arr
+                        if isinstance(item, dict) and item.get("id")
+                    ]
+                    if (not require_model_match) or (model_id in ids):
+                        return True, ""
+
+        now = time.monotonic()
+        if now - last_beat >= 10.0:
+            _log(f"Waiting for {label} readiness ({int(now - start)}s/{int(timeout_secs)}s)...")
+            last_beat = now
+        time.sleep(0.5)
+
+    return False, f"Timed out waiting {int(timeout_secs)}s for {label}. Log tail:\n{_read_log_tail()}"
+
+
+def _spawn_detached(cmd, env=None, append_log=False, banner=None):
+    mode = "ab" if append_log else "wb"
+    log_fh = open(LOG_FILE, mode)
+    try:
+        try:
+            os.chmod(LOG_FILE, 0o600)
+        except OSError:
+            pass
+        if banner:
+            log_fh.write(f"\n=== {banner} ===\n".encode("utf-8"))
+            log_fh.flush()
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            env=env,
+            start_new_session=True,
+        )
+    finally:
+        log_fh.close()
+    with open(PID_FILE, "w", encoding="utf-8") as pf:
+        pf.write(f"{proc.pid}\n")
+    return proc
+
+
+def _launch_llama_server(hw):
+    bin_path, lib_dir, has_gpu, bin_fallback_note = _ensure_llama_server(hw)
+    model_path = _download_gguf_files(
+        _SPEC["hf_repo"],
+        _SPEC.get("hf_file"),
+        _SPEC.get("hf_extra_files") or [],
+        _SPEC.get("sha256"),
+        _SPEC.get("hf_token"),
+    )
+
+    help_text = _llama_help_text(bin_path, lib_dir)
+
+    def supports(flag):
+        return (not help_text) or (flag in help_text)
+
+    cpu_cores = int(hw.get("cpu_cores") or 2)
+    port = int(_SPEC["remote_port"])
+    ctx_size = int(_SPEC["ctx_size"])
+    parallel_slots = int(_SPEC["parallel_slots"])
+    model_id = _SPEC["model_id"]
+    api_key = _SPEC["api_key"]
+    env = _llama_env(lib_dir)
+
+    def build_cmd(use_gpu, kv_type, flash_attn, auto_fit=False):
+        threads = min(max(cpu_cores, 1), 8) if use_gpu else max(cpu_cores - 1, 1)
+        cmd = [
+            bin_path,
+            "--model",
+            model_path,
+            "--alias",
+            model_id,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--ctx-size",
+            str(ctx_size),
+            "--parallel",
+            str(parallel_slots),
+            "--threads",
+            str(threads),
+            "--threads-batch",
+            str(threads),
+            "--batch-size",
+            "2048",
+            "--ubatch-size",
+            "512",
+            "--cache-type-k",
+            kv_type,
+            "--cache-type-v",
+            kv_type,
+            "--flash-attn",
+            flash_attn,
+            "--api-key-file",
+            KEY_FILE,
+        ]
+        if supports("--cache-prompt"):
+            cmd.append("--cache-prompt")
+        if supports("--cache-reuse"):
+            cmd.extend(["--cache-reuse", "256"])
+        if supports("--slot-prompt-similarity"):
+            cmd.extend(["--slot-prompt-similarity", "0.50"])
+        if supports("--checkpoint-min-step"):
+            cmd.extend(["--checkpoint-min-step", "1024"])
+        if supports("--ctx-checkpoints"):
+            cmd.extend(["--ctx-checkpoints", "16"])
+        if supports("--jinja"):
+            cmd.append("--jinja")
+        if supports("--no-webui") or ("--[no-]webui" in help_text):
+            cmd.append("--no-webui")
+        if supports("--reasoning-format"):
+            cmd.extend(["--reasoning-format", "auto"])
+
+        if use_gpu:
+            if auto_fit and supports("--fit"):
+                cmd.extend(["--n-gpu-layers", "auto", "--fit", "on"])
+            else:
+                cmd.extend(["--n-gpu-layers", "all"])
+        else:
+            cmd.extend(["--n-gpu-layers", "0"])
+            if supports("--device"):
+                cmd.extend(["--device", "none"])
+            if supports("--poll"):
+                cmd.extend(["--poll", "0"])
+        return cmd
+
+    attempts = []
+    if has_gpu:
+        attempts.append(("GPU q8_0 + flash-attn on", True, "q8_0", "on", False, bin_fallback_note))
+        attempts.append(
+            (
+                "GPU f16 + flash-attn off",
+                True,
+                "f16",
+                "off",
+                False,
+                "Retried GPU with f16 KV cache and --flash-attn off after q8_0/flash-attn startup failed",
+            )
+        )
+        if supports("--fit"):
+            attempts.append(
+                (
+                    "GPU auto-fit + f16 + flash-attn off",
+                    True,
+                    "f16",
+                    "off",
+                    True,
+                    "Fell back to hybrid GPU auto-fit with f16 KV cache and --flash-attn off",
+                )
+            )
+        attempts.append(
+            (
+                "CPU fallback (f16 + flash-attn off)",
+                False,
+                "f16",
+                "off",
+                False,
+                "GPU llama-server startup failed; fell back to CPU execution",
+            )
+        )
+    else:
+        attempts.append(("CPU q8_0 + flash-attn on", False, "q8_0", "on", False, bin_fallback_note))
+        attempts.append(
+            (
+                "CPU f16 + flash-attn off",
+                False,
+                "f16",
+                "off",
+                False,
+                "Retried CPU with f16 KV cache and --flash-attn off",
+            )
+        )
+
+    last_err = ""
+    for idx, (label, use_gpu, kv_type, fa, auto_fit, note) in enumerate(attempts):
+        if idx > 0:
+            _stop_prior_listener(port)
+        _log(f"Starting llama-server ({label}, ctx={ctx_size}, slots={parallel_slots})...")
+        cmd = build_cmd(use_gpu=use_gpu, kv_type=kv_type, flash_attn=fa, auto_fit=auto_fit)
+        proc = _spawn_detached(
+            cmd,
+            env=env,
+            append_log=(idx > 0),
+            banner=label if idx > 0 else None,
+        )
+        ok, err = _wait_for_ready(
+            proc,
+            port=port,
+            api_key=api_key,
+            model_id=model_id,
+            timeout_secs=180,
+            check_health=True,
+            check_models=True,
+            require_model_match=True,
+            label="llama-server",
+        )
+        if ok:
+            return proc.pid, note
+        last_err = err
+        _log(f"llama-server attempt '{label}' failed: {err.splitlines()[0]}")
+        _terminate_pid(proc.pid)
+
+    raise RuntimeError(f"llama-server failed to start: {last_err}")
+
+
+def _ensure_uv():
+    for cand in (
+        shutil.which("uv"),
+        "/root/.local/bin/uv",
+        "/usr/local/bin/uv",
+        os.path.expanduser("~/.local/bin/uv"),
+        os.path.expanduser("~/.cargo/bin/uv"),
+        os.path.join(os.path.dirname(sys.executable), "uv"),
+    ):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+
+    for pip_cmd in (
+        [sys.executable, "-m", "pip", "install", "--quiet", "uv"],
+        [sys.executable, "-m", "pip", "install", "--quiet", "--break-system-packages", "uv"],
+    ):
+        res = _run_cmd(pip_cmd, timeout=120)
+        if res and res.returncode == 0:
+            for cand in (
+                shutil.which("uv"),
+                os.path.join(os.path.dirname(sys.executable), "uv"),
+                "/usr/local/bin/uv",
+                os.path.expanduser("~/.local/bin/uv"),
+            ):
+                if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+                    return cand
+    return None
+
+
+def _ensure_isolated_venv(venv_dir):
+    uv_bin = _ensure_uv()
+    py_bin = os.path.join(venv_dir, "bin", "python")
+    if os.path.isfile(py_bin):
+        return uv_bin, py_bin
+
+    if uv_bin:
+        try:
+            _run_long_cmd_with_heartbeat(
+                [uv_bin, "venv", venv_dir, "--python", "3.12"],
+                label=f"Creating uv Python 3.12 venv at {venv_dir}",
+                timeout=180,
+            )
+            return uv_bin, py_bin
+        except Exception as exc:
+            _log(f"uv venv --python 3.12 unavailable ({exc}); retrying with default Python")
+            _run_long_cmd_with_heartbeat(
+                [uv_bin, "venv", venv_dir],
+                label=f"Creating uv venv at {venv_dir}",
+                timeout=180,
+            )
+            return uv_bin, py_bin
+
+    _run_long_cmd_with_heartbeat(
+        [sys.executable, "-m", "venv", venv_dir],
+        label=f"Creating Python venv at {venv_dir}",
+        timeout=180,
+    )
+    return None, py_bin
+
+
+def _install_venv_package(uv_bin, py_bin, package_name, timeout=600):
+    if uv_bin:
+        cmd = [uv_bin, "pip", "install", "--python", py_bin, package_name]
+    else:
+        cmd = [py_bin, "-m", "pip", "install", "--upgrade", package_name]
+    _run_long_cmd_with_heartbeat(cmd, label=f"Installing {package_name}", timeout=timeout)
+
+
+def _launch_vllm(hw):
+    if not hw.get("gpu_name"):
+        raise RuntimeError("vLLM GPU engine requires an NVIDIA GPU, but none was detected on this Colab VM.")
+
+    venv_dir = "/tmp/ai-personas-vllm"
+    uv_bin, py_bin = _ensure_isolated_venv(venv_dir)
+    vllm_bin = os.path.join(venv_dir, "bin", "vllm")
+    if not os.path.isfile(vllm_bin):
+        _install_venv_package(uv_bin, py_bin, "vllm", timeout=600)
+
+    port = int(_SPEC["remote_port"])
+    ctx_size = int(_SPEC["ctx_size"])
+    model_id = _SPEC["model_id"]
+    api_key = _SPEC["api_key"]
+    hf_repo = _SPEC["hf_repo"]
+
+    env = os.environ.copy()
+    env["VLLM_API_KEY"] = api_key
+    if _SPEC.get("hf_token"):
+        env["HF_TOKEN"] = _SPEC["hf_token"]
+        env["HUGGING_FACE_HUB_TOKEN"] = _SPEC["hf_token"]
+
+    cmd = [
+        vllm_bin,
+        "serve",
+        hf_repo,
+        "--served-model-name",
+        model_id,
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        "--max-model-len",
+        str(ctx_size),
+        "--gpu-memory-utilization",
+        "0.90",
+    ]
+
+    fallback_note = None
+    gpu_upper = (hw.get("gpu_name") or "").upper()
+    cc = hw.get("compute_cap")
+    if (cc is not None and cc < 8.0) or ("T4" in gpu_upper):
+        cmd.extend(["--dtype", "half"])
+        fallback_note = "Added --dtype half for Turing/T4 (sm_75) compatibility"
+
+    _log(f"Starting vLLM server for {hf_repo} on 127.0.0.1:{port} (max_model_len={ctx_size})...")
+    proc = _spawn_detached(cmd, env=env)
+    ok, err = _wait_for_ready(
+        proc,
+        port=port,
+        api_key=api_key,
+        model_id=model_id,
+        timeout_secs=360,
+        check_health=True,
+        check_models=True,
+        require_model_match=True,
+        label="vllm",
+    )
+    if not ok:
+        _terminate_pid(proc.pid)
+        raise RuntimeError(f"vLLM failed to become ready: {err}")
+    return proc.pid, fallback_note
+
+
+def _launch_vllm_tpu(hw):
+    if not hw.get("tpu_detected"):
+        raise RuntimeError(
+            "vLLM TPU engine requires a Google Cloud TPU, but no TPU hardware was detected on this Colab VM."
+        )
+    _release_tpu_lock(include_vfio=True)
+
+    xla_cache = os.path.join(WORK_DIR, "xla_cache")
+    jax_cache = os.path.join(WORK_DIR, "jax_cache")
+    os.makedirs(xla_cache, exist_ok=True)
+    os.makedirs(jax_cache, exist_ok=True)
+
+    port = int(_SPEC["remote_port"])
+    ctx_size = int(_SPEC["ctx_size"])
+    model_id = _SPEC["model_id"]
+    api_key = _SPEC["api_key"]
+    hf_repo = _SPEC["hf_repo"]
+
+    env = os.environ.copy()
+    env["VLLM_XLA_CACHE_PATH"] = xla_cache
+    env["JAX_COMPILATION_CACHE_DIR"] = jax_cache
+    env["VLLM_API_KEY"] = api_key
+    if _SPEC.get("hf_token"):
+        env["HF_TOKEN"] = _SPEC["hf_token"]
+        env["HUGGING_FACE_HUB_TOKEN"] = _SPEC["hf_token"]
+
+    venv_dir = "/tmp/ai-personas-vllm-tpu"
+    uv_bin, py_bin = _ensure_isolated_venv(venv_dir)
+    vllm_bin = os.path.join(venv_dir, "bin", "vllm")
+    fallback_note = None
+
+    if not os.path.isfile(vllm_bin):
+        accel = str(_SPEC.get("accelerator") or "").upper()
+        pkg_order = ["vllm-torchtpu", "vllm-tpu"] if accel == "V6E1" else ["vllm-tpu", "vllm-torchtpu"]
+        installed_pkg = None
+        last_install_err = ""
+        for idx, pkg in enumerate(pkg_order):
+            if idx > 0:
+                _log(f"Recreating clean venv at {venv_dir} before trying {pkg}...")
+                shutil.rmtree(venv_dir, ignore_errors=True)
+                uv_bin, py_bin = _ensure_isolated_venv(venv_dir)
+            try:
+                _install_venv_package(uv_bin, py_bin, pkg, timeout=600)
+                if not os.path.isfile(vllm_bin):
+                    raise RuntimeError(
+                        f"Package {pkg} installed without providing {vllm_bin}"
+                    )
+                installed_pkg = pkg
+                if idx > 0:
+                    fallback_note = f"Fell back to {pkg} after {pkg_order[0]} installation failed"
+                break
+            except Exception as exc:
+                last_install_err = str(exc)
+                _log(f"TPU package {pkg} install failed ({exc}); trying fallback...")
+        if not installed_pkg or not os.path.isfile(vllm_bin):
+            raise RuntimeError(
+                f"Failed installing vLLM TPU backend: {last_install_err or 'vllm binary not found'}"
+            )
+
+    cmd = [
+        vllm_bin,
+        "serve",
+        hf_repo,
+        "--served-model-name",
+        model_id,
+        "--tensor-parallel-size",
+        "1",
+        "--max-model-len",
+        str(ctx_size),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+    ]
+
+    _log(
+        f"Starting vLLM TPU server for {hf_repo} on 127.0.0.1:{port} "
+        f"(waiting up to 600s for XLA compilation)..."
+    )
+    proc = _spawn_detached(cmd, env=env)
+    ok, err = _wait_for_ready(
+        proc,
+        port=port,
+        api_key=api_key,
+        model_id=model_id,
+        timeout_secs=600,
+        check_health=True,
+        check_models=True,
+        require_model_match=True,
+        label="vllm-tpu",
+    )
+    if not ok:
+        _terminate_pid(proc.pid)
+        raise RuntimeError(f"vLLM TPU failed to become ready: {err}")
+    return proc.pid, fallback_note
+
+
+def _ensure_ollama():
+    existing = shutil.which("ollama")
+    if existing:
+        return existing
+    local_bin = os.path.join(WORK_DIR, "ollama", "bin", "ollama")
+    if os.path.isfile(local_bin) and os.access(local_bin, os.X_OK):
+        return local_bin
+
+    # Prefer direct release archive over piping a remote script to sh.
+    machine = (platform.machine() or "").lower()
+    arch = "arm64" if machine in ("aarch64", "arm64") else "amd64"
+    tgz_name = f"ollama-linux-{arch}.tgz"
+    tgz_path = os.path.join(WORK_DIR, tgz_name)
+    extract_dir = os.path.join(WORK_DIR, "ollama")
+    try:
+        _download_file(
+            f"https://ollama.com/download/{tgz_name}",
+            tgz_path,
+            label=tgz_name,
+        )
+        _safe_extract_tar_gz(tgz_path, extract_dir)
+        try:
+            os.unlink(tgz_path)
+        except OSError:
+            pass
+        for root, _, files in os.walk(extract_dir):
+            if "ollama" in files:
+                cand = os.path.join(root, "ollama")
+                os.chmod(cand, 0o755)
+                return cand
+    except Exception as exc:
+        _log(f"Direct Ollama archive {tgz_name} unavailable ({exc}); falling back to official installer...")
+        try:
+            os.unlink(tgz_path)
+        except OSError:
+            pass
+
+    _run_long_cmd_with_heartbeat(
+        ["sh", "-c", "curl -fsSL https://ollama.com/install.sh | sh"],
+        label="Installing Ollama via official script",
+        timeout=300,
+    )
+    found = shutil.which("ollama")
+    if found:
+        return found
+    raise RuntimeError("Failed locating ollama binary after installation")
+
+
+def _strip_ollama_prefix(name):
+    if isinstance(name, str) and name.lower().startswith("ollama:"):
+        return name[7:].strip()
+    return name.strip() if isinstance(name, str) else ""
+
+
+def _launch_ollama(hw):
+    ollama_bin = _ensure_ollama()
+    port = int(_SPEC["remote_port"])
+    parallel_slots = int(_SPEC["parallel_slots"])
+    ctx_size = int(_SPEC["ctx_size"])
+    hf_repo = _SPEC["hf_repo"]
+    model_id = _SPEC["model_id"]
+    api_key = _SPEC["api_key"]
+
+    pull_target = _strip_ollama_prefix(hf_repo)
+    clean_model_id = _strip_ollama_prefix(model_id)
+    if not pull_target:
+        raise RuntimeError(f"Invalid empty Ollama model target from {hf_repo!r}")
+
+    env = os.environ.copy()
+    env["OLLAMA_HOST"] = f"127.0.0.1:{port}"
+    env["OLLAMA_NUM_PARALLEL"] = str(parallel_slots)
+    env["OLLAMA_CONTEXT_LENGTH"] = str(ctx_size)
+    env["OLLAMA_KEEP_ALIVE"] = "-1"
+
+    _log(f"Starting Ollama daemon on 127.0.0.1:{port} (ctx={ctx_size})...")
+    proc = _spawn_detached([ollama_bin, "serve"], env=env)
+
+    # Wait for Ollama daemon API readiness
+    deadline = time.monotonic() + 30.0
+    daemon_up = False
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            _terminate_pid(proc.pid)
+            raise RuntimeError(f"ollama serve exited prematurely. Log tail:\n{_read_log_tail()}")
+        status, _ = _http_get_json(port, "/api/tags", timeout=3)
+        if status is not None and 200 <= status < 300:
+            daemon_up = True
+            break
+        time.sleep(0.4)
+    if not daemon_up:
+        _terminate_pid(proc.pid)
+        raise RuntimeError(f"Timed out waiting for ollama serve. Log tail:\n{_read_log_tail()}")
+
+    fallback_note = None
+    try:
+        try:
+            _run_long_cmd_with_heartbeat(
+                [ollama_bin, "pull", pull_target],
+                label=f"Pulling Ollama model {pull_target}",
+                timeout=600,
+                env=env,
+            )
+        except Exception as first_exc:
+            if "/" in pull_target and not pull_target.startswith("hf.co/"):
+                alt_target = f"hf.co/{pull_target}"
+                _log(f"Direct ollama pull failed; retrying Hugging Face registry {alt_target}...")
+                _run_long_cmd_with_heartbeat(
+                    [ollama_bin, "pull", alt_target],
+                    label=f"Pulling Ollama model {alt_target}",
+                    timeout=600,
+                    env=env,
+                )
+                pull_target = alt_target
+                fallback_note = f"Pulled via Hugging Face Ollama mirror ({alt_target})"
+            else:
+                raise first_exc
+    except Exception:
+        _terminate_pid(proc.pid)
+        raise
+
+    effective_model_id = clean_model_id or pull_target
+    if effective_model_id and effective_model_id != pull_target:
+        cp_res = _run_cmd([ollama_bin, "cp", pull_target, effective_model_id], timeout=30, env=env)
+        if not (cp_res and cp_res.returncode == 0):
+            effective_model_id = pull_target
+
+    ok, err = _wait_for_ready(
+        proc,
+        port=port,
+        api_key=api_key,
+        model_id=effective_model_id,
+        timeout_secs=60,
+        check_health=False,
+        check_models=True,
+        require_model_match=False,
+        label="ollama",
+    )
+    if not ok:
+        _terminate_pid(proc.pid)
+        raise RuntimeError(f"Ollama /v1/models check failed: {err}")
+
+    return proc.pid, effective_model_id, fallback_note
+
+
+def _main():
+    _ensure_work_dirs()
+    hw = _probe_hardware()
+    _log(
+        f"Hardware probed: gpu={hw.get('gpu_name') or 'none'}, "
+        f"vram_gb={hw.get('vram_gb')}, tpu={hw.get('tpu_detected')}, "
+        f"cpu_cores={hw.get('cpu_cores')}, ram_gb={hw.get('ram_gb')}"
+    )
+
+    _write_key_atomic(_SPEC["api_key"])
+    _stop_prior_listener(int(_SPEC["remote_port"]))
+
+    engine = _SPEC["engine"]
+    model_id = _SPEC["model_id"]
+    fallback_note = None
+
+    if engine == "llama_server":
+        remote_pid, fallback_note = _launch_llama_server(hw)
+    elif engine == "vllm":
+        remote_pid, fallback_note = _launch_vllm(hw)
+    elif engine == "vllm_tpu":
+        remote_pid, fallback_note = _launch_vllm_tpu(hw)
+    elif engine == "ollama":
+        remote_pid, model_id, fallback_note = _launch_ollama(hw)
+    else:
+        raise RuntimeError(f"Unsupported remote serving engine: {engine!r}")
+
+    report = {
+        "engine": engine,
+        "remote_pid": int(remote_pid),
+        "remote_port": int(_SPEC["remote_port"]),
+        "model_id": str(model_id),
+        "ctx_size": int(_SPEC["ctx_size"]),
+        "parallel_slots": int(_SPEC["parallel_slots"]),
+        "gpu_name": hw.get("gpu_name"),
+        "vram_gb": hw.get("vram_gb"),
+        "driver_version": hw.get("driver_version"),
+        "tpu_detected": bool(hw.get("tpu_detected")),
+        "cpu_cores": hw.get("cpu_cores"),
+        "ram_gb": hw.get("ram_gb"),
+        "fallback_note": fallback_note,
+    }
+    print(READY_PREFIX + json.dumps(report, separators=(",", ":")), flush=True)
+
+
+try:
+    _main()
+except BaseException as _exc:
+    if isinstance(_exc, SystemExit):
+        raise
+    _msg = _redact(f"{type(_exc).__name__}: {_exc}")
+    sys.stderr.write(f"[ai-personas-colab] FATAL: {_msg}\n")
+    sys.stderr.flush()
+    raise RuntimeError(_msg) from None
+finally:
+    for _secret_global in ("_SPEC", "_SECRETS_TO_REDACT"):
+        globals().pop(_secret_global, None)
+"##;
+
+const REMOTE_STOP_PYTHON_TEMPLATE: &str = r##"import glob
+import json
+import os
+import signal
+import time
+
+REMOTE_PORT = __REMOTE_PORT__
+WORK_DIR = "/tmp/ai-personas-colab"
+PID_FILE = os.path.join(WORK_DIR, "server.pid")
+KEY_FILE = os.path.join(WORK_DIR, "server.key")
+
+
+def _pid_alive(pid):
+    if pid <= 1:
+        return False
+    try:
+        reaped_pid, _ = os.waitpid(pid, os.WNOHANG)
+        if reaped_pid == pid:
+            return False
+    except (ChildProcessError, OSError):
+        pass
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    except OSError:
+        return False
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as fh:
+            stat_txt = fh.read()
+        rparen = stat_txt.rfind(")")
+        if rparen != -1:
+            rest = stat_txt[rparen + 1 :].lstrip()
+            if rest and rest[0] in ("Z", "X", "x"):
+                return False
+    except FileNotFoundError:
+        return False
+    except OSError:
+        pass
+    return True
+
+
+def _has_tpu_hardware():
+    if glob.glob("/dev/accel*"):
+        return True
+    if (
+        os.environ.get("TPU_NAME")
+        or os.environ.get("COLAB_TPU_ADDR")
+        or os.environ.get("TPU_ACCELERATOR_TYPE")
+        or os.environ.get("PJRT_DEVICE", "").upper() == "TPU"
+    ):
+        return True
+    for vpath in glob.glob("/sys/bus/pci/devices/*/vendor"):
+        try:
+            with open(vpath, "r", encoding="utf-8") as fh:
+                if fh.read().strip().lower() == "0x1ae0":
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def _find_pids_on_port(port):
+    target_hex = f"{int(port):04X}"
+    inodes = set()
+    for tcp_file in ("/proc/net/tcp", "/proc/net/tcp6"):
+        if not os.path.isfile(tcp_file):
+            continue
+        try:
+            with open(tcp_file, "r", encoding="utf-8") as fh:
+                next(fh, None)
+                for ln in fh:
+                    cols = ln.split()
+                    if len(cols) < 10:
+                        continue
+                    if cols[3] == "0A" and ":" in cols[1]:
+                        if cols[1].rsplit(":", 1)[1].upper() == target_hex:
+                            inodes.add(cols[9])
+        except OSError:
+            pass
+    if not inodes:
+        return []
+    me = {os.getpid(), os.getppid(), 1}
+    pids = set()
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid in me:
+            continue
+        try:
+            for fd_name in os.listdir(f"/proc/{pid}/fd"):
+                try:
+                    target = os.readlink(f"/proc/{pid}/fd/{fd_name}")
+                except OSError:
+                    continue
+                if target.startswith("socket:[") and target.endswith("]") and target[8:-1] in inodes:
+                    pids.add(pid)
+                    break
+        except OSError:
+            continue
+    return sorted(pids)
+
+
+def _kill_pid(pid):
+    if pid <= 1 or pid in (os.getpid(), os.getppid()):
+        return False
+    if not _pid_alive(pid):
+        return False
+    try:
+        pgid = os.getpgid(pid)
+        if pgid != os.getpgrp():
+            os.killpg(pgid, signal.SIGTERM)
+        else:
+            os.kill(pid, signal.SIGTERM)
+    except OSError:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            return False
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            return True
+        time.sleep(0.15)
+    try:
+        pgid = os.getpgid(pid)
+        if pgid != os.getpgrp():
+            os.killpg(pgid, signal.SIGKILL)
+        else:
+            os.kill(pid, signal.SIGKILL)
+    except OSError:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    reap_deadline = time.monotonic() + 1.5
+    while time.monotonic() < reap_deadline:
+        if not _pid_alive(pid):
+            break
+        time.sleep(0.05)
+    return True
+
+
+def _tpu_lock_holders(include_vfio=False):
+    holders = set()
+    try:
+        proc_entries = os.listdir("/proc")
+    except OSError:
+        return []
+    for entry in proc_entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid <= 1 or not _pid_alive(pid):
+            continue
+        fd_dir = f"/proc/{pid}/fd"
+        try:
+            fd_names = os.listdir(fd_dir)
+        except OSError:
+            continue
+        for fd_name in fd_names:
+            try:
+                target = os.readlink(os.path.join(fd_dir, fd_name))
+            except OSError:
+                continue
+            clean = target[:-10] if target.endswith(" (deleted)") else target
+            if (
+                clean == "/tmp/libtpu_lockfile"
+                or clean.startswith("/dev/accel")
+                or (
+                    include_vfio
+                    and clean.startswith("/dev/vfio/")
+                    and os.path.basename(clean) != "vfio"
+                )
+            ):
+                holders.add(pid)
+                break
+    return sorted(holders)
+
+
+def _release_tpu_lock():
+    include_vfio = _has_tpu_hardware()
+    me = {os.getpid(), os.getppid(), 1}
+    stopped_tpu = []
+    for pid in _tpu_lock_holders(include_vfio=include_vfio):
+        if pid in me:
+            continue
+        if _kill_pid(pid):
+            stopped_tpu.append(pid)
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        remaining = _tpu_lock_holders(include_vfio=include_vfio)
+        if not remaining or all(p in me for p in remaining):
+            break
+        time.sleep(0.15)
+    if not _tpu_lock_holders(include_vfio=include_vfio) and os.path.lexists("/tmp/libtpu_lockfile"):
+        try:
+            os.unlink("/tmp/libtpu_lockfile")
+        except OSError:
+            pass
+    return stopped_tpu
+
+
+def _main():
+    candidates = []
+    if os.path.isfile(PID_FILE):
+        try:
+            with open(PID_FILE, "r", encoding="utf-8") as fh:
+                pid = int(fh.read().strip())
+            if pid > 1:
+                candidates.append(pid)
+        except Exception:
+            pass
+        try:
+            os.unlink(PID_FILE)
+        except OSError:
+            pass
+
+    for pid in _find_pids_on_port(REMOTE_PORT):
+        if pid not in candidates:
+            candidates.append(pid)
+
+    stopped = []
+    for pid in candidates:
+        if _kill_pid(pid):
+            stopped.append(pid)
+
+    for pid in _release_tpu_lock():
+        if pid not in stopped:
+            stopped.append(pid)
+
+    if os.path.isfile(KEY_FILE):
+        try:
+            os.unlink(KEY_FILE)
+        except OSError:
+            pass
+
+    print(
+        json.dumps({"stopped_pids": stopped, "remote_port": REMOTE_PORT}, separators=(",", ":")),
+        flush=True,
+    )
+
+
+_main()
+"##;
+
+const REMOTE_VITALS_PYTHON_SCRIPT: &str = r##"import glob
+import json
+import os
+import shutil
+import subprocess
+
+WORK_DIR = "/tmp/ai-personas-colab"
+PID_FILE = os.path.join(WORK_DIR, "server.pid")
+
+
+def _pid_alive(pid):
+    if pid <= 1:
+        return False
+    try:
+        reaped_pid, _ = os.waitpid(pid, os.WNOHANG)
+        if reaped_pid == pid:
+            return False
+    except (ChildProcessError, OSError):
+        pass
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    except OSError:
+        return False
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as fh:
+            stat_txt = fh.read()
+        rparen = stat_txt.rfind(")")
+        if rparen != -1:
+            rest = stat_txt[rparen + 1 :].lstrip()
+            if rest and rest[0] in ("Z", "X", "x"):
+                return False
+    except FileNotFoundError:
+        return False
+    except OSError:
+        pass
+    return True
+
+
+def _has_google_tpu_pci():
+    for vpath in glob.glob("/sys/bus/pci/devices/*/vendor"):
+        try:
+            with open(vpath, "r", encoding="utf-8") as fh:
+                if fh.read().strip().lower() == "0x1ae0":
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def _detect_tpu_hardware(has_nvidia_gpu=False):
+    if glob.glob("/dev/accel*"):
+        return True
+    if (
+        os.environ.get("TPU_NAME")
+        or os.environ.get("COLAB_TPU_ADDR")
+        or os.environ.get("TPU_ACCELERATOR_TYPE")
+        or os.environ.get("PJRT_DEVICE", "").upper() == "TPU"
+    ):
+        return True
+    if _has_google_tpu_pci():
+        return True
+    if not has_nvidia_gpu:
+        vfio_devs = [p for p in glob.glob("/dev/vfio/*") if os.path.basename(p) != "vfio"]
+        if vfio_devs:
+            return True
+    return False
+
+
+def _main():
+    out = {
+        "gpu_name": None,
+        "vram_used_gb": None,
+        "vram_total_gb": None,
+        "gpu_util_pct": None,
+        "gpu_temp_c": None,
+        "driver_version": None,
+        "gpus": [],
+        "tpu_detected": False,
+        "cpu_cores": os.cpu_count(),
+        "ram_total_gb": None,
+        "ram_available_gb": None,
+        "ram_used_gb": None,
+        "load_1m": None,
+        "load_5m": None,
+        "load_15m": None,
+        "tmp_free_gb": None,
+        "tmp_total_gb": None,
+        "server_pid": None,
+        "server_alive": False,
+    }
+
+    try:
+        res = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu,driver_version",
+                "--format=csv,noheader,nounits",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=10,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            used_mib = 0.0
+            total_mib = 0.0
+            for idx, ln in enumerate(res.stdout.splitlines()):
+                parts = [p.strip() for p in ln.split(",")]
+                if len(parts) < 6:
+                    continue
+                def _f(v):
+                    try:
+                        return float(v)
+                    except ValueError:
+                        return None
+                u = _f(parts[1])
+                t = _f(parts[2])
+                util = _f(parts[3])
+                temp = _f(parts[4])
+                if u is not None:
+                    used_mib += u
+                if t is not None:
+                    total_mib += t
+                out["gpus"].append(
+                    {
+                        "name": parts[0],
+                        "vram_used_gb": round(u / 1024.0, 2) if u is not None else None,
+                        "vram_total_gb": round(t / 1024.0, 2) if t is not None else None,
+                        "gpu_util_pct": util,
+                        "gpu_temp_c": temp,
+                        "driver_version": parts[5] or None,
+                    }
+                )
+                if idx == 0:
+                    out["gpu_name"] = parts[0] or None
+                    out["gpu_util_pct"] = util
+                    out["gpu_temp_c"] = temp
+                    out["driver_version"] = parts[5] or None
+            if total_mib > 0.0:
+                out["vram_total_gb"] = round(total_mib / 1024.0, 2)
+                out["vram_used_gb"] = round(used_mib / 1024.0, 2)
+    except Exception:
+        pass
+
+    out["tpu_detected"] = _detect_tpu_hardware(
+        has_nvidia_gpu=bool(out["gpu_name"] or out["gpus"])
+    )
+
+    try:
+        mem_total_kb = None
+        mem_avail_kb = None
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for ln in fh:
+                if ln.startswith("MemTotal:"):
+                    mem_total_kb = int(ln.split()[1])
+                elif ln.startswith("MemAvailable:"):
+                    mem_avail_kb = int(ln.split()[1])
+        if mem_total_kb is not None:
+            out["ram_total_gb"] = round(mem_total_kb / (1024.0 * 1024.0), 2)
+        if mem_avail_kb is not None:
+            out["ram_available_gb"] = round(mem_avail_kb / (1024.0 * 1024.0), 2)
+        if mem_total_kb is not None and mem_avail_kb is not None:
+            out["ram_used_gb"] = round(
+                max(mem_total_kb - mem_avail_kb, 0) / (1024.0 * 1024.0), 2
+            )
+    except Exception:
+        pass
+
+    try:
+        l1, l5, l15 = os.getloadavg()
+        out["load_1m"] = round(l1, 2)
+        out["load_5m"] = round(l5, 2)
+        out["load_15m"] = round(l15, 2)
+    except Exception:
+        pass
+
+    try:
+        du = shutil.disk_usage("/tmp")
+        out["tmp_free_gb"] = round(du.free / (1024.0 * 1024.0 * 1024.0), 2)
+        out["tmp_total_gb"] = round(du.total / (1024.0 * 1024.0 * 1024.0), 2)
+    except Exception:
+        pass
+
+    try:
+        if os.path.isfile(PID_FILE):
+            with open(PID_FILE, "r", encoding="utf-8") as fh:
+                pid = int(fh.read().strip())
+            out["server_pid"] = pid
+            out["server_alive"] = _pid_alive(pid)
+    except Exception:
+        pass
+
+    print(json.dumps(out, separators=(",", ":")), flush=True)
+
+
+_main()
+"##;
