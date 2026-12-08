@@ -696,10 +696,15 @@ impl App {
             .max((bounds.height() - 16.0_f32).min(160.0_f32))
             .max(120.0_f32);
         let max_content_h = (max_outer_h - frame_pad).max(96.0_f32);
+        let settings_colab_action = matches!(
+            &draft,
+            Dialog::Settings(form) if form.has_colab_action_required()
+        );
         let footer_reserve = 60.0_f32
             + if invitation { 58.0_f32 } else { 0.0_f32 }
             + if self.submitting_dialog { 28.0_f32 } else { 0.0_f32 }
-            + if self.error.is_some() { 52.0_f32 } else { 0.0_f32 };
+            + if self.error.is_some() { 52.0_f32 } else { 0.0_f32 }
+            + if settings_colab_action { 42.0_f32 } else { 0.0_f32 };
         let scroll_max_h = (max_content_h - 62.0_f32 - footer_reserve).max(72.0_f32);
         let initial_w = chrome.default_w.min(max_w);
         let initial_h = if matches!(draft, Dialog::Settings(_)) {
@@ -765,6 +770,8 @@ impl App {
             primary_enabled: bool,
             primary_danger: bool,
             primary_hover: Option<String>,
+            primary_disabled_hover: Option<String>,
+            colab_action_required: Option<String>,
             secondary_label: Option<&'static str>,
             secondary_enabled: bool,
             shortcut_hint: Option<&'static str>,
@@ -778,6 +785,8 @@ impl App {
             primary_enabled: false,
             primary_danger: false,
             primary_hover: None,
+            primary_disabled_hover: None,
+            colab_action_required: None,
             secondary_label: None,
             secondary_enabled: false,
             shortcut_hint: None,
@@ -907,6 +916,8 @@ impl App {
                         footer.primary_label = outcome.primary_label;
                         footer.primary_enabled = outcome.primary_enabled;
                         footer.primary_hover = outcome.primary_hover;
+                        footer.primary_disabled_hover = outcome.primary_disabled_hover;
+                        footer.colab_action_required = outcome.colab_action_required;
                         if footer.primary_label.is_some() {
                             footer.shortcut_hint = Some("to apply");
                             footer.shortcut_submit = settings_shortcut;
@@ -1454,6 +1465,33 @@ impl App {
                     modal_notice(ui, theme::CORAL, error.as_str());
                     ui.add_space(6.0_f32);
                 }
+                if let Some(msg) = footer.colab_action_required.as_deref() {
+                    let fill = p.wash(theme::CORAL);
+                    let ink = p.ink_on(theme::CORAL, fill);
+                    egui::Frame::new()
+                        .fill(fill)
+                        .stroke(Stroke::new(0.9_f32, p.border_for(theme::CORAL)))
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(9, 6))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(7.0_f32, 4.0_f32);
+                                modal_pill(ui, "ACTION NEEDED", theme::CORAL);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(msg)
+                                            .size(theme::SMALL_TEXT)
+                                            .strong()
+                                            .color(ink),
+                                    )
+                                    .wrap(),
+                                )
+                                .on_hover_text(msg);
+                            });
+                        });
+                    ui.add_space(6.0_f32);
+                }
                 let mut primary_clicked = false;
                 let mut secondary_clicked = false;
                 ui.horizontal(|ui| {
@@ -1469,6 +1507,14 @@ impl App {
                                 };
                                 if let Some(tip) = footer.primary_hover.as_deref() {
                                     resp = resp.on_hover_text(tip);
+                                }
+                                let disabled_tip = if self.busy {
+                                    Some("Please wait for the current operation to finish.")
+                                } else {
+                                    footer.primary_disabled_hover.as_deref()
+                                };
+                                if let Some(disabled_tip) = disabled_tip {
+                                    resp = resp.on_disabled_hover_text(disabled_tip);
                                 }
                                 if resp.clicked() {
                                     primary_clicked = true;

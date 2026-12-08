@@ -369,7 +369,9 @@ struct CachedWorkspace {
     version: u64,
     telemetry: Arc<WorkspaceTelemetry>,
     actor_labels: HashMap<String, String>,
+    actor_models: HashMap<String, String>,
     actor_accounts: HashMap<String, String>,
+    default_model: Option<String>,
     last_invocation_rowid: i64,
     last_max_updated: i64,
     in_flight_ids: Vec<String>,
@@ -1321,9 +1323,12 @@ fn scan_workspace_in_tx(
         }
 
         let actor_labels_changed = heads.actor_labels != prev.actor_labels;
+        let actor_models_changed =
+            heads.actor_models != prev.actor_models || heads.default_model != prev.default_model;
         let actor_accounts_changed = heads.actor_accounts != prev.actor_accounts;
         let meta_changed = heads.works != prev.telemetry.works
             || actor_labels_changed
+            || actor_models_changed
             || actor_accounts_changed
             || heads.openrouter_key_file != prev.telemetry.openrouter_key_file
             || heads.codex_route != prev.telemetry.codex_route
@@ -1408,7 +1413,9 @@ fn scan_workspace_in_tx(
                 version: 0,
                 telemetry,
                 actor_labels: heads.actor_labels,
+                actor_models: heads.actor_models,
                 actor_accounts: heads.actor_accounts,
+                default_model: heads.default_model,
                 last_invocation_rowid,
                 last_max_updated,
                 in_flight_ids,
@@ -1491,7 +1498,9 @@ fn scan_workspace_in_tx(
         version: 0,
         telemetry,
         actor_labels: heads.actor_labels,
+        actor_models: heads.actor_models,
         actor_accounts: heads.actor_accounts,
+        default_model: heads.default_model,
         last_invocation_rowid,
         last_max_updated,
         in_flight_ids,
@@ -2007,6 +2016,7 @@ pub(crate) struct TopBarColabHint {
     pub accelerator_label: Option<String>,
     pub estimated_cu_burned: f64,
     pub live_balance_cu: Option<f64>,
+    pub live_consumption_rate_hourly: Option<f64>,
     pub colab_tok_s: Option<f64>,
 }
 
@@ -2064,6 +2074,7 @@ pub struct OpenRouterFreeQuotaStatus {
 
 #[derive(Clone, Debug)]
 pub struct TrackerRollup {
+    pub scope: TrackerScope,
     pub total: MetricBucket,
     pub first_call_unix: u64,
     pub last_call_unix: u64,
@@ -2918,6 +2929,8 @@ pub fn compute_rollup(
                         if live.balance_compute_units.is_some() {
                             acc.row.verified_remaining_cu = live.balance_compute_units;
                         }
+                    } else if colab_live.is_some_and(|s| !s.connected) {
+                        acc.row.verified_remaining_cu = None;
                     }
                 }
             }
@@ -3074,6 +3087,67 @@ pub fn compute_rollup(
                 RemoteAcceleratorKind::from_variant_and_name(&rt.variant, &rt.accelerator);
             format_remote_accelerator(kind, &rt.accelerator, rt.high_mem, rt.memory_gb)
         });
+        let format_route_accel = |r: &ColabRouteInfo| -> String {
+            let preset = colab_preset_for(&r.accelerator, r.high_mem);
+            let code = preset.map(|p| p.code).unwrap_or(r.accelerator.as_str());
+            let matched_rt = colab_summary.runtimes.iter().find(|rt| {
+                rt.high_mem == r.high_mem && rt.accelerator.eq_ignore_ascii_case(code)
+            });
+            let variant = matched_rt
+                .map(|rt| rt.variant.as_str())
+                .or_else(|| preset.map(|p| p.variant))
+                .unwrap_or("");
+            let kind = RemoteAcceleratorKind::from_variant_and_name(variant, code);
+            let mem = matched_rt
+                .and_then(|rt| rt.memory_gb)
+                .or_else(|| preset.map(|p| p.memory_gb));
+            format_remote_accelerator(kind, code, r.high_mem, mem)
+        };
+        let colab_actively_disconnected = colab_live.is_some_and(|s| !s.connected);
+        let colab_confirmed_idle = colab_live.is_some_and(|s| {
+            s.connected
+                && (s.active_assignments == Some(0)
+                    || s.consumption_rate_hourly.is_some_and(|r| r <= 0.0))
+        });
+        let resolve_live_cu_rate = |route: Option<&ColabRouteInfo>| -> Option<f64> {
+            if colab_actively_disconnected {
+                return None;
+            }
+            colab_summary
+                .live_consumption_rate_hourly
+                .filter(|r| r.is_finite() && *r > 0.0)
+                .or_else(|| {
+                    if colab_confirmed_idle {
+                        return None;
+                    }
+                    if let Some(r) = route {
+                        let code = colab_preset_for(&r.accelerator, r.high_mem)
+                            .map(|p| p.code)
+                            .unwrap_or(r.accelerator.as_str());
+                        colab_summary
+                            .runtimes
+                            .iter()
+                            .find(|rt| {
+                                rt.cu_rate_is_live
+                                    && rt.high_mem == r.high_mem
+                                    && rt.accelerator.eq_ignore_ascii_case(code)
+                                    && rt.cu_rate_per_hour.is_finite()
+                                    && rt.cu_rate_per_hour > 0.0
+                            })
+                            .map(|rt| rt.cu_rate_per_hour)
+                    } else {
+                        colab_summary
+                            .runtimes
+                            .iter()
+                            .find(|rt| {
+                                rt.cu_rate_is_live
+                                    && rt.cu_rate_per_hour.is_finite()
+                                    && rt.cu_rate_per_hour > 0.0
+                            })
+                            .map(|rt| rt.cu_rate_per_hour)
+                    }
+                })
+        };
         match scope {
             TrackerScope::Global => {
                 let local_configured_empty = total.calls == 0
@@ -3093,21 +3167,11 @@ pub fn compute_rollup(
                 let colab_configured_empty = total.calls == 0
                     && !all_workspaces.is_empty()
                     && all_workspaces.iter().all(|w| w.is_colab_cli_configured);
-                let accel_label = runtime_accel_label.or_else(|| {
-                    all_workspaces
-                        .iter()
-                        .find_map(|w| w.colab_route.as_ref())
-                        .map(|r| {
-                            let preset = colab_preset_for(&r.accelerator, r.high_mem);
-                            let kind = RemoteAcceleratorKind::from_variant_and_name(
-                                preset.map(|p| p.variant).unwrap_or(""),
-                                &r.accelerator,
-                            );
-                            let code = preset.map(|p| p.code).unwrap_or(r.accelerator.as_str());
-                            let mem = preset.map(|p| p.memory_gb);
-                            format_remote_accelerator(kind, code, r.high_mem, mem)
-                        })
-                });
+                let active_route = all_workspaces.iter().find_map(|w| w.colab_route.as_ref());
+                let accel_label = active_route
+                    .map(&format_route_accel)
+                    .or(runtime_accel_label);
+                let live_consumption_rate_hourly = resolve_live_cu_rate(active_route);
                 record_topbar_colab_hint(
                     true,
                     TopBarColabHint {
@@ -3118,6 +3182,7 @@ pub fn compute_rollup(
                         accelerator_label: accel_label,
                         estimated_cu_burned: colab_summary.estimated_cu_burned,
                         live_balance_cu: colab_summary.live_balance_cu,
+                        live_consumption_rate_hourly,
                         colab_tok_s,
                     },
                 );
@@ -3139,18 +3204,11 @@ pub fn compute_rollup(
                 );
                 let colab_configured_empty =
                     total.calls == 0 && ws_opt.is_some_and(|w| w.is_colab_cli_configured);
-                let accel_label = runtime_accel_label.or_else(|| {
-                    ws_opt.and_then(|w| w.colab_route.as_ref()).map(|r| {
-                        let preset = colab_preset_for(&r.accelerator, r.high_mem);
-                        let kind = RemoteAcceleratorKind::from_variant_and_name(
-                            preset.map(|p| p.variant).unwrap_or(""),
-                            &r.accelerator,
-                        );
-                        let code = preset.map(|p| p.code).unwrap_or(r.accelerator.as_str());
-                        let mem = preset.map(|p| p.memory_gb);
-                        format_remote_accelerator(kind, code, r.high_mem, mem)
-                    })
-                });
+                let active_route = ws_opt.and_then(|w| w.colab_route.as_ref());
+                let accel_label = active_route
+                    .map(&format_route_accel)
+                    .or(runtime_accel_label);
+                let live_consumption_rate_hourly = resolve_live_cu_rate(active_route);
                 record_topbar_colab_hint(
                     false,
                     TopBarColabHint {
@@ -3161,6 +3219,7 @@ pub fn compute_rollup(
                         accelerator_label: accel_label,
                         estimated_cu_burned: colab_summary.estimated_cu_burned,
                         live_balance_cu: colab_summary.live_balance_cu,
+                        live_consumption_rate_hourly,
                         colab_tok_s,
                     },
                 );
@@ -3172,6 +3231,7 @@ pub fn compute_rollup(
     enriched_calls.reverse();
 
     TrackerRollup {
+        scope: scope.clone(),
         total,
         first_call_unix,
         last_call_unix,
@@ -3630,25 +3690,38 @@ fn compute_actual_colab_usage(
                 .find(|s| s.provider_kind == "google_colab")
         });
 
+    let actively_disconnected = colab_live.is_some_and(|s| !s.connected);
     let live_connected = colab_live.filter(|s| s.connected);
-    let live_account_email = live_connected
-        .and_then(|s| s.email.clone())
-        .or_else(|| persisted_snap.and_then(|s| s.account_identity.clone()));
-    let live_balance_cu = live_connected
-        .and_then(|s| s.balance_compute_units)
-        .or_else(|| persisted_snap.and_then(|s| s.remaining_cu))
-        .or_else(|| latest_receipt_balance.map(|(_, b)| b));
+    let live_account_email = if actively_disconnected {
+        colab_live.and_then(|s| s.email.clone())
+    } else {
+        live_connected
+            .and_then(|s| s.email.clone())
+            .or_else(|| persisted_snap.and_then(|s| s.account_identity.clone()))
+    };
+    let live_balance_cu = if actively_disconnected {
+        None
+    } else {
+        live_connected
+            .and_then(|s| s.balance_compute_units)
+            .or_else(|| persisted_snap.and_then(|s| s.remaining_cu))
+            .or_else(|| latest_receipt_balance.map(|(_, b)| b))
+    };
     let live_consumption_rate_hourly = live_connected.and_then(|s| s.consumption_rate_hourly);
     let live_active_assignments = live_connected.and_then(|s| s.active_assignments);
-    let live_probed_unix = live_connected
-        .map(|s| s.retrieved_unix)
-        .or_else(|| persisted_snap.map(|s| s.retrieved_unix));
+    let live_probed_unix = if actively_disconnected {
+        colab_live.map(|s| s.retrieved_unix)
+    } else {
+        live_connected
+            .map(|s| s.retrieved_unix)
+            .or_else(|| persisted_snap.map(|s| s.retrieved_unix))
+    };
 
     let has_user_plan = cfg.has_explicit_plan();
     let (cfg_label, cfg_monthly, cfg_included_cu) = cfg.effective_plan_details();
     let plan_label = if has_user_plan {
         Some(cfg_label)
-    } else if live_connected.is_some() || persisted_snap.is_some() {
+    } else if live_connected.is_some() || (!actively_disconnected && persisted_snap.is_some()) {
         Some("Google Colab CLI".to_owned())
     } else {
         None

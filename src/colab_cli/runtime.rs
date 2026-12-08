@@ -42,6 +42,44 @@ use std::process::Output;
 
 static COLAB_OP_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static COLAB_BENCHMARK_STORE_LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+static SESSION_HF_TOKEN: OnceLock<std::sync::Mutex<Option<String>>> = OnceLock::new();
+
+/// Store or clear an in-memory Hugging Face token for the current process
+/// (never persisted to disk). Whitespace is trimmed and empty values clear it.
+pub fn set_session_hf_token(token: Option<String>) {
+    let cleaned = token
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let lock = SESSION_HF_TOKEN.get_or_init(|| std::sync::Mutex::new(None));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = cleaned;
+}
+
+/// Return the effective Hugging Face token from the in-memory session store
+/// (set via [`set_session_hf_token`]) or the `HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN`
+/// environment variables.
+pub fn effective_hf_token() -> Option<String> {
+    if let Some(lock) = SESSION_HF_TOKEN.get() {
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tok) = guard.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(tok.to_owned());
+        }
+    }
+    ["HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"]
+        .into_iter()
+        .find_map(|var| {
+            std::env::var(var)
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+}
+
+/// Returns `true` when an in-memory session Hugging Face token or the
+/// `HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN` environment variable is non-empty.
+pub fn has_effective_hf_token() -> bool {
+    effective_hf_token().is_some()
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ColabProgress {
@@ -1453,50 +1491,82 @@ fn stop_local_bridge_process_only() -> bool {
     stopped
 }
 
+fn is_session_already_gone_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    let quoted_session_not_found = lower.match_indices("session '").any(|(idx, _)| {
+        let rest = &lower[idx + "session '".len()..];
+        rest.split_once('\'').is_some_and(|(name, after)| {
+            !name.is_empty()
+                && !name.contains(['\n', '\r'])
+                && (after.starts_with(" not found")
+                    || after.starts_with(" was not found")
+                    || after.starts_with(" is not found"))
+        })
+    });
+    quoted_session_not_found
+        || lower.contains("colab session unavailable")
+        || lower.contains("appears to be lost")
+        || lower.contains("no such session")
+        || lower.contains("session not found")
+        || lower.contains("already stopped")
+        || lower.contains("already terminated")
+        || lower.contains("no active session")
+        || lower.contains("assignment not found")
+        || lower.contains("not in store")
+}
+
 fn stop_colab_session_locked(stop_remote_vm: bool) -> Result<ColabStopOutcome, String> {
     let Some(mut state) = load_colab_state() else {
         remove_colab_state();
         remove_server_key();
         if stop_remote_vm {
             if let Some(config_path) = super::sessions_config_path().filter(|p| p.exists()) {
+                fn is_active_managed(s: &ColabSessionEntry) -> bool {
+                    if s.is_orphan || s.name.trim().is_empty() {
+                        return false;
+                    }
+                    if let Some(status) = &s.status {
+                        let lower = status.trim().to_ascii_lowercase();
+                        if lower.contains("stop")
+                            || lower.contains("term")
+                            || lower.contains("dead")
+                            || lower.contains("expired")
+                        {
+                            return false;
+                        }
+                    }
+                    true
+                }
                 let mut active_auth = ColabAuthMode::OAuth2;
                 let sessions_res = match cli_bridge::list_sessions(
                     None,
                     ColabAuthMode::OAuth2,
                     Some(&config_path),
                 ) {
-                    Ok(list) => Ok(list),
-                    Err(oauth_err) => match cli_bridge::list_sessions(
+                    Ok(list) if list.iter().any(is_active_managed) => Ok(list),
+                    oauth_res => match cli_bridge::list_sessions(
                         None,
                         ColabAuthMode::Adc,
                         Some(&config_path),
                     ) {
-                        Ok(list) => {
+                        Ok(list) if list.iter().any(is_active_managed) => {
                             active_auth = ColabAuthMode::Adc;
                             Ok(list)
                         }
-                        Err(_) => Err(oauth_err),
+                        Ok(adc_list) => match oauth_res {
+                            Ok(oauth_list) => Ok(oauth_list),
+                            Err(_) => {
+                                active_auth = ColabAuthMode::Adc;
+                                Ok(adc_list)
+                            }
+                        },
+                        Err(_) => oauth_res,
                     },
                 };
                 if let Ok(sessions) = sessions_res {
                     let active_managed: Vec<ColabSessionEntry> = sessions
                         .into_iter()
-                        .filter(|s| {
-                            if s.is_orphan || s.name.trim().is_empty() {
-                                return false;
-                            }
-                            if let Some(status) = &s.status {
-                                let lower = status.trim().to_ascii_lowercase();
-                                if lower.contains("stop")
-                                    || lower.contains("term")
-                                    || lower.contains("dead")
-                                    || lower.contains("expired")
-                                {
-                                    return false;
-                                }
-                            }
-                            true
-                        })
+                        .filter(is_active_managed)
                         .collect();
                     if !active_managed.is_empty() {
                         let mut stopped_names = Vec::new();
@@ -1509,6 +1579,9 @@ fn stop_colab_session_locked(stop_remote_vm: bool) -> Result<ColabStopOutcome, S
                                 &entry.name,
                             ) {
                                 Ok(_) => stopped_names.push(entry.name.clone()),
+                                Err(err) if is_session_already_gone_error(&err) => {
+                                    stopped_names.push(entry.name.clone());
+                                }
                                 Err(err) => failures.push(format!("'{}': {err}", entry.name)),
                             }
                         }
@@ -1570,6 +1643,18 @@ fn stop_colab_session_locked(stop_remote_vm: bool) -> Result<ColabStopOutcome, S
                     ),
                 })
             }
+            Err(err) if is_session_already_gone_error(&err) => {
+                remove_colab_state();
+                Ok(ColabStopOutcome {
+                    stopped: stopped_bridge,
+                    remote_vm_stopped: true,
+                    message: format!(
+                        "Stopped local Colab bridge{}; remote Colab session '{}' was already stopped or expired.",
+                        if stopped_bridge { "" } else { " (already exited)" },
+                        state.colab_session_name
+                    ),
+                })
+            }
             Err(err) => {
                 state.bridge_pid = 0;
                 state.status = "stop_failed".into();
@@ -1608,15 +1693,18 @@ pub fn stop_colab_session(stop_remote_vm: bool) -> Result<String, String> {
     stop_colab_session_detailed(stop_remote_vm).map(|outcome| outcome.message)
 }
 
-/// Update `auto_stop_on_exit` in the live `session.json` if a managed Colab session
-/// is active, while holding the cross-process lock.
+/// Update `auto_stop_on_exit` in `session.json` if a managed Colab session
+/// owned by the current process exists, while holding the cross-process lock.
 pub fn update_live_auto_stop_on_exit(auto_stop_on_exit: bool) {
     let Ok(_lock) = CrossProcessLock::acquire_blocking(Some(Duration::from_secs(5))) else {
         return;
     };
-    let Some(mut state) = load_live_colab_state() else {
+    let Some(mut state) = load_colab_state() else {
         return;
     };
+    if state.owner_pid != Some(std::process::id()) {
+        return;
+    }
     if state.auto_stop_on_exit != auto_stop_on_exit {
         state.auto_stop_on_exit = auto_stop_on_exit;
         let _ = save_colab_state(&state);
@@ -1773,8 +1861,9 @@ fn session_matches_request(
     entry: &ColabSessionEntry,
     accelerator: ColabAccelerator,
     high_mem: bool,
+    allow_orphan: bool,
 ) -> bool {
-    if entry.is_orphan {
+    if entry.is_orphan && !allow_orphan {
         return false;
     }
     if let Some(status) = &entry.status {
@@ -1813,8 +1902,33 @@ fn session_matches_request(
     let req_hw = norm_hw(accelerator.colab_name());
     let hw_ok = if accelerator.is_cpu() {
         entry_hw.is_empty() || entry_hw == "CPU" || entry_hw == "NONE" || entry_hw == "DEFAULT"
+    } else if entry_hw.is_empty() {
+        false
+    } else if entry_hw == req_hw {
+        true
     } else {
-        !entry_hw.is_empty() && (entry_hw == req_hw || entry_hw.contains(&req_hw))
+        let upper_raw = entry.hardware.trim().to_ascii_uppercase();
+        let tokens: Vec<&str> = upper_raw
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let token_exact = tokens.iter().any(|&tok| tok == req_hw.as_str())
+            || tokens
+                .windows(2)
+                .any(|pair| format!("{}{}", pair[0], pair[1]) == req_hw);
+        let suffix_ok = entry_hw.strip_suffix(&req_hw).is_some_and(|prefix| {
+            prefix
+                .as_bytes()
+                .last()
+                .is_none_or(|b| !b.is_ascii_digit())
+        });
+        let prefix_ok = entry_hw.strip_prefix(&req_hw).is_some_and(|suffix| {
+            suffix
+                .as_bytes()
+                .first()
+                .is_none_or(|b| !b.is_ascii_digit())
+        });
+        token_exact || suffix_ok || prefix_ok
     };
     if !hw_ok {
         return false;
@@ -1831,19 +1945,154 @@ fn session_matches_request(
     true
 }
 
+fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let prefix_bytes = prefix.as_bytes();
+    let s_bytes = s.as_bytes();
+    if s_bytes.len() >= prefix_bytes.len()
+        && s_bytes[..prefix_bytes.len()].eq_ignore_ascii_case(prefix_bytes)
+    {
+        Some(&s[prefix_bytes.len()..])
+    } else {
+        None
+    }
+}
+
+fn looks_like_hf_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    [
+        "https://huggingface.co/",
+        "http://huggingface.co/",
+        "https://www.huggingface.co/",
+        "http://www.huggingface.co/",
+        "huggingface.co/",
+        "www.huggingface.co/",
+        "https://hf.co/",
+        "http://hf.co/",
+        "hf.co/",
+        "hf://",
+    ]
+    .iter()
+    .any(|prefix| strip_ascii_prefix_ci(trimmed, prefix).is_some())
+}
+
+fn normalize_hf_repo_input(raw: &str) -> (String, Option<String>) {
+    let mut s = raw.trim();
+    let mut had_hf_prefix = false;
+    for prefix in [
+        "https://huggingface.co/",
+        "http://huggingface.co/",
+        "https://www.huggingface.co/",
+        "http://www.huggingface.co/",
+        "huggingface.co/",
+        "www.huggingface.co/",
+        "https://hf.co/",
+        "http://hf.co/",
+        "hf.co/",
+        "hf://",
+        "hf/",
+    ] {
+        if let Some(rest) = strip_ascii_prefix_ci(s, prefix) {
+            s = rest.trim_start_matches('/');
+            had_hf_prefix = true;
+            break;
+        }
+    }
+    if !had_hf_prefix && !s.contains('/') {
+        return (s.to_owned(), None);
+    }
+    let (repo, quant) = parse_hf_selector_quant(s);
+    (repo.to_owned(), quant.map(ToOwned::to_owned))
+}
+
+fn quant_matches(requested: &str, actual: &str) -> bool {
+    let norm = |s: &str| s.trim().to_ascii_uppercase().replace('-', "_");
+    let r = norm(requested);
+    let a = norm(actual);
+    !r.is_empty() && r == a
+}
+
+fn quant_token_in_filename(filename: &str, req_q: &str) -> bool {
+    let norm_q = req_q.trim().to_ascii_uppercase().replace('-', "_");
+    if norm_q.is_empty() {
+        return false;
+    }
+    let norm_f = filename.to_ascii_uppercase().replace('-', "_");
+    let q_len = norm_q.len();
+
+    norm_f.match_indices(&norm_q).any(|(start, _)| {
+        let end = start + q_len;
+
+        if let Some(prev) = filename.get(..start).and_then(|s| s.chars().next_back()) {
+            if prev.is_alphanumeric() {
+                return false;
+            }
+            if !norm_q.starts_with("UD_") && norm_f[..start].ends_with("UD_") {
+                let ud_prefix = &norm_f[..start - 3];
+                if ud_prefix
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !c.is_alphanumeric())
+                {
+                    return false;
+                }
+            }
+        }
+
+        if let Some(next) = filename.get(end..).and_then(|s| s.chars().next()) {
+            if next.is_alphanumeric() || next == '_' {
+                return false;
+            }
+            if next == '-' {
+                let tail = &norm_f[end + 1..];
+                let next_seg = tail
+                    .split(|c: char| !c.is_alphanumeric())
+                    .next()
+                    .unwrap_or("");
+                if matches!(
+                    next_seg,
+                    "S" | "M" | "L" | "XS" | "XL" | "XXS" | "NL" | "K" | "MOE" | "0" | "1" | "4"
+                        | "8"
+                ) {
+                    return false;
+                }
+            }
+        }
+
+        true
+    })
+}
+
+fn state_matches_requested_quant(state: &ManagedColabState, req_q: &str) -> bool {
+    if let Some(state_q) = normalize_hf_repo_input(&state.model_id).1 {
+        return quant_matches(req_q, &state_q);
+    }
+    state
+        .hf_file
+        .as_deref()
+        .is_some_and(|sf| quant_token_in_filename(sf, req_q))
+}
+
 fn find_matching_preset(
     model_id: &str,
     hf_repo: Option<&str>,
 ) -> Option<ColabPresetModel> {
     let presets = curated_tpu_vllm_models();
     let trimmed_id = model_id.trim();
-    let trimmed_repo = hf_repo.map(str::trim).filter(|s| !s.is_empty());
+    let (norm_id, _) = normalize_hf_repo_input(trimmed_id);
+    let norm_repo = hf_repo
+        .map(normalize_hf_repo_input)
+        .map(|(r, _)| r)
+        .filter(|s| !s.is_empty());
     presets.into_iter().find(|p| {
-        (!trimmed_id.is_empty()
-            && (p.model_id.eq_ignore_ascii_case(trimmed_id)
-                || p.hf_repo.eq_ignore_ascii_case(trimmed_id)
-                || p.display_name.eq_ignore_ascii_case(trimmed_id)))
-            || trimmed_repo.is_some_and(|r| p.hf_repo.eq_ignore_ascii_case(r))
+        if let Some(ref repo) = norm_repo {
+            p.hf_repo.eq_ignore_ascii_case(repo)
+        } else {
+            !trimmed_id.is_empty()
+                && (p.model_id.eq_ignore_ascii_case(trimmed_id)
+                    || p.hf_repo.eq_ignore_ascii_case(trimmed_id)
+                    || p.hf_repo.eq_ignore_ascii_case(&norm_id)
+                    || p.display_name.eq_ignore_ascii_case(trimmed_id))
+        }
     })
 }
 
@@ -1860,15 +2109,42 @@ fn strip_ollama_prefix(raw: &str) -> (&str, bool) {
     }
 }
 
+fn is_non_ollama_hf_repo(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || strip_ollama_prefix(trimmed).1 {
+        return false;
+    }
+    let (norm_repo, _) = normalize_hf_repo_input(trimmed);
+    validate_hf_repo(&norm_repo).is_ok()
+}
+
+fn request_has_ollama_hint(
+    model_id: &str,
+    explicit_repo: Option<&str>,
+    explicit_file: Option<&str>,
+) -> bool {
+    if strip_ollama_prefix(model_id).1 || explicit_repo.is_some_and(|r| strip_ollama_prefix(r).1) {
+        return true;
+    }
+    if explicit_file.is_some() || explicit_repo.is_some_and(is_non_ollama_hf_repo) {
+        return false;
+    }
+    super::accelerators::looks_like_ollama_tag(model_id)
+        || explicit_repo.is_some_and(super::accelerators::looks_like_ollama_tag)
+}
+
 fn ollama_model_id_matches(served: &str, expected: &str) -> bool {
-    if served == expected {
+    if served.eq_ignore_ascii_case(expected) {
         return true;
     }
-    if !expected.contains(':') && served == format!("{expected}:latest") {
+    if !expected.contains(':') && served.eq_ignore_ascii_case(&format!("{expected}:latest")) {
         return true;
     }
-    if let Some(base) = expected.strip_suffix(":latest") {
-        if served == base {
+    if expected.len() >= 7
+        && expected.as_bytes()[expected.len() - 7..].eq_ignore_ascii_case(b":latest")
+    {
+        let base = &expected[..expected.len() - 7];
+        if served.eq_ignore_ascii_case(base) {
             return true;
         }
     }
@@ -1914,14 +2190,19 @@ fn compute_colab_ctx_and_slots(
     preset: Option<&ColabPresetModel>,
 ) -> (u32, u32) {
     let synthetic_hw = accelerator.synthetic_hardware_profile(high_mem);
-    let effective_mem_gb = if accelerator.is_cpu() {
+    let uses_host_ram = accelerator.is_cpu()
+        || (matches!(
+            engine,
+            ColabServingEngine::LlamaServer | ColabServingEngine::Ollama
+        ) && accelerator.is_tpu());
+    let effective_mem_gb = if uses_host_ram {
         accelerator.system_ram_gb(high_mem)
     } else {
         accelerator.accelerator_memory_gb(high_mem)
     };
 
     // Enable >= 2 parallel slots when memory >= 16 GB so 2 personas run cleanly in parallel.
-    let mut parallel_slots: u32 = if effective_mem_gb >= 64.0 {
+    let mut parallel_slots: u32 = if effective_mem_gb >= 64.0 && !uses_host_ram {
         4
     } else if effective_mem_gb >= 16.0 {
         2
@@ -1931,68 +2212,118 @@ fn compute_colab_ctx_and_slots(
 
     if let Some(spec) = local_spec {
         let est = synthetic_hw.estimate_spec(spec);
-        let max_model_ctx = spec.context_length.clamp(8_192, 65_536);
-        let desired_per_slot = est.recommended_ctx_size.clamp(8_192, max_model_ctx);
+        let max_model_ctx = spec.context_length.clamp(2_048, 65_536);
+        let min_desired = 16_384u32.min(max_model_ctx);
+        let desired_per_slot = est.recommended_ctx_size.clamp(min_desired, max_model_ctx);
 
-        if engine == ColabServingEngine::LlamaServer && !accelerator.is_cpu() {
+        if engine == ColabServingEngine::LlamaServer {
             let weights_gb = spec.size_gb();
-            let usable_gb = (effective_mem_gb * 0.88 - weights_gb * 1.10 - 0.6).max(0.5);
+            let headroom_ratio = if uses_host_ram { 0.72 } else { 0.88 };
+            let usable_gb = (effective_mem_gb * headroom_ratio - weights_gb * 1.10 - 0.6).max(0.5);
             let f16_bpt = if spec.kv_bytes_per_token_f16 > 0 {
                 f64::from(spec.kv_bytes_per_token_f16)
             } else {
                 (28_000.0 + spec.total_params_b.max(0.5).sqrt() * 38_000.0)
                     .clamp(28_672.0, 360_000.0)
             };
-            // Remote llama-server runs q8_0 KV cache on GPU.
+            // Remote llama-server runs q8_0 KV cache (on GPU and CPU).
             let q8_bpt = f16_bpt * (34.0 / 64.0);
             let max_tokens = ((usable_gb * 1_073_741_824.0) / q8_bpt.max(1024.0)) as u64;
-            let max_rounded = (((max_tokens / 4096) * 4096).min(131_072)) as u32;
+            let pool_cap = if uses_host_ram { 65_536 } else { 131_072 };
+            let max_rounded = (((max_tokens / 4096) * 4096).min(pool_cap)) as u32;
+            let min_slot_ctx = 8_192u32.min(max_model_ctx);
 
             if parallel_slots >= 2 {
                 let desired_pool = desired_per_slot
                     .saturating_mul(parallel_slots)
-                    .min(65_536);
+                    .min(pool_cap as u32);
                 let pool = desired_pool.min(max_rounded);
-                if pool >= 8_192u32.saturating_mul(parallel_slots) {
+                if pool >= min_desired.saturating_mul(parallel_slots) {
                     return (pool, parallel_slots);
                 }
-                if parallel_slots > 2 && max_rounded >= 16_384 {
-                    let pool2 = desired_per_slot.saturating_mul(2).min(max_rounded).min(65_536);
-                    if pool2 >= 16_384 {
+                if parallel_slots > 2 && max_rounded >= min_desired.saturating_mul(2) {
+                    let pool2 = desired_per_slot
+                        .saturating_mul(2)
+                        .min(max_rounded)
+                        .min(65_536);
+                    if pool2 >= min_desired.saturating_mul(2) {
                         return (pool2, 2);
                     }
+                }
+                if pool >= min_slot_ctx.saturating_mul(parallel_slots) {
+                    return (pool, parallel_slots);
                 }
                 parallel_slots = 1;
             }
             let single_ctx = desired_per_slot
-                .min(max_rounded.max(8_192))
-                .clamp(4_096, 65_536);
+                .min(max_rounded.max(min_slot_ctx))
+                .clamp(2_048, max_model_ctx);
             return (single_ctx, parallel_slots);
         }
 
-        let ctx_size = desired_per_slot.clamp(8_192, 32_768);
+        let mut ctx_size = desired_per_slot.clamp(min_desired, 32_768u32.min(max_model_ctx));
+        if engine == ColabServingEngine::Ollama && parallel_slots > 1 {
+            let per_slot = (ctx_size / parallel_slots).max(2_048);
+            let rounded = (per_slot / 4_096) * 4_096;
+            ctx_size = rounded
+                .max(8_192u32.min(max_model_ctx))
+                .min(32_768u32.min(max_model_ctx));
+        }
         return (ctx_size, parallel_slots);
     }
 
     // Non-GGUF / vLLM / vLLM-TPU / Ollama defaults scaled to accelerator memory.
-    let ctx_size = if engine == ColabServingEngine::VllmTpu {
-        let model_size = preset.map_or(8.0, |p| p.size_gb);
+    // Persona Studio active work prompts reach ~25K-35K tokens, so size vLLM-TPU
+    // generously within HBM (e.g. TPU v5e-1 16GB has ~50.9K KV tokens for 4B BF16)
+    // and serialize TPU grammar batches (`max_num_seqs=1`) to avoid vLLM-TPU's
+    // concurrent XGrammar bitmask rejection bug.
+    let model_size = preset.map_or(8.0, |p| p.size_gb);
+    if engine == ColabServingEngine::VllmTpu {
+        parallel_slots = 1;
+    }
+    let mut ctx_size: u32 = if engine == ColabServingEngine::VllmTpu {
         if effective_mem_gb >= 30.0 {
-            16_384
-        } else if model_size >= 8.0 {
-            8_192
+            if model_size <= 16.5 {
+                65_536
+            } else {
+                32_768
+            }
+        } else if effective_mem_gb >= 15.0 {
+            if model_size <= 9.0 {
+                40_960
+            } else {
+                24_576
+            }
         } else {
             16_384
         }
     } else if effective_mem_gb >= 64.0 {
+        if model_size <= 25.0 {
+            65_536
+        } else {
+            32_768
+        }
+    } else if effective_mem_gb >= 36.0 {
         32_768
-    } else if effective_mem_gb >= 24.0 {
-        16_384
-    } else if effective_mem_gb >= 16.0 {
+    } else if effective_mem_gb >= 20.0 {
+        24_576
+    } else if effective_mem_gb >= 15.0 {
         16_384
     } else {
         8_192
     };
+
+    // Ollama multiplies OLLAMA_NUM_PARALLEL * OLLAMA_CONTEXT_LENGTH for KV allocation;
+    // scale and cap per-slot context conservatively so parallel slots never explode KV RAM.
+    if engine == ColabServingEngine::Ollama {
+        if parallel_slots > 1 {
+            let per_slot = (ctx_size / parallel_slots).max(8_192);
+            let rounded = (per_slot / 4_096) * 4_096;
+            ctx_size = rounded.max(8_192).min(32_768);
+        } else {
+            ctx_size = ctx_size.min(32_768);
+        }
+    }
 
     (ctx_size, parallel_slots)
 }
@@ -2017,18 +2348,64 @@ async fn resolve_colab_launch<F: FnMut(ColabProgress)>(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let curated_gguf = find_curated_model(trimmed_model_id)
-        .or_else(|| explicit_repo.and_then(find_curated_model));
-    let preset_match = find_matching_preset(trimmed_model_id, explicit_repo);
+    let is_ollama_hint = request_has_ollama_hint(trimmed_model_id, explicit_repo, explicit_file);
+
+    let (norm_model_repo, model_requested_quant) = normalize_hf_repo_input(trimmed_model_id);
+    let norm_explicit = explicit_repo.map(normalize_hf_repo_input);
+    let norm_explicit_repo = norm_explicit
+        .as_ref()
+        .map(|(r, _)| r.as_str())
+        .filter(|s| !s.is_empty());
+    let explicit_requested_quant = norm_explicit.as_ref().and_then(|(_, q)| q.as_deref());
+    let requested_quant = explicit_requested_quant.or(model_requested_quant.as_deref());
+
+    let curated_gguf = if is_ollama_hint {
+        None
+    } else {
+        let candidate = if let Some(exp_repo) = norm_explicit_repo {
+            find_curated_model(exp_repo)
+                .or_else(|| find_curated_model(trimmed_model_id))
+                .filter(|c| c.hf_repo.eq_ignore_ascii_case(exp_repo))
+        } else {
+            find_curated_model(trimmed_model_id).or_else(|| {
+                (!norm_model_repo.is_empty() && norm_model_repo != trimmed_model_id)
+                    .then(|| find_curated_model(&norm_model_repo))
+                    .flatten()
+            })
+        };
+        candidate.filter(|c| {
+            requested_quant.is_none_or(|q| quant_matches(q, &c.quant))
+                && explicit_file.is_none_or(|f| c.hf_file.eq_ignore_ascii_case(f))
+        })
+    };
+    let preset_match = if is_ollama_hint {
+        None
+    } else {
+        find_matching_preset(trimmed_model_id, norm_explicit_repo)
+    };
 
     let has_gguf_hint = explicit_file.is_some_and(|f| f.to_ascii_lowercase().ends_with(".gguf"))
         || curated_gguf.is_some()
-        || trimmed_model_id.to_ascii_lowercase().contains("gguf")
-        || explicit_repo.is_some_and(|r| r.to_ascii_lowercase().contains("gguf"));
+        || super::accelerators::looks_like_gguf_selector(trimmed_model_id)
+        || explicit_repo.is_some_and(super::accelerators::looks_like_gguf_selector);
+
+    let engine_probe_id = if is_ollama_hint {
+        if super::accelerators::looks_like_ollama_tag(trimmed_model_id) {
+            trimmed_model_id
+        } else {
+            explicit_repo.unwrap_or(trimmed_model_id)
+        }
+    } else if super::accelerators::looks_like_ollama_tag(trimmed_model_id) {
+        explicit_repo.unwrap_or("")
+    } else {
+        trimmed_model_id
+    };
 
     let resolved_engine = if req.engine == ColabServingEngine::Auto {
-        if req.accelerator.is_tpu() {
-            ColabServingEngine::Auto.resolve(req.accelerator, has_gguf_hint, trimmed_model_id)
+        if is_ollama_hint {
+            ColabServingEngine::Ollama
+        } else if req.accelerator.is_tpu() {
+            ColabServingEngine::Auto.resolve(req.accelerator, has_gguf_hint, engine_probe_id)
         } else if let Some(preset) = preset_match.as_ref().filter(|_| {
             explicit_file.is_none() && curated_gguf.is_none() && !has_gguf_hint
         }) {
@@ -2036,7 +2413,7 @@ async fn resolve_colab_launch<F: FnMut(ColabProgress)>(
                 .recommended_engine
                 .resolve(req.accelerator, preset.hf_file.is_some(), &preset.model_id)
         } else {
-            ColabServingEngine::Auto.resolve(req.accelerator, has_gguf_hint, trimmed_model_id)
+            ColabServingEngine::Auto.resolve(req.accelerator, has_gguf_hint, engine_probe_id)
         }
     } else {
         if !req.engine.supports_accelerator(req.accelerator) {
@@ -2047,34 +2424,55 @@ async fn resolve_colab_launch<F: FnMut(ColabProgress)>(
             ));
         }
         req.engine
-            .resolve(req.accelerator, has_gguf_hint, trimmed_model_id)
+            .resolve(req.accelerator, has_gguf_hint, engine_probe_id)
     };
 
     match resolved_engine {
         ColabServingEngine::LlamaServer => {
-            let resolved_spec: LocalModelSpec = if let (Some(repo), Some(file)) =
-                (explicit_repo, explicit_file)
-            {
-                validate_hf_repo(repo)?;
+            let mut matched_curated_via_model_id = false;
+            let resolved_spec: LocalModelSpec = if let Some(file) = explicit_file {
                 validate_hf_file(file)?;
+                let repo_owned = if let Some(repo) = norm_explicit_repo {
+                    validate_hf_repo(repo)?;
+                    repo.to_owned()
+                } else if !norm_model_repo.is_empty() {
+                    if let Err(err) = validate_hf_repo(&norm_model_repo) {
+                        if let Some(cur) = find_curated_model(trimmed_model_id) {
+                            cur.hf_repo
+                        } else {
+                            return Err(err);
+                        }
+                    } else {
+                        norm_model_repo.clone()
+                    }
+                } else {
+                    return Err(format!(
+                        "Explicit GGUF file '{file}' requires a Hugging Face repository (--hf-repo or owner/repo in --model)."
+                    ));
+                };
                 if let Some(cur) = curated_gguf.filter(|c| {
-                    c.hf_repo.eq_ignore_ascii_case(repo) && c.hf_file.eq_ignore_ascii_case(file)
+                    c.hf_repo.eq_ignore_ascii_case(&repo_owned)
+                        && c.hf_file.eq_ignore_ascii_case(file)
                 }) {
+                    matched_curated_via_model_id = !trimmed_model_id.is_empty()
+                        && find_curated_model(trimmed_model_id).is_some();
                     cur
                 } else {
+                    let custom_id = (!trimmed_model_id.is_empty()
+                        && !looks_like_hf_url(trimmed_model_id))
+                    .then_some(trimmed_model_id);
                     LocalModelSpec::custom_hf(
-                        (!trimmed_model_id.is_empty()).then_some(trimmed_model_id),
-                        repo,
+                        custom_id,
+                        &repo_owned,
                         file,
                         "Google Colab custom GGUF model",
                     )
                 }
-            } else if let Some(cur) = curated_gguf.filter(|c| {
-                explicit_repo.is_none_or(|r| c.hf_repo.eq_ignore_ascii_case(r))
-                    && explicit_file.is_none_or(|f| c.hf_file.eq_ignore_ascii_case(f))
-            }) {
+            } else if let Some(cur) = curated_gguf {
+                matched_curated_via_model_id =
+                    !trimmed_model_id.is_empty() && find_curated_model(trimmed_model_id).is_some();
                 cur
-            } else if trimmed_model_id.is_empty() && explicit_repo.is_none() {
+            } else if trimmed_model_id.is_empty() && norm_explicit_repo.is_none() {
                 let ranked = rank_models_for_colab(req.accelerator, high_mem, &[]);
                 ranked
                     .into_iter()
@@ -2087,15 +2485,11 @@ async fn resolve_colab_launch<F: FnMut(ColabProgress)>(
                         )
                     })?
             } else {
-                let selector = explicit_repo.unwrap_or(trimmed_model_id);
-                let (repo_candidate, mut requested_quant) = parse_hf_selector_quant(selector);
-                if requested_quant.is_none() && explicit_repo.is_some() && !trimmed_model_id.is_empty()
-                {
-                    requested_quant = parse_hf_selector_quant(trimmed_model_id).1;
-                }
+                let raw_selector = explicit_repo.unwrap_or(trimmed_model_id);
+                let repo_candidate = norm_explicit_repo.unwrap_or(norm_model_repo.as_str());
                 validate_hf_repo(repo_candidate).map_err(|e| {
                     format!(
-                        "Could not resolve GGUF model '{selector}' in curated catalog or Hugging Face ({e})."
+                        "Could not resolve GGUF model '{raw_selector}' in curated catalog or Hugging Face ({e})."
                     )
                 })?;
                 emit_progress(
@@ -2108,13 +2502,26 @@ async fn resolve_colab_launch<F: FnMut(ColabProgress)>(
                 let specs = inspect_huggingface_repo(repo_candidate).await?;
                 check_cancelled(cancel, "resolving Hugging Face GGUF model")?;
                 select_repo_quant(&specs, requested_quant).ok_or_else(|| {
-                    format!(
-                        "No matching GGUF file found in Hugging Face repository '{repo_candidate}'. Pass --hf-file or choose --engine vllm for safetensors repositories."
-                    )
+                    if let Some(q) = requested_quant {
+                        format!(
+                            "No matching GGUF file for quantization '{q}' found in Hugging Face repository '{repo_candidate}'. Pass --hf-file or omit :{q} to use the recommended quantization."
+                        )
+                    } else {
+                        format!(
+                            "No matching GGUF file found in Hugging Face repository '{repo_candidate}'. Pass --hf-file or choose --engine vllm for safetensors repositories."
+                        )
+                    }
                 })?
             };
 
-            let model_id = resolved_spec.model_id.clone();
+            let model_id = if trimmed_model_id.is_empty()
+                || matched_curated_via_model_id
+                || looks_like_hf_url(trimmed_model_id)
+            {
+                resolved_spec.model_id.clone()
+            } else {
+                trimmed_model_id.to_owned()
+            };
             let (ctx_size, parallel_slots) = compute_colab_ctx_and_slots(
                 req.accelerator,
                 high_mem,
@@ -2136,25 +2543,51 @@ async fn resolve_colab_launch<F: FnMut(ColabProgress)>(
         }
 
         ColabServingEngine::Vllm | ColabServingEngine::VllmTpu => {
+            if let Some(f) = explicit_file {
+                validate_hf_file(f)?;
+            }
             let (model_id, hf_repo, hf_file, chosen_preset) = if let Some(preset) = preset_match {
-                let id = if trimmed_model_id.is_empty() {
-                    preset.model_id.clone()
+                if let Some(exp_repo) = norm_explicit_repo {
+                    if !preset.hf_repo.eq_ignore_ascii_case(exp_repo) {
+                        validate_hf_repo(exp_repo)?;
+                        let id =
+                            if trimmed_model_id.is_empty() || looks_like_hf_url(trimmed_model_id) {
+                                exp_repo.to_owned()
+                            } else {
+                                trimmed_model_id.to_owned()
+                            };
+                        (
+                            id,
+                            exp_repo.to_owned(),
+                            explicit_file.map(ToOwned::to_owned),
+                            None,
+                        )
+                    } else {
+                        let id =
+                            if trimmed_model_id.is_empty() || looks_like_hf_url(trimmed_model_id) {
+                                preset.model_id.clone()
+                            } else {
+                                trimmed_model_id.to_owned()
+                            };
+                        let file = explicit_file
+                            .map(ToOwned::to_owned)
+                            .or_else(|| preset.hf_file.clone());
+                        (id, preset.hf_repo.clone(), file, Some(preset))
+                    }
                 } else {
-                    trimmed_model_id.to_owned()
-                };
-                let repo = explicit_repo
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| preset.hf_repo.clone());
-                let file = explicit_file
-                    .map(ToOwned::to_owned)
-                    .or_else(|| preset.hf_file.clone());
-                (id, repo, file, Some(preset))
-            } else if let Some(repo) = explicit_repo {
-                validate_hf_repo(repo)?;
-                if let Some(f) = explicit_file {
-                    validate_hf_file(f)?;
+                    let id = if trimmed_model_id.is_empty() || looks_like_hf_url(trimmed_model_id) {
+                        preset.model_id.clone()
+                    } else {
+                        trimmed_model_id.to_owned()
+                    };
+                    let file = explicit_file
+                        .map(ToOwned::to_owned)
+                        .or_else(|| preset.hf_file.clone());
+                    (id, preset.hf_repo.clone(), file, Some(preset))
                 }
-                let id = if trimmed_model_id.is_empty() {
+            } else if let Some(repo) = norm_explicit_repo {
+                validate_hf_repo(repo)?;
+                let id = if trimmed_model_id.is_empty() || looks_like_hf_url(trimmed_model_id) {
                     repo.to_owned()
                 } else {
                     trimmed_model_id.to_owned()
@@ -2166,28 +2599,33 @@ async fn resolve_colab_launch<F: FnMut(ColabProgress)>(
                     None,
                 )
             } else if !trimmed_model_id.is_empty() {
-                let (repo_part, _) = parse_hf_selector_quant(trimmed_model_id);
-                validate_hf_repo(repo_part).map_err(|_| {
+                validate_hf_repo(&norm_model_repo).map_err(|_| {
                     format!(
                         "{} requires a Hugging Face model repository (owner/repo) or a curated Colab preset; got '{trimmed_model_id}'.",
                         resolved_engine.label()
                     )
                 })?;
+                let id = if looks_like_hf_url(trimmed_model_id) {
+                    norm_model_repo.clone()
+                } else {
+                    trimmed_model_id.to_owned()
+                };
                 (
-                    trimmed_model_id.to_owned(),
-                    repo_part.to_owned(),
+                    id,
+                    norm_model_repo,
                     explicit_file.map(ToOwned::to_owned),
                     None,
                 )
             } else {
-                let preset = default_preset_for_accelerator(req.accelerator, high_mem, resolved_engine)
-                    .ok_or_else(|| {
-                        format!(
-                            "No default {} preset available for {}. Specify --model / --hf-repo.",
-                            resolved_engine.label(),
-                            req.accelerator.display_label(high_mem)
-                        )
-                    })?;
+                let preset =
+                    default_preset_for_accelerator(req.accelerator, high_mem, resolved_engine)
+                        .ok_or_else(|| {
+                            format!(
+                                "No default {} preset available for {}. Specify --model / --hf-repo.",
+                                resolved_engine.label(),
+                                req.accelerator.display_label(high_mem)
+                            )
+                        })?;
                 (
                     preset.model_id.clone(),
                     preset.hf_repo.clone(),
@@ -2195,6 +2633,17 @@ async fn resolve_colab_launch<F: FnMut(ColabProgress)>(
                     Some(preset),
                 )
             };
+
+            if super::accelerators::model_looks_fp8(
+                &hf_repo,
+                chosen_preset.as_ref().map(|p| p.quant.as_str()),
+            ) && !req.accelerator.supports_fp8()
+            {
+                return Err(format!(
+                    "Model '{hf_repo}' uses FP8 quantization, which is not supported on Google Colab {}. Choose a BF16 or GGUF model (via llama-server), or switch to an FP8-capable accelerator (L4, G4, A100, H100, or Cloud TPU).",
+                    req.accelerator.display_label(high_mem)
+                ));
+            }
 
             let (ctx_size, parallel_slots) = compute_colab_ctx_and_slots(
                 req.accelerator,
@@ -2597,7 +3046,9 @@ fn spawn_kernel_proxy(
         .arg("--remote-key-file")
         .arg(remote_server::REMOTE_KEY_FILE)
         .arg("--max-kernels")
-        .arg(max_kernels.max(1).to_string())
+        .arg(max_kernels.max(2).to_string())
+        .arg("--idle-timeout")
+        .arg("900")
         .arg("--colab-bin")
         .arg(colab_bin)
         .env("PYTHONUNBUFFERED", "1")
@@ -2683,26 +3134,69 @@ pub fn managed_state_matches_request(state: &ManagedColabState, req: &ColabStart
     if req.engine != ColabServingEngine::Auto && state.engine != req.engine {
         return false;
     }
+
     let req_model = req.model_id.trim();
-    let (stripped_model, had_ollama_prefix) = strip_ollama_prefix(req_model);
-    if had_ollama_prefix
+    let raw_repo = req
+        .hf_repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let raw_file = req
+        .hf_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let is_ollama_hint = request_has_ollama_hint(req_model, raw_repo, raw_file);
+    if is_ollama_hint
         && req.engine == ColabServingEngine::Auto
         && ColabServingEngine::Ollama.supports_accelerator(req.accelerator)
         && state.engine != ColabServingEngine::Ollama
     {
         return false;
     }
-    if let Some(repo) = req.hf_repo.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let cmp_repo = if state.engine == ColabServingEngine::Ollama {
-            strip_ollama_prefix(repo).0
+
+    let (stripped_model, _) = strip_ollama_prefix(req_model);
+    let (norm_model_repo, model_requested_quant) =
+        if state.engine == ColabServingEngine::Ollama || is_ollama_hint {
+            (stripped_model.to_owned(), None)
         } else {
-            repo
+            normalize_hf_repo_input(req_model)
         };
-        if !state.hf_repo.eq_ignore_ascii_case(cmp_repo) {
+    let norm_req_repo = raw_repo.map(|r| {
+        if state.engine == ColabServingEngine::Ollama || is_ollama_hint {
+            (strip_ollama_prefix(r).0.to_owned(), None)
+        } else {
+            normalize_hf_repo_input(r)
+        }
+    });
+    let cmp_repo = norm_req_repo
+        .as_ref()
+        .map(|(r, _)| r.as_str())
+        .filter(|s| !s.is_empty());
+    let requested_quant = norm_req_repo
+        .as_ref()
+        .and_then(|(_, q)| q.as_deref())
+        .or(model_requested_quant.as_deref());
+
+    if !is_ollama_hint && req.engine == ColabServingEngine::Auto {
+        if state.engine == ColabServingEngine::Ollama {
+            return false;
+        }
+        let has_gguf_hint = raw_file.is_some_and(|f| f.to_ascii_lowercase().ends_with(".gguf"))
+            || super::accelerators::looks_like_gguf_selector(req_model)
+            || raw_repo.is_some_and(super::accelerators::looks_like_gguf_selector);
+        if has_gguf_hint && state.engine != ColabServingEngine::LlamaServer {
             return false;
         }
     }
-    if let Some(file) = req.hf_file.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+
+    if let Some(repo) = cmp_repo {
+        if !state.hf_repo.eq_ignore_ascii_case(repo) {
+            return false;
+        }
+    }
+    if let Some(file) = raw_file {
         if !state
             .hf_file
             .as_deref()
@@ -2711,33 +3205,108 @@ pub fn managed_state_matches_request(state: &ManagedColabState, req: &ColabStart
             return false;
         }
     }
-    if req_model.is_empty() {
-        return req.hf_repo.as_deref().is_some_and(|r| !r.trim().is_empty());
+    if state.engine == ColabServingEngine::LlamaServer {
+        if let Some(req_q) = requested_quant {
+            if !state_matches_requested_quant(state, req_q) {
+                return false;
+            }
+        }
     }
-    let cmp_model = if state.engine == ColabServingEngine::Ollama {
-        if stripped_model.is_empty() {
+
+    if req_model.is_empty() {
+        let Some(repo) = cmp_repo else {
+            return false;
+        };
+        if state.engine == ColabServingEngine::LlamaServer
+            && requested_quant.is_none()
+            && raw_file.is_none()
+        {
+            if let Some(cur) =
+                find_curated_model(repo).filter(|c| c.hf_repo.eq_ignore_ascii_case(repo))
+            {
+                let file_matches = state
+                    .hf_file
+                    .as_deref()
+                    .is_some_and(|sf| sf.eq_ignore_ascii_case(&cur.hf_file));
+                return (state.model_id.eq_ignore_ascii_case(&cur.model_id)
+                    && (state.hf_file.is_none() || file_matches))
+                    || file_matches;
+            }
+        }
+        return true;
+    }
+
+    if state.engine == ColabServingEngine::Ollama {
+        let cmp_model = if stripped_model.is_empty() {
             "qwen2.5:7b"
         } else {
             stripped_model
+        };
+        return state.model_id.eq_ignore_ascii_case(cmp_model)
+            || ollama_model_id_matches(&state.model_id, cmp_model);
+    }
+
+    if state.engine == ColabServingEngine::LlamaServer {
+        let cur_from_model = find_curated_model(req_model).or_else(|| {
+            (!norm_model_repo.is_empty() && norm_model_repo != req_model)
+                .then(|| find_curated_model(&norm_model_repo))
+                .flatten()
+        });
+        let cur_match = if let Some(exp_repo) = cmp_repo {
+            find_curated_model(exp_repo)
+                .or_else(|| cur_from_model.clone())
+                .filter(|c| c.hf_repo.eq_ignore_ascii_case(exp_repo))
+        } else {
+            cur_from_model.clone()
+        };
+        if let Some(cur) = cur_match {
+            let repo_ok = cmp_repo.is_none_or(|r| cur.hf_repo.eq_ignore_ascii_case(r));
+            let quant_ok = requested_quant.is_none_or(|q| quant_matches(q, &cur.quant));
+            let file_ok = raw_file.is_none_or(|f| cur.hf_file.eq_ignore_ascii_case(f));
+            if repo_ok && quant_ok && file_ok {
+                let state_repo_matches = state.hf_repo.eq_ignore_ascii_case(&cur.hf_repo);
+                let file_matches = state_repo_matches
+                    && state
+                        .hf_file
+                        .as_deref()
+                        .is_some_and(|sf| sf.eq_ignore_ascii_case(&cur.hf_file));
+                let id_matches_cur = state.model_id.eq_ignore_ascii_case(&cur.model_id)
+                    && (state.hf_repo.is_empty() || state_repo_matches);
+                let model_identifies_cur = cur_from_model
+                    .as_ref()
+                    .is_some_and(|cm| cm.model_id.eq_ignore_ascii_case(&cur.model_id));
+                if model_identifies_cur {
+                    return (id_matches_cur && (state.hf_file.is_none() || file_matches))
+                        || file_matches;
+                }
+                return state.model_id.eq_ignore_ascii_case(req_model)
+                    && state_repo_matches
+                    && (state.hf_file.is_none() || file_matches);
+            }
         }
-    } else {
-        req_model
-    };
-    if state.model_id == cmp_model {
+    }
+
+    if state.model_id.eq_ignore_ascii_case(req_model) {
         return true;
     }
-    if state.engine == ColabServingEngine::Ollama
-        && ollama_model_id_matches(&state.model_id, cmp_model)
+    if !norm_model_repo.is_empty()
+        && model_requested_quant.is_none()
+        && state.model_id.eq_ignore_ascii_case(&norm_model_repo)
     {
         return true;
     }
-    if let Some(cur) = find_curated_model(req_model) {
-        if state.model_id == cur.model_id {
+    if state.engine == ColabServingEngine::LlamaServer {
+        if cmp_repo.is_some() && raw_file.is_some() {
+            return true;
+        }
+        if !norm_model_repo.is_empty() && state.hf_repo.eq_ignore_ascii_case(&norm_model_repo) {
             return true;
         }
     }
-    if let Some(preset) = find_matching_preset(req_model, req.hf_repo.as_deref()) {
-        if state.model_id == preset.model_id {
+    if let Some(preset) = find_matching_preset(req_model, cmp_repo) {
+        if state.model_id.eq_ignore_ascii_case(&preset.model_id)
+            && state.hf_repo.eq_ignore_ascii_case(&preset.hf_repo)
+        {
             return true;
         }
     }
@@ -2771,8 +3340,14 @@ where
     let endpoint_base = default_endpoint_base(port);
     let current = probe_colab_server(&endpoint_base).await;
     if current.healthy && current.managed {
-        if let Some(state) = current.managed_state {
+        if let Some(mut state) = current.managed_state {
             if managed_state_matches_request(&state, req) {
+                if state.owner_pid == Some(std::process::id())
+                    && state.auto_stop_on_exit != req.auto_stop_on_exit
+                {
+                    state.auto_stop_on_exit = req.auto_stop_on_exit;
+                    let _ = save_colab_state(&state);
+                }
                 emit_progress(
                     &mut on_progress,
                     "ready",
@@ -2894,11 +3469,25 @@ where
 
     let matching_existing = existing_sessions
         .iter()
-        .find(|s| s.name == session_name && session_matches_request(s, req.accelerator, high_mem))
+        .find(|s| {
+            s.name == session_name && session_matches_request(s, req.accelerator, high_mem, false)
+        })
         .cloned();
-    let same_name_mismatched = existing_sessions
-        .iter()
-        .any(|s| s.name == session_name && !session_matches_request(s, req.accelerator, high_mem));
+    let adoptable_orphan = if matching_existing.is_none() {
+        existing_sessions
+            .iter()
+            .find(|s| {
+                s.is_orphan
+                    && !s.endpoint.trim().is_empty()
+                    && session_matches_request(s, req.accelerator, high_mem, true)
+            })
+            .cloned()
+    } else {
+        None
+    };
+    let same_name_mismatched = existing_sessions.iter().any(|s| {
+        s.name == session_name && !session_matches_request(s, req.accelerator, high_mem, false)
+    });
 
     let colab_endpoint_id = if let Some(entry) = matching_existing {
         emit_progress(
@@ -2926,91 +3515,176 @@ where
             let bin_for_stop = bin_str.clone();
             let cfg_for_stop = config_path.clone();
             let sess_for_stop = session_name.clone();
-            let _ = run_blocking_cancellable(&cancel, "stopping mismatched Colab session", move || {
-                let _ = cli_bridge::stop_session(
-                    Some(bin_for_stop.as_str()),
-                    auth_mode,
-                    &cfg_for_stop,
-                    &sess_for_stop,
-                );
-                Ok(())
-            })
+            let stop_res = run_cancellable_blocking_task(
+                &cancel,
+                "stopping mismatched Colab session",
+                move |cancel_flag| {
+                    check_cancelled(&cancel_flag, "stopping mismatched Colab session")?;
+                    Ok(cli_bridge::stop_session(
+                        Some(bin_for_stop.as_str()),
+                        auth_mode,
+                        &cfg_for_stop,
+                        &sess_for_stop,
+                    ))
+                },
+            )
             .await?;
+            if let Err(err) = stop_res {
+                if !is_session_already_gone_error(&err) {
+                    return Err(format!(
+                        "Failed stopping mismatched Colab session '{session_name}' before provisioning a new runtime: {err}"
+                    ));
+                }
+            }
         }
 
-        emit_progress(
-            &mut on_progress,
-            "session",
-            format!(
-                "Provisioning Google Colab {} runtime '{}'…",
-                req.accelerator.display_label(high_mem),
-                session_name
-            ),
-            Some(0.25),
-            None,
-        );
-        let bin_for_create = bin_str.clone();
-        let cfg_for_create = config_path.clone();
-        let sess_for_create = session_name.clone();
-        let accel = req.accelerator;
-        let created_out =
-            run_blocking_cancellable(&cancel, "provisioning Google Colab session", move || {
-                cli_bridge::create_session(
-                    Some(bin_for_create.as_str()),
-                    auth_mode,
-                    &cfg_for_create,
-                    &sess_for_create,
-                    accel,
-                    high_mem,
-                )
-            })
+        let mut adopted_endpoint: Option<String> = None;
+        if let Some(orphan) = adoptable_orphan {
+            emit_progress(
+                &mut on_progress,
+                "session",
+                format!(
+                    "Attaching to active Google Colab {} runtime '{}'…",
+                    req.accelerator.short_label(high_mem),
+                    orphan.endpoint
+                ),
+                Some(0.28),
+                None,
+            );
+            let bin_for_adopt = bin_str.clone();
+            let cfg_for_adopt = config_path.clone();
+            let sess_for_adopt = session_name.clone();
+            let ep_for_adopt = orphan.endpoint.clone();
+            let adopt_res = run_cancellable_blocking_task(
+                &cancel,
+                "attaching to active Google Colab session",
+                move |cancel_flag| {
+                    Ok(cli_bridge::adopt_orphan_session(
+                        Some(bin_for_adopt.as_str()),
+                        auth_mode,
+                        &cfg_for_adopt,
+                        &sess_for_adopt,
+                        &ep_for_adopt,
+                        Some(&cancel_flag),
+                    ))
+                },
+            )
+            .await?;
+            match adopt_res {
+                Ok(adopted_ep) => {
+                    emit_progress(
+                        &mut on_progress,
+                        "session",
+                        format!(
+                            "Attached to active Colab {} runtime '{}' as '{}'.",
+                            req.accelerator.short_label(high_mem),
+                            adopted_ep,
+                            session_name
+                        ),
+                        Some(0.34),
+                        None,
+                    );
+                    adopted_endpoint = Some(adopted_ep);
+                }
+                Err(adopt_err) => {
+                    check_cancelled(&cancel, "attaching to active Google Colab session")?;
+                    emit_progress(
+                        &mut on_progress,
+                        "session",
+                        format!(
+                            "Could not attach to active Colab runtime '{}'; provisioning a fresh {} runtime instead…",
+                            orphan.endpoint,
+                            req.accelerator.short_label(high_mem)
+                        ),
+                        Some(0.24),
+                        Some(adopt_err),
+                    );
+                }
+            }
+        }
+
+        if let Some(adopted_ep) = adopted_endpoint {
+            Some(adopted_ep)
+        } else {
+            emit_progress(
+                &mut on_progress,
+                "session",
+                format!(
+                    "Provisioning Google Colab {} runtime '{}'…",
+                    req.accelerator.display_label(high_mem),
+                    session_name
+                ),
+                Some(0.25),
+                None,
+            );
+            let bin_for_create = bin_str.clone();
+            let cfg_for_create = config_path.clone();
+            let sess_for_create = session_name.clone();
+            let accel = req.accelerator;
+            let created_out = run_cancellable_blocking_task(
+                &cancel,
+                "provisioning Google Colab session",
+                move |cancel_flag| {
+                    cli_bridge::create_session_cancellable(
+                        Some(bin_for_create.as_str()),
+                        auth_mode,
+                        &cfg_for_create,
+                        &sess_for_create,
+                        accel,
+                        high_mem,
+                        Some(&cancel_flag),
+                    )
+                },
+            )
             .await?;
 
-        // Refresh session metadata to capture the authoritative Colab endpoint ID.
-        let bin_for_refresh = bin_str.clone();
-        let cfg_for_refresh = config_path.clone();
-        let sess_for_refresh = session_name.clone();
-        let refreshed_ep = run_blocking_cancellable(&cancel, "refreshing Colab session", move || {
-            let found = cli_bridge::list_sessions(
-                Some(bin_for_refresh.as_str()),
-                auth_mode,
-                Some(&cfg_for_refresh),
-            )
-            .ok()
-            .and_then(|list| {
-                list.into_iter()
-                    .find(|s| s.name == sess_for_refresh)
-                    .map(|s| s.endpoint.trim().to_owned())
-                    .filter(|ep| !ep.is_empty())
-            });
-            Ok(found)
-        })
-        .await?;
+            // Refresh session metadata to capture the authoritative Colab endpoint ID.
+            let bin_for_refresh = bin_str.clone();
+            let cfg_for_refresh = config_path.clone();
+            let sess_for_refresh = session_name.clone();
+            let refreshed_ep =
+                run_blocking_cancellable(&cancel, "refreshing Colab session", move || {
+                    let found = cli_bridge::list_sessions(
+                        Some(bin_for_refresh.as_str()),
+                        auth_mode,
+                        Some(&cfg_for_refresh),
+                    )
+                    .ok()
+                    .and_then(|list| {
+                        list.into_iter()
+                            .find(|s| s.name == sess_for_refresh)
+                            .map(|s| s.endpoint.trim().to_owned())
+                            .filter(|ep| !ep.is_empty())
+                    });
+                    Ok(found)
+                })
+                .await?;
 
-        emit_progress(
-            &mut on_progress,
-            "session",
-            format!(
-                "Colab {} runtime '{}' provisioned.",
-                req.accelerator.short_label(high_mem),
-                session_name
-            ),
-            Some(0.34),
-            None,
-        );
+            emit_progress(
+                &mut on_progress,
+                "session",
+                format!(
+                    "Colab {} runtime '{}' provisioned.",
+                    req.accelerator.short_label(high_mem),
+                    session_name
+                ),
+                Some(0.34),
+                None,
+            );
 
-        refreshed_ep.or_else(|| {
-            let trimmed = created_out.trim();
-            if !trimmed.is_empty()
-                && !trimmed.contains('\n')
-                && !trimmed.contains(' ')
-                && trimmed.len() <= 128
-            {
-                Some(trimmed.to_owned())
-            } else {
-                None
-            }
-        })
+            refreshed_ep.or_else(|| {
+                let trimmed = created_out.trim();
+                if !trimmed.is_empty()
+                    && !trimmed.contains('\n')
+                    && !trimmed.contains(' ')
+                    && trimmed.len() <= 128
+                {
+                    Some(trimmed.to_owned())
+                } else {
+                    None
+                }
+            })
+        }
     };
 
     // 7. Stop any prior local bridge BEFORE overwriting server.key and arming StateCleanupGuard
@@ -3037,16 +3711,20 @@ where
         let bin_for_restart = bin_str.clone();
         let cfg_for_restart = config_path.clone();
         let sess_for_restart = session_name.clone();
-        let restart_res =
-            run_blocking_cancellable(&cancel, "restarting Colab TPU kernel", move || {
+        let restart_res = run_cancellable_blocking_task(
+            &cancel,
+            "restarting Colab TPU kernel",
+            move |cancel_flag| {
+                check_cancelled(&cancel_flag, "restarting Colab TPU kernel")?;
                 Ok(cli_bridge::restart_kernel(
                     Some(bin_for_restart.as_str()),
                     auth_mode,
                     &cfg_for_restart,
                     &sess_for_restart,
                 ))
-            })
-            .await?;
+            },
+        )
+        .await?;
         if let Err(err) = restart_res {
             emit_progress(
                 &mut on_progress,
@@ -3059,11 +3737,7 @@ where
     }
 
     // 9. Build bootstrap Python script and launch the remote LLM server on Colab 127.0.0.1:<remote_port>.
-    let hf_token = std::env::var("HF_TOKEN")
-        .or_else(|_| std::env::var("HUGGING_FACE_HUB_TOKEN"))
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
+    let hf_token = effective_hf_token();
     let launch_spec = RemoteServerLaunchSpec {
         engine: launch.engine,
         accelerator: req.accelerator,
@@ -3357,7 +4031,7 @@ where
             &key_path,
             port,
             actual_remote_port,
-            actual_parallel_slots,
+            actual_parallel_slots.max(2),
             &log_path,
             tried_ssh,
         )?;

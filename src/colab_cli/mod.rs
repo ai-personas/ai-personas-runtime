@@ -11,16 +11,18 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub use accelerators::{
-    curated_tpu_vllm_models, default_preset_for_accelerator, rank_models_for_colab,
-    rank_models_for_colab_with_running, ColabAccelerator, ColabAuthMode, ColabBridgeKind,
-    ColabPresetModel, ColabServingEngine,
+    curated_tpu_vllm_models, default_preset_for_accelerator, looks_like_gguf_selector,
+    looks_like_ollama_tag, model_looks_fp8, model_looks_likely_gated,
+    preset_compatible_with_accelerator, rank_models_for_colab, rank_models_for_colab_with_running,
+    ColabAccelerator, ColabAuthMode, ColabBridgeKind, ColabPresetModel, ColabServingEngine,
 };
 pub use cli_bridge::{
-    create_session, ensure_ssh_key, exec_python, exec_python_cancellable, find_colab_binary,
-    find_colab_python, has_openssh_client, install_colab_cli_via_uv, list_sessions,
-    login_interactive, login_interactive_to_stderr, logout, probe_auth, probe_cli_version,
-    probe_usage, restart_kernel, stop_session, ColabAuthStatus, ColabLoginPrompt,
-    ColabLoginSession, ColabSessionEntry, ColabUsageInfo,
+    adopt_orphan_session, create_session, create_session_cancellable, ensure_ssh_key, exec_python,
+    exec_python_cancellable, find_colab_binary, find_colab_python, has_openssh_client,
+    install_colab_cli_via_uv, list_sessions, login_interactive, login_interactive_to_stderr,
+    logout, probe_auth, probe_cli_version, probe_usage, restart_kernel, stop_session,
+    validate_session_name, ColabAuthStatus, ColabLoginPrompt, ColabLoginSession, ColabSessionEntry,
+    ColabUsageInfo,
 };
 pub use remote_server::{
     build_bootstrap_python_script, build_remote_stop_script, build_remote_vitals_script,
@@ -28,10 +30,10 @@ pub use remote_server::{
     RemoteServerLaunchSpec, KERNEL_PROXY_PY,
 };
 pub use runtime::{
-    default_endpoint_base, endpoint_matches_managed, ensure_colab_running, is_llama_cpp_endpoint,
-    live_receipt_metadata, load_colab_state, load_live_colab_state,
+    default_endpoint_base, endpoint_matches_managed, ensure_colab_running, has_effective_hf_token,
+    is_llama_cpp_endpoint, live_receipt_metadata, load_colab_state, load_live_colab_state,
     managed_state_matches_request, normalize_colab_endpoint_base, probe_colab_server,
-    probe_colab_server_blocking, resolve_colab_api_key, stop_colab_session,
+    probe_colab_server_blocking, resolve_colab_api_key, set_session_hf_token, stop_colab_session,
     stop_colab_session_detailed, stop_if_owned_by_pid, update_live_auto_stop_on_exit,
     ColabBenchmarkStore, ColabProgress, ColabServerStatus, ColabStartRequest, ColabStopOutcome,
     ManagedColabState, ResolvedColabApiKey,

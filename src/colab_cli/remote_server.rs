@@ -480,10 +480,39 @@ def _write_key_atomic(api_key):
         raise
 
 
-def _read_log_tail(max_lines=35):
+def _log_file_size():
     try:
-        with open(LOG_FILE, "r", encoding="utf-8", errors="replace") as fh:
-            lines = fh.readlines()
+        return os.path.getsize(LOG_FILE)
+    except OSError:
+        return 0
+
+
+def _read_log_since(start_offset=0, max_bytes=262144):
+    try:
+        with open(LOG_FILE, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            pos = start_offset if (start_offset and 0 < start_offset <= size) else 0
+            if size - pos > max_bytes:
+                pos = size - max_bytes
+            fh.seek(pos)
+            raw = fh.read()
+        return _redact(raw.decode("utf-8", errors="replace").strip())
+    except OSError:
+        return ""
+
+
+def _read_log_tail(max_lines=150, start_offset=0, max_bytes=524288):
+    try:
+        with open(LOG_FILE, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            pos = start_offset if (start_offset and 0 < start_offset <= size) else 0
+            if size - pos > max_bytes:
+                pos = size - max_bytes
+            fh.seek(pos)
+            raw = fh.read()
+        lines = raw.decode("utf-8", errors="replace").splitlines(True)
         return _redact("".join(lines[-max_lines:]).strip()) or "(no log output)"
     except OSError:
         return "(no log output)"
@@ -918,6 +947,8 @@ class _SafeHfRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new_req is not None:
+            if req.get_method() == "HEAD":
+                new_req.method = "HEAD"
             resolved_url = urllib.parse.urljoin(req.full_url, newurl)
             if not _is_hf_https_url(resolved_url):
                 new_req.remove_header("Authorization")
@@ -1643,6 +1674,8 @@ def _wait_for_ready(
     check_models=True,
     require_model_match=True,
     label="server",
+    log_offset=0,
+    max_log_lines=150,
 ):
     start = time.monotonic()
     deadline = start + float(timeout_secs)
@@ -1652,7 +1685,11 @@ def _wait_for_ready(
     while time.monotonic() < deadline:
         rc = proc.poll()
         if rc is not None:
-            return False, f"{label} exited prematurely (code {rc}). Log tail:\n{_read_log_tail()}"
+            return (
+                False,
+                f"{label} exited prematurely (code {rc}). Log tail:\n"
+                f"{_read_log_tail(max_lines=max_log_lines, start_offset=log_offset)}",
+            )
 
         if not health_ok:
             status, _ = _http_get_json(port, "/health", api_key=None, timeout=3)
@@ -1685,7 +1722,11 @@ def _wait_for_ready(
             last_beat = now
         time.sleep(0.5)
 
-    return False, f"Timed out waiting {int(timeout_secs)}s for {label}. Log tail:\n{_read_log_tail()}"
+    return (
+        False,
+        f"Timed out waiting {int(timeout_secs)}s for {label}. Log tail:\n"
+        f"{_read_log_tail(max_lines=max_log_lines, start_offset=log_offset)}",
+    )
 
 
 def _spawn_detached(cmd, env=None, append_log=False, banner=None):
@@ -1853,11 +1894,13 @@ def _launch_llama_server(hw):
             _stop_prior_listener(port)
         _log(f"Starting llama-server ({label}, ctx={ctx_size}, slots={parallel_slots})...")
         cmd = build_cmd(use_gpu=use_gpu, kv_type=kv_type, flash_attn=fa, auto_fit=auto_fit)
+        append_log = idx > 0
+        log_offset = _log_file_size() if append_log else 0
         proc = _spawn_detached(
             cmd,
             env=env,
-            append_log=(idx > 0),
-            banner=label if idx > 0 else None,
+            append_log=append_log,
+            banner=label if append_log else None,
         )
         ok, err = _wait_for_ready(
             proc,
@@ -1869,6 +1912,8 @@ def _launch_llama_server(hw):
             check_models=True,
             require_model_match=True,
             label="llama-server",
+            log_offset=log_offset,
+            max_log_lines=150,
         )
         if ok:
             return proc.pid, note
@@ -1939,17 +1984,569 @@ def _ensure_isolated_venv(venv_dir):
     return None, py_bin
 
 
-def _install_venv_package(uv_bin, py_bin, package_name, timeout=600):
+def _install_venv_package(
+    uv_bin, py_bin, package_name, timeout=600, extra_uv_args=None, extra_pip_args=None
+):
     if uv_bin:
-        cmd = [uv_bin, "pip", "install", "--python", py_bin, package_name]
+        cmd = [uv_bin, "pip", "install", "--python", py_bin]
+        if extra_uv_args:
+            cmd.extend(extra_uv_args)
+        cmd.append(package_name)
     else:
-        cmd = [py_bin, "-m", "pip", "install", "--upgrade", package_name]
+        cmd = [py_bin, "-m", "pip", "install", "--upgrade"]
+        if extra_pip_args:
+            cmd.extend(extra_pip_args)
+        cmd.append(package_name)
     _run_long_cmd_with_heartbeat(cmd, label=f"Installing {package_name}", timeout=timeout)
+
+
+_FLOAT16_INCOMPATIBLE_MODEL_TYPES = ("gemma3", "gemma2", "gemma3_text")
+
+_VLLM_OOM_OR_CTX_PATTERNS = (
+    "no available memory for the cache blocks",
+    "is larger than the available kv cache memory",
+    "kv cache is needed",
+    "estimated maximum model length",
+    "decreasing max_model_len",
+    "decreasing `max_model_len`",
+    "resource_exhausted",
+    "resource exhausted",
+    "out of memory",
+    "outofmemory",
+    "cannot allocate",
+    "insufficient memory",
+    "memory_limit",
+    "longer than the model",
+    "is larger than the maximum",
+    "is greater than the derived",
+    "exceeds the model's max",
+)
+
+_VLLM_CLI_VALIDATION_PATTERNS = (
+    "unrecognized arguments",
+    "validation error for structuredoutputsconfig",
+    "validation error for engineargs",
+    "validation error for asyncengineargs",
+    "is only supported for",
+    "invalid loads value",
+    "only fast tokenizers are supported",
+)
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
+_FLOAT16_RE = re.compile(r"(?<![a-z])float16")
+_TS_BENIGN_LOG_RE = re.compile(
+    r"^(?:\d{2,4}[-/]\d{2}(?:[-/]\d{2})?\s+)?\d{2}:\d{2}:\d{2}(?:[.,]\d+)?\s+(?:info|warning)[\s:]"
+)
+
+
+def _append_note(existing, addition):
+    if not addition:
+        return existing
+    return f"{existing}; {addition}" if existing else addition
+
+
+def _valid_max_len(val):
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val if 0 < val <= 2_000_000 else None
+    if isinstance(val, float) and val.is_integer():
+        ival = int(val)
+        return ival if 0 < ival <= 2_000_000 else None
+    return None
+
+
+def _find_cached_hf_file(hf_repo, filename):
+    if not hf_repo or not filename:
+        return None
+    if os.path.isdir(hf_repo):
+        direct = os.path.join(hf_repo, filename)
+        if os.path.isfile(direct):
+            return direct
+
+    hub_dirs = []
+    for cand in (
+        os.environ.get("HF_HUB_CACHE"),
+        os.path.join(os.environ["HF_HOME"], "hub") if os.environ.get("HF_HOME") else None,
+        os.path.join(os.environ["XDG_CACHE_HOME"], "huggingface", "hub")
+        if os.environ.get("XDG_CACHE_HOME")
+        else None,
+        os.path.expanduser("~/.cache/huggingface/hub"),
+    ):
+        if cand and cand not in hub_dirs and os.path.isdir(cand):
+            hub_dirs.append(cand)
+
+    repo_folder = "models--" + hf_repo.replace("/", "--")
+    for hub_dir in hub_dirs:
+        repo_cache = os.path.join(hub_dir, repo_folder)
+        if not os.path.isdir(repo_cache):
+            continue
+        ref_main = os.path.join(repo_cache, "refs", "main")
+        if os.path.isfile(ref_main):
+            try:
+                with open(ref_main, "r", encoding="utf-8", errors="replace") as fh:
+                    rev = fh.read().strip()
+                if rev and "/" not in rev and "\\" not in rev and rev not in (".", ".."):
+                    snap_file = os.path.join(repo_cache, "snapshots", rev, filename)
+                    if os.path.isfile(snap_file):
+                        return snap_file
+            except OSError:
+                pass
+        snap_root = os.path.join(repo_cache, "snapshots")
+        if os.path.isdir(snap_root):
+            matches = []
+            try:
+                for rev in os.listdir(snap_root):
+                    cand = os.path.join(snap_root, rev, filename)
+                    if os.path.isfile(cand):
+                        try:
+                            mtime = os.path.getmtime(cand)
+                        except OSError:
+                            mtime = 0.0
+                        matches.append((mtime, cand))
+            except OSError:
+                pass
+            if matches:
+                matches.sort(reverse=True)
+                return matches[0][1]
+    return None
+
+
+def _read_hf_repo_text(hf_repo, filename, hf_token=None, timeout=15):
+    cached = _find_cached_hf_file(hf_repo, filename)
+    if cached:
+        try:
+            with open(cached, "rb") as fh:
+                return fh.read(2 * 1024 * 1024).decode("utf-8", errors="replace")
+        except OSError:
+            pass
+
+    try:
+        url = _hf_resolve_url(hf_repo, filename)
+        headers = {"User-Agent": "ai-personas-colab/0.3"}
+        if hf_token and _is_hf_https_url(url):
+            headers["Authorization"] = f"Bearer {hf_token}"
+        req = urllib.request.Request(url, headers=headers)
+        with _URL_OPENER.open(req, timeout=timeout) as resp:
+            return resp.read(2 * 1024 * 1024).decode("utf-8", errors="replace")
+    except Exception:
+        return None
+
+
+def _hf_repo_file_exists(hf_repo, filename, hf_token=None, timeout=15):
+    if not hf_repo or not filename:
+        return False
+    if _find_cached_hf_file(hf_repo, filename):
+        return True
+    if os.path.isdir(hf_repo):
+        return False
+    url = _hf_resolve_url(hf_repo, filename)
+    headers = {"User-Agent": "ai-personas-colab/0.3"}
+    if hf_token and _is_hf_https_url(url):
+        headers["Authorization"] = f"Bearer {hf_token}"
+    try:
+        req = urllib.request.Request(url, headers=headers, method="HEAD")
+        with _URL_OPENER.open(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", 200)
+            return 200 <= status < 300
+    except urllib.error.HTTPError as err:
+        if err.code == 404:
+            return False
+        if err.code in (403, 405):
+            try:
+                range_headers = dict(headers)
+                range_headers["Range"] = "bytes=0-0"
+                req = urllib.request.Request(url, headers=range_headers)
+                with _URL_OPENER.open(req, timeout=timeout) as resp:
+                    status = getattr(resp, "status", 200)
+                    resp.read(1)
+                    return status in (200, 206)
+            except urllib.error.HTTPError as err2:
+                if err2.code == 404:
+                    return False
+                return None
+            except Exception:
+                return None
+        return None
+    except Exception:
+        return None
+
+
+def _chat_template_has_enable_thinking(chat_template):
+    if isinstance(chat_template, str):
+        return "enable_thinking" in chat_template
+    if isinstance(chat_template, list):
+        for entry in chat_template:
+            if isinstance(entry, str) and "enable_thinking" in entry:
+                return True
+            if isinstance(entry, dict):
+                tmpl = entry.get("template")
+                if isinstance(tmpl, str) and "enable_thinking" in tmpl:
+                    return True
+    return False
+
+
+def _probe_hf_model_config(hf_repo, hf_token=None):
+    info = {
+        "native_max_len": None,
+        "model_type": None,
+        "torch_dtype": None,
+        "quant_method": None,
+        "supports_enable_thinking": False,
+        "has_fast_tokenizer": False,
+    }
+    if not isinstance(hf_repo, str) or not hf_repo.strip():
+        return info
+
+    cfg = {}
+    cfg_text = _read_hf_repo_text(hf_repo, "config.json", hf_token=hf_token, timeout=15)
+    if cfg_text:
+        try:
+            parsed = json.loads(cfg_text)
+            if isinstance(parsed, dict):
+                cfg = parsed
+        except Exception:
+            cfg = {}
+
+    tok_cfg = {}
+    tok_text = _read_hf_repo_text(hf_repo, "tokenizer_config.json", hf_token=hf_token, timeout=15)
+    if tok_text:
+        try:
+            parsed = json.loads(tok_text)
+            if isinstance(parsed, dict):
+                tok_cfg = parsed
+        except Exception:
+            tok_cfg = {}
+
+    text_cfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
+    llm_cfg = cfg.get("llm_config") if isinstance(cfg.get("llm_config"), dict) else {}
+
+    max_len_candidates = (
+        cfg.get("max_position_embeddings"),
+        text_cfg.get("max_position_embeddings"),
+        llm_cfg.get("max_position_embeddings"),
+        cfg.get("n_positions"),
+        text_cfg.get("n_positions"),
+        llm_cfg.get("n_positions"),
+        cfg.get("seq_length"),
+        text_cfg.get("seq_length"),
+        llm_cfg.get("seq_length"),
+        cfg.get("max_seq_len"),
+        text_cfg.get("max_seq_len"),
+        llm_cfg.get("max_seq_len"),
+        cfg.get("model_max_length"),
+        text_cfg.get("model_max_length"),
+        llm_cfg.get("model_max_length"),
+    )
+    for raw_len in max_len_candidates:
+        valid_len = _valid_max_len(raw_len)
+        if valid_len is not None:
+            info["native_max_len"] = valid_len
+            break
+
+    for sub in (cfg, text_cfg, llm_cfg):
+        rs = sub.get("rope_scaling")
+        if not isinstance(rs, dict):
+            continue
+        factor = rs.get("factor")
+        orig_max = _valid_max_len(rs.get("original_max_position_embeddings"))
+        if (
+            orig_max is not None
+            and isinstance(factor, (int, float))
+            and not isinstance(factor, bool)
+            and 1.0 < factor <= 1024.0
+        ):
+            scaled_len = _valid_max_len(int(orig_max * factor))
+            if scaled_len is not None:
+                cur = info["native_max_len"]
+                info["native_max_len"] = (
+                    max(cur, scaled_len) if isinstance(cur, int) else scaled_len
+                )
+            break
+
+    for raw_mt in (cfg.get("model_type"), text_cfg.get("model_type"), llm_cfg.get("model_type")):
+        if isinstance(raw_mt, str) and raw_mt.strip():
+            info["model_type"] = raw_mt.strip().lower()
+            break
+
+    for raw_dt in (
+        cfg.get("torch_dtype"),
+        cfg.get("dtype"),
+        text_cfg.get("torch_dtype"),
+        text_cfg.get("dtype"),
+        llm_cfg.get("torch_dtype"),
+        llm_cfg.get("dtype"),
+    ):
+        if isinstance(raw_dt, str) and raw_dt.strip():
+            info["torch_dtype"] = raw_dt.strip().lower()
+            break
+
+    for sub in (cfg, text_cfg, llm_cfg):
+        qcfg = sub.get("quantization_config")
+        if isinstance(qcfg, dict):
+            qm = qcfg.get("quant_method")
+            if isinstance(qm, str) and qm.strip():
+                info["quant_method"] = qm.strip().lower()
+                break
+
+    if _chat_template_has_enable_thinking(tok_cfg.get("chat_template")):
+        info["supports_enable_thinking"] = True
+    else:
+        jinja_text = _read_hf_repo_text(
+            hf_repo, "chat_template.jinja", hf_token=hf_token, timeout=15
+        )
+        if isinstance(jinja_text, str) and "enable_thinking" in jinja_text:
+            info["supports_enable_thinking"] = True
+
+    if (
+        _hf_repo_file_exists(hf_repo, "tokenizer.json", hf_token=hf_token, timeout=15) is True
+        or _hf_repo_file_exists(hf_repo, "tekken.json", hf_token=hf_token, timeout=15) is True
+    ):
+        info["has_fast_tokenizer"] = True
+
+    return info
+
+
+def _help_has_flag(help_text, flag):
+    if not help_text:
+        return False
+    return bool(re.search(r"(?<!-)" + re.escape(flag) + r"(?![A-Za-z0-9_-])", help_text))
+
+
+def _probe_vllm_flags(vllm_bin, py_bin=None, allow_guidance=True):
+    target_flags = {
+        "structured_outputs_config": "--structured-outputs-config",
+        "override_generation_config": "--override-generation-config",
+        "default_chat_template_kwargs": "--default-chat-template-kwargs",
+    }
+    result = {
+        "structured_outputs_config": False,
+        "override_generation_config": False,
+        "default_chat_template_kwargs": False,
+        "structured_outputs_backend": None,
+    }
+
+    help_text = ""
+    res = _run_cmd([vllm_bin, "serve", "--help"], timeout=30)
+    if res is not None:
+        help_text = (res.stdout or "") + "\n" + (res.stderr or "")
+
+    # Modern vLLM (>=0.11) uses grouped help on `--help` and exposes all flags via `--help=all`.
+    if (
+        res is not None
+        and res.returncode == 0
+        and not all(_help_has_flag(help_text, f) for f in target_flags.values())
+        and (
+            "--help=all" in help_text
+            or "--help=" in help_text
+            or not _help_has_flag(help_text, "--max-model-len")
+        )
+    ):
+        res_all = _run_cmd([vllm_bin, "serve", "--help=all"], timeout=30)
+        if res_all is not None and res_all.returncode == 0:
+            help_text += "\n" + (res_all.stdout or "") + "\n" + (res_all.stderr or "")
+        elif "--help=" in help_text and not _help_has_flag(help_text, "--max-model-len"):
+            for flag in target_flags.values():
+                if not _help_has_flag(help_text, flag):
+                    res_flag = _run_cmd(
+                        [vllm_bin, "serve", f"--help={flag.lstrip('-')}"], timeout=30
+                    )
+                    if res_flag is not None and res_flag.returncode == 0:
+                        flag_txt = (res_flag.stdout or "") + "\n" + (res_flag.stderr or "")
+                        if _help_has_flag(flag_txt, flag):
+                            help_text += "\n" + flag_txt
+
+    for key, flag in target_flags.items():
+        result[key] = _help_has_flag(help_text, flag)
+
+    if not py_bin:
+        cand_py = os.path.join(os.path.dirname(vllm_bin), "python")
+        py_bin = cand_py if os.path.isfile(cand_py) else sys.executable
+
+    if py_bin:
+        if allow_guidance:
+            llg_probe = _run_cmd([py_bin, "-c", "import llguidance"], timeout=15)
+            if llg_probe is not None and llg_probe.returncode == 0:
+                result["structured_outputs_backend"] = "guidance"
+        if result["structured_outputs_backend"] is None:
+            xg_probe = _run_cmd([py_bin, "-c", "import xgrammar"], timeout=15)
+            if xg_probe is not None and xg_probe.returncode == 0:
+                result["structured_outputs_backend"] = "xgrammar"
+
+    return result
+
+
+def _is_vllm_oom_or_ctx_error(err_text):
+    low = (err_text or "").lower()
+    return any(p in low for p in _VLLM_OOM_OR_CTX_PATTERNS)
+
+
+def _is_vllm_cli_validation_error(err_text):
+    low = (err_text or "").lower()
+    return any(p in low for p in _VLLM_CLI_VALIDATION_PATTERNS)
+
+
+def _is_benign_vllm_log_line(ln):
+    return (
+        ln.startswith(("info:", "warning:", "info ", "warning "))
+        or "] info " in ln
+        or "] warning " in ln
+        or ") info " in ln
+        or ") warning " in ln
+        or bool(_TS_BENIGN_LOG_RE.match(ln))
+    )
+
+
+def _is_vllm_dtype_conflict(err_text, dtype_arg):
+    if not dtype_arg or not err_text:
+        return False
+    lines = []
+    for raw_ln in err_text.splitlines():
+        ln = _ANSI_ESCAPE_RE.sub("", raw_ln).strip().lower()
+        if not ln or _is_benign_vllm_log_line(ln):
+            continue
+        lines.append(ln)
+
+    if dtype_arg == "half":
+        for ln in lines:
+            has_fp16 = bool(_FLOAT16_RE.search(ln))
+            explicit_fp16_reject = bool(
+                re.search(
+                    r"(?:does not support|not support|cannot use)\s+(?:torch\.)?float16",
+                    ln,
+                )
+                or re.search(r"(?<![a-z])float16\s+is\s+not\s+supported", ln)
+            )
+            if explicit_fp16_reject:
+                return True
+            if "bfloat16" in ln and (
+                "use float16" in ln
+                or "float16 instead" in ln
+                or "using float16" in ln
+            ):
+                continue
+            if (has_fp16 or "dtype=half" in ln or "--dtype half" in ln) and any(
+                k in ln
+                for k in (
+                    "unsupported",
+                    "invalid dtype",
+                    "incompatible",
+                    "not compatible",
+                    "not supported",
+                    "conflict",
+                    "mismatch",
+                    "overflow",
+                )
+            ):
+                return True
+        return False
+
+    if dtype_arg == "bfloat16":
+        for ln in lines:
+            has_fp16 = bool(_FLOAT16_RE.search(ln))
+            if (
+                has_fp16
+                and (
+                    "using bfloat16" in ln
+                    or "bfloat16 instead" in ln
+                    or "using bf16" in ln
+                    or "bf16 instead" in ln
+                    or (
+                        "does not support" in ln
+                        and (
+                            "to bfloat16" in ln
+                            or "use bfloat16" in ln
+                            or "to bf16" in ln
+                        )
+                    )
+                )
+                and not any(k in ln for k in ("cannot ", "failed to ", "unable to "))
+            ):
+                continue
+            if (
+                "does not support bfloat16" in ln
+                or "does not support torch.bfloat16" in ln
+                or "bfloat16 is not supported" in ln
+                or "not support bfloat16" in ln
+                or "cannot use bfloat16" in ln
+            ):
+                return True
+            if ("bfloat16" in ln or "bf16" in ln) and any(
+                k in ln
+                for k in (
+                    "unsupported",
+                    "invalid dtype",
+                    "incompatible",
+                    "not compatible",
+                    "not supported",
+                    "does not support",
+                    "conflict",
+                    "mismatch",
+                    "must be",
+                    "only supports",
+                )
+            ):
+                return True
+            if "dtype" in ln and any(
+                k in ln
+                for k in (
+                    "unsupported dtype",
+                    "invalid dtype",
+                    "dtype conflict",
+                    "dtype mismatch",
+                    "incompatible dtype",
+                    "is not supported for quantization",
+                    "not compatible with",
+                )
+            ):
+                return True
+        return False
+
+    return False
+
+
+def _build_ctx_candidates(ctx_size):
+    candidates = [ctx_size]
+    for fallback_ctx in (40960, 32768, 24576, 16384, 8192, 4096, 2048):
+        if fallback_ctx < ctx_size and fallback_ctx not in candidates:
+            candidates.append(fallback_ctx)
+    return candidates
 
 
 def _launch_vllm(hw):
     if not hw.get("gpu_name"):
         raise RuntimeError("vLLM GPU engine requires an NVIDIA GPU, but none was detected on this Colab VM.")
+
+    port = int(_SPEC["remote_port"])
+    requested_ctx_size = int(_SPEC["ctx_size"])
+    ctx_size = requested_ctx_size
+    model_id = _SPEC["model_id"]
+    api_key = _SPEC["api_key"]
+    hf_repo = _SPEC["hf_repo"]
+    fallback_note = None
+
+    model_cfg = _probe_hf_model_config(hf_repo, _SPEC.get("hf_token"))
+    _log(
+        f"Probed HF model config for {hf_repo}: model_type={model_cfg.get('model_type')}, "
+        f"native_max_len={model_cfg.get('native_max_len')}, dtype={model_cfg.get('torch_dtype')}, "
+        f"quant={model_cfg.get('quant_method')}, "
+        f"enable_thinking={model_cfg.get('supports_enable_thinking')}, "
+        f"fast_tokenizer={model_cfg.get('has_fast_tokenizer')}"
+    )
+    native_max_len = model_cfg.get("native_max_len")
+    if isinstance(native_max_len, int) and native_max_len < ctx_size:
+        clamped_ctx = max(512, native_max_len)
+        if clamped_ctx < ctx_size:
+            _log(
+                f"Clamping max_model_len from {ctx_size} to {clamped_ctx} "
+                f"(model native_max_len={native_max_len})"
+            )
+            ctx_size = clamped_ctx
+            _SPEC["ctx_size"] = ctx_size
+            fallback_note = _append_note(
+                fallback_note,
+                f"Clamped max_model_len from {requested_ctx_size} to {ctx_size} (model native_max_len={native_max_len})",
+            )
 
     venv_dir = "/tmp/ai-personas-vllm"
     uv_bin, py_bin = _ensure_isolated_venv(venv_dir)
@@ -1957,11 +2554,15 @@ def _launch_vllm(hw):
     if not os.path.isfile(vllm_bin):
         _install_venv_package(uv_bin, py_bin, "vllm", timeout=600)
 
-    port = int(_SPEC["remote_port"])
-    ctx_size = int(_SPEC["ctx_size"])
-    model_id = _SPEC["model_id"]
-    api_key = _SPEC["api_key"]
-    hf_repo = _SPEC["hf_repo"]
+    vllm_flags = _probe_vllm_flags(
+        vllm_bin, py_bin, allow_guidance=bool(model_cfg.get("has_fast_tokenizer"))
+    )
+    _log(
+        f"Probed vLLM CLI flags: structured_outputs={vllm_flags['structured_outputs_config']} "
+        f"(backend={vllm_flags['structured_outputs_backend']}), "
+        f"override_gen_cfg={vllm_flags['override_generation_config']}, "
+        f"chat_template_kwargs={vllm_flags['default_chat_template_kwargs']}"
+    )
 
     env = os.environ.copy()
     env["VLLM_API_KEY"] = api_key
@@ -1969,46 +2570,206 @@ def _launch_vllm(hw):
         env["HF_TOKEN"] = _SPEC["hf_token"]
         env["HUGGING_FACE_HUB_TOKEN"] = _SPEC["hf_token"]
 
-    cmd = [
-        vllm_bin,
-        "serve",
-        hf_repo,
-        "--served-model-name",
-        model_id,
-        "--host",
-        "127.0.0.1",
-        "--port",
-        str(port),
-        "--max-model-len",
-        str(ctx_size),
-        "--gpu-memory-utilization",
-        "0.90",
-    ]
-
-    fallback_note = None
     gpu_upper = (hw.get("gpu_name") or "").upper()
     cc = hw.get("compute_cap")
-    if (cc is not None and cc < 8.0) or ("T4" in gpu_upper):
-        cmd.extend(["--dtype", "half"])
-        fallback_note = "Added --dtype half for Turing/T4 (sm_75) compatibility"
+    is_turing_or_older = (cc is not None and cc < 8.0) or ("T4" in gpu_upper)
+    model_type = model_cfg.get("model_type") or ""
+    dtype_arg = None
+    if is_turing_or_older:
+        if model_type in _FLOAT16_INCOMPATIBLE_MODEL_TYPES:
+            dtype_arg = "auto"
+            fallback_note = _append_note(
+                fallback_note,
+                f"Used --dtype auto on Turing/T4 for float16-incompatible model_type={model_type}",
+            )
+        else:
+            dtype_arg = "half"
 
-    _log(f"Starting vLLM server for {hf_repo} on 127.0.0.1:{port} (max_model_len={ctx_size})...")
-    proc = _spawn_detached(cmd, env=env)
-    ok, err = _wait_for_ready(
-        proc,
-        port=port,
-        api_key=api_key,
-        model_id=model_id,
-        timeout_secs=360,
-        check_health=True,
-        check_models=True,
-        require_model_match=True,
-        label="vllm",
-    )
-    if not ok:
+    ctx_candidates = _build_ctx_candidates(ctx_size)
+    last_err = ""
+    attempt_num = 0
+    use_optional_flags = True
+    retried_without_optional_flags = False
+    retried_dtype_fallback = False
+    retried_float32_fallback = False
+
+    ctx_idx = 0
+    while ctx_idx < len(ctx_candidates):
+        try_ctx = ctx_candidates[ctx_idx]
+        if attempt_num > 0:
+            _stop_prior_listener(port)
+
+        cmd = [
+            vllm_bin,
+            "serve",
+            hf_repo,
+            "--served-model-name",
+            model_id,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--max-model-len",
+            str(try_ctx),
+            "--gpu-memory-utilization",
+            "0.90",
+        ]
+        if dtype_arg:
+            cmd.extend(["--dtype", dtype_arg])
+
+        passed_optional_flags = False
+        if use_optional_flags:
+            if try_ctx > 2048 and vllm_flags.get("override_generation_config"):
+                cmd.extend(
+                    [
+                        "--override-generation-config",
+                        json.dumps(
+                            {"max_new_tokens": min(8192, max(2048, try_ctx // 2))},
+                            separators=(",", ":"),
+                        ),
+                    ]
+                )
+                passed_optional_flags = True
+            so_backend = vllm_flags.get("structured_outputs_backend")
+            if vllm_flags.get("structured_outputs_config") and so_backend:
+                cmd.extend(
+                    [
+                        "--structured-outputs-config",
+                        json.dumps(
+                            {"backend": so_backend, "disable_any_whitespace": True},
+                            separators=(",", ":"),
+                        ),
+                    ]
+                )
+                passed_optional_flags = True
+            if model_cfg.get("supports_enable_thinking") and vllm_flags.get(
+                "default_chat_template_kwargs"
+            ):
+                cmd.extend(
+                    [
+                        "--default-chat-template-kwargs",
+                        json.dumps({"enable_thinking": False}, separators=(",", ":")),
+                    ]
+                )
+                passed_optional_flags = True
+
+        _log(
+            f"Starting vLLM server for {hf_repo} on 127.0.0.1:{port} "
+            f"(max_model_len={try_ctx}, dtype={dtype_arg or 'default'}, "
+            f"optional_flags={passed_optional_flags})..."
+        )
+        append_log = attempt_num > 0
+        log_offset = _log_file_size() if append_log else 0
+        proc = _spawn_detached(
+            cmd,
+            env=env,
+            append_log=append_log,
+            banner=(
+                f"vLLM attempt {attempt_num + 1} (ctx={try_ctx}, dtype={dtype_arg or 'default'}, optional_flags={passed_optional_flags})"
+                if append_log
+                else None
+            ),
+        )
+        attempt_num += 1
+        ok, err = _wait_for_ready(
+            proc,
+            port=port,
+            api_key=api_key,
+            model_id=model_id,
+            timeout_secs=360,
+            check_health=True,
+            check_models=True,
+            require_model_match=True,
+            label="vllm",
+            log_offset=log_offset,
+            max_log_lines=150,
+        )
+        if ok:
+            _SPEC["ctx_size"] = try_ctx
+            if is_turing_or_older and dtype_arg == "half":
+                fallback_note = _append_note(
+                    fallback_note, "Added --dtype half for Turing/T4 (sm_75) compatibility"
+                )
+            if retried_dtype_fallback:
+                fallback_note = _append_note(
+                    fallback_note,
+                    "Retried with --dtype auto after --dtype half was rejected by model",
+                )
+            if retried_float32_fallback:
+                fallback_note = _append_note(
+                    fallback_note,
+                    "Retried with --dtype float32 after bfloat16 was rejected on Turing/T4",
+                )
+            if retried_without_optional_flags:
+                fallback_note = _append_note(
+                    fallback_note,
+                    "Retried without optional vLLM tuning flags after CLI validation error",
+                )
+            if try_ctx < ctx_size:
+                fallback_note = _append_note(
+                    fallback_note,
+                    f"Started vLLM with reduced max_model_len={try_ctx} to fit GPU VRAM",
+                )
+            return proc.pid, fallback_note
+
+        last_err = err
+        was_alive = proc.poll() is None
         _terminate_pid(proc.pid)
-        raise RuntimeError(f"vLLM failed to become ready: {err}")
-    return proc.pid, fallback_note
+        err_low = err.lower()
+        if "rejected bearer api key" in err_low:
+            break
+        if "timed out waiting" in err_low and was_alive:
+            _log("vLLM startup timed out while server process was still running; skipping retry.")
+            break
+
+        attempt_log = _read_log_since(log_offset)
+        check_text = f"{err}\n{attempt_log}" if attempt_log else err
+
+        if dtype_arg == "half" and (not retried_dtype_fallback) and _is_vllm_dtype_conflict(
+            check_text, "half"
+        ):
+            retried_dtype_fallback = True
+            dtype_arg = "auto"
+            _log("vLLM reported float16 incompatibility; retrying with --dtype auto...")
+            continue
+
+        if (
+            is_turing_or_older
+            and dtype_arg == "auto"
+            and (not retried_float32_fallback)
+            and "bfloat16 is only supported on gpus" in check_text.lower()
+        ):
+            retried_float32_fallback = True
+            dtype_arg = "float32"
+            _log("vLLM reported bfloat16 incompatibility on Turing/T4; retrying with --dtype float32...")
+            continue
+
+        if (
+            passed_optional_flags
+            and (not retried_without_optional_flags)
+            and _is_vllm_cli_validation_error(check_text)
+        ):
+            retried_without_optional_flags = True
+            use_optional_flags = False
+            _log(
+                "vLLM reported CLI/flag validation error; retrying without optional tuning flags..."
+            )
+            continue
+
+        if _is_vllm_oom_or_ctx_error(check_text):
+            if ctx_idx + 1 < len(ctx_candidates):
+                next_ctx = ctx_candidates[ctx_idx + 1]
+                _log(
+                    f"Retrying vLLM with reduced --max-model-len {next_ctx} "
+                    f"(after {try_ctx} failed with memory/context error)..."
+                )
+                ctx_idx += 1
+                continue
+            break
+
+        break
+
+    raise RuntimeError(f"vLLM failed to become ready: {last_err}")
 
 
 def _launch_vllm_tpu(hw):
@@ -2024,10 +2785,35 @@ def _launch_vllm_tpu(hw):
     os.makedirs(jax_cache, exist_ok=True)
 
     port = int(_SPEC["remote_port"])
-    ctx_size = int(_SPEC["ctx_size"])
+    requested_ctx_size = int(_SPEC["ctx_size"])
+    ctx_size = requested_ctx_size
     model_id = _SPEC["model_id"]
     api_key = _SPEC["api_key"]
     hf_repo = _SPEC["hf_repo"]
+    fallback_note = None
+
+    model_cfg = _probe_hf_model_config(hf_repo, _SPEC.get("hf_token"))
+    _log(
+        f"Probed HF model config for {hf_repo}: model_type={model_cfg.get('model_type')}, "
+        f"native_max_len={model_cfg.get('native_max_len')}, dtype={model_cfg.get('torch_dtype')}, "
+        f"quant={model_cfg.get('quant_method')}, "
+        f"enable_thinking={model_cfg.get('supports_enable_thinking')}, "
+        f"fast_tokenizer={model_cfg.get('has_fast_tokenizer')}"
+    )
+    native_max_len = model_cfg.get("native_max_len")
+    if isinstance(native_max_len, int) and native_max_len < ctx_size:
+        clamped_ctx = max(512, native_max_len)
+        if clamped_ctx < ctx_size:
+            _log(
+                f"Clamping max_model_len from {ctx_size} to {clamped_ctx} "
+                f"(model native_max_len={native_max_len})"
+            )
+            ctx_size = clamped_ctx
+            _SPEC["ctx_size"] = ctx_size
+            fallback_note = _append_note(
+                fallback_note,
+                f"Clamped max_model_len from {requested_ctx_size} to {ctx_size} (model native_max_len={native_max_len})",
+            )
 
     env = os.environ.copy()
     env["VLLM_XLA_CACHE_PATH"] = xla_cache
@@ -2040,7 +2826,6 @@ def _launch_vllm_tpu(hw):
     venv_dir = "/tmp/ai-personas-vllm-tpu"
     uv_bin, py_bin = _ensure_isolated_venv(venv_dir)
     vllm_bin = os.path.join(venv_dir, "bin", "vllm")
-    fallback_note = None
 
     if not os.path.isfile(vllm_bin):
         accel = str(_SPEC.get("accelerator") or "").upper()
@@ -2053,14 +2838,37 @@ def _launch_vllm_tpu(hw):
                 shutil.rmtree(venv_dir, ignore_errors=True)
                 uv_bin, py_bin = _ensure_isolated_venv(venv_dir)
             try:
-                _install_venv_package(uv_bin, py_bin, pkg, timeout=600)
+                extra_uv_args = None
+                extra_pip_args = None
+                if pkg == "vllm-torchtpu":
+                    extra_uv_args = [
+                        "--extra-index-url",
+                        "https://download.pytorch.org/whl/cpu",
+                        "--index-strategy",
+                        "unsafe-best-match",
+                    ]
+                    extra_pip_args = [
+                        "--extra-index-url",
+                        "https://download.pytorch.org/whl/cpu",
+                    ]
+                _install_venv_package(
+                    uv_bin,
+                    py_bin,
+                    pkg,
+                    timeout=600,
+                    extra_uv_args=extra_uv_args,
+                    extra_pip_args=extra_pip_args,
+                )
                 if not os.path.isfile(vllm_bin):
                     raise RuntimeError(
                         f"Package {pkg} installed without providing {vllm_bin}"
                     )
                 installed_pkg = pkg
                 if idx > 0:
-                    fallback_note = f"Fell back to {pkg} after {pkg_order[0]} installation failed"
+                    fallback_note = _append_note(
+                        fallback_note,
+                        f"Fell back to {pkg} after {pkg_order[0]} installation failed",
+                    )
                 break
             except Exception as exc:
                 last_install_err = str(exc)
@@ -2070,42 +2878,188 @@ def _launch_vllm_tpu(hw):
                 f"Failed installing vLLM TPU backend: {last_install_err or 'vllm binary not found'}"
             )
 
-    cmd = [
-        vllm_bin,
-        "serve",
-        hf_repo,
-        "--served-model-name",
-        model_id,
-        "--tensor-parallel-size",
-        "1",
-        "--max-model-len",
-        str(ctx_size),
-        "--host",
-        "127.0.0.1",
-        "--port",
-        str(port),
-    ]
-
+    vllm_flags = _probe_vllm_flags(
+        vllm_bin, py_bin, allow_guidance=bool(model_cfg.get("has_fast_tokenizer"))
+    )
     _log(
-        f"Starting vLLM TPU server for {hf_repo} on 127.0.0.1:{port} "
-        f"(waiting up to 600s for XLA compilation)..."
+        f"Probed vLLM TPU CLI flags: structured_outputs={vllm_flags['structured_outputs_config']} "
+        f"(backend={vllm_flags['structured_outputs_backend']}), "
+        f"override_gen_cfg={vllm_flags['override_generation_config']}, "
+        f"chat_template_kwargs={vllm_flags['default_chat_template_kwargs']}"
     )
-    proc = _spawn_detached(cmd, env=env)
-    ok, err = _wait_for_ready(
-        proc,
-        port=port,
-        api_key=api_key,
-        model_id=model_id,
-        timeout_secs=600,
-        check_health=True,
-        check_models=True,
-        require_model_match=True,
-        label="vllm-tpu",
-    )
-    if not ok:
+
+    # vllm-tpu's TPU runner hits concurrent XGrammar bitmask rejections when
+    # multiple schema-constrained requests execute in the same batch; setting
+    # --max-num-seqs 1 queues concurrent HTTP requests cleanly in the vLLM
+    # scheduler while preserving full TPU HBM KV budget for long prompts.
+    max_num_seqs = 1
+    _SPEC["parallel_slots"] = max_num_seqs
+
+    ctx_candidates = _build_ctx_candidates(ctx_size)
+    last_err = ""
+    attempt_num = 0
+    dtype_arg = "bfloat16"
+    retried_dtype_fallback = False
+    use_optional_flags = True
+    retried_without_optional_flags = False
+
+    ctx_idx = 0
+    while ctx_idx < len(ctx_candidates):
+        try_ctx = ctx_candidates[ctx_idx]
+        if attempt_num > 0:
+            _stop_prior_listener(port)
+            _release_tpu_lock(include_vfio=True)
+
+        cmd = [
+            vllm_bin,
+            "serve",
+            hf_repo,
+            "--served-model-name",
+            model_id,
+            "--tensor-parallel-size",
+            "1",
+            "--dtype",
+            dtype_arg,
+            "--max-model-len",
+            str(try_ctx),
+            "--max-num-seqs",
+            str(max_num_seqs),
+        ]
+        passed_optional_flags = False
+        if use_optional_flags:
+            if try_ctx > 2048 and vllm_flags.get("override_generation_config"):
+                cmd.extend(
+                    [
+                        "--override-generation-config",
+                        json.dumps(
+                            {"max_new_tokens": min(8192, max(2048, try_ctx // 2))},
+                            separators=(",", ":"),
+                        ),
+                    ]
+                )
+                passed_optional_flags = True
+            so_backend = vllm_flags.get("structured_outputs_backend")
+            if vllm_flags.get("structured_outputs_config") and so_backend:
+                cmd.extend(
+                    [
+                        "--structured-outputs-config",
+                        json.dumps(
+                            {"backend": so_backend, "disable_any_whitespace": True},
+                            separators=(",", ":"),
+                        ),
+                    ]
+                )
+                passed_optional_flags = True
+            if model_cfg.get("supports_enable_thinking") and vllm_flags.get(
+                "default_chat_template_kwargs"
+            ):
+                cmd.extend(
+                    [
+                        "--default-chat-template-kwargs",
+                        json.dumps({"enable_thinking": False}, separators=(",", ":")),
+                    ]
+                )
+                passed_optional_flags = True
+        cmd.extend(["--host", "127.0.0.1", "--port", str(port)])
+
+        _log(
+            f"Starting vLLM TPU server for {hf_repo} on 127.0.0.1:{port} "
+            f"(max_model_len={try_ctx}, max_num_seqs={max_num_seqs}, dtype={dtype_arg}, "
+            f"optional_flags={passed_optional_flags}, waiting up to 600s for XLA compilation)..."
+        )
+        append_log = attempt_num > 0
+        log_offset = _log_file_size() if append_log else 0
+        proc = _spawn_detached(
+            cmd,
+            env=env,
+            append_log=append_log,
+            banner=(
+                f"vLLM TPU attempt {attempt_num + 1} (ctx={try_ctx}, dtype={dtype_arg}, optional_flags={passed_optional_flags})"
+                if append_log
+                else None
+            ),
+        )
+        attempt_num += 1
+        ok, err = _wait_for_ready(
+            proc,
+            port=port,
+            api_key=api_key,
+            model_id=model_id,
+            timeout_secs=600,
+            check_health=True,
+            check_models=True,
+            require_model_match=True,
+            label="vllm-tpu",
+            log_offset=log_offset,
+            max_log_lines=150,
+        )
+        if ok:
+            _SPEC["ctx_size"] = try_ctx
+            _SPEC["parallel_slots"] = max_num_seqs
+            if retried_dtype_fallback:
+                fallback_note = _append_note(
+                    fallback_note,
+                    "Retried with --dtype auto after --dtype bfloat16 dtype conflict",
+                )
+            if retried_without_optional_flags:
+                fallback_note = _append_note(
+                    fallback_note,
+                    "Retried without optional vLLM tuning flags after CLI validation error",
+                )
+            if try_ctx < ctx_size:
+                fallback_note = _append_note(
+                    fallback_note,
+                    f"Started vLLM TPU with reduced max_model_len={try_ctx} to fit TPU HBM",
+                )
+            return proc.pid, fallback_note
+
+        last_err = err
+        was_alive = proc.poll() is None
         _terminate_pid(proc.pid)
-        raise RuntimeError(f"vLLM TPU failed to become ready: {err}")
-    return proc.pid, fallback_note
+        err_low = err.lower()
+        if "rejected bearer api key" in err_low:
+            break
+        if "timed out waiting" in err_low and was_alive:
+            _log("vLLM TPU startup timed out while server process was still running; skipping retry.")
+            break
+
+        attempt_log = _read_log_since(log_offset)
+        check_text = f"{err}\n{attempt_log}" if attempt_log else err
+
+        if dtype_arg == "bfloat16" and (not retried_dtype_fallback) and _is_vllm_dtype_conflict(
+            check_text, "bfloat16"
+        ):
+            retried_dtype_fallback = True
+            dtype_arg = "auto"
+            _log("vLLM TPU reported bfloat16 dtype conflict; retrying with --dtype auto...")
+            continue
+
+        if (
+            passed_optional_flags
+            and (not retried_without_optional_flags)
+            and _is_vllm_cli_validation_error(check_text)
+        ):
+            retried_without_optional_flags = True
+            use_optional_flags = False
+            _log(
+                "vLLM TPU reported CLI/flag validation error; retrying without optional tuning flags..."
+            )
+            continue
+
+        if _is_vllm_oom_or_ctx_error(check_text):
+            if ctx_idx + 1 < len(ctx_candidates):
+                next_ctx = ctx_candidates[ctx_idx + 1]
+                _log(
+                    f"Retrying vLLM TPU with reduced --max-model-len {next_ctx} "
+                    f"(after {try_ctx} failed with memory/context error)..."
+                )
+                ctx_idx += 1
+                continue
+            break
+
+        break
+
+    raise RuntimeError(f"vLLM TPU failed to become ready: {last_err}")
 
 
 def _ensure_ollama():

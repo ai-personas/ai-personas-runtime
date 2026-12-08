@@ -108,6 +108,15 @@ impl ColabAccelerator {
         matches!(self, Self::Cpu | Self::T4 | Self::A100)
     }
 
+    /// Whether this Colab accelerator tier supports FP8 weights in vLLM / vLLM-TPU
+    /// (excludes NVIDIA T4 Turing `sm_75` and CPU-only runtimes).
+    pub fn supports_fp8(self) -> bool {
+        matches!(
+            self,
+            Self::L4 | Self::G4 | Self::A100 | Self::H100 | Self::TpuV5e1 | Self::TpuV6e1
+        )
+    }
+
     pub fn display_label(self, high_mem: bool) -> &'static str {
         let hm = high_mem && self.supports_high_mem();
         match (self, hm) {
@@ -526,14 +535,12 @@ impl ColabServingEngine {
         has_gguf_file: bool,
         model_id: &str,
     ) -> Self {
-        let lower_id = model_id.trim().to_ascii_lowercase();
-        let is_gguf = has_gguf_file
-            || lower_id.ends_with(".gguf")
-            || lower_id.contains("-gguf")
-            || lower_id.contains("_gguf")
-            || lower_id.contains("/gguf")
-            || lower_id.starts_with("hf/");
-        let is_ollama_tag = lower_id.starts_with("ollama:");
+        let is_ollama_tag = if has_gguf_file {
+            has_explicit_ollama_prefix(model_id)
+        } else {
+            looks_like_ollama_tag(model_id)
+        };
+        let is_gguf = has_gguf_file || looks_like_gguf_selector(model_id);
 
         match self {
             Self::Auto => {
@@ -681,6 +688,20 @@ pub struct ColabPresetModel {
 /// (`vLLM`) and Cloud TPUs (`vLLM-TPU`), spanning 16 GB T4 / TPU v5e-1 through 96 GB G4 / 80 GB H100.
 pub fn curated_tpu_vllm_models() -> Vec<ColabPresetModel> {
     vec![
+        ColabPresetModel {
+            model_id: "Qwen/Qwen3-8B-FP8".into(),
+            display_name: "Qwen3 8B (FP8)".into(),
+            hf_repo: "Qwen/Qwen3-8B-FP8".into(),
+            hf_file: None,
+            quant: "FP8".into(),
+            size_gb: 8.6,
+            params_b: 8.2,
+            recommended_engine: ColabServingEngine::VllmTpu,
+            min_memory_gb: 14.0,
+            supports_tpu: true,
+            supports_gpu: true,
+            notes: "Ungated 8.2B FP8 model (40K ctx, strong structured JSON & tool calling) — fits TPU v5e-1 (16 GB HBM) and L4/G4/H100 Ada+ GPUs.".into(),
+        },
         ColabPresetModel {
             model_id: "Qwen/Qwen3-4B-Instruct-2507".into(),
             display_name: "Qwen3 4B Instruct (2507 · BF16)".into(),
@@ -894,11 +915,232 @@ pub fn curated_tpu_vllm_models() -> Vec<ColabPresetModel> {
     ]
 }
 
+fn strip_hf_selector_prefixes(lower: &str) -> &str {
+    let s = lower.trim();
+    for prefix in [
+        "https://huggingface.co/",
+        "http://huggingface.co/",
+        "https://www.huggingface.co/",
+        "http://www.huggingface.co/",
+        "huggingface.co/",
+        "www.huggingface.co/",
+        "https://hf.co/",
+        "http://hf.co/",
+        "hf.co/",
+        "hf://",
+        "hf/",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            return rest.trim_start_matches('/');
+        }
+    }
+    s
+}
+
+fn notes_mentions_gated(notes: &str) -> bool {
+    let lower = notes.to_ascii_lowercase();
+    if lower.contains("hf_token") {
+        return true;
+    }
+    for (idx, _) in lower.match_indices("gated") {
+        let prefix = &lower[..idx];
+        let prev_is_alnum = prefix
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric());
+        if prev_is_alnum {
+            continue;
+        }
+        let next_is_alnum = lower[idx + "gated".len()..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric());
+        if next_is_alnum {
+            continue;
+        }
+        let negated = prefix.ends_with("non-")
+            || prefix.ends_with("non ")
+            || prefix.ends_with("not ")
+            || prefix.ends_with("un-");
+        if !negated {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_gguf_quant_tag(raw_quant: &str) -> bool {
+    let q = raw_quant.trim().to_ascii_lowercase().replace('-', "_");
+    if q.is_empty()
+        || q.contains(char::is_whitespace)
+        || q.contains('/')
+        || q.contains(':')
+    {
+        return false;
+    }
+    if q.starts_with("ud_q") || q.starts_with("ud_iq") {
+        return true;
+    }
+    let core = q.strip_prefix("ud_").unwrap_or(&q);
+    matches!(core, "bf16" | "f16" | "f32" | "mxfp4" | "mxfp4_moe")
+        || core.starts_with("q2_k")
+        || core.starts_with("q3_k")
+        || core.starts_with("q4_k")
+        || core.starts_with("q5_k")
+        || core.starts_with("q6_k")
+        || core.starts_with("q8_k")
+        || core == "q4_0"
+        || core == "q4_1"
+        || core == "q5_0"
+        || core == "q5_1"
+        || core == "q8_0"
+        || core.starts_with("q4_0_")
+        || core.starts_with("q4_1_")
+        || core.starts_with("q5_0_")
+        || core.starts_with("q5_1_")
+        || core.starts_with("q8_0_")
+        || core.starts_with("iq1_")
+        || core.starts_with("iq2_")
+        || core.starts_with("iq3_")
+        || core.starts_with("iq4_")
+        || core.starts_with("tq1_")
+        || core.starts_with("tq2_")
+}
+
+/// Generic heuristic detecting FP8-quantized models from an optional quant tag or model ID.
+pub fn model_looks_fp8(model_id: &str, quant: Option<&str>) -> bool {
+    if quant.is_some_and(|q| q.to_ascii_lowercase().contains("fp8")) {
+        return true;
+    }
+    let lower = model_id.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let bytes = lower.as_bytes();
+    lower.match_indices("fp8").any(|(idx, matched)| {
+        let prev_is_alnum = idx
+            .checked_sub(1)
+            .and_then(|i| bytes.get(i))
+            .is_some_and(u8::is_ascii_alphanumeric);
+        let next_is_alnum = bytes
+            .get(idx + matched.len())
+            .is_some_and(u8::is_ascii_alphanumeric);
+        !prev_is_alnum && !next_is_alnum
+    })
+}
+
+/// Generic heuristic detecting Hugging Face models that likely require `HF_TOKEN`
+/// license acceptance, from preset notes or well-known gated repository prefixes.
+pub fn model_looks_likely_gated(model_id: &str, notes: Option<&str>) -> bool {
+    if notes.is_some_and(notes_mentions_gated) {
+        return true;
+    }
+    let lower = model_id.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.starts_with("ollama:") {
+        return false;
+    }
+    let stripped = strip_hf_selector_prefixes(&lower);
+    let repo = stripped
+        .split_once(':')
+        .map_or(stripped, |(left, _)| left)
+        .trim_matches('/');
+    const GATED_PREFIXES: [&str; 5] = [
+        "google/gemma-",
+        "meta-llama/",
+        "mistralai/mistral-large",
+        "mistralai/mistral-small-3",
+        "black-forest-labs/",
+    ];
+    GATED_PREFIXES.iter().any(|&prefix| repo.starts_with(prefix))
+}
+
+/// Generic detector for GGUF model selectors (`.gguf` paths, GGUF repo names, or
+/// `owner/repo:QUANT` selectors with an explicit GGUF quantization suffix).
+/// Does NOT unconditionally classify bare `hf/owner/repo` selectors as GGUF.
+pub fn looks_like_gguf_selector(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.starts_with("ollama:") {
+        return false;
+    }
+    if lower.ends_with(".gguf") || lower.contains("gguf") {
+        return true;
+    }
+    let stripped = strip_hf_selector_prefixes(&lower);
+    let Some((repo_part, quant_part)) = stripped.split_once(':') else {
+        return false;
+    };
+    let repo = repo_part.trim().trim_matches('/');
+    let has_owner_repo = repo.split_once('/').is_some_and(|(owner, name)| {
+        !owner.is_empty()
+            && !name.is_empty()
+            && !name.contains('/')
+            && !owner.contains(char::is_whitespace)
+            && !name.contains(char::is_whitespace)
+    });
+    has_owner_repo && is_gguf_quant_tag(quant_part)
+}
+
+fn has_explicit_ollama_prefix(raw: &str) -> bool {
+    raw.trim()
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"ollama:"))
+}
+
+/// Generic detector for Ollama model tags (`ollama:...` or bare `name:tag` without
+/// path separators or whitespace, e.g. `llama3.2:latest`, `qwen2.5:7b`, `gemma3:4b`).
+pub fn looks_like_ollama_tag(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if has_explicit_ollama_prefix(trimmed) {
+        return true;
+    }
+    if trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains(char::is_whitespace)
+        || trimmed.to_ascii_lowercase().ends_with(".gguf")
+    {
+        return false;
+    }
+    trimmed.split_once(':').is_some_and(|(name, tag)| {
+        !name.is_empty()
+            && !tag.is_empty()
+            && !tag.contains(':')
+            && !name.to_ascii_lowercase().contains("gguf")
+    })
+}
+
+/// Returns whether a curated vLLM / vLLM-TPU preset is architecturally compatible
+/// with `accelerator` (GPU vs TPU support and FP8 capability).
+pub fn preset_compatible_with_accelerator(
+    preset: &ColabPresetModel,
+    accelerator: ColabAccelerator,
+) -> bool {
+    if accelerator.is_cpu() {
+        return false;
+    }
+    let hw_supported = if accelerator.is_tpu() {
+        preset.supports_tpu
+    } else {
+        preset.supports_gpu
+    };
+    if !hw_supported {
+        return false;
+    }
+    if (model_looks_fp8(&preset.model_id, Some(&preset.quant))
+        || model_looks_fp8(&preset.hf_repo, None))
+        && !accelerator.supports_fp8()
+    {
+        return false;
+    }
+    true
+}
+
 fn is_gated_preset(preset: &ColabPresetModel) -> bool {
-    let repo = preset.hf_repo.to_ascii_lowercase();
-    repo.starts_with("google/gemma-")
-        || repo.starts_with("meta-llama/")
-        || preset.notes.contains("HF_TOKEN")
+    model_looks_likely_gated(&preset.hf_repo, Some(&preset.notes))
+        || model_looks_likely_gated(&preset.model_id, None)
 }
 
 /// Select the best curated `vLLM` / `vLLM-TPU` preset that fits `accelerator`
@@ -912,30 +1154,12 @@ pub fn default_preset_for_accelerator(
     high_mem: bool,
     engine: ColabServingEngine,
 ) -> Option<ColabPresetModel> {
-    let want_tpu = match engine {
-        ColabServingEngine::VllmTpu => {
-            if !accelerator.is_tpu() {
-                return None;
-            }
-            true
-        }
-        ColabServingEngine::Vllm => {
-            if !accelerator.is_gpu() {
-                return None;
-            }
-            false
-        }
-        ColabServingEngine::Auto => {
-            if accelerator.is_tpu() {
-                true
-            } else if accelerator.is_gpu() {
-                false
-            } else {
-                return None;
-            }
-        }
-        ColabServingEngine::LlamaServer | ColabServingEngine::Ollama => return None,
-    };
+    match engine {
+        ColabServingEngine::VllmTpu if accelerator.is_tpu() => {}
+        ColabServingEngine::Vllm if accelerator.is_gpu() => {}
+        ColabServingEngine::Auto if accelerator.is_tpu() || accelerator.is_gpu() => {}
+        _ => return None,
+    }
 
     let mem_gb = accelerator.accelerator_memory_gb(high_mem);
     let presets = curated_tpu_vllm_models();
@@ -943,12 +1167,7 @@ pub fn default_preset_for_accelerator(
         .into_iter()
         .enumerate()
         .filter(|(_, p)| {
-            let hw_ok = if want_tpu {
-                p.supports_tpu
-            } else {
-                p.supports_gpu
-            };
-            hw_ok && p.min_memory_gb <= mem_gb
+            preset_compatible_with_accelerator(p, accelerator) && p.min_memory_gb <= mem_gb
         })
         .max_by(|(ia, a), (ib, b)| {
             (!is_gated_preset(a))

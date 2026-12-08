@@ -46,6 +46,8 @@ pub(super) struct SettingsBodyOutcome {
     pub primary_label: Option<String>,
     pub primary_enabled: bool,
     pub primary_hover: Option<String>,
+    pub primary_disabled_hover: Option<String>,
+    pub colab_action_required: Option<String>,
     pub backup_path: Option<std::path::PathBuf>,
 }
 
@@ -223,6 +225,10 @@ impl Form {
 
     pub(in crate::desktop::neural) fn is_stopping_colab(&self) -> bool {
         self.colab.is_stopping()
+    }
+
+    pub(super) fn has_colab_action_required(&self) -> bool {
+        self.choice == Some(Choice::Colab) && self.colab.action_required_summary().is_some()
     }
 
     pub(in crate::desktop::neural) fn cancel_colab_start(&mut self) {
@@ -1030,6 +1036,8 @@ impl Form {
                 primary_label: None,
                 primary_enabled: false,
                 primary_hover: None,
+                primary_disabled_hover: None,
+                colab_action_required: None,
                 backup_path,
             };
         }
@@ -1058,6 +1066,8 @@ impl Form {
         let mut primary_label: Option<String> = None;
         let mut primary_enabled = false;
         let mut primary_hover: Option<String> = None;
+        let mut primary_disabled_hover: Option<String> = None;
+        let mut colab_action_required: Option<String> = None;
 
         if self.key_save_rx.is_some() {
             ui.horizontal(|ui| {
@@ -1193,6 +1203,8 @@ impl Form {
                     let has_model = !self.colab.selected_model_id().is_empty();
                     let auth_ok = self.colab.is_selected_running() || self.colab.is_signed_in();
                     let will_auto_start = !self.colab.is_selected_running();
+                    colab_action_required = self.colab.action_required_summary();
+                    let action_needed = colab_action_required.is_some() || self.colab.has_error();
                     primary_label = Some(
                         if self.colab.is_starting() {
                             "Provisioning Colab…"
@@ -1207,18 +1219,43 @@ impl Form {
                         && has_model
                         && endpoint_ok
                         && auth_ok
+                        && !action_needed
                         && !self.colab.is_starting()
                         && !self.colab.is_stopping();
-                    primary_hover = Some(
-                        if !auth_ok {
-                            "Sign in with Google Colab CLI above before provisioning or connecting a Colab runtime."
-                        } else if will_auto_start {
-                            "Provision the selected Google Colab GPU/TPU runtime, boot the inference server over a loopback bridge, and connect this workspace."
-                        } else {
-                            "Save this Google Colab CLI endpoint, accelerator, and model selection for this workspace."
-                        }
-                        .to_owned(),
-                    );
+                    primary_hover = Some(if will_auto_start {
+                        "Provision the selected Google Colab GPU/TPU runtime, boot the inference server over a loopback bridge, and connect this workspace."
+                            .to_owned()
+                    } else {
+                        "Save this Google Colab CLI endpoint, accelerator, and model selection for this workspace."
+                            .to_owned()
+                    });
+                    primary_disabled_hover = if self.colab.is_starting() {
+                        Some("Google Colab runtime provisioning is still in progress.".to_owned())
+                    } else if self.colab.is_stopping() {
+                        Some("Google Colab VM release is still in progress.".to_owned())
+                    } else if let Some(action) = colab_action_required.as_ref() {
+                        Some(action.clone())
+                    } else if self.colab.has_error() {
+                        Some("Resolve the Google Colab error above before connecting.".to_owned())
+                    } else if !self.colab.auth_probed() && !self.colab.is_selected_running() {
+                        Some("Checking Google Colab CLI authentication status...".to_owned())
+                    } else if !auth_ok {
+                        Some(
+                            "Complete Google Colab setup above before provisioning or connecting a Colab runtime."
+                                .to_owned(),
+                        )
+                    } else if !has_model {
+                        Some(
+                            "Select or enter a Google Colab model above before connecting."
+                                .to_owned(),
+                        )
+                    } else if !endpoint_ok {
+                        Some("Enter a valid loopback Google Colab endpoint URL above.".to_owned())
+                    } else if !ready && !app.busy {
+                        Some("Waiting for current workspace action to complete...".to_owned())
+                    } else {
+                        None
+                    };
                 }
                 Some(Choice::OpenRouter) => {
                     ui.label(
@@ -1605,6 +1642,8 @@ impl Form {
             primary_label,
             primary_enabled,
             primary_hover,
+            primary_disabled_hover,
+            colab_action_required,
             backup_path,
         }
     }

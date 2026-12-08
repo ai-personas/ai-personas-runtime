@@ -65,7 +65,7 @@ impl Capture {
         true
     }
 
-    pub fn diagnostic(&self, complete: bool) -> Diagnostic {
+    pub fn diagnostic(&self, complete: bool, is_colab: bool) -> Diagnostic {
         let complete = complete && !self.truncated;
         let mut result = Diagnostic {
             body_bytes_observed: self.observed,
@@ -145,18 +145,18 @@ impl Capture {
             .as_str()
             .or_else(|| raw_error.and_then(|e| e["type"].as_str()));
         result.error_type = match raw_type_str {
-            Some(
-                "unavailable_error"
-                | "ServiceUnavailableError"
-                | "EngineDeadError"
-                | "runtime_disconnected"
-                | "colab_runtime_disconnected"
-                | "proxy_error",
-            ) => Some("service_unavailable_error"),
+            Some("unavailable_error" | "ServiceUnavailableError" | "EngineDeadError") => {
+                Some("service_unavailable_error")
+            }
+            Some("runtime_disconnected" | "colab_runtime_disconnected" | "proxy_error")
+                if is_colab =>
+            {
+                Some("service_unavailable_error")
+            }
             Some("BadRequestError" | "bad_request_error") => Some("invalid_request_error"),
             Some("NotFoundError") => Some("not_found_error"),
             Some("InternalServerError") => Some("server_error"),
-            Some("compute_units_exhausted") => Some("insufficient_quota"),
+            Some("compute_units_exhausted") if is_colab => Some("insufficient_quota"),
             other => known(other, &[
                 "invalid_request_error", "authentication_error", "permission_error",
                 "not_found_error", "request_too_large", "billing_error",
@@ -170,7 +170,7 @@ impl Capture {
             .as_str()
             .or_else(|| raw_error.and_then(|e| e["code"].as_str()));
         result.error_code = match raw_code_str {
-            Some("compute_units_exhausted") => Some("insufficient_quota"),
+            Some("compute_units_exhausted") if is_colab => Some("insufficient_quota"),
             other => known(other, &[
                 "unsupported_parameter", "unknown_parameter", "invalid_value", "invalid_api_key",
                 "model_not_found", "context_length_exceeded", "exceed_context_size_error",
@@ -263,52 +263,54 @@ impl Capture {
             result.error_code = Some("context_length_exceeded");
         }
 
-        // Normalize Google Colab compute-unit / accelerator usage-limit exhaustion to insufficient_quota.
-        let colab_quota_exhausted = raw_type_str == Some("compute_units_exhausted")
-            || raw_code_str == Some("compute_units_exhausted")
-            || all_messages
-                .iter()
-                .copied()
-                .any(is_colab_quota_exhausted_message);
-        if colab_quota_exhausted {
-            result.error_code = Some("insufficient_quota");
-            result.error_type = Some("insufficient_quota");
-        }
-
-        // Normalize Google Colab OAuth2/ADC/keyring/scope/entitlement errors so
-        // proxy-wrapped HTTP 502 payloads are never misclassified as transient.
-        if result.error_code != Some("insufficient_quota")
-            && result.error_type != Some("insufficient_quota")
-            && result.error_code != Some("context_length_exceeded")
-        {
-            if all_messages
-                .iter()
-                .copied()
-                .any(is_colab_auth_error_message)
-            {
-                result.error_type = Some("authentication_error");
-            } else if all_messages
-                .iter()
-                .copied()
-                .any(is_colab_permission_error_message)
-            {
-                result.error_type = Some("permission_error");
+        if is_colab {
+            // Normalize Google Colab compute-unit / accelerator usage-limit exhaustion to insufficient_quota.
+            let colab_quota_exhausted = raw_type_str == Some("compute_units_exhausted")
+                || raw_code_str == Some("compute_units_exhausted")
+                || all_messages
+                    .iter()
+                    .copied()
+                    .any(is_colab_quota_exhausted_message);
+            if colab_quota_exhausted {
+                result.error_code = Some("insufficient_quota");
+                result.error_type = Some("insufficient_quota");
             }
-        }
 
-        // Normalize Google Colab runtime/kernel/tunnel disconnects and crashed vLLM engines.
-        let colab_runtime_disconnected = all_messages
-            .iter()
-            .copied()
-            .any(is_colab_runtime_disconnected_message);
-        if colab_runtime_disconnected
-            && result.error_code != Some("insufficient_quota")
-            && result.error_type != Some("insufficient_quota")
-            && result.error_code != Some("context_length_exceeded")
-            && result.error_type != Some("authentication_error")
-            && result.error_type != Some("permission_error")
-        {
-            result.error_type = Some("service_unavailable_error");
+            // Normalize Google Colab OAuth2/ADC/keyring/scope/entitlement errors so
+            // proxy-wrapped HTTP 502 payloads are never misclassified as transient.
+            if result.error_code != Some("insufficient_quota")
+                && result.error_type != Some("insufficient_quota")
+                && result.error_code != Some("context_length_exceeded")
+            {
+                if all_messages
+                    .iter()
+                    .copied()
+                    .any(is_colab_auth_error_message)
+                {
+                    result.error_type = Some("authentication_error");
+                } else if all_messages
+                    .iter()
+                    .copied()
+                    .any(is_colab_permission_error_message)
+                {
+                    result.error_type = Some("permission_error");
+                }
+            }
+
+            // Normalize Google Colab runtime/kernel/tunnel disconnects and crashed vLLM engines.
+            let colab_runtime_disconnected = all_messages
+                .iter()
+                .copied()
+                .any(is_colab_runtime_disconnected_message);
+            if colab_runtime_disconnected
+                && result.error_code != Some("insufficient_quota")
+                && result.error_type != Some("insufficient_quota")
+                && result.error_code != Some("context_length_exceeded")
+                && result.error_type != Some("authentication_error")
+                && result.error_type != Some("permission_error")
+            {
+                result.error_type = Some("service_unavailable_error");
+            }
         }
 
         if result.error_type == Some("not_found_error")

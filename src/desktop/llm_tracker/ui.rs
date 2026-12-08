@@ -709,6 +709,12 @@ pub fn paint_topbar_pill(
             if let Some(bal) = h.live_balance_cu {
                 tip.push_str(&format!("\nLive Colab CU balance: {bal:.1} CU"));
             }
+            if let Some(rate) = h
+                .live_consumption_rate_hourly
+                .filter(|r| r.is_finite() && *r > 0.0)
+            {
+                tip.push_str(&format!("\nLive Colab burn rate: {rate:.2} CU/hr"));
+            }
             if let Some(tps) = h.colab_tok_s {
                 tip.push_str(&format!("\nColab throughput: {tps:.1} tok/s"));
             }
@@ -728,15 +734,17 @@ pub fn paint_topbar_pill(
     if let Some(pct) = summary.cache_hit_pct {
         tip.push_str(&format!("\nPrompt cache hit: {pct:.1}%"));
     }
-    if let Some((used, cap, hit)) = summary.free_reqs_today {
-        let note = if hit && used < cap {
-            format!("{cap}/{cap} DAILY CAP REACHED ({used} logged here · resets 00:00 UTC)")
-        } else if hit {
-            format!("{cap}+/{cap} DAILY CAP REACHED (resets 00:00 UTC)")
-        } else {
-            format!("{used}/{cap}")
-        };
-        tip.push_str(&format!("\nOpenRouter free tier today (UTC): {note}"));
+    if !is_colab_only && !is_colab_empty {
+        if let Some((used, cap, hit)) = summary.free_reqs_today {
+            let note = if hit && used < cap {
+                format!("{cap}/{cap} DAILY CAP REACHED ({used} logged here · resets 00:00 UTC)")
+            } else if hit {
+                format!("{cap}+/{cap} DAILY CAP REACHED (resets 00:00 UTC)")
+            } else {
+                format!("{used}/{cap}")
+            };
+            tip.push_str(&format!("\nOpenRouter free tier today (UTC): {note}"));
+        }
     }
     if let Some(alert) = &summary.active_quota_alert {
         let prov = summary
@@ -1228,6 +1236,22 @@ fn show_observatory_tab(
     );
 }
 
+fn colab_cu_balance_tone(bal: f64, is_free_plan: bool, p: theme::Palette) -> Color32 {
+    if is_free_plan {
+        if bal > 0.0 {
+            p.blue
+        } else {
+            p.muted
+        }
+    } else if bal <= 2.0 {
+        p.coral
+    } else if bal <= 15.0 {
+        p.amber
+    } else {
+        p.blue
+    }
+}
+
 fn colab_live_status_badge(
     live: &super::ColabLiveSnapshot,
     p: theme::Palette,
@@ -1505,14 +1529,9 @@ fn show_quota_strip(
                             badge(ui, plan_lbl, p.purple, p);
                         }
                     }
+                    let colab_is_free = colab.plan_monthly_usd.is_some_and(|m| m <= 0.0);
                     if let Some(bal) = colab.live_balance_cu {
-                        let tone = if bal <= 2.0 {
-                            p.coral
-                        } else if bal <= 15.0 {
-                            p.amber
-                        } else {
-                            p.blue
-                        };
+                        let tone = colab_cu_balance_tone(bal, colab_is_free, p);
                         let bal_txt = match colab.included_monthly_cu.filter(|&v| v > 0.0) {
                             Some(inc) => format!("{bal:.1} / {inc:.0} CU left"),
                             None => format!("{bal:.1} CU balance"),
@@ -1556,8 +1575,15 @@ fn show_quota_strip(
                         .unwrap_or_else(|| if bal > 100.0 { 500.0 } else { 100.0 })
                         .max(bal)
                         .max(1.0);
+                    let colab_is_free = colab.plan_monthly_usd.is_some_and(|m| m <= 0.0);
                     let rem_ratio = (bal / denom).clamp(0.0, 1.0) as f32;
-                    let bar_tone = if bal <= 2.0 || rem_ratio <= 0.05 {
+                    let bar_tone = if colab_is_free {
+                        if bal > 0.0 {
+                            p.blue
+                        } else {
+                            p.muted
+                        }
+                    } else if bal <= 2.0 || rem_ratio <= 0.05 {
                         p.coral
                     } else if bal <= 15.0 || rem_ratio <= 0.20 {
                         p.amber
@@ -4345,13 +4371,8 @@ fn show_accounts_and_purposes_tab(
                             Some(inc) => format!("{rem_cu:.1}/{inc:.0} CU left"),
                             None => format!("{rem_cu:.1} CU left"),
                         };
-                        let cu_tone = if rem_cu <= 2.0 {
-                            p.coral
-                        } else if rem_cu <= 15.0 {
-                            p.amber
-                        } else {
-                            p.blue
-                        };
+                        let is_free_plan = acct.verified_monthly_usd.is_some_and(|m| m <= 0.0);
+                        let cu_tone = colab_cu_balance_tone(rem_cu, is_free_plan, p);
                         badge(ui, &cu_txt, cu_tone, p)
                             .on_hover_text("Live remaining Google Colab Compute Units balance.");
                     }
@@ -5317,14 +5338,39 @@ fn show_economics_verdict_ribbon(
                 0.0
             }
             None => {
-                if colab.estimated_cu_burned > 0.005 || colab.estimated_cu_cost_usd > 0.0001 {
-                    spend_parts.push(format!(
-                        "~{:.2} CU Colab (~{})",
-                        colab.estimated_cu_burned,
-                        fmt_usd(colab.estimated_cu_cost_usd),
-                    ));
+                let slug = ctrl
+                    .config
+                    .colab_hosting
+                    .plan_slug
+                    .trim()
+                    .to_ascii_lowercase();
+                let is_explicit_payg =
+                    matches!(slug.as_str(), "payg" | "pay_as_you_go" | "colab_payg");
+                if is_explicit_payg && ctrl.config.colab_hosting.effective_usd_per_cu() > 0.0 {
+                    if colab.estimated_cu_burned > 0.005 || colab.estimated_cu_cost_usd > 0.0001 {
+                        spend_parts.push(format!(
+                            "{plan_lbl} (~{:.2} CU · ~{})",
+                            colab.estimated_cu_burned,
+                            fmt_usd(colab.estimated_cu_cost_usd),
+                        ));
+                    }
+                    colab.estimated_cu_cost_usd
+                } else {
+                    if colab.estimated_cu_burned > 0.005 {
+                        if ctrl.config.colab_hosting.has_explicit_plan() {
+                            spend_parts.push(format!(
+                                "{plan_lbl} (~{:.2} CU)",
+                                colab.estimated_cu_burned,
+                            ));
+                        } else {
+                            spend_parts.push(format!(
+                                "~{:.2} CU Colab",
+                                colab.estimated_cu_burned,
+                            ));
+                        }
+                    }
+                    0.0
                 }
-                colab.estimated_cu_cost_usd
             }
         }
     } else {
@@ -5351,6 +5397,10 @@ fn show_economics_verdict_ribbon(
         .iter()
         .filter(|s| s.enabled && s.amount_usd > 0.0)
         .count();
+    let show_openrouter_credits = matches!(r.scope, TrackerScope::Global)
+        || r.accounts
+            .iter()
+            .any(|a| a.provider_label.to_ascii_lowercase().contains("openrouter"));
     let (cred_val, cred_sub, cred_tone) = if active_credit_accts > 0 {
         (
             fmt_usd(cs.total_credits_remaining_usd),
@@ -5377,18 +5427,16 @@ fn show_economics_verdict_ribbon(
             .filter(|&v| v > 0.0)
             .map(|r| format!(" · {r:.2} CU/hr"))
             .unwrap_or_default();
+        let is_free_plan = colab.plan_monthly_usd.is_some_and(|m| m <= 0.0);
         (
             format!("{bal_cu:.1} CU"),
             format!("Google Colab live balance{rate_note}"),
-            if bal_cu <= 2.0 {
-                p.coral
-            } else if bal_cu <= 15.0 {
-                p.amber
-            } else {
-                p.blue
-            },
+            colab_cu_balance_tone(bal_cu, is_free_plan, p),
         )
-    } else if let Some(or) = &r.openrouter_free {
+    } else if let Some(or) = show_openrouter_credits
+        .then_some(r.openrouter_free.as_ref())
+        .flatten()
+    {
         if let Some(kq) = &or.key_quota {
             if kq.is_free_tier {
                 (
@@ -5891,10 +5939,12 @@ fn show_econ_overview_pillar(
                                         Some(inc) => format!("{rem_cu:.1} / {inc:.0} CU left"),
                                         None => format!("{rem_cu:.1} CU left"),
                                     };
+                                    let is_free_plan =
+                                        acct.verified_monthly_usd.is_some_and(|m| m <= 0.0);
                                     badge(
                                         ui,
                                         &cu_lbl,
-                                        if rem_cu <= 2.0 { p.coral } else { p.blue },
+                                        colab_cu_balance_tone(rem_cu, is_free_plan, p),
                                         p,
                                     );
                                 } else if acct.verified_plan_label.is_some() {
@@ -6215,14 +6265,9 @@ fn show_econ_colab_section(
                     badge(ui, &plan_badge, p.purple, p);
                 }
             }
+            let colab_is_free = colab.plan_monthly_usd.is_some_and(|m| m <= 0.0);
             if let Some(bal) = colab.live_balance_cu {
-                let bal_tone = if bal <= 2.0 {
-                    p.coral
-                } else if bal <= 15.0 {
-                    p.amber
-                } else {
-                    p.blue
-                };
+                let bal_tone = colab_cu_balance_tone(bal, colab_is_free, p);
                 let bal_txt = match colab.included_monthly_cu.filter(|&v| v > 0.0) {
                     Some(inc) => format!("{bal:.1} / {inc:.0} CU left"),
                     None => format!("{bal:.1} CU left"),
@@ -6352,6 +6397,7 @@ fn show_econ_colab_section(
             .as_deref()
             .map(|s| format!(" · {s}"))
             .unwrap_or_default();
+        let colab_is_free = colab.plan_monthly_usd.is_some_and(|m| m <= 0.0);
         let (bal_val, bal_sub, bal_tone) = if let Some(bal) = colab.live_balance_cu {
             let rate_str = colab
                 .live_consumption_rate_hourly
@@ -6366,13 +6412,7 @@ fn show_econ_colab_section(
             (
                 format!("{bal:.1} CU"),
                 rate_str,
-                if bal <= 2.0 {
-                    p.coral
-                } else if bal <= 15.0 {
-                    p.amber
-                } else {
-                    p.blue
-                },
+                colab_cu_balance_tone(bal, colab_is_free, p),
             )
         } else {
             let sub = if let Some(live) = &ctrl.colab_live {

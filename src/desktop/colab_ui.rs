@@ -16,7 +16,8 @@ use ai_personas::{
             ColabUsageInfo,
         },
         runtime::{
-            self, ColabProgress, ColabServerStatus, ColabStartRequest, ManagedColabState,
+            self, ColabProgress, ColabServerStatus, ColabStartRequest, ColabStopOutcome,
+            ManagedColabState,
         },
         WorkspaceColabConfig, DEFAULT_COLAB_CLI_PORT, DEFAULT_COLAB_SESSION_NAME,
     },
@@ -34,6 +35,9 @@ use std::{
 };
 
 const MAX_EXTRA_MODELS: usize = 32;
+const GCLOUD_ADC_LOGIN_CMD: &str = "gcloud auth application-default login --scopes=openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory";
+const PIP_INSTALL_COLAB_CMD: &str = "pip install google-colab-cli";
+const UV_INSTALL_URL: &str = "https://docs.astral.sh/uv/getting-started/installation/";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SortMode {
@@ -142,7 +146,7 @@ enum WorkerMsg {
     SearchFinished(String, Result<Vec<LocalModelSpec>, String>),
     StartProgress(ColabProgress),
     StartFinished(Result<ManagedColabState, String>),
-    StopFinished(Result<String, String>),
+    StopFinished(Result<ColabStopOutcome, String>),
 }
 
 pub struct ColabPanel {
@@ -166,6 +170,8 @@ pub struct ColabPanel {
     selected_hf_repo: Option<String>,
     selected_hf_file: Option<String>,
     custom_model_input: String,
+    hf_token_input: String,
+    session_hf_token_set: bool,
 
     curated_presets: Vec<ColabPresetModel>,
     ranked: Vec<RankedLocalModel>,
@@ -243,6 +249,8 @@ impl ColabPanel {
             selected_hf_repo: None,
             selected_hf_file: None,
             custom_model_input: String::new(),
+            hf_token_input: String::new(),
+            session_hf_token_set: false,
             curated_presets,
             ranked,
             extra_models: Vec::new(),
@@ -440,9 +448,20 @@ impl ColabPanel {
             return false;
         }
         self.server_status.as_ref().is_some_and(|st| {
+            let is_ollama = self.engine == ColabServingEngine::Ollama
+                || st
+                    .managed_state
+                    .as_ref()
+                    .is_some_and(|ms| ms.engine == ColabServingEngine::Ollama);
             let model_matches = st.healthy
-                && (st.active_model.as_deref() == Some(selected)
-                    || st.served_models.iter().any(|m| m == selected));
+                && (st
+                    .active_model
+                    .as_deref()
+                    .is_some_and(|m| model_id_matches_served(m, selected, is_ollama))
+                    || st
+                        .served_models
+                        .iter()
+                        .any(|m| model_id_matches_served(m, selected, is_ollama)));
             if !model_matches {
                 return false;
             }
@@ -478,6 +497,61 @@ impl ColabPanel {
 
     pub fn has_error(&self) -> bool {
         self.error.is_some()
+    }
+
+    /// Short title describing any user action currently required by the Google Colab
+    /// provider (error recovery, missing CLI, sign-in, locked keyring, missing OAuth scopes,
+    /// unsupported FP8 on T4/CPU, gated HF model without HF_TOKEN, or oversized model).
+    pub fn action_required_summary(&self) -> Option<String> {
+        if self.is_selected_running() && self.error.is_none() {
+            return None;
+        }
+        if let Some(err) = self.error.as_deref() {
+            return Some(diagnose_colab_error(err).0.to_owned());
+        }
+        match &self.auth_status {
+            Some(ColabAuthStatus::CliMissing { .. }) => {
+                Some("Install Google Colab CLI".to_owned())
+            }
+            Some(ColabAuthStatus::SignedOut {
+                auth_mode: ColabAuthMode::Adc,
+                ..
+            }) => Some("Run gcloud ADC login for Google Colab".to_owned()),
+            Some(ColabAuthStatus::SignedOut { .. }) => {
+                Some("Sign in to Google Colab".to_owned())
+            }
+            Some(ColabAuthStatus::ScopeIncomplete { .. }) => {
+                Some("Re-authorize Google Colab scopes".to_owned())
+            }
+            Some(ColabAuthStatus::Error { detail, .. }) => {
+                Some(diagnose_colab_error(detail).0.to_owned())
+            }
+            Some(ColabAuthStatus::SignedIn { .. })
+                if !self.is_selected_running() && !self.busy_starting =>
+            {
+                if self.selected_model_is_unsupported_fp8() {
+                    let accel_name = if self.accelerator.is_cpu() {
+                        "CPU"
+                    } else {
+                        "T4"
+                    };
+                    Some(format!(
+                        "FP8 model is unsupported on {accel_name} — pick BF16/GGUF or L4/TPU"
+                    ))
+                } else if self.selected_model_needs_hf_token() {
+                    Some("HF_TOKEN & license acceptance required for selected model".to_owned())
+                } else if self.selected_model_exceeds_memory() {
+                    Some("Selected model exceeds accelerator memory — pick smaller model".to_owned())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub fn has_action_required(&self) -> bool {
+        self.action_required_summary().is_some()
     }
 
     pub fn is_signed_in(&self) -> bool {
@@ -604,16 +678,156 @@ impl ColabPanel {
     fn compatible_presets(&self) -> Vec<&ColabPresetModel> {
         self.curated_presets
             .iter()
-            .filter(|p| {
-                if self.accelerator.is_tpu() {
-                    p.supports_tpu
-                } else if self.accelerator.is_gpu() {
-                    p.supports_gpu
-                } else {
-                    false
-                }
-            })
+            .filter(|p| accelerators::preset_compatible_with_accelerator(p, self.accelerator))
             .collect()
+    }
+
+    fn resolved_engine(&self) -> ColabServingEngine {
+        let has_gguf = self.selected_hf_file.is_some()
+            || accelerators::looks_like_gguf_selector(&self.selected_model_id)
+            || self
+                .hf_repo()
+                .is_some_and(accelerators::looks_like_gguf_selector);
+        self.engine
+            .resolve(self.accelerator, has_gguf, &self.selected_model_id)
+    }
+
+    fn selected_preset(&self) -> Option<&ColabPresetModel> {
+        let sel = self.selected_model_id.trim();
+        if sel.is_empty() {
+            return None;
+        }
+        self.curated_presets.iter().find(|p| p.model_id == sel)
+    }
+
+    fn selected_model_quant(&self) -> Option<&str> {
+        let sel = self.selected_model_id.trim();
+        if let Some(p) = self.curated_presets.iter().find(|p| p.model_id == sel) {
+            return Some(p.quant.as_str());
+        }
+        if let Some(m) = self.ranked.iter().find(|m| m.spec.model_id == sel) {
+            return Some(m.spec.quant.as_str());
+        }
+        None
+    }
+
+    fn selected_model_is_unsupported_fp8(&self) -> bool {
+        if self.accelerator.supports_fp8() {
+            return false;
+        }
+        let sel = self.selected_model_id.trim();
+        if sel.is_empty() {
+            return false;
+        }
+        let quant = self.selected_model_quant();
+        accelerators::model_looks_fp8(sel, quant)
+            || self
+                .hf_repo()
+                .is_some_and(|r| accelerators::model_looks_fp8(r, quant))
+    }
+
+    fn selected_model_is_likely_gated(&self) -> bool {
+        let sel = self.selected_model_id.trim();
+        if sel.is_empty() {
+            return false;
+        }
+        let notes = self.selected_preset().map(|p| p.notes.as_str()).or_else(|| {
+            self.ranked
+                .iter()
+                .find(|m| m.spec.model_id == sel)
+                .map(|m| m.spec.notes.as_str())
+        });
+        accelerators::model_looks_likely_gated(sel, notes)
+            || self
+                .hf_repo()
+                .is_some_and(|r| accelerators::model_looks_likely_gated(r, notes))
+    }
+
+    fn selected_model_needs_hf_token(&self) -> bool {
+        self.selected_model_is_likely_gated() && !runtime::has_effective_hf_token()
+    }
+
+    fn selected_memory_budget(&self) -> (&'static str, f64) {
+        let resolved = self.resolved_engine();
+        if self.accelerator.is_cpu() {
+            let usable_ram = (self.accelerator.system_ram_gb(self.high_mem) - 1.8).max(4.0);
+            ("Usable Host RAM", usable_ram)
+        } else if self.accelerator.is_tpu() && resolved == ColabServingEngine::LlamaServer {
+            let usable_ram = (self.accelerator.system_ram_gb(self.high_mem) - 1.8).max(4.0);
+            ("Usable Host RAM", usable_ram)
+        } else if self.accelerator.is_tpu() {
+            ("TPU HBM", self.accelerator.accelerator_memory_gb(self.high_mem))
+        } else {
+            let sel = self.selected_model_id.trim();
+            if !sel.is_empty()
+                && self.ranked.iter().any(|m| {
+                    m.spec.model_id == sel && m.estimate.fit == ExecutionFit::GpuPartial
+                })
+            {
+                let usable_ram = (self.accelerator.system_ram_gb(self.high_mem) - 1.8).max(4.0);
+                (
+                    "GPU VRAM + RAM",
+                    self.accelerator.accelerator_memory_gb(self.high_mem) + usable_ram,
+                )
+            } else {
+                ("GPU VRAM", self.accelerator.accelerator_memory_gb(self.high_mem))
+            }
+        }
+    }
+
+    fn selected_model_exceeds_memory(&self) -> bool {
+        let sel = self.selected_model_id.trim();
+        if !sel.is_empty() {
+            if let Some(m) = self.ranked.iter().find(|m| m.spec.model_id == sel) {
+                return !m.estimate.fit.runnable();
+            }
+        }
+        let req_gb = self.selected_required_memory_gb();
+        if req_gb <= 0.0 {
+            return false;
+        }
+        if self.accelerator.is_cpu() {
+            let usable_ram = (self.accelerator.system_ram_gb(self.high_mem) - 1.8).max(4.0);
+            return req_gb > usable_ram;
+        }
+        let (_, mem_cap) = self.selected_memory_budget();
+        mem_cap > 0.5 && req_gb > mem_cap + 0.5
+    }
+
+    fn is_known_catalog_model(&self, model_id: &str) -> bool {
+        let trimmed = model_id.trim();
+        !trimmed.is_empty()
+            && (self.curated_presets.iter().any(|p| p.model_id == trimmed)
+                || self.ranked.iter().any(|m| m.spec.model_id == trimmed))
+    }
+
+    fn apply_hf_token_action(&mut self, action: HfTokenAction) -> bool {
+        match action {
+            HfTokenAction::None => false,
+            HfTokenAction::Apply(tok) => {
+                if tok.is_empty() {
+                    return false;
+                }
+                runtime::set_session_hf_token(Some(tok));
+                self.session_hf_token_set = true;
+                self.hf_token_input.clear();
+                self.notice = Some(
+                    "Applied HF_TOKEN for this Studio session (stored in memory only).".into(),
+                );
+                true
+            }
+            HfTokenAction::Clear => {
+                runtime::set_session_hf_token(None);
+                self.session_hf_token_set = false;
+                self.hf_token_input.clear();
+                self.notice = Some(if runtime::has_effective_hf_token() {
+                    "Cleared session HF_TOKEN (environment HF_TOKEN remains active).".into()
+                } else {
+                    "Cleared session HF_TOKEN.".into()
+                });
+                true
+            }
+        }
     }
 
     fn rebuild_ranked(&mut self) {
@@ -633,14 +847,23 @@ impl ColabPanel {
 
     fn pick_default_model_for_accelerator(&mut self) {
         if self.accelerator.is_tpu() {
-            let mem = self.accelerator.accelerator_memory_gb(self.high_mem);
-            let pick = self
-                .curated_presets
-                .iter()
-                .find(|p| p.supports_tpu && p.min_memory_gb <= mem)
-                .or_else(|| self.curated_presets.iter().find(|p| p.supports_tpu))
-                .cloned();
-            if let Some(preset) = pick {
+            if let Some(preset) = accelerators::default_preset_for_accelerator(
+                self.accelerator,
+                self.high_mem,
+                ColabServingEngine::VllmTpu,
+            ) {
+                self.selected_model_id = preset.model_id;
+                self.selected_hf_repo = Some(preset.hf_repo);
+                self.selected_hf_file = preset.hf_file;
+                self.custom_model_input.clear();
+                return;
+            }
+        } else if self.accelerator.is_gpu() && self.engine == ColabServingEngine::Vllm {
+            if let Some(preset) = accelerators::default_preset_for_accelerator(
+                self.accelerator,
+                self.high_mem,
+                ColabServingEngine::Vllm,
+            ) {
                 self.selected_model_id = preset.model_id;
                 self.selected_hf_repo = Some(preset.hf_repo);
                 self.selected_hf_file = preset.hf_file;
@@ -663,11 +886,206 @@ impl ColabPanel {
         }
     }
 
+    fn pick_open_model_for_accelerator(&mut self) {
+        let resolved = self.resolved_engine();
+        let prefer_preset = matches!(
+            resolved,
+            ColabServingEngine::Vllm | ColabServingEngine::VllmTpu
+        ) || (self.accelerator.is_tpu()
+            && self.engine != ColabServingEngine::LlamaServer);
+        if prefer_preset {
+            let preset_engine = if self.engine == ColabServingEngine::Auto {
+                ColabServingEngine::Auto
+            } else {
+                resolved
+            };
+            if let Some(preset) = accelerators::default_preset_for_accelerator(
+                self.accelerator,
+                self.high_mem,
+                preset_engine,
+            ) {
+                self.select_preset(&preset, true);
+                return;
+            }
+        }
+        if let Some(spec) = self
+            .ranked
+            .iter()
+            .filter(|m| {
+                m.estimate.fit.runnable()
+                    && !accelerators::model_looks_likely_gated(
+                        &m.spec.model_id,
+                        Some(&m.spec.notes),
+                    )
+                    && !accelerators::model_looks_likely_gated(
+                        &m.spec.hf_repo,
+                        Some(&m.spec.notes),
+                    )
+            })
+            .find(|m| m.is_suggested_best)
+            .or_else(|| {
+                self.ranked.iter().find(|m| {
+                    m.estimate.fit.runnable()
+                        && !accelerators::model_looks_likely_gated(
+                            &m.spec.model_id,
+                            Some(&m.spec.notes),
+                        )
+                        && !accelerators::model_looks_likely_gated(
+                            &m.spec.hf_repo,
+                            Some(&m.spec.notes),
+                        )
+                })
+            })
+            .map(|m| m.spec.clone())
+        {
+            self.select_gguf_spec(&spec, true);
+            return;
+        }
+        self.pick_default_model_for_accelerator();
+        self.user_edited = true;
+    }
+
+    fn pick_fitting_model_for_accelerator(&mut self) {
+        let resolved = self.resolved_engine();
+        let use_preset = matches!(
+            resolved,
+            ColabServingEngine::Vllm | ColabServingEngine::VllmTpu
+        ) || (self.accelerator.is_tpu()
+            && self.engine != ColabServingEngine::LlamaServer);
+        if use_preset {
+            let preset_engine = if self.engine == ColabServingEngine::Auto {
+                ColabServingEngine::Auto
+            } else {
+                resolved
+            };
+            if let Some(preset) = accelerators::default_preset_for_accelerator(
+                self.accelerator,
+                self.high_mem,
+                preset_engine,
+            ) {
+                self.select_preset(&preset, true);
+                return;
+            }
+            if self.accelerator.is_tpu() {
+                let mem = self.accelerator.accelerator_memory_gb(self.high_mem);
+                if let Some(preset) = self
+                    .curated_presets
+                    .iter()
+                    .filter(|pr| {
+                        accelerators::preset_compatible_with_accelerator(pr, self.accelerator)
+                            && pr.min_memory_gb <= mem + 0.5
+                    })
+                    .min_by(|a, b| a.min_memory_gb.total_cmp(&b.min_memory_gb))
+                    .cloned()
+                {
+                    self.select_preset(&preset, true);
+                    return;
+                }
+            }
+        }
+        if let Some(spec) = self
+            .ranked
+            .iter()
+            .find(|m| m.is_suggested_best && m.estimate.fit.runnable())
+            .or_else(|| self.ranked.iter().find(|m| m.estimate.fit.runnable()))
+            .map(|m| m.spec.clone())
+        {
+            self.select_gguf_spec(&spec, true);
+        } else {
+            self.pick_default_model_for_accelerator();
+            self.user_edited = true;
+        }
+    }
+
+    fn pick_smaller_runnable_model(&mut self) {
+        self.runnable_only = true;
+        self.sort_mode = SortMode::Smallest;
+        let current_sel = self.selected_model_id.trim().to_owned();
+        let current_req = self.selected_required_memory_gb();
+        let on_tpu_vllm =
+            self.accelerator.is_tpu() && self.engine != ColabServingEngine::LlamaServer;
+
+        if on_tpu_vllm {
+            let mem = self.accelerator.accelerator_memory_gb(self.high_mem);
+            let smaller_tpu = self
+                .curated_presets
+                .iter()
+                .filter(|pr| {
+                    accelerators::preset_compatible_with_accelerator(pr, self.accelerator)
+                        && pr.min_memory_gb <= mem + 0.5
+                        && pr.model_id != current_sel
+                        && (current_req <= 0.1 || pr.min_memory_gb < current_req)
+                })
+                .min_by(|a, b| {
+                    let a_gated =
+                        accelerators::model_looks_likely_gated(&a.model_id, Some(&a.notes));
+                    let b_gated =
+                        accelerators::model_looks_likely_gated(&b.model_id, Some(&b.notes));
+                    a_gated
+                        .cmp(&b_gated)
+                        .then_with(|| a.min_memory_gb.total_cmp(&b.min_memory_gb))
+                })
+                .cloned();
+            if let Some(preset) = smaller_tpu {
+                self.select_preset(&preset, true);
+                return;
+            }
+            if let Some(preset) = accelerators::default_preset_for_accelerator(
+                self.accelerator,
+                self.high_mem,
+                ColabServingEngine::VllmTpu,
+            )
+            .filter(|pr| {
+                pr.model_id != current_sel
+                    && (current_req <= 0.1 || pr.min_memory_gb < current_req)
+            }) {
+                self.select_preset(&preset, true);
+                return;
+            }
+        }
+
+        if let Some(small) = self
+            .ranked
+            .iter()
+            .filter(|m| {
+                m.estimate.fit.runnable()
+                    && m.spec.model_id != current_sel
+                    && (current_req <= 0.1 || m.estimate.required_memory_gb < current_req)
+            })
+            .min_by(|a, b| a.spec.size_gb().total_cmp(&b.spec.size_gb()))
+            .map(|m| m.spec.clone())
+        {
+            self.select_gguf_spec(&small, true);
+            if on_tpu_vllm {
+                self.notice = Some(format!(
+                    "Already on the smallest curated TPU preset; switched to smallest runnable GGUF ({}) on TPU host RAM.",
+                    small.display_name
+                ));
+            }
+        } else if on_tpu_vllm {
+            self.notice = Some(
+                "Already on the smallest curated TPU preset. Enter a smaller custom Hugging Face model ID or switch to a larger Colab accelerator."
+                    .into(),
+            );
+        } else {
+            self.notice = Some(
+                "Already on the smallest runnable model in the catalog. Enter a smaller custom model ID or switch to a larger Colab accelerator."
+                    .into(),
+            );
+        }
+    }
+
     fn select_gguf_spec(&mut self, spec: &LocalModelSpec, from_user: bool) {
         self.selected_model_id = spec.model_id.clone();
         self.selected_hf_repo = Some(spec.hf_repo.clone());
         self.selected_hf_file = Some(spec.hf_file.clone());
         self.custom_model_input.clear();
+        if matches!(
+            self.engine,
+            ColabServingEngine::Vllm | ColabServingEngine::VllmTpu | ColabServingEngine::Ollama
+        ) {
+            self.engine = ColabServingEngine::Auto;
+        }
         if from_user {
             self.user_edited = true;
         }
@@ -679,7 +1097,9 @@ impl ColabPanel {
         self.selected_hf_file = preset.hf_file.clone();
         self.custom_model_input.clear();
         if self.engine != ColabServingEngine::Auto
-            && !self.engine.supports_accelerator(self.accelerator)
+            && (!self.engine.supports_accelerator(self.accelerator)
+                || self.engine == ColabServingEngine::Ollama
+                || (self.engine == ColabServingEngine::LlamaServer && preset.hf_file.is_none()))
         {
             self.engine = ColabServingEngine::Auto;
         }
@@ -710,22 +1130,106 @@ impl ColabPanel {
             self.selected_hf_file = None;
         }
         self.selected_model_id = model_id;
-        self.custom_model_input.clear();
+        if self.is_known_catalog_model(&self.selected_model_id) {
+            self.custom_model_input.clear();
+        } else {
+            self.custom_model_input = self.selected_model_id.clone();
+        }
         if from_user {
             self.user_edited = true;
         }
     }
 
     fn select_custom_model(&mut self, raw: String) {
-        let trimmed = raw.trim().to_owned();
-        self.custom_model_input = raw;
-        self.selected_model_id = trimmed.clone();
-        if local_llm::validate_hf_repo(&trimmed).is_ok() {
-            self.selected_hf_repo = Some(trimmed);
-            self.selected_hf_file = None;
-        } else {
+        self.custom_model_input = raw.clone();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            self.selected_model_id.clear();
             self.selected_hf_repo = None;
             self.selected_hf_file = None;
+            self.user_edited = true;
+            return;
+        }
+
+        let stripped_url = strip_hf_prefix(trimmed);
+        let (repo_candidate, quant_opt) =
+            local_llm::catalog::parse_hf_selector_quant(stripped_url);
+        let valid_hf_repo = local_llm::validate_hf_repo(repo_candidate).is_ok();
+
+        if valid_hf_repo {
+            let repo_clean = repo_candidate.to_owned();
+            let selector_is_gguf = accelerators::looks_like_gguf_selector(stripped_url);
+            let normalized_id = match quant_opt {
+                Some(q) => format!("{repo_clean}:{q}"),
+                None if selector_is_gguf && !accelerators::looks_like_gguf_selector(&repo_clean) => {
+                    format!("{repo_clean}:GGUF")
+                }
+                None => repo_clean.clone(),
+            };
+            let is_gguf = quant_opt.is_some()
+                || selector_is_gguf
+                || accelerators::looks_like_gguf_selector(&normalized_id)
+                || accelerators::looks_like_gguf_selector(&repo_clean);
+
+            self.selected_model_id = normalized_id;
+            self.selected_hf_repo = Some(repo_clean);
+            self.selected_hf_file = None;
+
+            if is_gguf {
+                if matches!(
+                    self.engine,
+                    ColabServingEngine::Vllm
+                        | ColabServingEngine::VllmTpu
+                        | ColabServingEngine::Ollama
+                ) {
+                    self.engine = ColabServingEngine::Auto;
+                }
+            } else if matches!(
+                self.engine,
+                ColabServingEngine::LlamaServer | ColabServingEngine::Ollama
+            ) || (self.engine != ColabServingEngine::Auto
+                && !self.engine.supports_accelerator(self.accelerator))
+            {
+                self.engine = ColabServingEngine::Auto;
+            }
+        } else if accelerators::looks_like_ollama_tag(trimmed) {
+            let normalized = if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "ollama:")
+            {
+                let tag = rest.trim();
+                if tag.is_empty() {
+                    trimmed.to_owned()
+                } else {
+                    format!("ollama:{tag}")
+                }
+            } else {
+                trimmed.to_owned()
+            };
+            self.selected_model_id = normalized;
+            self.selected_hf_repo = None;
+            self.selected_hf_file = None;
+
+            if matches!(
+                self.engine,
+                ColabServingEngine::LlamaServer
+                    | ColabServingEngine::Vllm
+                    | ColabServingEngine::VllmTpu
+            ) {
+                self.engine = ColabServingEngine::Auto;
+            }
+        } else {
+            self.selected_model_id = trimmed.to_owned();
+            self.selected_hf_repo = None;
+            self.selected_hf_file = None;
+            if accelerators::looks_like_gguf_selector(trimmed)
+                && matches!(
+                    self.engine,
+                    ColabServingEngine::Vllm
+                        | ColabServingEngine::VllmTpu
+                        | ColabServingEngine::Ollama
+                )
+            {
+                self.engine = ColabServingEngine::Auto;
+            }
         }
         self.user_edited = true;
     }
@@ -740,13 +1244,33 @@ impl ColabPanel {
         self.rebuild_ranked();
         let has_custom_input = !self.custom_model_input.trim().is_empty();
         if self.accelerator.is_tpu() {
-            let current_ok = self
-                .curated_presets
-                .iter()
-                .any(|p| p.supports_tpu && p.model_id == self.selected_model_id)
-                || has_custom_input;
+            let mem = self.accelerator.accelerator_memory_gb(self.high_mem);
+            let current_ok = if self.engine == ColabServingEngine::LlamaServer {
+                self.selected_hf_file.is_some() || has_custom_input
+            } else {
+                self.curated_presets.iter().any(|p| {
+                    accelerators::preset_compatible_with_accelerator(p, self.accelerator)
+                        && p.min_memory_gb <= mem + 0.5
+                        && p.model_id == self.selected_model_id
+                }) || has_custom_input
+            };
             if !current_ok {
-                self.pick_default_model_for_accelerator();
+                if self.engine == ColabServingEngine::LlamaServer {
+                    if let Some(spec) = self
+                        .ranked
+                        .iter()
+                        .find(|m| m.is_suggested_best)
+                        .or_else(|| self.ranked.iter().find(|m| m.estimate.fit.runnable()))
+                        .or_else(|| self.ranked.first())
+                        .map(|m| m.spec.clone())
+                    {
+                        self.selected_model_id = spec.model_id;
+                        self.selected_hf_repo = Some(spec.hf_repo);
+                        self.selected_hf_file = Some(spec.hf_file);
+                    }
+                } else {
+                    self.pick_default_model_for_accelerator();
+                }
             }
         } else if self.accelerator.is_cpu() {
             let is_curated_preset = self
@@ -757,11 +1281,17 @@ impl ColabPanel {
                 self.pick_default_model_for_accelerator();
             }
         } else if self.accelerator.is_gpu() {
-            let is_unsupported_preset = self
-                .curated_presets
-                .iter()
-                .any(|p| !p.supports_gpu && p.model_id == self.selected_model_id);
-            if is_unsupported_preset && !has_custom_input {
+            let is_unsupported_preset = self.curated_presets.iter().any(|p| {
+                !accelerators::preset_compatible_with_accelerator(p, self.accelerator)
+                    && p.model_id == self.selected_model_id
+            });
+            let llama_with_safetensors = self.engine == ColabServingEngine::LlamaServer
+                && self.selected_hf_file.is_none()
+                && self
+                    .curated_presets
+                    .iter()
+                    .any(|p| p.model_id == self.selected_model_id);
+            if (is_unsupported_preset || llama_with_safetensors) && !has_custom_input {
                 self.pick_default_model_for_accelerator();
             }
         }
@@ -904,6 +1434,18 @@ impl ColabPanel {
         });
     }
 
+    fn current_cli_version(&self) -> Option<String> {
+        match &self.auth_status {
+            Some(
+                ColabAuthStatus::SignedIn { cli_version, .. }
+                | ColabAuthStatus::SignedOut { cli_version, .. }
+                | ColabAuthStatus::ScopeIncomplete { cli_version, .. }
+                | ColabAuthStatus::Error { cli_version, .. },
+            ) => cli_version.clone(),
+            _ => None,
+        }
+    }
+
     fn trigger_begin_login(&mut self, ctx: &egui::Context) {
         if self.busy_login_start || self.busy_login_submit {
             return;
@@ -912,12 +1454,25 @@ impl ColabPanel {
             self.auth_status,
             Some(ColabAuthStatus::SignedIn { .. } | ColabAuthStatus::ScopeIncomplete { .. })
         );
+        let cli_version = self.current_cli_version();
         self.cancel_login();
         let login_seq = self.login_seq;
         self.error = None;
         self.notice = None;
         self.login_code_input.clear();
         self.busy_login_start = true;
+        if needs_logout {
+            self.auth_seq = self.auth_seq.wrapping_add(1);
+            self.busy_auth = false;
+            self.auth_status = Some(ColabAuthStatus::SignedOut {
+                auth_mode: ColabAuthMode::OAuth2,
+                cli_version,
+                oauth_url: None,
+                hint: "Signing out and starting Google Colab sign-in…".into(),
+            });
+            self.usage_info = None;
+            self.sessions.clear();
+        }
         let (cmd_tx, cmd_rx) = mpsc::channel::<LoginWorkerCmd>();
         self.login_cmd_tx = Some(cmd_tx);
         let bin_override = self.colab_binary().map(str::to_owned);
@@ -992,6 +1547,10 @@ impl ColabPanel {
     }
 
     fn cancel_login(&mut self) {
+        let was_active = self.login_cmd_tx.is_some()
+            || self.login_prompt.is_some()
+            || self.busy_login_start
+            || self.busy_login_submit;
         self.login_seq = self.login_seq.wrapping_add(1);
         if let Some(cmd_tx) = self.login_cmd_tx.take() {
             let _ = cmd_tx.send(LoginWorkerCmd::Cancel);
@@ -1000,6 +1559,27 @@ impl ColabPanel {
         self.login_code_input.clear();
         self.busy_login_start = false;
         self.busy_login_submit = false;
+        if was_active
+            && matches!(
+                self.auth_status,
+                Some(
+                    ColabAuthStatus::SignedIn { .. }
+                        | ColabAuthStatus::ScopeIncomplete { .. }
+                        | ColabAuthStatus::SignedOut { .. }
+                )
+            )
+        {
+            let cli_version = self.current_cli_version();
+            self.auth_status = Some(ColabAuthStatus::SignedOut {
+                auth_mode: self.auth_mode,
+                cli_version,
+                oauth_url: None,
+                hint: "Google Colab sign-in was cancelled. Click 'Sign in' to authenticate."
+                    .into(),
+            });
+            self.usage_info = None;
+            self.sessions.clear();
+        }
     }
 
     fn trigger_hf_search(&mut self, ctx: &egui::Context) {
@@ -1096,14 +1676,16 @@ impl ColabPanel {
                 .and_then(|rt| {
                     let tx_prog = tx.clone();
                     let ctx_prog = ctx.clone();
-                    rt.block_on(runtime::ensure_colab_running(
+                    let res = rt.block_on(runtime::ensure_colab_running(
                         &req,
                         move |prog| {
                             let _ = tx_prog.send(WorkerMsg::StartProgress(prog));
                             ctx_prog.request_repaint();
                         },
                         cancel,
-                    ))
+                    ));
+                    rt.shutdown_timeout(std::time::Duration::from_secs(2));
+                    res
                 });
             let _ = tx.send(WorkerMsg::StartFinished(result));
             ctx.request_repaint();
@@ -1115,7 +1697,13 @@ impl ColabPanel {
             return;
         }
         self.busy_stopping = true;
-        self.error = None;
+        if !self
+            .error
+            .as_deref()
+            .is_some_and(|e| classify_colab_error_kind(e) == ColabErrorKind::SessionLimit412)
+        {
+            self.error = None;
+        }
         self.notice = Some("Stopping Colab session and releasing remote VM…".into());
         let sessions = self.sessions.clone();
         let auth_mode = self.auth_mode;
@@ -1124,7 +1712,7 @@ impl ColabPanel {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let res = if runtime::load_colab_state().is_some() {
-                runtime::stop_colab_session(true)
+                runtime::stop_colab_session_detailed(true)
             } else {
                 let mut seen = BTreeSet::new();
                 let stoppable_names: Vec<String> = sessions
@@ -1136,9 +1724,13 @@ impl ColabPanel {
                     .collect();
                 if stoppable_names.is_empty() {
                     if sessions.is_empty() {
-                        runtime::stop_colab_session(true)
+                        runtime::stop_colab_session_detailed(true)
                     } else {
-                        Err("Remote Colab runtime(s) are not tracked in local colab-sessions.json (orphan sessions). Release them from Google Colab (colab.research.google.com → Manage sessions).".into())
+                        Ok(ColabStopOutcome {
+                            stopped: false,
+                            remote_vm_stopped: false,
+                            message: "Remote Colab runtime(s) are not tracked in local colab-sessions.json (orphan sessions). Release them from Google Colab (colab.research.google.com → Manage sessions).".into(),
+                        })
                     }
                 } else if let Some(cfg_path) = colab_cli::sessions_config_path() {
                     let mut stopped = Vec::new();
@@ -1155,10 +1747,14 @@ impl ColabPanel {
                         }
                     }
                     if errs.is_empty() {
-                        Ok(format!(
-                            "Stopped remote Colab session(s): {}.",
-                            stopped.join(", ")
-                        ))
+                        Ok(ColabStopOutcome {
+                            stopped: !stopped.is_empty(),
+                            remote_vm_stopped: !stopped.is_empty(),
+                            message: format!(
+                                "Stopped remote Colab session(s): {}.",
+                                stopped.join(", ")
+                            ),
+                        })
                     } else if !stopped.is_empty() {
                         Err(format!(
                             "Stopped {}; failed to stop {}",
@@ -1377,6 +1973,20 @@ impl ColabPanel {
                         continue;
                     }
                     self.busy_login_start = false;
+                    let cli_version = self.current_cli_version();
+                    let oauth_url = (!prompt.oauth_url.trim().is_empty())
+                        .then(|| prompt.oauth_url.clone());
+                    self.auth_seq = self.auth_seq.wrapping_add(1);
+                    self.busy_auth = false;
+                    self.auth_status = Some(ColabAuthStatus::SignedOut {
+                        auth_mode: ColabAuthMode::OAuth2,
+                        cli_version,
+                        oauth_url,
+                        hint: "Open the Google authorization page and paste the code below to finish signing in."
+                            .into(),
+                    });
+                    self.usage_info = None;
+                    self.sessions.clear();
                     self.login_prompt = Some(prompt);
                 }
                 WorkerMsg::LoginPromptFailed { seq, error } => {
@@ -1387,6 +1997,7 @@ impl ColabPanel {
                     self.login_cmd_tx = None;
                     self.login_prompt = None;
                     self.error = Some(error);
+                    self.trigger_auth_refresh(ctx);
                 }
                 WorkerMsg::LoginFinished { seq, result } => {
                     if seq != self.login_seq {
@@ -1400,12 +2011,51 @@ impl ColabPanel {
                         Ok(status) => {
                             let summary = status.summary();
                             self.auth_mode = ColabAuthMode::OAuth2;
+                            match &status {
+                                ColabAuthStatus::SignedIn { .. } => {
+                                    self.error = None;
+                                    self.notice =
+                                        Some(format!("Google Colab sign-in complete: {summary}"));
+                                }
+                                ColabAuthStatus::ScopeIncomplete {
+                                    missing_scopes,
+                                    hint,
+                                    ..
+                                } => {
+                                    self.notice = None;
+                                    let missing = if missing_scopes.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(" Missing scopes: {}.", missing_scopes.join(", "))
+                                    };
+                                    self.error = Some(format!(
+                                        "Google Colab sign-in did not grant required OAuth scopes.{missing} {hint}"
+                                    ));
+                                }
+                                ColabAuthStatus::SignedOut { hint, .. } => {
+                                    self.notice = None;
+                                    self.error = Some(format!(
+                                        "Google Colab sign-in did not persist credentials (still signed out). {hint}"
+                                    ));
+                                }
+                                ColabAuthStatus::Error { detail, .. } => {
+                                    self.notice = None;
+                                    self.error = Some(format!(
+                                        "Google Colab sign-in could not verify credentials: {detail}"
+                                    ));
+                                }
+                                ColabAuthStatus::CliMissing { install_hint } => {
+                                    self.notice = None;
+                                    self.error = Some(format!(
+                                        "Google Colab CLI (`colab`) not found after sign-in. {install_hint}"
+                                    ));
+                                }
+                            }
                             self.auth_status = Some(status);
-                            self.error = None;
-                            self.notice = Some(format!("Google Colab sign-in complete: {summary}"));
                             self.trigger_auth_refresh(ctx);
                         }
                         Err(err) => {
+                            self.notice = None;
                             self.error = Some(err);
                         }
                     }
@@ -1429,7 +2079,19 @@ impl ColabPanel {
                             }
                             self.cap_extra_models();
                             self.rebuild_ranked();
-                            self.notice = Some(if count == 0 {
+                            let cleaned_query = strip_hf_prefix(&self.last_search_query);
+                            let cleaned_repo =
+                                local_llm::catalog::parse_hf_selector_quant(cleaned_query).0;
+                            let is_valid_repo = local_llm::validate_hf_repo(cleaned_repo).is_ok();
+                            self.notice = Some(if count == 0
+                                && is_valid_repo
+                                && !self.accelerator.is_cpu()
+                                && !accelerators::looks_like_gguf_selector(cleaned_query)
+                            {
+                                format!(
+                                    "No GGUF files found in '{cleaned_repo}'. Use the button below to serve it via vLLM / TPU (safetensors)."
+                                )
+                            } else if count == 0 {
                                 "No single-file GGUF models matched that Hugging Face query.".into()
                             } else {
                                 format!(
@@ -1470,7 +2132,11 @@ impl ColabPanel {
                                     .map(ToOwned::to_owned)
                             });
                             self.selected_hf_repo = valid_repo;
-                            self.custom_model_input.clear();
+                            if self.is_known_catalog_model(&self.selected_model_id) {
+                                self.custom_model_input.clear();
+                            } else if self.custom_model_input.trim().is_empty() {
+                                self.custom_model_input = self.selected_model_id.clone();
+                            }
                             self.progress = None;
                             self.error = None;
                             self.notice = Some(format!(
@@ -1509,22 +2175,47 @@ impl ColabPanel {
                             } else {
                                 self.error = Some(e);
                             }
+                            self.trigger_auth_refresh(ctx);
                         }
                     }
                 }
                 WorkerMsg::StopFinished(res) => {
                     self.busy_stopping = false;
                     match res {
-                        Ok(msg) => {
-                            self.cached_live_state = None;
-                            self.server_status = None;
-                            self.rebuild_ranked();
-                            self.error = None;
-                            self.notice = Some(if msg.trim().is_empty() {
-                                "Stopped Colab session and released remote VM.".into()
-                            } else {
-                                msg
+                        Ok(outcome) => {
+                            let had_412 = self.error.as_deref().is_some_and(|e| {
+                                classify_colab_error_kind(e) == ColabErrorKind::SessionLimit412
                             });
+                            if outcome.stopped {
+                                self.cached_live_state = None;
+                                self.server_status = None;
+                                self.rebuild_ranked();
+                                self.error = None;
+                                self.notice = Some(if outcome.message.trim().is_empty() {
+                                    "Stopped Colab session and released remote VM.".into()
+                                } else {
+                                    outcome.message
+                                });
+                            } else if had_412 {
+                                self.notice = Some(if outcome.message.trim().is_empty() {
+                                    "No Studio-managed Colab session was active to stop. Release unmanaged sessions via 'Manage sessions in Colab ↗'.".into()
+                                } else {
+                                    format!(
+                                        "{} Release unmanaged sessions via 'Manage sessions in Colab ↗'.",
+                                        outcome.message.trim()
+                                    )
+                                });
+                            } else {
+                                self.cached_live_state = None;
+                                self.server_status = None;
+                                self.rebuild_ranked();
+                                self.error = None;
+                                self.notice = Some(if outcome.message.trim().is_empty() {
+                                    "No managed Google Colab session is currently active.".into()
+                                } else {
+                                    outcome.message
+                                });
+                            }
                         }
                         Err(e) => self.error = Some(e),
                     }
@@ -1558,6 +2249,9 @@ impl ColabPanel {
         let mut do_cancel_login = false;
         let mut do_stop = false;
         let mut auth_mode_changed = false;
+        let mut copied_adc_cmd = false;
+        let mut low_cu_switch_t4 = false;
+        let mut low_cu_switch_cpu = false;
 
         let auth_tone = match &self.auth_status {
             Some(ColabAuthStatus::SignedIn { .. }) => p.green,
@@ -1752,10 +2446,8 @@ impl ColabPanel {
                             )
                             .clicked()
                         {
-                            ui.ctx().copy_text(
-                                "gcloud auth application-default login --scopes=openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory"
-                                    .to_owned(),
-                            );
+                            ui.ctx().copy_text(GCLOUD_ADC_LOGIN_CMD.to_owned());
+                            copied_adc_cmd = true;
                         }
                     }
 
@@ -1890,6 +2582,79 @@ impl ColabPanel {
                         });
                 }
 
+                // Proactive Low Compute Units alert when signed-in balance is low for a paid accelerator
+                let is_paid_accel = self.accelerator.is_tpu()
+                    || (self.high_mem && self.accelerator.supports_high_mem())
+                    || matches!(
+                        self.accelerator,
+                        ColabAccelerator::L4
+                            | ColabAccelerator::G4
+                            | ColabAccelerator::A100
+                            | ColabAccelerator::H100
+                    );
+                if let Some(usage) = &self.usage_info {
+                    let accel_cu_hr = self.accelerator.ref_cu_per_hour(self.high_mem);
+                    let low_cu_threshold = 2.0_f64.max(accel_cu_hr * 0.5);
+                    if self.is_signed_in()
+                        && is_paid_accel
+                        && usage.balance_compute_units < low_cu_threshold
+                    {
+                        ui.add_space(7.0_f32);
+                        egui::Frame::new()
+                            .fill(p.wash(p.coral))
+                            .stroke(Stroke::new(1.0_f32, p.border_for(p.coral)))
+                            .corner_radius(7)
+                            .inner_margin(egui::Margin::symmetric(10, 7))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                                    design::pill_tag(ui, "LOW COMPUTE UNITS", p.coral, true, true);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "Remaining Colab balance is {:.2} CU ({} uses ~{:.2} CU/hr). Add Compute Units or switch to T4 / CPU.",
+                                                usage.balance_compute_units,
+                                                self.accelerator.short_label(self.high_mem),
+                                                accel_cu_hr
+                                            ))
+                                            .size(11.0_f32)
+                                            .color(p.text),
+                                        )
+                                        .wrap(),
+                                    );
+                                    if theme::tinted_btn(ui, "Add Compute Units ↗", p.coral)
+                                        .clicked()
+                                    {
+                                        ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                            "https://colab.research.google.com/signup",
+                                        ));
+                                    }
+                                    if (self.accelerator != ColabAccelerator::T4 || self.high_mem)
+                                        && ui
+                                            .add_enabled_ui(can_edit, |ui| {
+                                                theme::tinted_btn(ui, "Switch to T4 (16G)", p.green)
+                                            })
+                                            .inner
+                                            .clicked()
+                                    {
+                                        low_cu_switch_t4 = true;
+                                    }
+                                    if (self.accelerator != ColabAccelerator::Cpu || self.high_mem)
+                                        && ui
+                                            .add_enabled_ui(can_edit, |ui| {
+                                                theme::ghost_btn(ui, "Switch to CPU")
+                                            })
+                                            .inner
+                                            .clicked()
+                                    {
+                                        low_cu_switch_cpu = true;
+                                    }
+                                });
+                            });
+                    }
+                }
+
                 // Bottom Live Session Status Strip inside the top instrument plate
                 ui.add_space(7.0_f32);
                 design::divider_h(ui);
@@ -1918,6 +2683,17 @@ impl ColabPanel {
             dark,
         );
 
+        if copied_adc_cmd {
+            self.notice =
+                Some("Copied `gcloud auth application-default login` command to clipboard.".into());
+        }
+        if low_cu_switch_t4 {
+            self.on_accelerator_changed(ColabAccelerator::T4, false);
+            changed = true;
+        } else if low_cu_switch_cpu {
+            self.on_accelerator_changed(ColabAccelerator::Cpu, false);
+            changed = true;
+        }
         if do_stop {
             self.trigger_stop(ctx);
         }
@@ -1932,6 +2708,7 @@ impl ColabPanel {
         }
         if do_cancel_login {
             self.cancel_login();
+            self.trigger_auth_refresh(ctx);
         }
         if auth_mode_changed {
             if self.auth_mode != ColabAuthMode::OAuth2 {
@@ -1942,6 +2719,264 @@ impl ColabPanel {
             self.trigger_auth_refresh(ctx);
         } else if do_refresh_all {
             self.trigger_refresh_all(ctx);
+        }
+
+        let endpoint_ok = runtime::normalize_colab_endpoint_base(&self.endpoint_base).is_ok();
+
+        // 1a. Proactive Locked-Keyring Recovery Card directly below Auth Card (even before Start)
+        if let Some(ColabAuthStatus::Error { detail, .. }) = self.auth_status.clone() {
+            let err_already_keyring = self
+                .error
+                .as_deref()
+                .is_some_and(is_keyring_locked_detail);
+            if is_keyring_locked_detail(&detail) && !err_already_keyring {
+                let mut keyring_switch_adc = false;
+                let mut keyring_copy_adc = false;
+                let mut keyring_retry = false;
+                ui.add_space(7.0_f32);
+                egui::Frame::new()
+                    .fill(p.wash(p.coral))
+                    .stroke(Stroke::new(1.0_f32, p.border_for(p.coral)))
+                    .corner_radius(8)
+                    .inner_margin(egui::Margin::symmetric(11, 9))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+                            design::pill_tag(ui, "ACTION REQUIRED", p.coral, true, true);
+                            ui.label(
+                                RichText::new("OS keyring is locked — unlock or switch to ADC")
+                                    .size(12.0_f32)
+                                    .strong()
+                                    .color(p.text),
+                            );
+                        });
+                        ui.add_space(3.0_f32);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "Unlock your system keyring so `colab` can access OAuth2 credentials, or switch to Google Cloud ADC below.\n{detail}"
+                                ))
+                                .size(11.0_f32)
+                                .color(p.muted),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(6.0_f32);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                            if self.auth_mode != ColabAuthMode::Adc
+                                && ui
+                                    .add_enabled_ui(can_edit, |ui| {
+                                        theme::tinted_btn(ui, "Switch to ADC", p.teal)
+                                    })
+                                    .inner
+                                    .clicked()
+                            {
+                                keyring_switch_adc = true;
+                            }
+                            if theme::tinted_btn(ui, "Copy gcloud ADC cmd", p.amber)
+                                .on_hover_text(
+                                    "Copy the `gcloud auth application-default login` command with required Colab scopes.",
+                                )
+                                .clicked()
+                            {
+                                ui.ctx().copy_text(GCLOUD_ADC_LOGIN_CMD.to_owned());
+                                keyring_copy_adc = true;
+                            }
+                            if ui
+                                .add_enabled_ui(can_edit && !self.busy_auth, |ui| {
+                                    theme::ghost_btn(ui, "Retry")
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                keyring_retry = true;
+                            }
+                        });
+                    });
+                if keyring_switch_adc {
+                    self.auth_mode = ColabAuthMode::Adc;
+                    self.cancel_login();
+                    self.error = None;
+                    self.notice = Some(
+                        "Switched Google Colab auth to ADC. Checking gcloud credentials…".into(),
+                    );
+                    self.user_edited = true;
+                    self.trigger_auth_refresh(ctx);
+                    changed = true;
+                } else if keyring_copy_adc {
+                    self.notice = Some(
+                        "Copied `gcloud auth application-default login` command to clipboard."
+                            .into(),
+                    );
+                } else if keyring_retry {
+                    self.error = None;
+                    self.trigger_auth_refresh(ctx);
+                }
+            }
+        }
+
+        // 1b. Always-visible Action-Required Error Recovery Card directly below Auth Card
+        //     so any issue requiring user action (ToS, 503, 412, auth, keyring, HF license, OOM)
+        //     is immediately visible with one-click recovery buttons without scrolling down.
+        if self.show_error_recovery_card(ui, ctx, can_edit, endpoint_ok, p, "colab-err-top") {
+            changed = true;
+        }
+
+        // 1c. Visible Orphan Runtime Banner whenever an unmanaged active Colab VM exists
+        let live_endpoint_id = self
+            .server_status
+            .as_ref()
+            .filter(|st| st.healthy && st.managed)
+            .and_then(|st| st.managed_state.as_ref())
+            .or_else(|| {
+                self.cached_live_state
+                    .as_ref()
+                    .filter(|_| self.server_status.as_ref().is_some_and(|st| st.healthy))
+            })
+            .and_then(|ms| ms.colab_endpoint_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let orphan_sessions: Vec<ColabSessionEntry> = self
+            .sessions
+            .iter()
+            .filter(|s| {
+                if !s.is_orphan {
+                    return false;
+                }
+                if let Some(status) = s.status.as_deref() {
+                    let low = status.trim().to_ascii_lowercase();
+                    if low.contains("stop")
+                        || low.contains("term")
+                        || low.contains("dead")
+                        || low.contains("error")
+                        || low.contains("disconnect")
+                        || low.contains("expired")
+                    {
+                        return false;
+                    }
+                }
+                if let Some(live_ep) = live_endpoint_id.as_deref() {
+                    if !s.endpoint.trim().is_empty() && s.endpoint.trim() == live_ep {
+                        return false;
+                    }
+                }
+                true
+            })
+            .cloned()
+            .collect();
+        if !orphan_sessions.is_empty() {
+            let mut adopt_target: Option<(ColabAccelerator, bool)> = None;
+            ui.add_space(7.0_f32);
+            egui::Frame::new()
+                .fill(p.wash(p.amber))
+                .stroke(Stroke::new(1.0_f32, p.border_for(p.amber)))
+                .corner_radius(8)
+                .inner_margin(egui::Margin::symmetric(11, 8))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    for (idx, orphan) in orphan_sessions.iter().enumerate() {
+                        if idx > 0 {
+                            ui.add_space(5.0_f32);
+                            design::divider_h(ui);
+                            ui.add_space(5.0_f32);
+                        }
+                        let parsed = parse_session_accelerator(orphan);
+                        let hw_label = if !orphan.hardware.trim().is_empty() {
+                            orphan.hardware.trim()
+                        } else if !orphan.variant.trim().is_empty() {
+                            orphan.variant.trim()
+                        } else {
+                            "Colab VM"
+                        };
+                        let var_label = orphan.variant.trim();
+                        let shape_note = if !orphan.shape.trim().is_empty() {
+                            format!(", {}", orphan.shape.trim())
+                        } else {
+                            String::new()
+                        };
+                        let desc = if !var_label.is_empty()
+                            && !hw_label.eq_ignore_ascii_case(var_label)
+                        {
+                            format!("{hw_label} ({var_label}{shape_note})")
+                        } else {
+                            format!("{hw_label}{shape_note}")
+                        };
+                        ui.push_id(("colab-orphan", idx, &orphan.endpoint), |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                                design::pill_tag(ui, "ORPHAN COLAB VM", p.amber, true, true);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "Active unmanaged Colab runtime detected: {desc}. Adopt it in Persona Studio or release it in Colab to prevent idle Compute Unit burn."
+                                        ))
+                                        .size(11.0_f32)
+                                        .color(p.text),
+                                    )
+                                    .wrap(),
+                                );
+                                if let Some((accel, high_mem)) = parsed {
+                                    let adopt_enabled =
+                                        can_edit && self.is_signed_in() && endpoint_ok;
+                                    if ui
+                                        .add_enabled_ui(adopt_enabled, |ui| {
+                                            theme::tinted_btn(ui, "Adopt & Use", p.blue)
+                                        })
+                                        .inner
+                                        .on_hover_text(format!(
+                                            "Switch hardware to {} and adopt this active Colab runtime.",
+                                            accel.short_label(high_mem)
+                                        ))
+                                        .clicked()
+                                    {
+                                        adopt_target = Some((accel, high_mem));
+                                    }
+                                }
+                                if theme::ghost_btn(ui, "Manage sessions in Colab ↗")
+                                    .on_hover_text(
+                                        "Open Google Colab to inspect or terminate unmanaged remote runtimes.",
+                                    )
+                                    .clicked()
+                                {
+                                    ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                        "https://colab.research.google.com/",
+                                    ));
+                                }
+                            });
+                        });
+                    }
+                });
+            if let Some((accel, high_mem)) = adopt_target {
+                self.error = None;
+                self.on_accelerator_changed(accel, high_mem);
+                if self.selected_model_id.trim().is_empty()
+                    || self.selected_model_exceeds_memory()
+                    || self.selected_model_is_unsupported_fp8()
+                {
+                    self.pick_default_model_for_accelerator();
+                    if self.engine == ColabServingEngine::Ollama
+                        || (self.engine == ColabServingEngine::LlamaServer
+                            && self.selected_hf_file.is_none())
+                    {
+                        self.engine = ColabServingEngine::Auto;
+                    }
+                }
+                changed = true;
+                if self.selected_model_needs_hf_token() {
+                    self.notice = Some(format!(
+                        "Switched hardware to {} for the active Colab runtime. Paste HF_TOKEN or switch to an open model below before starting.",
+                        self.accelerator.short_label(self.high_mem)
+                    ));
+                } else if !self.selected_model_id.trim().is_empty()
+                    && endpoint_ok
+                    && self.is_signed_in()
+                {
+                    self.trigger_start(ctx);
+                }
+            }
         }
 
         // 2. GPU / TPU / CPU Hardware Selector + Serving Engine Selector
@@ -2043,11 +3078,7 @@ impl ColabPanel {
                 });
 
                 ui.add_space(8.0_f32);
-                let resolved_engine = self.engine.resolve(
-                    self.accelerator,
-                    self.selected_hf_file.is_some(),
-                    &self.selected_model_id,
-                );
+                let resolved_engine = self.resolved_engine();
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
                     ui.label(
@@ -2078,6 +3109,55 @@ impl ColabPanel {
                         });
                         if eng_resp.clicked() && supported {
                             self.engine = eng;
+                            let has_custom = !self.custom_model_input.trim().is_empty();
+                            if !has_custom {
+                                if eng == ColabServingEngine::LlamaServer
+                                    && self.selected_hf_file.is_none()
+                                {
+                                    if let Some(spec) = self
+                                        .ranked
+                                        .iter()
+                                        .find(|m| m.is_suggested_best)
+                                        .or_else(|| {
+                                            self.ranked.iter().find(|m| m.estimate.fit.runnable())
+                                        })
+                                        .or_else(|| self.ranked.first())
+                                        .map(|m| m.spec.clone())
+                                    {
+                                        self.selected_model_id = spec.model_id;
+                                        self.selected_hf_repo = Some(spec.hf_repo);
+                                        self.selected_hf_file = Some(spec.hf_file);
+                                    }
+                                } else if eng == ColabServingEngine::VllmTpu
+                                    && self.selected_hf_file.is_some()
+                                {
+                                    if let Some(preset) =
+                                        accelerators::default_preset_for_accelerator(
+                                            self.accelerator,
+                                            self.high_mem,
+                                            ColabServingEngine::VllmTpu,
+                                        )
+                                    {
+                                        self.selected_model_id = preset.model_id;
+                                        self.selected_hf_repo = Some(preset.hf_repo);
+                                        self.selected_hf_file = preset.hf_file;
+                                    }
+                                } else if eng == ColabServingEngine::Vllm
+                                    && self.selected_hf_file.is_some()
+                                {
+                                    if let Some(preset) =
+                                        accelerators::default_preset_for_accelerator(
+                                            self.accelerator,
+                                            self.high_mem,
+                                            ColabServingEngine::Vllm,
+                                        )
+                                    {
+                                        self.selected_model_id = preset.model_id;
+                                        self.selected_hf_repo = Some(preset.hf_repo);
+                                        self.selected_hf_file = preset.hf_file;
+                                    }
+                                }
+                            }
                             self.user_edited = true;
                             changed = true;
                         }
@@ -2092,24 +3172,325 @@ impl ColabPanel {
                     }
                 });
 
-                // Accelerator VRAM/HBM readiness meter for selected model
+                // Accelerator VRAM / TPU HBM / Host RAM readiness meter for selected model
                 let selected_req_gb = self.selected_required_memory_gb();
-                let mem_cap = self.accelerator.accelerator_memory_gb(self.high_mem);
+                let (mem_label, mem_cap) = self.selected_memory_budget();
                 if mem_cap > 0.5 && selected_req_gb > 0.0 {
                     ui.add_space(6.0_f32);
                     paint_accelerator_memory_bar(
                         ui,
-                        if self.accelerator.is_tpu() {
-                            "TPU HBM"
-                        } else {
-                            "GPU VRAM"
-                        },
+                        mem_label,
                         selected_req_gb,
                         mem_cap,
                         accel_tone,
                         p,
                         dark,
                     );
+                }
+
+                // Proactive FP8-on-T4 / CPU incompatibility banner
+                if !self.is_selected_running()
+                    && !self.busy_starting
+                    && self.selected_model_is_unsupported_fp8()
+                {
+                    let mut fp8_switch_bf16 = false;
+                    let mut fp8_switch_l4 = false;
+                    let fp8_msg = if self.accelerator.is_cpu() {
+                        "FP8 models are not supported on Colab CPU. Switch to an open GGUF/BF16 model or move to an Ada+ GPU (L4, H100, G4) or Cloud TPU."
+                    } else {
+                        "NVIDIA T4 (Turing sm_75) does not support native FP8 models. Pick an open BF16/GGUF model or switch to L4 (24G) / TPU."
+                    };
+                    ui.add_space(7.0_f32);
+                    egui::Frame::new()
+                        .fill(p.wash(p.coral))
+                        .stroke(Stroke::new(1.0_f32, p.border_for(p.coral)))
+                        .corner_radius(7)
+                        .inner_margin(egui::Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                                design::pill_tag(ui, "FP8 UNSUPPORTED", p.coral, true, true);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(fp8_msg).size(11.0_f32).color(p.text),
+                                    )
+                                    .wrap(),
+                                );
+                                if ui
+                                    .add_enabled_ui(can_edit, |ui| {
+                                        theme::tinted_btn(ui, "Switch to open BF16 model", p.teal)
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    fp8_switch_bf16 = true;
+                                }
+                                if ui
+                                    .add_enabled_ui(can_edit, |ui| {
+                                        theme::tinted_btn(ui, "Switch to L4 (24G)", p.green)
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    fp8_switch_l4 = true;
+                                }
+                            });
+                        });
+                    if fp8_switch_bf16 {
+                        if let Some(preset) = accelerators::default_preset_for_accelerator(
+                            self.accelerator,
+                            self.high_mem,
+                            ColabServingEngine::Auto,
+                        ) {
+                            self.select_preset(&preset, true);
+                        } else {
+                            self.pick_default_model_for_accelerator();
+                            self.user_edited = true;
+                        }
+                        changed = true;
+                    } else if fp8_switch_l4 {
+                        self.on_accelerator_changed(ColabAccelerator::L4, false);
+                        changed = true;
+                    }
+                }
+
+                // Proactive Model-Too-Large memory warning banner
+                if !self.is_selected_running()
+                    && !self.busy_starting
+                    && self.selected_model_exceeds_memory()
+                {
+                    let mut pick_fitting = false;
+                    let accel_lbl = self.accelerator.short_label(self.high_mem);
+                    let mem_msg = if let Some(fit_note) = self
+                        .ranked
+                        .iter()
+                        .find(|m| m.spec.model_id == self.selected_model_id.trim())
+                        .filter(|m| !m.estimate.fit.runnable() && !m.estimate.fit_note.is_empty())
+                        .map(|m| m.estimate.fit_note.as_str())
+                    {
+                        format!(
+                            "Selected model exceeds {accel_lbl} memory: {fit_note}. Pick a smaller model or upgrade your Colab hardware."
+                        )
+                    } else {
+                        format!(
+                            "Selected model requires ~{selected_req_gb:.1} GB, exceeding {accel_lbl} ({mem_cap:.1} GB {mem_label}). Pick a smaller model or upgrade your Colab hardware."
+                        )
+                    };
+                    ui.add_space(7.0_f32);
+                    egui::Frame::new()
+                        .fill(p.wash(p.coral))
+                        .stroke(Stroke::new(1.0_f32, p.border_for(p.coral)))
+                        .corner_radius(7)
+                        .inner_margin(egui::Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                                design::pill_tag(ui, "MODEL TOO LARGE", p.coral, true, true);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(mem_msg)
+                                            .size(11.0_f32)
+                                            .color(p.text),
+                                    )
+                                    .wrap(),
+                                );
+                                if ui
+                                    .add_enabled_ui(can_edit, |ui| {
+                                        theme::tinted_btn(ui, "Pick fitting model", p.teal)
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    pick_fitting = true;
+                                }
+                            });
+                        });
+                    if pick_fitting {
+                        self.pick_fitting_model_for_accelerator();
+                        changed = true;
+                    }
+                }
+
+                // Proactive Terms & Conditions reminder for paid GPUs / Cloud TPUs / High-RAM
+                let requires_paid_tos = self.accelerator.is_tpu()
+                    || (self.high_mem && self.accelerator.supports_high_mem())
+                    || matches!(
+                        self.accelerator,
+                        ColabAccelerator::L4
+                            | ColabAccelerator::G4
+                            | ColabAccelerator::A100
+                            | ColabAccelerator::H100
+                    );
+                if self.is_signed_in() && requires_paid_tos && !self.is_selected_running() {
+                    let acct = match &self.auth_status {
+                        Some(ColabAuthStatus::SignedIn { email: Some(e), .. })
+                            if !e.trim().is_empty() =>
+                        {
+                            format!(" ({e})")
+                        }
+                        _ => String::new(),
+                    };
+                    ui.add_space(7.0_f32);
+                    egui::Frame::new()
+                        .fill(p.wash(p.amber))
+                        .stroke(Stroke::new(1.0_f32, p.border_for(p.amber)))
+                        .corner_radius(7)
+                        .inner_margin(egui::Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                                design::pill_tag(ui, "TERMS & CONDITIONS", p.amber, true, true);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "First-time paid GPU/TPU use on this Google account{acct} requires accepting Google Colab Terms of Service once in a browser (if you connect a TPU/GPU notebook there, Studio auto-attaches on Start)."
+                                        ))
+                                        .size(11.0_f32)
+                                        .color(p.text),
+                                    )
+                                    .wrap(),
+                                );
+                                if theme::tinted_btn(ui, "Accept Terms in Colab ↗", p.amber)
+                                    .on_hover_text(
+                                        "Open https://colab.research.google.com/ in your browser to accept Google Colab Terms of Service.",
+                                    )
+                                    .clicked()
+                                {
+                                    ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                        "https://colab.research.google.com/",
+                                    ));
+                                }
+                            });
+                        });
+                }
+
+                // Proactive gated Hugging Face model license / HF_TOKEN alert (presets + custom repos)
+                if !self.is_selected_running()
+                    && !self.busy_starting
+                    && self.selected_model_is_likely_gated()
+                {
+                    let has_hf_token = runtime::has_effective_hf_token();
+                    if !has_hf_token {
+                        let model_display = self
+                            .selected_preset()
+                            .map(|pr| pr.display_name.clone())
+                            .unwrap_or_else(|| self.selected_model_id.trim().to_owned());
+                        let hf_url = self
+                            .hf_repo()
+                            .map(|r| format!("https://huggingface.co/{r}"))
+                            .or_else(|| {
+                                let sel = self.selected_model_id.trim();
+                                let cleaned = local_llm::catalog::parse_hf_selector_quant(
+                                    strip_hf_prefix(sel),
+                                )
+                                .0;
+                                local_llm::validate_hf_repo(cleaned)
+                                    .ok()
+                                    .map(|()| format!("https://huggingface.co/{cleaned}"))
+                            })
+                            .unwrap_or_else(|| "https://huggingface.co/settings/tokens".to_owned());
+                        let mut switch_to_open_model = false;
+                        let mut hf_token_action = HfTokenAction::None;
+                        ui.add_space(6.0_f32);
+                        egui::Frame::new()
+                            .fill(p.wash(p.amber))
+                            .stroke(Stroke::new(1.0_f32, p.border_for(p.amber)))
+                            .corner_radius(7)
+                            .inner_margin(egui::Margin::symmetric(10, 7))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                                    design::pill_tag(
+                                        ui,
+                                        "HF LICENSE / TOKEN REQUIRED",
+                                        p.amber,
+                                        true,
+                                        true,
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "{model_display} is likely a gated Hugging Face model and HF_TOKEN is not set. Accept its license on Hugging Face and paste a token below, or switch to an open-access model."
+                                            ))
+                                            .size(11.0_f32)
+                                            .color(p.text),
+                                        )
+                                        .wrap(),
+                                    );
+                                    if theme::tinted_btn(
+                                        ui,
+                                        "Open model on Hugging Face ↗",
+                                        p.amber,
+                                    )
+                                    .clicked()
+                                    {
+                                        ui.ctx().open_url(egui::OpenUrl::new_tab(hf_url));
+                                    }
+                                    if can_edit
+                                        && theme::ghost_btn(ui, "Switch to open model").clicked()
+                                    {
+                                        switch_to_open_model = true;
+                                    }
+                                });
+                                ui.add_space(5.0_f32);
+                                ui.push_id("colab-proactive-hf-token", |ui| {
+                                    let session_hf_token_set = self.session_hf_token_set;
+                                    hf_token_action = paint_hf_token_input_row(
+                                        ui,
+                                        &mut self.hf_token_input,
+                                        session_hf_token_set,
+                                        can_edit,
+                                        p,
+                                    );
+                                });
+                            });
+                        if self.apply_hf_token_action(hf_token_action) {
+                            changed = true;
+                        }
+                        if switch_to_open_model {
+                            self.pick_open_model_for_accelerator();
+                            changed = true;
+                        }
+                    } else {
+                        let mut clear_token = false;
+                        let from_env_only =
+                            !self.session_hf_token_set && runtime::has_effective_hf_token();
+                        ui.add_space(6.0_f32);
+                        egui::Frame::new()
+                            .fill(p.wash(p.green))
+                            .stroke(Stroke::new(1.0_f32, p.border_for(p.green)))
+                            .corner_radius(7)
+                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+                                    design::pill_tag(ui, "HF TOKEN ACTIVE", p.green, true, true);
+                                    ui.label(
+                                        RichText::new(if from_env_only {
+                                            "HF_TOKEN active (from env) — unset in your shell environment to remove."
+                                        } else {
+                                            "Hugging Face token is configured for gated model access."
+                                        })
+                                        .size(11.0_f32)
+                                        .color(p.text),
+                                    );
+                                    if !from_env_only
+                                        && can_edit
+                                        && theme::ghost_btn(ui, "Clear").clicked()
+                                    {
+                                        clear_token = true;
+                                    }
+                                });
+                            });
+                        if clear_token && self.apply_hf_token_action(HfTokenAction::Clear) {
+                            changed = true;
+                        }
+                    }
                 }
             })
             .response;
@@ -2150,8 +3531,17 @@ impl ColabPanel {
                     ui.add_space(4.0_f32);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
+                        let live_is_ollama = self.engine == ColabServingEngine::Ollama
+                            || self
+                                .cached_live_state
+                                .as_ref()
+                                .is_some_and(|ms| ms.engine == ColabServingEngine::Ollama);
                         for served_id in &live_served {
-                            let active = self.selected_model_id == *served_id;
+                            let active = model_id_matches_served(
+                                served_id,
+                                &self.selected_model_id,
+                                live_is_ollama,
+                            );
                             if toggle_chip(ui, served_id, active, can_edit, p.green, p)
                                 .on_hover_text(format!(
                                     "Use live served model '{served_id}' on {}",
@@ -2168,10 +3558,11 @@ impl ColabPanel {
         }
 
         // 4. Accelerator-Ranked Model Picker (Curated TPU/vLLM Presets + Ranked GGUF + Live HF Search + Custom ID)
-        let endpoint_ok = runtime::normalize_colab_endpoint_base(&self.endpoint_base).is_ok();
+        let search_toks = search_tokens(&self.search_query);
         let presets_for_accel: Vec<ColabPresetModel> = self
             .compatible_presets()
             .into_iter()
+            .filter(|pr| preset_matches_tokens(pr, &search_toks))
             .cloned()
             .collect();
         if !presets_for_accel.is_empty() {
@@ -2460,6 +3851,70 @@ impl ColabPanel {
             })
             .map(|(i, _)| i)
             .collect();
+
+        // One-click safetensors selection when an HF `owner/repo` query has no GGUF files
+        let cleaned_query = strip_hf_prefix(&self.search_query);
+        let cleaned_search_repo = local_llm::catalog::parse_hf_selector_quant(cleaned_query)
+            .0
+            .to_owned();
+        let search_is_valid_hf_repo = local_llm::validate_hf_repo(&cleaned_search_repo).is_ok();
+        let searched_empty_gguf = self.search_query.trim() == self.last_search_query
+            && !self.last_search_query.is_empty()
+            && self.last_search_ids.is_empty();
+        if !self.accelerator.is_cpu()
+            && search_is_valid_hf_repo
+            && !accelerators::looks_like_gguf_selector(cleaned_query)
+            && !self.busy_searching
+            && self.last_search_ids.is_empty()
+            && (searched_empty_gguf || indices.is_empty())
+        {
+            let mut use_safetensors_repo = false;
+            egui::Frame::new()
+                .fill(p.wash(p.teal))
+                .stroke(Stroke::new(1.0_f32, p.border_for(p.teal)))
+                .corner_radius(7)
+                .inner_margin(egui::Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                        design::pill_tag(ui, "HF SAFETENSORS", p.teal, true, true);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "No GGUF files matched '{cleaned_search_repo}'. Serve this Hugging Face repository directly as safetensors:"
+                                ))
+                                .size(11.0_f32)
+                                .color(p.text),
+                            )
+                            .wrap(),
+                        );
+                        if ui
+                            .add_enabled_ui(can_edit, |ui| {
+                                theme::tinted_btn(
+                                    ui,
+                                    &format!(
+                                        "Use '{cleaned_search_repo}' via vLLM / TPU (safetensors)"
+                                    ),
+                                    p.teal,
+                                )
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            use_safetensors_repo = true;
+                        }
+                    });
+                });
+            ui.add_space(6.0_f32);
+            if use_safetensors_repo {
+                self.select_custom_model(cleaned_search_repo.clone());
+                self.notice = Some(format!(
+                    "Selected '{cleaned_search_repo}' for vLLM / TPU (safetensors)."
+                ));
+                changed = true;
+            }
+        }
         match self.sort_mode {
             SortMode::Recommended => {}
             SortMode::FastestTokS => {
@@ -2569,9 +4024,10 @@ impl ColabPanel {
                     .size(11.5_f32)
                     .color(p.muted),
             );
+            let is_known_catalog = self.is_known_catalog_model(&self.selected_model_id);
             let mut custom = if !self.custom_model_input.is_empty() {
                 self.custom_model_input.clone()
-            } else if self.selected_hf_repo.is_none() {
+            } else if !is_known_catalog && !self.selected_model_id.trim().is_empty() {
                 self.selected_model_id.clone()
             } else {
                 String::new()
@@ -2675,59 +4131,9 @@ impl ColabPanel {
             );
         }
 
-        // 5d. Structured Error Recovery Card
-        if let Some(err) = self.error.clone() {
-            ui.add_space(7.0_f32);
-            let (diag_title, diag_hint) = diagnose_colab_error(&err);
-            let detail_text = if diag_hint.is_empty() {
-                err.clone()
-            } else {
-                format!("{diag_hint}\n{err}")
-            };
-            let mut retry_clicked = false;
-            let mut refresh_clicked = false;
-            let mut dismiss_clicked = false;
-            let can_retry = can_edit
-                && self.is_signed_in()
-                && endpoint_ok
-                && !self.selected_model_id.trim().is_empty();
-            design::state_card(
-                ui,
-                design::StateKind::Error,
-                diag_title,
-                &detail_text,
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0_f32;
-                    if ui
-                        .add_enabled_ui(can_retry, |ui| theme::tinted_btn(ui, "Retry", p.coral))
-                        .inner
-                        .clicked()
-                    {
-                        retry_clicked = true;
-                    }
-                    if ui
-                        .add_enabled_ui(can_edit, |ui| theme::ghost_btn(ui, "Refresh status"))
-                        .inner
-                        .clicked()
-                    {
-                        refresh_clicked = true;
-                    }
-                    if theme::ghost_btn(ui, "Copy").clicked() {
-                        ui.ctx().copy_text(err.clone());
-                    }
-                    if theme::ghost_btn(ui, "Dismiss").clicked() {
-                        dismiss_clicked = true;
-                    }
-                },
-            );
-            if retry_clicked {
-                self.trigger_start(ctx);
-            } else if refresh_clicked {
-                self.error = None;
-                self.trigger_refresh_all(ctx);
-            } else if dismiss_clicked {
-                self.error = None;
-            }
+        // 5d. Bottom Action-Required Error Recovery Card (mirrored here when scrolled down)
+        if self.show_error_recovery_card(ui, ctx, can_edit, endpoint_ok, p, "colab-err-bottom") {
+            changed = true;
         }
 
         // 5e. Collapsible Advanced Colab Runtime Settings
@@ -2855,6 +4261,413 @@ impl ColabPanel {
             },
         );
 
+        changed
+    }
+
+    fn show_error_recovery_card(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &egui::Context,
+        can_edit: bool,
+        endpoint_ok: bool,
+        p: theme::Palette,
+        id_salt: &str,
+    ) -> bool {
+        let Some(err) = self.error.clone() else {
+            return false;
+        };
+        ui.add_space(7.0_f32);
+        let kind = classify_colab_error_kind(&err);
+        let (diag_title, diag_hint) = diagnose_colab_error(&err);
+        let detail_text = if diag_hint.is_empty() {
+            err.clone()
+        } else {
+            format!("{diag_hint}\n{err}")
+        };
+
+        let mut retry_clicked = false;
+        let mut refresh_clicked = false;
+        let mut dismiss_clicked = false;
+        let mut install_cli_clicked = false;
+        let mut sign_in_clicked = false;
+        let mut switch_adc_clicked = false;
+        let mut switch_oauth_clicked = false;
+        let mut switch_t4_clicked = false;
+        let mut switch_cpu_clicked = false;
+        let mut switch_l4_clicked = false;
+        let mut switch_bf16_clicked = false;
+        let mut stop_sessions_clicked = false;
+        let mut pick_open_model_clicked = false;
+        let mut pick_smaller_model_clicked = false;
+        let mut copied_notice: Option<&'static str> = None;
+        let mut hf_token_action = HfTokenAction::None;
+
+        let can_retry = can_edit
+            && self.is_signed_in()
+            && endpoint_ok
+            && !self.selected_model_id.trim().is_empty();
+        let auth_mode = self.auth_mode;
+        let accelerator = self.accelerator;
+        let high_mem = self.high_mem;
+        let busy_installing = self.busy_installing;
+        let busy_login_start = self.busy_login_start;
+        let busy_login_submit = self.busy_login_submit;
+        let busy_stopping = self.busy_stopping;
+        let session_hf_token_set = self.session_hf_token_set;
+        let hf_url = self
+            .hf_repo()
+            .map(|r| format!("https://huggingface.co/{r}"))
+            .or_else(|| {
+                let cleaned = local_llm::catalog::parse_hf_selector_quant(strip_hf_prefix(
+                    self.selected_model_id.trim(),
+                ))
+                .0;
+                local_llm::validate_hf_repo(cleaned)
+                    .ok()
+                    .map(|()| format!("https://huggingface.co/{cleaned}"))
+            })
+            .unwrap_or_else(|| "https://huggingface.co/settings/tokens".to_owned());
+
+        ui.push_id(id_salt, |ui| {
+            design::state_card(
+                ui,
+                design::StateKind::Error,
+                diag_title,
+                &detail_text,
+                |ui| {
+                    if kind == ColabErrorKind::GatedHf {
+                        ui.push_id("hf-token-row", |ui| {
+                            hf_token_action = paint_hf_token_input_row(
+                                ui,
+                                &mut self.hf_token_input,
+                                session_hf_token_set,
+                                can_edit,
+                                p,
+                            );
+                        });
+                        ui.add_space(5.0_f32);
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                        match kind {
+                            ColabErrorKind::UvMissing => {
+                                if theme::tinted_btn(ui, "Install uv ↗", p.accent)
+                                    .on_hover_text(
+                                        "Open uv installation instructions (https://docs.astral.sh/uv/getting-started/installation/).",
+                                    )
+                                    .clicked()
+                                {
+                                    ui.ctx().open_url(egui::OpenUrl::new_tab(UV_INSTALL_URL));
+                                }
+                                if theme::tinted_btn(ui, "Copy pip cmd", p.teal)
+                                    .on_hover_text("Copy `pip install google-colab-cli`.")
+                                    .clicked()
+                                {
+                                    ui.ctx().copy_text(PIP_INSTALL_COLAB_CMD.to_owned());
+                                    copied_notice = Some(
+                                        "Copied `pip install google-colab-cli` to clipboard.",
+                                    );
+                                }
+                            }
+                            ColabErrorKind::CliMissing => {
+                                if !busy_installing
+                                    && ui
+                                        .add_enabled_ui(can_edit, |ui| {
+                                            theme::tinted_btn(ui, "Install Colab CLI", p.accent)
+                                        })
+                                        .inner
+                                        .clicked()
+                                {
+                                    install_cli_clicked = true;
+                                }
+                                if theme::ghost_btn(ui, "Copy pip cmd")
+                                    .on_hover_text("Copy `pip install google-colab-cli`.")
+                                    .clicked()
+                                {
+                                    ui.ctx().copy_text(PIP_INSTALL_COLAB_CMD.to_owned());
+                                    copied_notice = Some(
+                                        "Copied `pip install google-colab-cli` to clipboard.",
+                                    );
+                                }
+                            }
+                            ColabErrorKind::KeyringLocked => {
+                                if auth_mode != ColabAuthMode::Adc
+                                    && ui
+                                        .add_enabled_ui(can_edit, |ui| {
+                                            theme::tinted_btn(ui, "Switch to ADC", p.teal)
+                                        })
+                                        .inner
+                                        .clicked()
+                                {
+                                    switch_adc_clicked = true;
+                                }
+                                if theme::ghost_btn(ui, "Copy gcloud ADC cmd").clicked() {
+                                    ui.ctx().copy_text(GCLOUD_ADC_LOGIN_CMD.to_owned());
+                                    copied_notice = Some(
+                                        "Copied `gcloud auth application-default login` command to clipboard.",
+                                    );
+                                }
+                            }
+                            ColabErrorKind::Auth => {
+                                if auth_mode == ColabAuthMode::OAuth2 {
+                                    if ui
+                                        .add_enabled_ui(
+                                            can_edit && !busy_login_start && !busy_login_submit,
+                                            |ui| theme::tinted_btn(ui, "Sign in", p.green),
+                                        )
+                                        .inner
+                                        .clicked()
+                                    {
+                                        sign_in_clicked = true;
+                                    }
+                                } else {
+                                    if theme::tinted_btn(ui, "Copy gcloud ADC cmd", p.teal)
+                                        .clicked()
+                                    {
+                                        ui.ctx().copy_text(GCLOUD_ADC_LOGIN_CMD.to_owned());
+                                        copied_notice = Some(
+                                            "Copied `gcloud auth application-default login` command to clipboard.",
+                                        );
+                                    }
+                                    if ui
+                                        .add_enabled_ui(can_edit, |ui| {
+                                            theme::ghost_btn(ui, "Switch to OAuth2")
+                                        })
+                                        .inner
+                                        .clicked()
+                                    {
+                                        switch_oauth_clicked = true;
+                                    }
+                                }
+                            }
+                            ColabErrorKind::GatedHf => {
+                                if theme::tinted_btn(ui, "Open on Hugging Face ↗", p.amber)
+                                    .clicked()
+                                {
+                                    ui.ctx().open_url(egui::OpenUrl::new_tab(hf_url.clone()));
+                                }
+                                if ui
+                                    .add_enabled_ui(can_edit, |ui| {
+                                        theme::tinted_btn(ui, "Pick open model", p.teal)
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    pick_open_model_clicked = true;
+                                }
+                            }
+                            ColabErrorKind::Fp8Unsupported => {
+                                if ui
+                                    .add_enabled_ui(can_edit, |ui| {
+                                        theme::tinted_btn(ui, "Switch to open BF16 model", p.teal)
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    switch_bf16_clicked = true;
+                                }
+                                if ui
+                                    .add_enabled_ui(can_edit, |ui| {
+                                        theme::tinted_btn(ui, "Switch to L4 (24G)", p.green)
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    switch_l4_clicked = true;
+                                }
+                            }
+                            ColabErrorKind::SessionLimit412 => {
+                                if ui
+                                    .add_enabled_ui(can_edit && !busy_stopping, |ui| {
+                                        theme::tinted_btn(ui, "Stop active sessions", p.amber)
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    stop_sessions_clicked = true;
+                                }
+                                if theme::ghost_btn(ui, "Manage sessions in Colab ↗").clicked() {
+                                    ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                        "https://colab.research.google.com/",
+                                    ));
+                                }
+                            }
+                            ColabErrorKind::Oom => {
+                                if ui
+                                    .add_enabled_ui(can_edit, |ui| {
+                                        theme::tinted_btn(
+                                            ui,
+                                            "Pick smaller runnable model",
+                                            p.teal,
+                                        )
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    pick_smaller_model_clicked = true;
+                                }
+                            }
+                            ColabErrorKind::TosOr503 => {
+                                if theme::tinted_btn(ui, "Accept Terms in Colab ↗", p.amber)
+                                    .on_hover_text(
+                                        "Open https://colab.research.google.com/ in your browser to accept Google Colab Terms of Service or start a matching GPU/TPU runtime (Persona Studio auto-attaches on Retry).",
+                                    )
+                                    .clicked()
+                                {
+                                    ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                        "https://colab.research.google.com/",
+                                    ));
+                                }
+                                if accelerator != ColabAccelerator::T4 || high_mem {
+                                    if ui
+                                        .add_enabled_ui(can_edit, |ui| {
+                                            theme::tinted_btn(ui, "Switch to T4 (16G)", p.green)
+                                        })
+                                        .inner
+                                        .clicked()
+                                    {
+                                        switch_t4_clicked = true;
+                                    }
+                                } else if ui
+                                    .add_enabled_ui(can_edit, |ui| {
+                                        theme::tinted_btn(ui, "Switch to CPU", p.teal)
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    switch_cpu_clicked = true;
+                                }
+                                if theme::ghost_btn(ui, "Copy Colab URL").clicked() {
+                                    ui.ctx().copy_text(
+                                        "https://colab.research.google.com/".to_owned(),
+                                    );
+                                    copied_notice = Some("Copied Colab URL to clipboard.");
+                                }
+                            }
+                            ColabErrorKind::QuotaOr400 => {
+                                if accelerator != ColabAccelerator::T4 || high_mem {
+                                    if ui
+                                        .add_enabled_ui(can_edit, |ui| {
+                                            theme::tinted_btn(ui, "Switch to T4 (16G)", p.green)
+                                        })
+                                        .inner
+                                        .clicked()
+                                    {
+                                        switch_t4_clicked = true;
+                                    }
+                                } else if ui
+                                    .add_enabled_ui(can_edit, |ui| {
+                                        theme::tinted_btn(ui, "Switch to CPU", p.teal)
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    switch_cpu_clicked = true;
+                                }
+                                if theme::tinted_btn(ui, "Open Colab Plans ↗", p.amber).clicked() {
+                                    ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                        "https://colab.research.google.com/signup",
+                                    ));
+                                }
+                            }
+                            ColabErrorKind::BridgeFailed
+                            | ColabErrorKind::LoopbackInvalid
+                            | ColabErrorKind::Generic => {}
+                        }
+                        if ui
+                            .add_enabled_ui(can_retry, |ui| theme::tinted_btn(ui, "Retry", p.coral))
+                            .inner
+                            .clicked()
+                        {
+                            retry_clicked = true;
+                        }
+                        if ui
+                            .add_enabled_ui(can_edit, |ui| theme::ghost_btn(ui, "Refresh status"))
+                            .inner
+                            .clicked()
+                        {
+                            refresh_clicked = true;
+                        }
+                        if theme::ghost_btn(ui, "Copy").clicked() {
+                            ui.ctx().copy_text(err.clone());
+                            copied_notice = Some("Copied error details to clipboard.");
+                        }
+                        if theme::ghost_btn(ui, "Dismiss").clicked() {
+                            dismiss_clicked = true;
+                        }
+                    });
+                },
+            );
+        });
+
+        let mut changed = false;
+        if let Some(note) = copied_notice {
+            self.notice = Some(note.to_owned());
+        }
+        if self.apply_hf_token_action(hf_token_action) {
+            changed = true;
+        }
+        if install_cli_clicked {
+            self.trigger_install_cli(ctx);
+        } else if switch_adc_clicked {
+            self.auth_mode = ColabAuthMode::Adc;
+            self.cancel_login();
+            self.error = None;
+            self.user_edited = true;
+            self.trigger_auth_refresh(ctx);
+            changed = true;
+        } else if switch_oauth_clicked {
+            self.auth_mode = ColabAuthMode::OAuth2;
+            self.cancel_login();
+            self.error = None;
+            self.user_edited = true;
+            self.trigger_auth_refresh(ctx);
+            changed = true;
+        } else if sign_in_clicked {
+            self.trigger_begin_login(ctx);
+        } else if switch_t4_clicked {
+            self.error = None;
+            self.on_accelerator_changed(ColabAccelerator::T4, false);
+            changed = true;
+        } else if switch_cpu_clicked {
+            self.error = None;
+            self.on_accelerator_changed(ColabAccelerator::Cpu, false);
+            changed = true;
+        } else if switch_l4_clicked {
+            self.error = None;
+            self.on_accelerator_changed(ColabAccelerator::L4, false);
+            changed = true;
+        } else if switch_bf16_clicked {
+            self.error = None;
+            if let Some(preset) = accelerators::default_preset_for_accelerator(
+                self.accelerator,
+                self.high_mem,
+                ColabServingEngine::Auto,
+            ) {
+                self.select_preset(&preset, true);
+            } else {
+                self.pick_default_model_for_accelerator();
+                self.user_edited = true;
+            }
+            changed = true;
+        } else if stop_sessions_clicked {
+            self.trigger_stop(ctx);
+        } else if pick_open_model_clicked {
+            self.error = None;
+            self.pick_open_model_for_accelerator();
+            changed = true;
+        } else if pick_smaller_model_clicked {
+            self.error = None;
+            self.pick_smaller_runnable_model();
+            changed = true;
+        } else if retry_clicked {
+            self.trigger_start(ctx);
+        } else if refresh_clicked {
+            self.error = None;
+            self.trigger_refresh_all(ctx);
+        } else if dismiss_clicked {
+            self.error = None;
+        }
         changed
     }
 
@@ -3136,11 +4949,14 @@ fn paint_preset_model_row(
                         .strong()
                         .color(if selected { p.ink(tone) } else { p.muted }),
                 );
+                let accel_compat =
+                    accelerators::preset_compatible_with_accelerator(preset, accelerator);
+                let usable = fits && accel_compat;
                 ui.label(
                     RichText::new(&preset.display_name)
                         .size(12.0_f32)
                         .strong()
-                        .color(if fits { p.text } else { p.muted }),
+                        .color(if usable { p.text } else { p.muted }),
                 );
                 let resolved_engine = preset.recommended_engine.resolve(
                     accelerator,
@@ -3150,10 +4966,20 @@ fn paint_preset_model_row(
                 design::pill_tag(
                     ui,
                     resolved_engine.label(),
-                    if fits { tone } else { p.coral },
+                    if usable { tone } else { p.coral },
                     true,
                     false,
                 );
+                if !accel_compat {
+                    let badge = if !accelerator.supports_fp8()
+                        && accelerators::model_looks_fp8(&preset.model_id, Some(&preset.quant))
+                    {
+                        "NO FP8"
+                    } else {
+                        "INCOMPATIBLE"
+                    };
+                    design::pill_tag(ui, badge, p.coral, true, true);
+                }
                 ui.label(
                     RichText::new(format!(
                         "{:.1}B · {} · ~{:.1} GB (min {:.0}G/{:.0}G)",
@@ -3161,7 +4987,7 @@ fn paint_preset_model_row(
                     ))
                     .monospace()
                     .size(10.0_f32)
-                    .color(if fits { p.muted } else { p.ink(p.coral) }),
+                    .color(if usable { p.muted } else { p.ink(p.coral) }),
                 );
             });
             if !preset.notes.trim().is_empty() {
@@ -3569,51 +5395,463 @@ fn paint_provisioning_progress_card(
     cancel_clicked
 }
 
-fn diagnose_colab_error(err: &str) -> (&'static str, &'static str) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColabErrorKind {
+    UvMissing,
+    CliMissing,
+    KeyringLocked,
+    GatedHf,
+    Fp8Unsupported,
+    Auth,
+    SessionLimit412,
+    Oom,
+    BridgeFailed,
+    LoopbackInvalid,
+    TosOr503,
+    QuotaOr400,
+    Generic,
+}
+
+enum HfTokenAction {
+    None,
+    Apply(String),
+    Clear,
+}
+
+fn paint_hf_token_input_row(
+    ui: &mut Ui,
+    token_input: &mut String,
+    session_token_set: bool,
+    can_edit: bool,
+    p: theme::Palette,
+) -> HfTokenAction {
+    let mut action = HfTokenAction::None;
+    let has_input = !token_input.trim().is_empty();
+    let from_env_only = !session_token_set && runtime::has_effective_hf_token();
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0_f32;
+            if from_env_only && !has_input {
+                ui.label(
+                    RichText::new("HF_TOKEN active (from env)")
+                        .size(10.5_f32)
+                        .color(p.ink(p.green)),
+                )
+                .on_hover_text(
+                    "Inherited from process environment (HF_TOKEN / HUGGING_FACE_HUB_TOKEN). Paste a token to override for this session.",
+                );
+            } else if ui
+                .add_enabled_ui(can_edit && (has_input || session_token_set), |ui| {
+                    theme::ghost_btn(ui, "Clear")
+                })
+                .inner
+                .on_hover_text(if session_token_set {
+                    "Clear the in-memory session HF_TOKEN."
+                } else {
+                    "Clear the token input field."
+                })
+                .clicked()
+            {
+                if session_token_set {
+                    action = HfTokenAction::Clear;
+                } else {
+                    token_input.clear();
+                }
+            }
+            if ui
+                .add_enabled_ui(can_edit && has_input, |ui| {
+                    theme::tinted_btn(ui, "Apply token", p.green)
+                })
+                .inner
+                .on_hover_text(
+                    "Store HF_TOKEN in memory for this Studio session (never saved to disk).",
+                )
+                .clicked()
+            {
+                action = HfTokenAction::Apply(token_input.trim().to_owned());
+            }
+            let input_w = ui.available_width().max(120.0_f32);
+            let resp = ui.add_enabled(
+                can_edit,
+                egui::TextEdit::singleline(token_input)
+                    .password(true)
+                    .hint_text("Paste HF_TOKEN (hf_…) — session memory only")
+                    .desired_width(input_w),
+            );
+            if resp.lost_focus()
+                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                && can_edit
+                && has_input
+            {
+                action = HfTokenAction::Apply(token_input.trim().to_owned());
+            }
+        });
+    });
+    action
+}
+
+fn is_keyring_locked_detail(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("keyring")
+        || lower.contains("secretservice")
+        || lower.contains("secret service")
+        || lower.contains("keychain")
+        || lower.contains("kwallet")
+        || lower.contains("gnome-keyring")
+}
+
+fn is_uv_missing_error(lower: &str) -> bool {
+    lower.contains("could not locate `uv`")
+        || lower.contains("could not locate uv")
+        || lower.contains("install `uv`")
+        || lower.contains("install uv")
+        || lower.contains("`uv` not found")
+        || lower.contains("uv not found")
+        || lower.contains("uv: command not found")
+        || lower.contains("`uv`: no such file")
+        || lower.contains("uv: no such file")
+        || lower.contains("uv is missing")
+        || lower.contains("missing `uv`")
+        || lower.contains("missing uv")
+        || lower.contains("docs.astral.sh/uv")
+}
+
+fn is_colab_cli_missing_error(lower: &str) -> bool {
+    if lower.contains("no module named 'colab_cli'")
+        || lower.contains("no module named \"colab_cli\"")
+        || lower.contains("missing `colab_cli`")
+        || lower.contains("missing 'colab_cli'")
+        || lower.contains("neither colab_cli python sdk nor 'colab' binary is available")
+    {
+        return true;
+    }
+    if lower.contains("scope") || lower.contains("credential") || lower.contains("session") {
+        return false;
+    }
+    let mentions_cli = lower.contains("colab cli")
+        || lower.contains("google-colab-cli")
+        || lower.contains("`colab`")
+        || lower.contains("'colab'")
+        || lower.contains("colab binary");
+    (mentions_cli
+        && (lower.contains("not found")
+            || lower.contains("no such file")
+            || lower.contains("missing")
+            || lower.contains("not installed")))
+        || (lower.contains("colab") && lower.contains("no such file"))
+}
+
+fn classify_colab_error_kind(err: &str) -> ColabErrorKind {
     let lower = err.to_ascii_lowercase();
-    if lower.contains("colab") && (lower.contains("not found") || lower.contains("no such file")) {
-        (
-            "Google Colab CLI not installed",
-            "Click 'Install Colab CLI' above or specify a custom `colab` binary path in Advanced settings.",
-        )
-    } else if lower.contains("scope") || lower.contains("oauth") || lower.contains("sign in") || lower.contains("401") {
-        (
-            "Google Colab authentication required",
-            "Click 'Sign in' above (or switch between OAuth2 and ADC) to refresh your Google Colab credentials.",
-        )
-    } else if lower.contains("compute unit")
+
+    if is_uv_missing_error(&lower) {
+        return ColabErrorKind::UvMissing;
+    }
+    if is_colab_cli_missing_error(&lower) {
+        return ColabErrorKind::CliMissing;
+    }
+    if is_keyring_locked_detail(&lower) {
+        return ColabErrorKind::KeyringLocked;
+    }
+
+    // Route local loopback bridge / inference API-key 401/403 errors to BridgeFailed
+    // before GatedHf or Google OAuth/ADC Auth classification.
+    let is_local_bridge_api_key_err = lower.contains("loopback bridge")
+        || lower.contains("generated api key")
+        || lower.contains("bearer api key")
+        || lower.contains("endpoint rejected authentication");
+    if is_local_bridge_api_key_err {
+        return ColabErrorKind::BridgeFailed;
+    }
+
+    // Check explicit gated / Hugging Face authorization errors BEFORE generic Google Colab 401/scope auth errors.
+    let mentions_hf = lower.contains("huggingface")
+        || lower.contains("hugging face")
+        || lower.contains("hf.co")
+        || lower.contains("hf_token")
+        || lower.contains("hugging_face_hub_token")
+        || lower.contains("gatedrepoerror");
+    let is_colab_google_auth_err = lower.contains("colab authentication")
+        || lower.contains("googleapis.com")
+        || lower.contains("colab.research.google.com");
+    let is_gated_hf = !is_colab_google_auth_err
+        && (lower.contains("hf_token")
+            || lower.contains("hugging_face_hub_token")
+            || lower.contains("gatedrepoerror")
+            || lower.contains("gated repo")
+            || lower.contains("gated model")
+            || lower.contains("is gated")
+            || lower.contains("accept the license")
+            || lower.contains("accept license")
+            || lower.contains("access to model")
+            || lower.contains("cannot access gated")
+            || (mentions_hf
+                && (lower.contains("401")
+                    || lower.contains("403")
+                    || lower.contains("unauthorized")
+                    || lower.contains("forbidden")
+                    || lower.contains("invalid token")
+                    || lower.contains("authentication"))));
+    if is_gated_hf {
+        return ColabErrorKind::GatedHf;
+    }
+
+    if lower.contains("fp8")
+        && (lower.contains("not supported")
+            || lower.contains("unsupported")
+            || lower.contains("compute capability")
+            || lower.contains("sm_75")
+            || lower.contains("turing")
+            || lower.contains("t4"))
+    {
+        return ColabErrorKind::Fp8Unsupported;
+    }
+
+    if lower.contains("scope")
+        || lower.contains("oauth")
+        || lower.contains("sign in")
+        || lower.contains("sign-in")
+        || lower.contains("signed out")
+        || lower.contains("not signed in")
+        || lower.contains("denied")
+        || lower.contains("invalid_grant")
+        || lower.contains("authorization code")
+        || lower.contains("reauthenticate")
+        || lower.contains("application-default")
+        || lower.contains("colab authentication")
+        || lower.contains("401")
+    {
+        return ColabErrorKind::Auth;
+    }
+
+    let is_rate_limit_429 = lower.contains("too many requests")
+        || lower.contains("http 429")
+        || lower.contains("status 429")
+        || lower.contains("429 client error");
+    if !is_rate_limit_429
+        && (lower.contains("412")
+            || lower.contains("too many sessions")
+            || lower.contains("too many active")
+            || lower.contains("session limit")
+            || lower.contains("maximum number of sessions")
+            || lower.contains("precondition failed"))
+    {
+        return ColabErrorKind::SessionLimit412;
+    }
+
+    if lower.contains("out of memory")
+        || lower.contains("outofmemory")
+        || lower.contains("oom")
+        || lower.contains("resource_exhausted")
+        || lower.contains("failed to allocate")
+        || lower.contains("no available memory for the cache blocks")
+        || lower.contains("kv cache")
+        || (lower.contains("cuda") && lower.contains("alloc"))
+    {
+        return ColabErrorKind::Oom;
+    }
+
+    let is_generic_net_err = lower.contains("network/dns/tls")
+        || lower.contains("proxy settings")
+        || lower.contains("name resolution")
+        || lower.contains("certificate verify");
+    if !is_generic_net_err
+        && (lower.contains("ssh")
+            || lower.contains("tunnel")
+            || lower.contains("kernel proxy")
+            || lower.contains("kernel_proxy")
+            || lower.contains("kernel http proxy"))
+    {
+        return ColabErrorKind::BridgeFailed;
+    }
+
+    if lower.contains("loopback") {
+        return ColabErrorKind::LoopbackInvalid;
+    }
+
+    if lower.contains("terms of service")
+        || lower.contains("http 503")
+        || lower.contains("503 service unavailable")
+        || lower.contains("status 503")
+        || lower.contains("http 502")
+        || lower.contains("502 bad gateway")
+        || lower.contains("status 502")
+        || lower.contains("http 504")
+        || lower.contains("504 gateway")
+        || lower.contains("status 504")
+        || lower.contains("readtimeout")
+        || ((lower.contains("allocat") || lower.contains("provision") || lower.contains("assign"))
+            && lower.contains("timed out"))
+    {
+        return ColabErrorKind::TosOr503;
+    }
+
+    if lower.contains("400")
+        || lower.contains("rejected accelerator")
+        || lower.contains("compute unit")
         || lower.contains("quota")
-        || lower.contains("unavailable")
+        || lower.contains("entitlement")
+        || (lower.contains("unavailable") && !lower.contains("session unavailable"))
         || lower.contains("capacity")
         || lower.contains("cannot assign")
     {
-        (
-            "Colab GPU/TPU capacity or Compute Units exhausted",
-            "Choose a more available accelerator (e.g. T4 or L4) or check your Google Colab Compute Units balance.",
-        )
-    } else if lower.contains("ssh") || lower.contains("tunnel") || lower.contains("proxy") {
-        (
+        return ColabErrorKind::QuotaOr400;
+    }
+
+    ColabErrorKind::Generic
+}
+
+fn diagnose_colab_error(err: &str) -> (&'static str, &'static str) {
+    match classify_colab_error_kind(err) {
+        ColabErrorKind::UvMissing => (
+            "`uv` package manager not found",
+            "Install `uv` via 'Install uv ↗', or click 'Copy pip cmd' to install `google-colab-cli` with pip.",
+        ),
+        ColabErrorKind::CliMissing => (
+            "Google Colab CLI not installed",
+            "Click 'Install Colab CLI' below, copy the pip install command, or specify a custom `colab` binary path in Advanced settings.",
+        ),
+        ColabErrorKind::KeyringLocked => (
+            "OS keyring is locked — unlock or switch to ADC",
+            "Unlock your system keyring so `colab` can read OAuth credentials, or click 'Switch to ADC' below.",
+        ),
+        ColabErrorKind::GatedHf => (
+            "Hugging Face license or HF_TOKEN required",
+            "Open the model on Hugging Face to accept its license and paste an HF_TOKEN below, or click 'Pick open model'.",
+        ),
+        ColabErrorKind::Fp8Unsupported => (
+            "FP8 model is unsupported on T4 — pick BF16/GGUF or L4/TPU",
+            "NVIDIA T4 does not support native FP8 models. Click 'Switch to open BF16 model' or 'Switch to L4 (24G)'.",
+        ),
+        ColabErrorKind::Auth => (
+            "Google Colab authentication required",
+            "Click 'Sign in' below (or run gcloud ADC login / switch between OAuth2 and ADC) to refresh your Google Colab credentials.",
+        ),
+        ColabErrorKind::SessionLimit412 => (
+            "Too many active Colab sessions (HTTP 412)",
+            "Stop unused Colab runtimes via 'Stop active sessions' or 'Manage sessions in Colab ↗', then click Retry.",
+        ),
+        ColabErrorKind::Oom => (
+            "Model exceeded Colab accelerator memory",
+            "Click 'Pick smaller runnable model' below or choose a larger Colab GPU/TPU (e.g. L4, A100, or H100).",
+        ),
+        ColabErrorKind::BridgeFailed => (
             "Colab loopback bridge failed",
-            "Verify your Colab session is still active, or click 'Stop Session & Release VM' and retry.",
-        )
-    } else if lower.contains("403") || lower.contains("gated") {
-        (
-            "Hugging Face repository requires authentication",
-            "Set HF_TOKEN in your environment for gated repositories, or select an open-access model.",
-        )
-    } else if lower.contains("loopback") {
-        (
+            "Verify your Colab session is still active, or stop the Colab session and click Retry.",
+        ),
+        ColabErrorKind::LoopbackInvalid => (
             "Endpoint must remain on loopback",
             "Use http://127.0.0.1:<port>/v1 or http://localhost:<port>/v1.",
-        )
-    } else if lower.contains("out of memory") || lower.contains("oom") || lower.contains("cuda") && lower.contains("alloc") {
-        (
-            "Model exceeded Colab accelerator memory",
-            "Pick a larger Colab GPU/TPU (e.g. L4, A100, or H100) or enable 'Runnable only' for a smaller quantization.",
-        )
-    } else {
-        ("Google Colab setup failed", "")
+        ),
+        ColabErrorKind::TosOr503 => (
+            "Accept Google Colab Terms of Service or check capacity",
+            "1. Click 'Accept Terms in Colab ↗' (https://colab.research.google.com/) and accept Google Colab Terms of Service for your signed-in account.\n2. Optionally connect a matching TPU/GPU notebook there (Studio auto-attaches on Retry), or switch to a more available accelerator below.",
+        ),
+        ColabErrorKind::QuotaOr400 => (
+            "Colab GPU/TPU entitlement or Compute Units needed",
+            "Switch to a lower-tier accelerator below or click 'Open Colab Plans ↗' to check your Google Colab Compute Units and tier eligibility.",
+        ),
+        ColabErrorKind::Generic => ("Google Colab setup failed", ""),
     }
+}
+
+fn parse_session_accelerator(entry: &ColabSessionEntry) -> Option<(ColabAccelerator, bool)> {
+    let hw = entry.hardware.trim();
+    let accel = ColabAccelerator::parse(hw).or_else(|| {
+        let upper = hw.to_ascii_uppercase();
+        if upper.contains("H100") {
+            Some(ColabAccelerator::H100)
+        } else if upper.contains("A100") {
+            Some(ColabAccelerator::A100)
+        } else if upper.contains("G4") || upper.contains("RTX") {
+            Some(ColabAccelerator::G4)
+        } else if upper.contains("L4") {
+            Some(ColabAccelerator::L4)
+        } else if upper.contains("T4") {
+            Some(ColabAccelerator::T4)
+        } else if upper.contains("V6E") {
+            Some(ColabAccelerator::TpuV6e1)
+        } else if upper.contains("V5E") {
+            Some(ColabAccelerator::TpuV5e1)
+        } else if upper.contains("CPU") || upper.is_empty() {
+            let var = entry.variant.trim().to_ascii_uppercase();
+            if var == "DEFAULT" || var == "CPU" || var.is_empty() {
+                Some(ColabAccelerator::Cpu)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    })?;
+    let shape_upper = entry.shape.trim().to_ascii_uppercase();
+    let high_mem = accel.supports_high_mem() && shape_upper.contains("HIGH");
+    Some((accel, high_mem))
+}
+
+fn strip_ollama_prefix(raw: &str) -> (&str, bool) {
+    let trimmed = raw.trim();
+    if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "ollama:") {
+        (rest.trim(), true)
+    } else {
+        (trimmed, false)
+    }
+}
+
+fn model_id_matches_served(served: &str, selected: &str, is_ollama: bool) -> bool {
+    let served_t = served.trim();
+    let selected_t = selected.trim();
+    if served_t.is_empty() || selected_t.is_empty() {
+        return false;
+    }
+    if served_t == selected_t {
+        return true;
+    }
+    let (sel_base, sel_had_prefix) = strip_ollama_prefix(selected_t);
+    let (srv_base, srv_had_prefix) = strip_ollama_prefix(served_t);
+    let treat_as_ollama = is_ollama
+        || sel_had_prefix
+        || srv_had_prefix
+        || accelerators::looks_like_ollama_tag(selected_t);
+    if !treat_as_ollama {
+        return false;
+    }
+    if srv_base == sel_base {
+        return true;
+    }
+    if !sel_base.contains(':') && srv_base == format!("{sel_base}:latest") {
+        return true;
+    }
+    if let Some(stripped) = sel_base.strip_suffix(":latest") {
+        if srv_base == stripped {
+            return true;
+        }
+    }
+    if let Some(stripped) = srv_base.strip_suffix(":latest") {
+        if sel_base == stripped {
+            return true;
+        }
+    }
+    false
+}
+
+fn preset_matches_tokens(preset: &ColabPresetModel, tokens: &[String]) -> bool {
+    if tokens.is_empty() {
+        return true;
+    }
+    let display = preset.display_name.to_ascii_lowercase();
+    let model_id = preset.model_id.to_ascii_lowercase();
+    let hf_repo = preset.hf_repo.to_ascii_lowercase();
+    let quant = preset.quant.to_ascii_lowercase();
+    let notes = preset.notes.to_ascii_lowercase();
+
+    tokens.iter().all(|tok| {
+        display.contains(tok)
+            || model_id.contains(tok)
+            || hf_repo.contains(tok)
+            || quant.contains(tok)
+            || notes.contains(tok)
+    })
 }
 
 fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
@@ -3630,13 +5868,21 @@ fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a st
 fn strip_hf_prefix(raw: &str) -> &str {
     let mut s = raw.trim();
     for prefix in [
+        "https://www.huggingface.co/",
+        "http://www.huggingface.co/",
         "https://huggingface.co/",
         "http://huggingface.co/",
+        "www.huggingface.co/",
         "huggingface.co/",
+        "https://hf.co/",
+        "http://hf.co/",
+        "hf.co/",
+        "hf://",
         "hf/",
     ] {
         if let Some(rest) = strip_prefix_ignore_ascii_case(s, prefix) {
             s = rest;
+            break;
         }
     }
     if let Some((head, _)) = s.split_once(['?', '#']) {

@@ -1005,7 +1005,11 @@ fn prior_colab_model_compatible(
         return false;
     }
     let lower_model = current_model.trim().to_ascii_lowercase();
-    if lower_model.starts_with("ollama:")
+    let current_is_ollama = lower_model.starts_with("ollama:")
+        || (prev.hf_repo.is_none()
+            && prev.hf_file.is_none()
+            && crate::colab_cli::looks_like_ollama_tag(current_model));
+    if current_is_ollama
         && !matches!(
             target_engine,
             ColabServingEngine::Ollama | ColabServingEngine::Auto
@@ -1256,7 +1260,9 @@ async fn resolve_colab_model_choice(
     if let Some(sel) = explicit_model {
         if engine == ColabServingEngine::Ollama
             || (engine == ColabServingEngine::Auto
-                && sel.to_ascii_lowercase().starts_with("ollama:"))
+                && req_repo.is_none()
+                && req_file.is_none()
+                && crate::colab_cli::looks_like_ollama_tag(sel))
         {
             validate_ollama_model_tag(sel).map_err(failure)?;
             return Ok((sel.to_owned(), None, None));
@@ -2020,9 +2026,13 @@ async fn connect_colab(
             && first_persona.provider.mode == crate::provider::AccessMode::ColabCli
             && prior_compatible
         {
-            if let Some(prev) = prior_colab
-                .filter(|p| p.hf_repo.is_some() || p.engine == ColabServingEngine::Ollama)
-            {
+            if let Some(prev) = prior_colab.filter(|p| {
+                p.hf_repo.is_some()
+                    || p.engine == ColabServingEngine::Ollama
+                    || (p.engine == ColabServingEngine::Auto
+                        && p.hf_file.is_none()
+                        && crate::colab_cli::looks_like_ollama_tag(&first_persona.provider.model))
+            }) {
                 (
                     Some(first_persona.provider.model.as_str()),
                     prev.hf_repo.as_deref(),

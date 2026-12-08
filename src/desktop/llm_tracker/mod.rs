@@ -1333,13 +1333,53 @@ impl TrackerController {
                 WorkerEvent::ColabAccountLoaded(maybe_snap) => {
                     self.colab_account_in_flight = false;
                     self.last_colab_fetch = Some(Instant::now());
-                    if let Some(snap) = maybe_snap {
+                    if let Some(mut snap) = maybe_snap {
                         if snap.connected {
                             let mut hashes: Vec<String> =
                                 self.seen_colab_account_hashes.iter().cloned().collect();
                             for h in &snap.account_hashes {
                                 if !h.is_empty() && !hashes.contains(h) {
                                     hashes.push(h.clone());
+                                }
+                            }
+                            if snap.balance_compute_units.is_none() {
+                                let same_account = |prev_email: Option<&str>| -> bool {
+                                    match (prev_email, snap.email.as_deref()) {
+                                        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                                        _ => true,
+                                    }
+                                };
+                                let prev_balance = self
+                                    .colab_live
+                                    .as_ref()
+                                    .filter(|prev| {
+                                        prev.connected && same_account(prev.email.as_deref())
+                                    })
+                                    .and_then(|prev| prev.balance_compute_units)
+                                    .or_else(|| {
+                                        self.plan_store
+                                            .latest_for_account("", "google_colab")
+                                            .filter(|s| {
+                                                s.provider_kind == "google_colab"
+                                                    && same_account(s.account_identity.as_deref())
+                                            })
+                                            .and_then(|s| s.remaining_cu)
+                                    })
+                                    .or_else(|| {
+                                        hashes.iter().find_map(|h| {
+                                            self.plan_store
+                                                .latest_for_account(h, "google_colab")
+                                                .filter(|s| {
+                                                    s.provider_kind == "google_colab"
+                                                        && same_account(
+                                                            s.account_identity.as_deref(),
+                                                        )
+                                                })
+                                                .and_then(|s| s.remaining_cu)
+                                        })
+                                    });
+                                if prev_balance.is_some() {
+                                    snap.balance_compute_units = prev_balance;
                                 }
                             }
                             // Store ONLY live-probed Colab CLI metadata here; user-selected plan
@@ -1441,15 +1481,15 @@ impl TrackerController {
             self.trigger_codex_account_fetch();
         }
 
-        // Probe Google Colab CLI auth & Compute Units on a 90s TTL ONLY when a scanned
-        // workspace uses Colab CLI — zero subprocess spawn if user has no Colab workspaces!
+        // Probe Google Colab CLI auth & Compute Units on launch and on a 90s TTL
+        // whenever any scanned workspace uses Colab CLI — zero subprocess spawn
+        // if the user has no Colab workspaces!
         if self.has_colab_workspace() {
             let colab_due = self
                 .last_colab_fetch
                 .is_none_or(|t| t.elapsed() >= QUOTA_REFRESH_TTL);
-            let colab_needs_initial = !self.colab_attempted_once
-                && !self.plan_store.has_any_for_provider("google_colab");
-            if (console_open || colab_needs_initial) && colab_due && !self.colab_account_in_flight {
+            let colab_needs_initial = !self.colab_attempted_once;
+            if (colab_needs_initial || colab_due) && !self.colab_account_in_flight {
                 self.colab_attempted_once = true;
                 self.trigger_colab_account_fetch();
             }
@@ -1578,6 +1618,10 @@ impl TrackerController {
 
 fn summary_from_rollup(r: &TrackerRollup) -> TopBarSummary {
     let active_alert = r.quota_alerts.iter().find(|a| a.active_now);
+    let show_openrouter_free = matches!(r.scope, TrackerScope::Global)
+        || r.accounts
+            .iter()
+            .any(|a| a.provider_label.to_ascii_lowercase().contains("openrouter"));
     TopBarSummary {
         has_data: r.total.calls > 0,
         total_tokens: r.total.total_tokens,
@@ -1586,13 +1630,16 @@ fn summary_from_rollup(r: &TrackerRollup) -> TopBarSummary {
         market_equiv_usd: r.total.market_equiv_usd,
         active_quota_alert: active_alert.map(|a| a.message.clone()),
         active_quota_provider: active_alert.map(|a| a.account_display.clone()),
-        free_reqs_today: r.openrouter_free.as_ref().map(|f| {
-            (
-                f.requests_today_utc,
-                f.daily_cap,
-                f.daily_limit_hit_today,
-            )
-        }),
+        free_reqs_today: show_openrouter_free
+            .then_some(r.openrouter_free.as_ref())
+            .flatten()
+            .map(|f| {
+                (
+                    f.requests_today_utc,
+                    f.daily_cap,
+                    f.daily_limit_hit_today,
+                )
+            }),
         calls: r.total.calls,
     }
 }

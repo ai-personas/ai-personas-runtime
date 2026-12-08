@@ -1190,9 +1190,7 @@ fn is_hf_repo_gated(val: &Value) -> bool {
 }
 
 fn has_hf_token() -> bool {
-    std::env::var("HF_TOKEN")
-        .or_else(|_| std::env::var("HUGGING_FACE_HUB_TOKEN"))
-        .is_ok_and(|t| !t.trim().is_empty())
+    crate::colab_cli::runtime::effective_hf_token().is_some()
 }
 
 /// Live Hugging Face Hub GGUF model search (public API, optional HF_TOKEN).
@@ -1656,8 +1654,7 @@ fn hf_client() -> Result<reqwest::Client, String> {
 }
 
 pub(crate) fn add_hf_auth(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-    if let Ok(token) = std::env::var("HF_TOKEN").or_else(|_| std::env::var("HUGGING_FACE_HUB_TOKEN"))
-    {
+    if let Some(token) = crate::colab_cli::runtime::effective_hf_token() {
         let t = token.trim();
         if !t.is_empty() {
             return req.bearer_auth(t);

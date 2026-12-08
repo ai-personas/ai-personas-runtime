@@ -19,7 +19,10 @@ import argparse
 import base64
 import datetime
 import hmac
+import ipaddress
 import json
+import logging
+import math
 import os
 import queue
 import re
@@ -41,10 +44,15 @@ END_MARKER = "__AP_HTTP_END__"
 ERR_PREFIX = "__AP_HTTP_ERR__:"
 
 DEFAULT_REMOTE_KEY_FILE = "/tmp/ai-personas-colab/server.key"
+DEFAULT_IDLE_TIMEOUT_SECS = 900.0
+MIN_IDLE_TIMEOUT_SECS = 30.0
+MAX_IDLE_TIMEOUT_SECS = 3600.0
 MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024  # 64 MiB safety cap
+MAX_STREAM_LINE_BYTES = 4 * 1024 * 1024  # 4 MiB defensive stdout line buffer cap
 SUBPROCESS_STDERR_CAP_BYTES = 64 * 1024
 TOKEN_REFRESH_MARGIN_SECS = 300.0
 HEALTH_BUSY_WAIT_SECS = 1.5
+REQUEST_READ_TIMEOUT_SECS = 120.0
 
 HOP_BY_HOP_HEADERS = frozenset(
     {
@@ -83,9 +91,237 @@ except Exception:
     _HAS_COLAB_SDK = False
 
 
+_SECRET_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
+    # Query parameters: ?token=..., &token=..., ?colab-runtime-proxy-token=..., etc.
+    (
+        re.compile(
+            r"([?&](?:access_token|refresh_token|id_token|proxy_token|hf_token|"
+            r"(?:x-)?colab-runtime-proxy-token|x-goog-colab-token|token)=)"
+            r"(?!\[REDACTED\])([^&\s\"'\\<>)\]]+)",
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]",
+    ),
+    # Colab runtime proxy / auth token headers (quoted JSON, dict, or tuple/list repr).
+    (
+        re.compile(
+            r"((?:\\?[\"'])?(?:(?:X-)?Colab-Runtime-Proxy-Token|X-Goog-Colab-Token)"
+            r"(?:\\?[\"'])?\s*[:=,]\s*)(\\?[\"'])(?!\[REDACTED\])([^\"'\r\n]+?)(\2)",
+            re.IGNORECASE,
+        ),
+        r"\1\2[REDACTED]\4",
+    ),
+    # Colab runtime proxy / auth token headers (unquoted or truncated-quote values).
+    (
+        re.compile(
+            r"((?:\\?[\"'])?(?:(?:X-)?Colab-Runtime-Proxy-Token|X-Goog-Colab-Token)"
+            r"(?:\\?[\"'])?\s*[:=,]\s*(?:\\?[\"'])?)"
+            r"(?!\[REDACTED\])(?!(?:None|null|true|false)(?![^\"'\\\s,;}\])>&]))"
+            r"([^\"'\\\s,;}\])>&]+)",
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]",
+    ),
+    # Authorization: Bearer <token>
+    (
+        re.compile(
+            r"((?:\\?[\"'])?Authorization(?:\\?[\"'])?\s*[:=]\s*(?:\\?[\"'])?Bearer\s+)"
+            r"(?!\[REDACTED\])([^\"'\\\s,;}\])>]+)",
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]",
+    ),
+    # Standalone Bearer <token> (preserving prose like "Missing or invalid Bearer API key").
+    (
+        re.compile(
+            r"(\bBearer\s+)(?!\[REDACTED\])"
+            r"(?!(?:API|key|keys|token|tokens|auth|authentication|authorization|"
+            r"header|headers|credential|credentials|scheme)"
+            r"(?![A-Za-z0-9_~+/=:%-]|\.[A-Za-z0-9]))"
+            r"([A-Za-z0-9._~+/=:%-]{3,})",
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]",
+    ),
+    # Quoted values for JSON / dict / kwarg token fields: "token": "...", 'token': '...', etc.
+    (
+        re.compile(
+            r"((?:(?:\\?[\"'])?(?:access_token|refresh_token|id_token|proxy_token|hf_token|token)"
+            r"(?:\\?[\"'])?)\s*[:=]\s*)(\\?[\"'])(?!\[REDACTED\])([^\"'\r\n]+?)(\2)",
+            re.IGNORECASE,
+        ),
+        r"\1\2[REDACTED]\4",
+    ),
+    # Quoted keys with unquoted values: "token": <val>, 'token': <val>.
+    (
+        re.compile(
+            r"(\\?[\"'](?:access_token|refresh_token|id_token|proxy_token|hf_token|token)"
+            r"\\?[\"']\s*[:=]\s*)(?!\[REDACTED\])"
+            r"(?!(?:None|null|true|false)(?![^\"'\\\s,;}\])>&]))"
+            r"([^\"'\\\s,;}\])>&]+)",
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]",
+    ),
+    # Unquoted named token fields with ':' or '='.
+    (
+        re.compile(
+            r"(\b(?:access_token|refresh_token|id_token|proxy_token|hf_token)\s*[:=]\s*)"
+            r"(?!\[REDACTED\])(?!(?:None|null|true|false)(?![^\"'\\\s,;}\])>&]))"
+            r"([^\"'\\\s,;}\])>&]+)",
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]",
+    ),
+    # Unquoted token=<val> assignment.
+    (
+        re.compile(
+            r"(\btoken\s*=\s*)(?!\[REDACTED\])"
+            r"(?!(?:None|null|true|false)(?![^\"'\\\s,;}\])>&]))"
+            r"([^\"'\\\s,;}\])>&]+)",
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]",
+    ),
+    # Raw Google OAuth access tokens and Hugging Face tokens without key labels.
+    (
+        re.compile(r"\bya29\.[A-Za-z0-9._-]{10,}"),
+        "[REDACTED]",
+    ),
+    (
+        re.compile(r"\bhf_[A-Za-z0-9]{10,}\b"),
+        "[REDACTED]",
+    ),
+)
+
+
+def _redact_secrets(text: str) -> str:
+    """Redact proxy tokens, OAuth tokens, HF tokens, and Bearer credentials."""
+    if not text:
+        return text
+    out = str(text)
+    for pattern, repl in _SECRET_PATTERNS:
+        out = pattern.sub(repl, out)
+    return out
+
+
+def _sanitize_idle_timeout(
+    value: Any, default: float = DEFAULT_IDLE_TIMEOUT_SECS
+) -> float:
+    """Clamp idle timeout to finite values in [30.0, 3600.0], defaulting to 900.0."""
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(num):
+        return default
+    return max(MIN_IDLE_TIMEOUT_SECS, min(MAX_IDLE_TIMEOUT_SECS, num))
+
+
+class _RedactingLogFilter(logging.Filter):
+    """Redacts secrets from LogRecord messages, args, tracebacks, and stacks."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            msg = record.getMessage()
+        except Exception:
+            msg = str(record.msg)
+        record.msg = _redact_secrets(msg)
+        record.args = None
+        if record.exc_info and not record.exc_text:
+            try:
+                record.exc_text = _redact_secrets(
+                    logging.Formatter().formatException(record.exc_info)
+                )
+            except Exception:
+                pass
+        elif record.exc_text:
+            record.exc_text = _redact_secrets(record.exc_text)
+        if record.stack_info:
+            record.stack_info = _redact_secrets(str(record.stack_info))
+        return True
+
+
+class _RedactingLogFormatter(logging.Formatter):
+    """Wraps a logging.Formatter so formatted log output never leaks secrets."""
+
+    def __init__(self, inner: Optional[logging.Formatter] = None) -> None:
+        super().__init__()
+        self._inner = inner or logging.Formatter("%(message)s")
+
+    def format(self, record: logging.LogRecord) -> str:
+        return _redact_secrets(self._inner.format(record))
+
+
+_LOGGING_REDACTION_INSTALLED = False
+
+
+def _wrap_handler_for_redaction(handler: logging.Handler) -> None:
+    if not any(isinstance(flt, _RedactingLogFilter) for flt in handler.filters):
+        handler.addFilter(_RedactingLogFilter())
+    if not isinstance(handler.formatter, _RedactingLogFormatter):
+        handler.setFormatter(_RedactingLogFormatter(handler.formatter))
+
+
+def _wrap_logger_for_redaction(logger: logging.Logger) -> None:
+    if not any(isinstance(flt, _RedactingLogFilter) for flt in logger.filters):
+        logger.addFilter(_RedactingLogFilter())
+    for handler in list(logger.handlers):
+        _wrap_handler_for_redaction(handler)
+
+
+def _configure_redacting_logging() -> None:
+    """Install secret-redacting filters and formatters across Python logging."""
+    global _LOGGING_REDACTION_INSTALLED
+    if _LOGGING_REDACTION_INSTALLED:
+        return
+    _LOGGING_REDACTION_INSTALLED = True
+
+    _wrap_logger_for_redaction(logging.root)
+    if isinstance(logging.lastResort, logging.Handler):
+        _wrap_handler_for_redaction(logging.lastResort)
+
+    for name in (
+        "jupyter_kernel_client",
+        "jupyter_kernel_client.wsclient",
+        "jupyter_kernel_client.manager",
+        "jupyter_kernel_client.client",
+        "colab_cli",
+        "websocket",
+        "urllib3",
+    ):
+        _wrap_logger_for_redaction(logging.getLogger(name))
+
+    for obj in list(logging.root.manager.loggerDict.values()):
+        if isinstance(obj, logging.Logger):
+            _wrap_logger_for_redaction(obj)
+
+    orig_add_handler = logging.Logger.addHandler
+
+    def _redacting_add_handler(
+        self: logging.Logger, hdlr: logging.Handler
+    ) -> None:
+        _wrap_handler_for_redaction(hdlr)
+        orig_add_handler(self, hdlr)
+
+    logging.Logger.addHandler = _redacting_add_handler  # type: ignore[method-assign]
+
+    orig_set_formatter = logging.Handler.setFormatter
+
+    def _redacting_set_formatter(
+        self: logging.Handler, fmt: Optional[logging.Formatter]
+    ) -> None:
+        if not isinstance(fmt, _RedactingLogFormatter):
+            fmt = _RedactingLogFormatter(fmt)
+        orig_set_formatter(self, fmt)
+
+    logging.Handler.setFormatter = _redacting_set_formatter  # type: ignore[method-assign]
+
+
 def _log(msg: str) -> None:
     try:
-        sys.stderr.write(f"[kernel-proxy] {msg}\n")
+        safe_msg = _redact_secrets(str(msg))
+        sys.stderr.write(f"[kernel-proxy] {safe_msg}\n")
         sys.stderr.flush()
     except Exception:
         pass
@@ -212,10 +448,12 @@ def _build_remote_forwarder_code(
     body: bytes,
     remote_key_file: str,
     send_auth: bool,
+    remote_timeout: float = DEFAULT_IDLE_TIMEOUT_SECS,
 ) -> str:
     """Build a self-contained remote Python snippet that forwards one HTTP
     request to 127.0.0.1:<remote_port> and streams framed base64 chunks back
     over stdout. Never embeds secret Bearer keys in the executed snippet."""
+    conn_timeout = max(30, int(round(_sanitize_idle_timeout(remote_timeout))))
     envelope = {
         "port": int(remote_port),
         "method": method,
@@ -224,6 +462,7 @@ def _build_remote_forwarder_code(
         "body_b64": base64.b64encode(body).decode("ascii") if body else "",
         "remote_key_file": remote_key_file or DEFAULT_REMOTE_KEY_FILE,
         "send_auth": bool(send_auth),
+        "timeout": conn_timeout,
     }
     payload_b64 = base64.b64encode(
         json.dumps(envelope, separators=(",", ":")).encode("utf-8")
@@ -256,7 +495,7 @@ def _build_remote_forwarder_code(
         "    body = base64.b64decode(req['body_b64']) if req.get('body_b64') else b''\n"
         "    if body and 'Content-Length' not in hdrs and 'content-length' not in hdrs:\n"
         "        hdrs['Content-Length'] = str(len(body))\n"
-        "    conn = http.client.HTTPConnection('127.0.0.1', int(req['port']), timeout=600)\n"
+        "    conn = http.client.HTTPConnection('127.0.0.1', int(req['port']), timeout=max(30, int(req.get('timeout') or 900)))\n"
         "    meta_sent = False\n"
         "    stream_ok = False\n"
         "    try:\n"
@@ -269,7 +508,7 @@ def _build_remote_forwarder_code(
         "            'content_type': ctype,\n"
         "            'headers': [[str(k), str(v)] for k, v in resp.getheaders()],\n"
         "        }\n"
-        f"        sys.stdout.write({META_PREFIX!r} + json.dumps(meta, separators=(',', ':')) + '\\n')\n"
+        f"        sys.stdout.write('\\n' + {META_PREFIX!r} + json.dumps(meta, separators=(',', ':')) + '\\n')\n"
         "        sys.stdout.flush()\n"
         "        meta_sent = True\n"
         "        if req['method'].upper() != 'HEAD' and resp.status not in (204, 304):\n"
@@ -290,12 +529,12 @@ def _build_remote_forwarder_code(
         "                'content_type': 'application/json',\n"
         "                'headers': [['Content-Type', 'application/json']],\n"
         "            }\n"
-        f"            sys.stdout.write({META_PREFIX!r} + json.dumps(meta, separators=(',', ':')) + '\\n')\n"
+        f"            sys.stdout.write('\\n' + {META_PREFIX!r} + json.dumps(meta, separators=(',', ':')) + '\\n')\n"
         f"            sys.stdout.write({CHUNK_PREFIX!r} + base64.b64encode(err_body).decode('ascii') + '\\n')\n"
         "            sys.stdout.flush()\n"
         "            stream_ok = True\n"
         "        else:\n"
-        f"            sys.stdout.write({ERR_PREFIX!r} + json.dumps({{'error': str(exc)}}, separators=(',', ':')) + '\\n')\n"
+        f"            sys.stdout.write('\\n' + {ERR_PREFIX!r} + json.dumps({{'error': str(exc)}}, separators=(',', ':')) + '\\n')\n"
         "            sys.stdout.flush()\n"
         "    finally:\n"
         "        try:\n"
@@ -303,7 +542,7 @@ def _build_remote_forwarder_code(
         "        except Exception:\n"
         "            pass\n"
         "        if stream_ok:\n"
-        f"            sys.stdout.write({END_MARKER!r} + '\\n')\n"
+        f"            sys.stdout.write('\\n' + {END_MARKER!r} + '\\n')\n"
         "            sys.stdout.flush()\n"
         "try:\n"
         "    _ap_proxy_forward()\n"
@@ -334,17 +573,46 @@ class _StreamLineDecoder:
         self.stream_error: Optional[str] = None
 
     def feed(self, text: str) -> None:
-        if not text:
+        if not text or self.stream_error:
             return
+        if "\n" not in text:
+            if len(self._buf) + len(text) > MAX_STREAM_LINE_BYTES:
+                self._buf = ""
+                self.stream_error = "Remote response line exceeded 4 MiB buffer limit"
+                self._on_error(self.stream_error)
+                return
+            self._buf += text
+            return
+
         self._buf += text
-        while "\n" in self._buf:
-            line, self._buf = self._buf.split("\n", 1)
+        lines = self._buf.split("\n")
+        self._buf = lines.pop()
+        for line in lines:
+            if len(line) > MAX_STREAM_LINE_BYTES:
+                self._buf = ""
+                self.stream_error = "Remote response line exceeded 4 MiB buffer limit"
+                self._on_error(self.stream_error)
+                return
             self._handle_line(line.rstrip("\r"))
+            if self.stream_error:
+                self._buf = ""
+                return
+        if len(self._buf) > MAX_STREAM_LINE_BYTES:
+            self._buf = ""
+            self.stream_error = "Remote response line exceeded 4 MiB buffer limit"
+            self._on_error(self.stream_error)
 
     def finish(self) -> None:
+        if self.stream_error:
+            self._buf = ""
+            return
         if self._buf:
             rem = self._buf.rstrip("\r")
             self._buf = ""
+            if len(rem) > MAX_STREAM_LINE_BYTES:
+                self.stream_error = "Remote response line exceeded 4 MiB buffer limit"
+                self._on_error(self.stream_error)
+                return
             if rem:
                 self._handle_line(rem)
 
@@ -357,13 +625,18 @@ class _StreamLineDecoder:
                 self.stream_error = f"Malformed response metadata: {exc}"
                 self._on_error(self.stream_error)
                 return
-            if isinstance(meta, dict):
-                self.meta_received = True
-                self._on_meta(meta)
+            if not isinstance(meta, dict):
+                self.stream_error = (
+                    f"Malformed response metadata: expected JSON object, got {type(meta).__name__}"
+                )
+                self._on_error(self.stream_error)
+                return
+            self._on_meta(meta)
+            self.meta_received = True
         elif line.startswith(CHUNK_PREFIX):
             raw_b64 = line[len(CHUNK_PREFIX) :]
             try:
-                data = base64.b64decode(raw_b64)
+                data = base64.b64decode(raw_b64, validate=True)
             except Exception as exc:
                 self.stream_error = f"Malformed response chunk: {exc}"
                 self._on_error(self.stream_error)
@@ -374,7 +647,11 @@ class _StreamLineDecoder:
             raw = line[len(ERR_PREFIX) :]
             try:
                 err_obj = json.loads(raw)
-                msg = str(err_obj.get("error") or raw)
+                msg = (
+                    str(err_obj.get("error") or raw)
+                    if isinstance(err_obj, dict)
+                    else raw
+                )
             except Exception:
                 msg = raw
             self.stream_error = msg
@@ -404,42 +681,84 @@ class _KernelSlot:
         self.owned = owned
         self.session_name = session_name
         self.runtime: Any = None
+        # Owned exclusively by _ColabKernelPool._mark_stream_healthy under _active_streams_lock.
         self.active_healthy_stream = False
+        self._lock = threading.Lock()
+        self._closed = False
+
+    def has_runtime(self) -> bool:
+        with self._lock:
+            return self.runtime is not None
+
+    @staticmethod
+    def _stop_runtime(rt: Any) -> None:
+        if rt is None:
+            return
+        try:
+            rt.stop(shutdown_kernel=False)
+        except TypeError:
+            try:
+                rt.stop()
+            except Exception:
+                pass
+        except Exception:
+            pass
 
     def ensure_runtime(self, url: str, token: str) -> Any:
-        if self.runtime is not None and self.url == url and self.token == token:
-            return self.runtime
-        self.close_connection()
-        self.url = url
-        self.token = token
-        self.runtime = _ColabRuntimeCls(
+        with self._lock:
+            if self._closed:
+                return None
+            if self.runtime is not None and self.url == url and self.token == token:
+                return self.runtime
+            kid = self.kernel_id
+            sid = self.session_id
+
+        new_rt = _ColabRuntimeCls(
             url,
             token,
             session_name=self.session_name,
-            kernel_id=self.kernel_id,
-            session_id=self.session_id,
+            kernel_id=kid,
+            session_id=sid,
             on_kernel_started=self._on_kernel_started,
             on_session_started=self._on_session_started,
         )
-        return self.runtime
+
+        old_rt: Any = None
+        discard_new = False
+        with self._lock:
+            if self._closed:
+                discard_new = True
+            else:
+                old_rt = self.runtime
+                self.url = url
+                self.token = token
+                self.runtime = new_rt
+
+        if old_rt is not None:
+            self._stop_runtime(old_rt)
+        if discard_new:
+            self._stop_runtime(new_rt)
+            return None
+        return new_rt
 
     def _on_kernel_started(self, kid: str) -> None:
         if kid:
-            self.kernel_id = kid
+            with self._lock:
+                self.kernel_id = kid
 
     def _on_session_started(self, sid: str) -> None:
         if sid:
-            self.session_id = sid
+            with self._lock:
+                self.session_id = sid
 
-    def close_connection(self) -> None:
-        rt = self.runtime
-        self.runtime = None
-        self.active_healthy_stream = False
+    def close_connection(self, permanent: bool = False) -> None:
+        with self._lock:
+            if permanent:
+                self._closed = True
+            rt = self.runtime
+            self.runtime = None
         if rt is not None:
-            try:
-                rt.stop(shutdown_kernel=False)
-            except Exception:
-                pass
+            self._stop_runtime(rt)
 
 
 class _ColabKernelPool:
@@ -459,7 +778,7 @@ class _ColabKernelPool:
         self.config_path = config_path
         self.auth_mode = auth_mode
         self.max_kernels = max(1, min(int(max_kernels), 4))
-        self.idle_timeout = max(30.0, float(idle_timeout))
+        self.idle_timeout = _sanitize_idle_timeout(idle_timeout)
         self.colab_bin = self._resolve_colab_bin(colab_bin)
 
         self._lock = threading.Lock()
@@ -643,7 +962,12 @@ class _ColabKernelPool:
             self._all_slots.append(primary)
             self._available.put(primary)
 
-    def _create_secondary_kernel(self, url: str, token: str) -> Optional[str]:
+    def _create_secondary_kernel(
+        self, url: str, token: str
+    ) -> Tuple[Optional[str], bool]:
+        """Attempt to spawn a secondary kernel. Returns (kernel_id, permanently_rejected).
+        Only explicit 400/403/404/405 rejections set permanently_rejected=True; transient
+        network or 401/5xx errors leave secondary kernel creation eligible for retry."""
         endpoint = f"{url.rstrip('/')}/api/kernels"
         body = json.dumps({"name": "python3"}).encode("utf-8")
         headers = {
@@ -656,16 +980,32 @@ class _ColabKernelPool:
         try:
             with urllib.request.urlopen(req, timeout=12) as resp:
                 if resp.status not in (200, 201):
-                    return None
+                    return None, resp.status in (400, 403, 404, 405)
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
                 kid = data.get("id") if isinstance(data, dict) else None
-                return str(kid) if kid else None
+                return (str(kid) if kid else None), False
+        except urllib.error.HTTPError as exc:
+            code = getattr(exc, "code", None)
+            permanent = code in (400, 403, 404, 405)
+            try:
+                exc.close()
+            except Exception:
+                pass
+            _log(
+                f"Secondary kernel creation returned HTTP {code} ({exc}); "
+                + (
+                    "disabling secondary kernel spawns and continuing with 1 kernel."
+                    if permanent
+                    else "will keep continuing with existing kernel(s)."
+                )
+            )
+            return None, permanent
         except Exception as exc:
             _log(
-                f"Secondary kernel creation unavailable ({exc}); "
-                "continuing gracefully with 1 kernel."
+                f"Secondary kernel creation transient error ({exc}); "
+                "continuing with existing kernel(s)."
             )
-            return None
+            return None, False
 
     def _delete_secondary_kernel(self, url: str, token: str, kernel_id: str) -> None:
         endpoint = f"{url.rstrip('/')}/api/kernels/{kernel_id}"
@@ -696,12 +1036,14 @@ class _ColabKernelPool:
             self._pending_spawns += 1
 
         kid: Optional[str] = None
+        permanent_reject = False
         delete_orphan = False
         try:
-            kid = self._create_secondary_kernel(url, token)
+            kid, permanent_reject = self._create_secondary_kernel(url, token)
             with self._lock:
                 if not kid:
-                    self._secondary_rejected = True
+                    if permanent_reject:
+                        self._secondary_rejected = True
                     return None
                 if self._closed or len(self._all_slots) >= self.max_kernels:
                     delete_orphan = True
@@ -737,20 +1079,23 @@ class _ColabKernelPool:
             ws_sess = getattr(ws_client, "session", None) if ws_client is not None else None
             live_sid = getattr(ws_sess, "session", None) if ws_sess is not None else None
 
-        if live_kid and str(live_kid) != slot.kernel_id:
-            slot.kernel_id = str(live_kid)
-        if live_sid and str(live_sid) != slot.session_id:
-            slot.session_id = str(live_sid)
+        with slot._lock:
+            if live_kid and str(live_kid) != slot.kernel_id:
+                slot.kernel_id = str(live_kid)
+            if live_sid and str(live_sid) != slot.session_id:
+                slot.session_id = str(live_sid)
+            kid_snap = slot.kernel_id
+            sid_snap = slot.session_id
 
-        if slot.slot_index == 0 and (slot.kernel_id or slot.session_id):
+        if slot.slot_index == 0 and (kid_snap or sid_snap):
             with self._lock:
                 if self._session is not None and self._state is not None:
                     needs_save = False
-                    if slot.kernel_id and getattr(self._session, "kernel_id", None) != slot.kernel_id:
-                        self._session.kernel_id = slot.kernel_id
+                    if kid_snap and getattr(self._session, "kernel_id", None) != kid_snap:
+                        self._session.kernel_id = kid_snap
                         needs_save = True
-                    if slot.session_id and getattr(self._session, "session_id", None) != slot.session_id:
-                        self._session.session_id = slot.session_id
+                    if sid_snap and getattr(self._session, "session_id", None) != sid_snap:
+                        self._session.session_id = sid_snap
                         needs_save = True
                     if needs_save:
                         try:
@@ -759,7 +1104,11 @@ class _ColabKernelPool:
                             pass
 
     def _best_effort_interrupt(self, slot: _KernelSlot) -> None:
-        rt = slot.runtime
+        with slot._lock:
+            rt = slot.runtime
+            slot_kid = slot.kernel_id
+            slot_url = slot.url
+            slot_token = slot.token
         kc = getattr(rt, "_kernel_client", None) if rt is not None else None
         if kc is not None:
             interrupt_fn = getattr(kc, "interrupt", None)
@@ -775,12 +1124,12 @@ class _ColabKernelPool:
                         pass
                 except Exception:
                     pass
-        kid = (getattr(kc, "id", None) if kc is not None else None) or slot.kernel_id
-        if kid and slot.url and slot.token:
-            endpoint = f"{slot.url.rstrip('/')}/api/kernels/{kid}/interrupt"
+        kid = (getattr(kc, "id", None) if kc is not None else None) or slot_kid
+        if kid and slot_url and slot_token:
+            endpoint = f"{slot_url.rstrip('/')}/api/kernels/{kid}/interrupt"
             headers = {
                 "X-Colab-Client-Agent": "colab-cli",
-                "X-Colab-Runtime-Proxy-Token": slot.token,
+                "X-Colab-Runtime-Proxy-Token": slot_token,
             }
             req = urllib.request.Request(endpoint, data=b"", headers=headers, method="POST")
             try:
@@ -805,19 +1154,37 @@ class _ColabKernelPool:
                 self._active_healthy_streams = max(0, self._active_healthy_streams - 1)
 
     def _acquire_slot(self, is_health_probe: bool) -> Optional[_KernelSlot]:
+        if self._closed:
+            return None
         try:
-            return self._available.get_nowait()
+            slot = self._available.get_nowait()
+            if self._closed:
+                self._available.put(slot)
+                return None
+            return slot
         except queue.Empty:
             pass
 
-        # All current slots busy: lazily open a secondary kernel if allowed.
-        spawned = self._try_spawn_secondary_slot()
-        if spawned is not None:
-            return spawned
+        # All current slots busy: lazily open a secondary kernel if allowed
+        # (never spawn secondary kernels during lightweight health probes).
+        if not is_health_probe and not self._closed:
+            spawned = self._try_spawn_secondary_slot()
+            if spawned is not None:
+                if self._closed:
+                    self._available.put(spawned)
+                    return None
+                return spawned
+
+        if self._closed:
+            return None
 
         wait_timeout = HEALTH_BUSY_WAIT_SECS if is_health_probe else self.idle_timeout
         try:
-            return self._available.get(timeout=wait_timeout)
+            slot = self._available.get(timeout=wait_timeout)
+            if self._closed:
+                self._available.put(slot)
+                return None
+            return slot
         except queue.Empty:
             return None
 
@@ -854,6 +1221,9 @@ class _ColabKernelPool:
     ) -> Tuple[bool, Optional[str]]:
         """Execute forwarder snippet in a pooled Colab kernel (or `colab exec`
         fallback). Returns (meta_was_sent, error_message_if_any)."""
+        if self._closed:
+            return False, "Colab kernel proxy is shutting down"
+
         if self._use_subprocess_fallback:
             return self._execute_via_subprocess(
                 code,
@@ -865,6 +1235,8 @@ class _ColabKernelPool:
 
         slot = self._acquire_slot(is_health_probe=is_health_probe)
         if slot is None:
+            if self._closed:
+                return False, "Colab kernel proxy is shutting down"
             if is_health_probe and self.has_active_healthy_stream():
                 # Remote server is actively streaming tokens right now on the busy kernel.
                 return self._emit_fast_health_ok(on_meta, on_chunk)
@@ -874,20 +1246,31 @@ class _ColabKernelPool:
         marked_healthy = [False]
 
         def wrapped_on_meta(meta: Dict[str, Any]) -> None:
-            meta_sent_flag[0] = True
+            if meta_sent_flag[0]:
+                return
             status = int(meta.get("status", 0) or 0)
+            on_meta(meta)
+            meta_sent_flag[0] = True
             if 200 <= status < 300 and not is_health_probe and not marked_healthy[0]:
                 marked_healthy[0] = True
                 self._mark_stream_healthy(slot, True)
-            on_meta(meta)
 
         try:
             for attempt in range(2):
+                if self._closed:
+                    return meta_sent_flag[0], "Colab kernel proxy is shutting down"
                 force_refresh = attempt > 0
                 rt: Any = None
                 try:
                     url, token = self._get_fresh_credentials(force=force_refresh)
+                    if self._closed:
+                        return meta_sent_flag[0], "Colab kernel proxy is shutting down"
                     rt = slot.ensure_runtime(url, token)
+                    if rt is None or self._closed:
+                        if rt is not None:
+                            slot.close_connection(permanent=True)
+                            _KernelSlot._stop_runtime(rt)
+                        return meta_sent_flag[0], "Colab kernel proxy is shutting down"
                     decoder = _StreamLineDecoder(wrapped_on_meta, on_chunk, on_error)
 
                     def output_hook(out: Dict[str, Any]) -> None:
@@ -895,7 +1278,15 @@ class _ColabKernelPool:
                             return
                         otype = out.get("output_type")
                         if otype == "stream" and out.get("name", "stdout") == "stdout":
-                            decoder.feed(str(out.get("text", "")))
+                            raw_text = out.get("text") or ""
+                            if isinstance(raw_text, list):
+                                raw_text = "".join(
+                                    str(part) for part in raw_text if part is not None
+                                )
+                            elif not isinstance(raw_text, str):
+                                raw_text = str(raw_text)
+                            if raw_text:
+                                decoder.feed(raw_text)
                         elif otype == "error":
                             ename = out.get("ename", "Error")
                             evalue = out.get("evalue", "")
@@ -924,9 +1315,11 @@ class _ColabKernelPool:
                         return meta_sent_flag[0], decoder.stream_error
 
                     if not decoder.meta_received:
-                        if attempt == 0 and not meta_sent_flag[0]:
-                            slot.close_connection()
+                        slot.close_connection()
+                        if attempt == 0 and not meta_sent_flag[0] and not self._closed:
                             continue
+                        if self._closed:
+                            return False, "Colab kernel proxy is shutting down"
                         return False, "Colab kernel returned no HTTP response metadata"
 
                     if not decoder.ended:
@@ -970,10 +1363,16 @@ class _ColabKernelPool:
                         )
                         continue
                     return meta_sent_flag[0], f"Colab kernel execution failed: {formatted}"
+                finally:
+                    if self._closed and rt is not None:
+                        slot.close_connection(permanent=True)
+                        _KernelSlot._stop_runtime(rt)
             return meta_sent_flag[0], "Colab kernel execution failed after retry"
         finally:
             if marked_healthy[0]:
                 self._mark_stream_healthy(slot, False)
+            if self._closed:
+                slot.close_connection(permanent=True)
             self._available.put(slot)
 
     def _execute_via_subprocess(
@@ -1012,7 +1411,7 @@ class _ColabKernelPool:
                 "-s",
                 self.session_name,
                 "--timeout",
-                str(int(self.idle_timeout)),
+                str(max(30, int(round(self.idle_timeout)))),
             ]
         )
 
@@ -1027,12 +1426,14 @@ class _ColabKernelPool:
         stdout_fallback_len = [0]
 
         def wrapped_on_meta(meta: Dict[str, Any]) -> None:
-            meta_sent[0] = True
+            if meta_sent[0]:
+                return
             status = int(meta.get("status", 0) or 0)
+            on_meta(meta)
+            meta_sent[0] = True
             if 200 <= status < 300 and not is_health_probe and not marked_healthy[0]:
                 marked_healthy[0] = True
                 self._mark_stream_healthy(None, True)
-            on_meta(meta)
 
         try:
             with self._lock:
@@ -1199,10 +1600,14 @@ class _ColabKernelPool:
                 pass
 
         for slot in slots:
-            slot.close_connection()
-            if slot.owned and slot.kernel_id and sess is not None:
+            if slot.has_runtime():
+                self._best_effort_interrupt(slot)
+            slot.close_connection(permanent=True)
+            with slot._lock:
+                kid = slot.kernel_id
+            if slot.owned and kid and sess is not None:
                 self._delete_secondary_kernel(
-                    str(sess.url), str(sess.token), slot.kernel_id
+                    str(sess.url), str(sess.token), kid
                 )
 
 
@@ -1219,9 +1624,25 @@ class _ProxyHTTPServer(ThreadingHTTPServer):
         remote_port: int,
         remote_key_file: str,
     ) -> None:
-        if server_address[0] == "::1":
+        host, port = server_address
+        try:
+            req_ip = ipaddress.ip_address(host)
+        except ValueError as exc:
+            raise ValueError(
+                f"Refusing to bind non-IP / non-loopback address {host!r}"
+            ) from exc
+        if not req_ip.is_loopback:
+            raise ValueError(f"Refusing to bind non-loopback address {host!r}")
+        if req_ip.version == 6:
             self.address_family = socket.AF_INET6
-        super().__init__(server_address, handler_cls)
+        super().__init__((str(req_ip), port), handler_cls)
+        bound_host = str(self.server_address[0])
+        if not ipaddress.ip_address(bound_host).is_loopback:
+            try:
+                self.server_close()
+            except Exception:
+                pass
+            raise ValueError(f"Refusing non-loopback bound address {bound_host!r}")
         self.pool = pool
         self.local_key = local_key
         self.remote_port = remote_port
@@ -1230,15 +1651,21 @@ class _ProxyHTTPServer(ThreadingHTTPServer):
 
 class _ProxyRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = REQUEST_READ_TIMEOUT_SECS
     server: _ProxyHTTPServer  # type: ignore[assignment]
+
+    def setup(self) -> None:
+        self.timeout = min(REQUEST_READ_TIMEOUT_SECS, self.server.pool.idle_timeout)
+        super().setup()
 
     def log_message(self, format: str, *args: Any) -> None:
         # Suppress default per-request stderr spam and never risk logging auth tokens.
         return
 
     def _send_json_error(self, status: int, message: str, err_type: str) -> None:
+        safe_message = _redact_secrets(message)
         payload = json.dumps(
-            {"error": {"message": message, "type": err_type}},
+            {"error": {"message": safe_message, "type": err_type}},
             separators=(",", ":"),
         ).encode("utf-8")
         try:
@@ -1277,6 +1704,18 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
         )
 
     def _read_request_body(self) -> Optional[bytes]:
+        try:
+            return self._read_request_body_inner()
+        except TimeoutError:
+            self._send_json_error(
+                408, "Timed out reading request body", "invalid_request_error"
+            )
+            return None
+        except OSError:
+            self.close_connection = True
+            return None
+
+    def _read_request_body_inner(self) -> Optional[bytes]:
         transfer_encoding = (self.headers.get("Transfer-Encoding") or "").lower()
         if "chunked" in transfer_encoding:
             chunks: List[bytes] = []
@@ -1398,6 +1837,9 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_proxy_request(self) -> None:
         self.close_connection = True
+        is_health = self._is_health_path()
+        is_unauth_health = is_health and self.command in ("GET", "HEAD")
+
         if not self._check_local_auth():
             self._send_json_error(
                 401,
@@ -1406,9 +1848,17 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        body = self._read_request_body()
-        if body is None:
-            return
+        if is_unauth_health:
+            body: Optional[bytes] = b""
+        else:
+            body = self._read_request_body()
+            if body is None:
+                return
+
+        try:
+            self.connection.settimeout(self.server.pool.idle_timeout)
+        except Exception:
+            pass
 
         forward_headers: List[Tuple[str, str]] = []
         for k, v in self.headers.items():
@@ -1422,7 +1872,6 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
                 continue
             forward_headers.append((k, v))
 
-        is_health = self._is_health_path()
         code = _build_remote_forwarder_code(
             remote_port=self.server.remote_port,
             method=self.command,
@@ -1431,6 +1880,7 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
             body=body,
             remote_key_file=self.server.remote_key_file,
             send_auth=not is_health,
+            remote_timeout=self.server.pool.idle_timeout,
         )
 
         response_started = [False]
@@ -1498,18 +1948,23 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
                     "Client disconnected while streaming response body"
                 ) from exc
 
+        safe_path = self.path.split("?", 1)[0]
+
         def on_error(msg: str) -> None:
-            _log(f"Remote stream error on {self.command} {self.path}: {msg}")
+            _log(
+                f"Remote stream error on {self.command} {safe_path}: "
+                f"{_redact_secrets(msg)}"
+            )
 
         meta_sent, err = self.server.pool.execute_forward(
             code=code,
             on_meta=on_meta,
             on_chunk=on_chunk,
             on_error=on_error,
-            is_health_probe=is_health and self.command in ("GET", "HEAD"),
+            is_health_probe=is_unauth_health,
         )
 
-        if not response_started[0] and not meta_sent:
+        if not response_started[0] and not meta_sent and not client_broken[0]:
             err_msg = err or "Colab kernel proxy failed to reach remote inference server"
             err_status, err_type = _classify_colab_error(err_msg)
             self._send_json_error(
@@ -1559,20 +2014,28 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--remote-key-file", default=DEFAULT_REMOTE_KEY_FILE)
     parser.add_argument("--max-kernels", type=int, default=2)
     parser.add_argument("--colab-bin", default=None)
-    parser.add_argument("--idle-timeout", type=float, default=300.0)
+    parser.add_argument("--idle-timeout", type=float, default=DEFAULT_IDLE_TIMEOUT_SECS)
     return parser.parse_args(argv)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    _configure_redacting_logging()
     args = _parse_args(argv)
 
     listen_host = args.listen_host.strip()
-    if listen_host not in LOOPBACK_HOSTS:
+    if listen_host.lower() == "localhost":
+        listen_host = "127.0.0.1"
+    try:
+        parsed_ip = ipaddress.ip_address(listen_host)
+    except ValueError:
+        parsed_ip = None
+    if parsed_ip is None or not parsed_ip.is_loopback:
         _log(
-            f"Refusing to bind non-loopback address {listen_host!r}; "
-            "only 127.0.0.1 / localhost / ::1 is allowed."
+            f"Refusing to bind non-loopback address {args.listen_host!r}; "
+            "only loopback addresses (127.0.0.1 / localhost / ::1) are allowed."
         )
         return 2
+    listen_host = str(parsed_ip)
     if not (1 <= args.listen_port <= 65535) or not (1 <= args.remote_port <= 65535):
         _log("Invalid port number supplied.")
         return 2
@@ -1601,7 +2064,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             remote_port=args.remote_port,
             remote_key_file=args.remote_key_file,
         )
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         _log(f"Failed binding http://{listen_host}:{args.listen_port}: {exc}")
         pool.close()
         return 1

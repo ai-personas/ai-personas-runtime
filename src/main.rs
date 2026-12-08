@@ -163,7 +163,7 @@ enum ColabCommand {
         #[arg(long)]
         runnable_only: bool,
     },
-    /// List active Google Colab CLI sessions and detect orphan assignments.
+    /// List active Google Colab CLI sessions and orphan/Web UI assignments (matching orphans are auto-adopted on `colab start` / Studio Start).
     Sessions {
         /// Authentication mode: oauth2 (default) or adc.
         #[arg(long)]
@@ -172,9 +172,9 @@ enum ColabCommand {
         #[arg(long)]
         colab_bin: Option<String>,
     },
-    /// Provision a Google Colab GPU/TPU/CPU VM, launch an OpenAI-compatible server, and bridge it to loopback.
+    /// Provision (or auto-adopt a matching active Colab Web UI / orphan) GPU/TPU/CPU VM, launch an OpenAI-compatible server, and bridge it to loopback.
     Start {
-        /// Model ID, Hugging Face repo[:QUANT], or "auto" (default: best accelerator-matched model).
+        /// Model ID, any Hugging Face repo[:QUANT] (GGUF or safetensors), Ollama tag, or "auto" (default: best accelerator-matched model).
         #[arg(long)]
         model: Option<String>,
         /// Target Colab GPU accelerator (t4, l4, g4, a100, h100, or cpu).
@@ -1614,13 +1614,8 @@ fn colab_preset_fits(
     high_mem: bool,
 ) -> bool {
     let mem_gb = accel.accelerator_memory_gb(high_mem);
-    if accel.is_tpu() {
-        preset.supports_tpu && mem_gb >= preset.min_memory_gb
-    } else if accel.is_gpu() {
-        preset.supports_gpu && mem_gb >= preset.min_memory_gb
-    } else {
-        false
-    }
+    ai_personas::colab_cli::accelerators::preset_compatible_with_accelerator(preset, accel)
+        && mem_gb >= preset.min_memory_gb
 }
 
 fn colab_cli_flags_label(
@@ -1643,7 +1638,7 @@ fn format_colab_auth_human(
     bin_path: Option<&std::path::Path>,
     ssh_available: bool,
 ) -> String {
-    use ai_personas::colab_cli::cli_bridge::ColabAuthStatus;
+    use ai_personas::colab_cli::{accelerators::ColabAuthMode, cli_bridge::ColabAuthStatus};
     let mut lines = vec!["Google Colab CLI Authentication".to_owned()];
     match auth {
         ColabAuthStatus::CliMissing { install_hint } => {
@@ -1666,7 +1661,17 @@ fn format_colab_auth_human(
                 lines.push(format!("  Sign-in:    {url}"));
             }
             lines.push(format!("  Hint:       {hint}"));
-            lines.push("  Next step:  ai-personas colab login".into());
+            match auth_mode {
+                ColabAuthMode::Adc => {
+                    lines.push(
+                        "  Next step:  gcloud auth application-default login --scopes=openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory"
+                            .into(),
+                    );
+                }
+                ColabAuthMode::OAuth2 => {
+                    lines.push("  Next step:  ai-personas colab login".into());
+                }
+            }
         }
         ColabAuthStatus::ScopeIncomplete {
             auth_mode,
@@ -1821,7 +1826,10 @@ fn format_colab_hardware_human(
             "  Top TPU Mod:  {} ({:.1} GB · {} · min {:.0} GB HBM)",
             preset.model_id,
             preset.size_gb,
-            preset.recommended_engine.label(),
+            preset
+                .recommended_engine
+                .resolve(selected, preset.hf_file.is_some(), &preset.model_id)
+                .label(),
             preset.min_memory_gb,
         ));
     } else if let Some(best) = suggested {
@@ -1992,6 +2000,20 @@ fn format_colab_models_human(
                     }
                 } else if accel.is_cpu() {
                     "GPU/TPU only"
+                } else if !p.supports_tpu && accel.is_tpu() {
+                    "GPU only"
+                } else if !p.supports_gpu && accel.is_gpu() {
+                    "TPU only"
+                } else if !accel.supports_fp8()
+                    && (ai_personas::colab_cli::accelerators::model_looks_fp8(
+                        &p.model_id,
+                        Some(p.quant.as_str()),
+                    ) || ai_personas::colab_cli::accelerators::model_looks_fp8(
+                        &p.hf_repo,
+                        None,
+                    ))
+                {
+                    "Ada+/TPU FP8"
                 } else {
                     "Too Large"
                 };
@@ -2009,7 +2031,10 @@ fn format_colab_models_human(
                 [
                     p.model_id.clone(),
                     p.hf_repo.clone(),
-                    p.recommended_engine.label().to_owned(),
+                    p.recommended_engine
+                        .resolve(accel, p.hf_file.is_some(), &p.model_id)
+                        .label()
+                        .to_owned(),
                     format!("{:.1} GB", p.size_gb),
                     format!("{:.0} GB", p.min_memory_gb),
                     status,
@@ -2225,7 +2250,7 @@ fn format_colab_sessions_human(
             let note = match (bridged, s.is_orphan) {
                 (true, true) => "BRIDGED, ORPHAN",
                 (true, false) => "BRIDGED",
-                (false, true) => "ORPHAN",
+                (false, true) => "ORPHAN (adoptable)",
                 (false, false) => "-",
             };
             [
@@ -2299,6 +2324,13 @@ fn format_colab_sessions_human(
             w5 = widths[5],
             w6 = widths[6],
         ));
+    }
+    if sessions.iter().any(|s| s.is_orphan) {
+        lines.push(String::new());
+        lines.push(
+            "Note: Matching active Colab Web UI / orphan runtimes are automatically adopted on `ai-personas colab start` or Persona Studio Start."
+                .into(),
+        );
     }
     lines.join("\n")
 }
@@ -2616,7 +2648,9 @@ async fn resolve_colab_start_model(
     if let Some(sel) = explicit_model {
         if engine == ColabServingEngine::Ollama
             || (engine == ColabServingEngine::Auto
-                && sel.to_ascii_lowercase().starts_with("ollama:"))
+                && req_repo.is_none()
+                && req_file.is_none()
+                && colab_cli::looks_like_ollama_tag(sel))
         {
             validate_colab_ollama_tag(sel).map_err(runtime::RuntimeError::Invalid)?;
             return Ok((sel.to_owned(), None, None));
@@ -3556,20 +3590,37 @@ async fn run(cli: Cli) -> runtime::Result<()> {
                 auth_mode,
                 colab_bin,
             } => {
-                let auth_mode = parse_colab_auth_mode(auth_mode.as_deref())?;
-                let bin_override = colab_bin
+                let explicit_auth_mode = match auth_mode
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(raw) => Some(parse_colab_auth_mode(Some(raw))?),
+                    None => None,
+                };
+                let explicit_bin = colab_bin
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(ToOwned::to_owned);
                 let endpoint = default_endpoint_base(port);
-                let (status, auth) = tokio::join!(
-                    probe_colab_server(&endpoint),
-                    tokio::task::spawn_blocking(move || {
-                        cli_bridge::probe_auth(bin_override.as_deref(), auth_mode)
-                    })
-                );
-                let auth = auth.map_err(|e| {
+                let status = probe_colab_server(&endpoint).await;
+                let effective_auth_mode = explicit_auth_mode
+                    .or_else(|| status.managed_state.as_ref().map(|st| st.auth_mode))
+                    .unwrap_or(colab_cli::ColabAuthMode::OAuth2);
+                let effective_bin = explicit_bin.or_else(|| {
+                    status
+                        .managed_state
+                        .as_ref()
+                        .map(|st| st.colab_binary.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                });
+                let auth = tokio::task::spawn_blocking(move || {
+                    cli_bridge::probe_auth(effective_bin.as_deref(), effective_auth_mode)
+                })
+                .await
+                .map_err(|e| {
                     runtime::RuntimeError::Invalid(format!("colab auth probe failed: {e}"))
                 })?;
                 if json {

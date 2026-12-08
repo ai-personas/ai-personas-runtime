@@ -473,13 +473,20 @@ pub(super) fn body(
         })
     };
 
-    // Control Jinja thinking templates (Qwen3 / Qwen3.5 / DeepSeek-R1) via effort:
-    // default/low/minimal/none disable invisible <think> chains for 3-8x faster
-    // structured GBNF decisions; medium/high/xhigh enable thinking explicitly.
+    // Control Jinja thinking / Harmony reasoning templates (Qwen3 / Qwen3.5 / DeepSeek-R1 /
+    // GPT-OSS Harmony) via effort: default/low/minimal/none disable invisible <think> chains
+    // and cap Harmony reasoning_effort to "low" for 3-8x faster structured GBNF decisions;
+    // medium/high/xhigh enable deeper reasoning explicitly.
+    let effort_norm = effort.trim().to_ascii_lowercase();
     let enable_thinking = matches!(
-        effort.trim().to_ascii_lowercase().as_str(),
+        effort_norm.as_str(),
         "medium" | "high" | "xhigh" | "max"
     );
+    let reasoning_effort = match effort_norm.as_str() {
+        "high" | "xhigh" | "max" => "high",
+        "medium" => "medium",
+        _ => "low",
+    };
 
     let mut body = json!({
         "model": model,
@@ -492,6 +499,7 @@ pub(super) fn body(
     if include_llama_cpp_extensions {
         body["cache_prompt"] = json!(true);
         body["chat_template_kwargs"] = json!({"enable_thinking": enable_thinking});
+        body["reasoning_effort"] = json!(reasoning_effort);
     }
     if let Some(max) = max_output_tokens {
         body["max_tokens"] = json!(max);
@@ -630,8 +638,16 @@ const LOCAL_ERROR_CODES: &[&str] = &[
     "unknown_parameter",
 ];
 
+fn reasoning_text(obj: &Value) -> Option<&str> {
+    obj["reasoning_content"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| obj["reasoning"].as_str().filter(|s| !s.is_empty()))
+}
+
 fn classify_local_error(
     err: &Value,
+    is_colab: bool,
 ) -> (
     Option<&'static str>,
     Option<&'static str>,
@@ -659,27 +675,29 @@ fn classify_local_error(
         );
     }
 
-    let is_colab_quota_exhausted = raw_type == Some("compute_units_exhausted")
-        || raw_code == Some("compute_units_exhausted")
-        || raw_msg.is_some_and(http_error::is_colab_quota_exhausted_message);
-    if is_colab_quota_exhausted {
-        return (
-            Some("insufficient_quota"),
-            Some("insufficient_quota"),
-            None,
-            None,
-        );
+    if is_colab {
+        let is_colab_quota_exhausted = raw_type == Some("compute_units_exhausted")
+            || raw_code == Some("compute_units_exhausted")
+            || raw_msg.is_some_and(http_error::is_colab_quota_exhausted_message);
+        if is_colab_quota_exhausted {
+            return (
+                Some("insufficient_quota"),
+                Some("insufficient_quota"),
+                None,
+                None,
+            );
+        }
     }
 
     let (mut error_type, mut error_type_sha256) = match raw_type {
-        Some(
-            "unavailable_error"
-            | "ServiceUnavailableError"
-            | "EngineDeadError"
-            | "runtime_disconnected"
-            | "colab_runtime_disconnected"
-            | "proxy_error",
-        ) => (Some("service_unavailable_error"), None),
+        Some("unavailable_error" | "ServiceUnavailableError" | "EngineDeadError") => {
+            (Some("service_unavailable_error"), None)
+        }
+        Some("runtime_disconnected" | "colab_runtime_disconnected" | "proxy_error")
+            if is_colab =>
+        {
+            (Some("service_unavailable_error"), None)
+        }
         Some("BadRequestError" | "bad_request_error") => (Some("invalid_request_error"), None),
         Some("NotFoundError") => (Some("not_found_error"), None),
         Some("InternalServerError") => (Some("server_error"), None),
@@ -708,7 +726,10 @@ fn classify_local_error(
         None => (None, None),
     };
 
-    if error_code != Some("insufficient_quota") && error_type != Some("insufficient_quota") {
+    if is_colab
+        && error_code != Some("insufficient_quota")
+        && error_type != Some("insufficient_quota")
+    {
         if raw_msg.is_some_and(http_error::is_colab_auth_error_message) {
             error_type = Some("authentication_error");
             error_type_sha256 = None;
@@ -728,6 +749,7 @@ fn classify_local_error(
 }
 
 pub(super) struct ChatCompletions {
+    profile_id: &'static str,
     model: String,
     reported_model: Option<String>,
     id: Option<String>,
@@ -761,6 +783,7 @@ impl ChatCompletions {
             .as_ref()
             .and_then(|reply| reply.bind(invocation, effort));
         Self {
+            profile_id: AccessMode::LocalLlm.profile(),
             model: model.into(),
             reported_model: None,
             id: None,
@@ -781,6 +804,14 @@ impl ChatCompletions {
             remote_error_event: None,
             public_reply,
         }
+    }
+
+    pub(super) fn set_profile_id(&mut self, profile_id: &'static str) {
+        self.profile_id = profile_id;
+    }
+
+    fn is_colab(&self) -> bool {
+        self.profile_id == AccessMode::ColabCli.profile()
     }
 
     pub(super) fn error_event(&self) -> Option<&[u8]> {
@@ -901,7 +932,7 @@ impl ChatCompletions {
         if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
             self.remote_error_event = Some(raw);
             let (remote_error_type, remote_error_code, remote_error_type_sha256, remote_error_code_sha256) =
-                classify_local_error(err);
+                classify_local_error(err, self.is_colab());
             self.diagnostic = Some(StreamDiagnostic {
                 stage: "event",
                 event_index: Some(self.events),
@@ -956,14 +987,12 @@ impl ChatCompletions {
                         });
                         return Err(Failure::RemoteFailure);
                     }
-                    if let Some(piece) = delta["reasoning_content"].as_str() {
-                        if !piece.is_empty() {
-                            made_progress = true;
-                            if self.reasoning.len().saturating_add(piece.len())
-                                <= sse::MAX_CARRIER_TEXT_BYTES
-                            {
-                                self.reasoning.push_str(piece);
-                            }
+                    if let Some(piece) = reasoning_text(delta) {
+                        made_progress = true;
+                        if self.reasoning.len().saturating_add(piece.len())
+                            <= sse::MAX_CARRIER_TEXT_BYTES
+                        {
+                            self.reasoning.push_str(piece);
                         }
                     }
                     if let Some(piece) = delta["content"].as_str() {
@@ -1006,14 +1035,12 @@ impl ChatCompletions {
                         });
                         return Err(Failure::RemoteFailure);
                     }
-                    if let Some(piece) = msg["reasoning_content"].as_str() {
-                        if !piece.is_empty() {
-                            made_progress = true;
-                            if self.reasoning.is_empty()
-                                && piece.len() <= sse::MAX_CARRIER_TEXT_BYTES
-                            {
-                                self.reasoning.push_str(piece);
-                            }
+                    if let Some(piece) = reasoning_text(msg) {
+                        made_progress = true;
+                        if self.reasoning.is_empty()
+                            && piece.len() <= sse::MAX_CARRIER_TEXT_BYTES
+                        {
+                            self.reasoning.push_str(piece);
                         }
                     }
                     if let Some(piece) = msg["content"].as_str() {
@@ -1233,7 +1260,11 @@ impl ChatCompletions {
                 usage.total_tokens = input.checked_add(output);
             }
         }
-        if completed || usage.input_tokens.is_some() || usage.output_tokens.is_some() {
+        if self.is_colab() || r.audit.transport_profile == AccessMode::ColabCli.profile() {
+            usage.actual_cost_microusd = None;
+        } else if self.profile_id == AccessMode::LocalLlm.profile()
+            && (completed || usage.input_tokens.is_some() || usage.output_tokens.is_some())
+        {
             usage.actual_cost_microusd = Some(0);
         }
         r.usage = usage;

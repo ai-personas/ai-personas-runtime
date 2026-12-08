@@ -588,10 +588,24 @@ fn onboarding_card(
 ) -> egui::Response {
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
-    let accent_hue = if completed { theme::GREEN } else { p.accent };
+    let alert_hue = (!completed)
+        .then_some(badge)
+        .flatten()
+        .map(|(_, color)| color)
+        .filter(|&color| color == theme::CORAL || color == p.amber);
+    let accent_hue = if completed {
+        theme::GREEN
+    } else if let Some(hue) = alert_hue {
+        hue
+    } else {
+        p.accent
+    };
     let fill = if completed {
         p.panel
             .lerp_to_gamma(theme::GREEN, if dark { 0.045_f32 } else { 0.032_f32 })
+    } else if let Some(hue) = alert_hue {
+        p.panel
+            .lerp_to_gamma(hue, if dark { 0.055_f32 } else { 0.038_f32 })
     } else {
         p.panel
     };
@@ -601,6 +615,8 @@ fn onboarding_card(
             if dark { theme::GREEN } else { accent_ink },
             if dark { 0.34_f32 } else { 0.24_f32 },
         )
+    } else if let Some(hue) = alert_hue {
+        p.border_for(hue)
     } else {
         p.border
     };
@@ -643,7 +659,7 @@ fn onboarding_card(
             egui::Pos2::new(rect.left() + 10.0_f32, rect.top() + 1.0_f32),
             egui::Pos2::new(rect.right() - 10.0_f32, rect.top() + 3.5_f32),
         );
-        let hairline_color = if completed {
+        let hairline_color = if completed || alert_hue.is_some() {
             accent_ink
         } else if dark {
             p.accent.lerp_to_gamma(p.panel, 0.22_f32)
@@ -1838,8 +1854,16 @@ impl App {
                         false
                     }
                 };
+                let colab_action = self.colab.action_required_summary();
+                let action_needed = self.colab.has_action_required()
+                    || self.colab.has_error()
+                    || colab_action.is_some();
                 let auth_ok = self.colab.is_selected_running() || self.colab.is_signed_in();
-                if !auth_ok {
+                if let Some(action) = colab_action {
+                    missing.push(action.into());
+                } else if action_needed {
+                    missing.push("Google Colab action required".into());
+                } else if !auth_ok {
                     if !self.colab.auth_probed() {
                         missing.push("checking Google Colab CLI auth".into());
                     } else if self.colab.cli_missing() {
@@ -1857,6 +1881,7 @@ impl App {
                 has_model
                     && endpoint_ok
                     && auth_ok
+                    && !action_needed
                     && !self.colab.is_starting()
                     && !self.colab.is_stopping()
             }
@@ -1938,7 +1963,16 @@ impl App {
 
         let codex_connected = self.provider_route == 0 && self.account["connected"] == true;
         let colab_live = self.provider_route == 5 && self.colab.is_selected_running();
-        let (step2_status, step2_color) = if (codex_connected || colab_live) && progress.connection_ready {
+        let colab_action = (self.provider_route == 5)
+            .then(|| self.colab.action_required_summary())
+            .flatten();
+        let colab_needs_action = self.provider_route == 5
+            && (colab_action.is_some()
+                || self.colab.has_action_required()
+                || self.colab.has_error());
+        let (step2_status, step2_color) = if colab_needs_action {
+            ("Action needed", theme::CORAL)
+        } else if (codex_connected || colab_live) && progress.connection_ready {
             ("Connected", theme::GREEN)
         } else if progress.connection_ready {
             ("Configured", theme::GREEN)
@@ -2003,10 +2037,18 @@ impl App {
             5 => {
                 let m = self.colab.selected_model_id();
                 let accel = self.colab.accelerator().short_label(self.colab.high_mem());
-                if self.colab.is_starting() {
+                if self.colab.is_starting() && !self.colab.has_error() {
                     format!("Google Colab ({accel}) · provisioning runtime")
+                } else if let Some(action) = colab_action.as_deref() {
+                    format!("Google Colab ({accel}) · {action}")
+                } else if self.colab.is_stopping() {
+                    format!("Google Colab ({accel}) · releasing runtime")
                 } else if !self.colab.is_selected_running() && !self.colab.is_signed_in() {
-                    format!("Google Colab ({accel}) · sign in with Colab CLI")
+                    if !self.colab.auth_probed() {
+                        format!("Google Colab ({accel}) · checking Colab CLI auth")
+                    } else {
+                        format!("Google Colab ({accel}) · sign in with Colab CLI")
+                    }
                 } else if m.is_empty() {
                     format!("Google Colab ({accel}) · select a model")
                 } else {
@@ -2213,12 +2255,30 @@ impl App {
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 8.0_f32;
-                            let pill_text = if valid { "READY" } else { "SETUP" };
+                            let colab_action = (self.provider_route == 5)
+                                .then(|| self.colab.action_required_summary())
+                                .flatten();
+                            let colab_needs_action = self.provider_route == 5
+                                && (colab_action.is_some()
+                                    || self.colab.has_action_required()
+                                    || self.colab.has_error());
+                            let (pill_text, badge_fill, badge_ink) = if colab_needs_action {
+                                let cf = p.wash(theme::CORAL);
+                                (
+                                    "ACTION NEEDED",
+                                    cf,
+                                    p.ink_on(theme::CORAL, cf),
+                                )
+                            } else if valid {
+                                ("READY", pill_fill, accent_ink)
+                            } else {
+                                ("SETUP", pill_fill, accent_ink)
+                            };
                             egui::Frame::new()
-                                .fill(pill_fill)
+                                .fill(badge_fill)
                                 .stroke(egui::Stroke::new(
                                     1.0_f32,
-                                    accent_ink.gamma_multiply(if dark { 0.45_f32 } else { 0.32_f32 }),
+                                    badge_ink.gamma_multiply(if dark { 0.45_f32 } else { 0.32_f32 }),
                                 ))
                                 .corner_radius(5)
                                 .inner_margin(egui::Margin::symmetric(7, 2))
@@ -2228,7 +2288,7 @@ impl App {
                                             .monospace()
                                             .size(10.5_f32)
                                             .strong()
-                                            .color(accent_ink),
+                                            .color(badge_ink),
                                     );
                                 });
                             // Compact ensemble preview strip: live 22px Optical Astrolabe crystals
@@ -2383,7 +2443,31 @@ impl App {
                                         });
                                     });
                             }
-                            if valid {
+                            if let Some(action) = colab_action {
+                                let summary = format!("Action needed: {action}");
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&summary)
+                                            .size(12.5_f32)
+                                            .strong()
+                                            .color(p.ink(theme::CORAL)),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(summary);
+                            } else if colab_needs_action {
+                                let summary = "Action needed: Complete Google Colab setup above";
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(summary)
+                                            .size(12.5_f32)
+                                            .strong()
+                                            .color(p.ink(theme::CORAL)),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(summary);
+                            } else if valid {
                                 let ready_copy = if self.provider_route == 5
                                     && !self.colab.is_selected_running()
                                 {
@@ -3022,12 +3106,19 @@ impl App {
     }
 
     fn setup_connection(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, route_ready: bool) {
-        let badge = if ((self.provider_route == 0 && self.account["connected"] == true)
+        let colab_needs_action = self.provider_route == 5
+            && (self.colab.action_required_summary().is_some()
+                || self.colab.has_action_required()
+                || self.colab.has_error());
+        let card_complete = route_ready && !colab_needs_action;
+        let badge = if colab_needs_action {
+            ("Action needed", theme::CORAL)
+        } else if ((self.provider_route == 0 && self.account["connected"] == true)
             || (self.provider_route == 5 && self.colab.is_selected_running()))
-            && route_ready
+            && card_complete
         {
             ("Connected", theme::GREEN)
-        } else if route_ready {
+        } else if card_complete {
             ("Configured", theme::GREEN)
         } else if self.provider_route == 0 && self.account["connected"] == true {
             ("Choose model", theme::ACCENT)
@@ -3040,7 +3131,7 @@ impl App {
             "Model connection",
             "Select how personas authenticate and reach a reasoning model.",
             Some(badge),
-            route_ready,
+            card_complete,
             |ui| self.setup_connection_body(ui, ctx),
         );
         if self.scroll_to_step == Some(1) {
@@ -3912,8 +4003,13 @@ fn paint_onboarding_step_cell(ui: &mut egui::Ui, step: &OnboardingStepSpec<'_>) 
     let ui_ref: &egui::Ui = ui;
     let painter = ui_ref.painter();
 
+    let alert_hue = (!step.complete
+        && (step.status_color == theme::CORAL || step.status_color == p.amber))
+        .then_some(step.status_color);
     let state_hue = if step.complete {
         theme::GREEN
+    } else if let Some(hue) = alert_hue {
+        hue
     } else if step.active {
         p.accent
     } else {
@@ -3922,6 +4018,9 @@ fn paint_onboarding_step_cell(ui: &mut egui::Ui, step: &OnboardingStepSpec<'_>) 
     let base_fill = if step.complete {
         p.panel
             .lerp_to_gamma(theme::GREEN, if dark { 0.06_f32 } else { 0.045_f32 })
+    } else if let Some(hue) = alert_hue {
+        p.panel
+            .lerp_to_gamma(hue, if dark { 0.08_f32 } else { 0.05_f32 })
     } else if step.active {
         p.panel
             .lerp_to_gamma(p.accent, if dark { 0.075_f32 } else { 0.045_f32 })
@@ -3933,7 +4032,8 @@ fn paint_onboarding_step_cell(ui: &mut egui::Ui, step: &OnboardingStepSpec<'_>) 
     } else {
         base_fill
     };
-    let state_ink = if step.complete || step.active {
+    let has_emphasis = step.complete || alert_hue.is_some() || step.active;
+    let state_ink = if has_emphasis {
         p.ink_on(state_hue, fill)
     } else {
         p.muted
@@ -3941,7 +4041,7 @@ fn paint_onboarding_step_cell(ui: &mut egui::Ui, step: &OnboardingStepSpec<'_>) 
     let border = if response.has_focus() {
         p.accent
     } else if hovered {
-        if step.complete || step.active {
+        if has_emphasis {
             state_ink
         } else {
             p.muted
@@ -3952,6 +4052,8 @@ fn paint_onboarding_step_cell(ui: &mut egui::Ui, step: &OnboardingStepSpec<'_>) 
         } else {
             p.ink(theme::GREEN).gamma_multiply(0.28_f32)
         }
+    } else if let Some(hue) = alert_hue {
+        p.border_for(hue)
     } else if step.active {
         if dark {
             p.accent.gamma_multiply(0.48_f32)
@@ -3974,7 +4076,7 @@ fn paint_onboarding_step_cell(ui: &mut egui::Ui, step: &OnboardingStepSpec<'_>) 
             egui::Pos2::new(r.left() + 8.0_f32, r.top() + 1.0_f32),
             egui::Pos2::new(r.right() - 8.0_f32, r.top() + 3.5_f32),
         );
-        let bar_color = if step.complete || step.active {
+        let bar_color = if has_emphasis {
             state_ink
         } else {
             p.panel.lerp_to_gamma(p.border, 0.55_f32)
@@ -3998,6 +4100,9 @@ fn paint_onboarding_step_cell(ui: &mut egui::Ui, step: &OnboardingStepSpec<'_>) 
     let badge_fill = if step.complete {
         p.panel
             .lerp_to_gamma(theme::GREEN, if dark { 0.24_f32 } else { 0.14_f32 })
+    } else if let Some(hue) = alert_hue {
+        p.panel
+            .lerp_to_gamma(hue, if dark { 0.24_f32 } else { 0.14_f32 })
     } else if step.active {
         p.panel
             .lerp_to_gamma(p.accent, if dark { 0.24_f32 } else { 0.14_f32 })
@@ -4006,12 +4111,14 @@ fn paint_onboarding_step_cell(ui: &mut egui::Ui, step: &OnboardingStepSpec<'_>) 
     };
     let badge_ink = if step.complete {
         p.ink_on(theme::GREEN, badge_fill)
+    } else if let Some(hue) = alert_hue {
+        p.ink_on(hue, badge_fill)
     } else if step.active {
         p.ink_on(p.accent, badge_fill)
     } else {
         p.muted
     };
-    let badge_border = if step.complete || step.active {
+    let badge_border = if has_emphasis {
         border
     } else {
         p.border
@@ -4115,10 +4222,15 @@ fn paint_onboarding_step_cell(ui: &mut egui::Ui, step: &OnboardingStepSpec<'_>) 
         );
     }
 
+    let detail_color = if let Some(hue) = alert_hue {
+        p.ink_on(hue, fill)
+    } else {
+        p.muted
+    };
     let detail_galley = egui::WidgetText::from(
         RichText::new(step.detail.as_str())
             .size(12.0_f32)
-            .color(p.muted),
+            .color(detail_color),
     )
     .into_galley(
         ui_ref,
@@ -4128,7 +4240,7 @@ fn paint_onboarding_step_cell(ui: &mut egui::Ui, step: &OnboardingStepSpec<'_>) 
     );
     let detail_y = (r.bottom() - 9.0_f32 - detail_galley.size().y)
         .max(title_y + title_h + 2.0_f32);
-    painter.galley(egui::Pos2::new(text_left, detail_y), detail_galley, p.muted);
+    painter.galley(egui::Pos2::new(text_left, detail_y), detail_galley, detail_color);
 
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)

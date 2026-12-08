@@ -1354,7 +1354,7 @@ pub struct AttemptReceipt {
     pub remote_stop_confirmed: bool,
     pub remote_effects_and_charges_may_remain: bool,
     /// Optional Google Colab runtime metadata captured at dispatch/completion time.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub colab_runtime: Option<Value>,
 }
 impl AttemptReceipt {
@@ -2540,9 +2540,10 @@ impl DirectCall {
             let (bearer, account) = cred_result
                 .map_err(|failure| attempt_error(failure, receipt.clone()))?;
             let settings = &inner.settings;
+            let is_colab = settings.mode == AccessMode::ColabCli;
             let is_fallback_key = (settings.mode == AccessMode::LocalLlm
                 && bearer.expose() == crate::local_llm::DEFAULT_FALLBACK_LOCAL_API_KEY)
-                || (settings.mode == AccessMode::ColabCli
+                || (is_colab
                     && bearer.expose() == crate::colab_cli::DEFAULT_FALLBACK_COLAB_API_KEY);
             let error_secrets = if is_fallback_key {
                 [account.clone(), account.clone()]
@@ -2552,6 +2553,9 @@ impl DirectCall {
             let mut collector = messages::Stream::new(
                 settings, decision_carrier, web_search, &cancellation, &audit.invocation_id,
             );
+            if let messages::Stream::ChatCompletions(chat) = &mut collector {
+                chat.set_profile_id(settings.mode.profile());
+            }
             let mut http_error_capture: Option<(http_error::Capture, bool)> = None;
             let diagnostics = TransportDiagnostics::default();
             let started = tokio::time::Instant::now();
@@ -2694,18 +2698,18 @@ impl DirectCall {
                     receipt.intake_prelaunch_checked_at_unix.is_some();
             }
             if let Some((capture, complete)) = http_error_capture {
-                receipt.http_diagnostic = Some(capture.diagnostic(complete));
+                receipt.http_diagnostic = Some(capture.diagnostic(complete, is_colab));
             }
             collector.receipt(&mut receipt, result.is_err());
             if let Some(event) = collector.error_event() {
                 let mut capture = http_error::Capture::new(error_secrets, audit.input_history.is_some());
                 let _ = capture.push(event);
-                receipt.stream_error_diagnostic = Some(capture.diagnostic(true));
+                receipt.stream_error_diagnostic = Some(capture.diagnostic(true, is_colab));
             }
             receipt.network_diagnostic = diagnostics.snapshot();
             receipt.elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
             receipt.remote_effects_and_charges_may_remain = receipt.dispatch_may_have_begun;
-            if settings.mode == AccessMode::ColabCli
+            if is_colab
                 && !matches!(result, Err(Failure::Cancelled))
                 && !cancellation.is_cancelled()
             {
