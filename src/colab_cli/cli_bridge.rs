@@ -38,7 +38,10 @@ const LOGOUT_TIMEOUT: Duration = Duration::from_secs(35);
 const PROBE_USAGE_TIMEOUT: Duration = Duration::from_secs(30);
 const LIST_SESSIONS_TIMEOUT: Duration = Duration::from_secs(30);
 const CREATE_SESSION_TIMEOUT: Duration = Duration::from_secs(165);
-const CREATE_TPU_SESSION_TIMEOUT: Duration = Duration::from_secs(285);
+const CREATE_TPU_SESSION_TIMEOUT: Duration = Duration::from_secs(70);
+const DEFAULT_GPU_ASSIGN_REQ_TIMEOUT_SECS: u64 = 60;
+const DEFAULT_TPU_ASSIGN_REQ_TIMEOUT_SECS: u64 = 45;
+const ASSIGN_SUBPROCESS_OVERHEAD_SECS: u64 = 25;
 const ADOPT_SESSION_TIMEOUT: Duration = Duration::from_secs(30);
 const STOP_SESSION_TIMEOUT: Duration = Duration::from_secs(60);
 const RESTART_KERNEL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -1324,6 +1327,26 @@ pub(crate) struct ColabAssignBudget {
     pub(crate) assign_retries: Option<u64>,
 }
 
+fn contains_status_code(haystack: &str, code: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let needle = code.as_bytes();
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return false;
+    }
+    let mut offset = 0;
+    while let Some(pos) = haystack[offset..].find(code) {
+        let start = offset + pos;
+        let end = start + needle.len();
+        let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = end;
+    }
+    false
+}
+
 /// Returns `true` when a `colab new` allocation error reflects Google Colab capacity,
 /// assign timeout, backend 5xx, precondition limit, or accelerator entitlement rather
 /// than broken user authentication, missing scopes, or user cancellation.
@@ -1334,27 +1357,56 @@ pub(crate) fn is_assign_capacity_or_timeout_error(err: &str) -> bool {
         || lower.contains("not signed in")
         || lower.contains("authentication/authorization failed")
         || lower.contains("missing required scope")
+        || lower.contains("insufficient_scope")
+        || lower.contains("access_token_scope_insufficient")
+        || lower.contains("invalid_grant")
+        || lower.contains("invalid_token")
+        || lower.contains("token has been expired or revoked")
+        || lower.contains("http 401")
+        || lower.contains("401 unauthorized")
+        || lower.contains("http 403")
+        || lower.contains("403 forbidden")
+        || lower.contains("permission_denied")
         || lower.contains("keyring is locked")
+        || lower.contains("os keyring")
         || lower.contains("no valid google application default credentials")
         || lower.contains("not found. install it")
         || lower.contains("missing `colab_cli`")
+        || lower.contains("no module named 'colab_cli'")
+        || lower.contains("failed to launch")
+        || lower.contains("invalid colab session name")
     {
         return false;
     }
     lower.contains("timed out")
         || lower.contains("readtimeout")
-        || lower.contains("http 502")
-        || lower.contains("http 503")
-        || lower.contains("http 504")
+        || contains_status_code(&lower, "503")
+        || contains_status_code(&lower, "502")
+        || contains_status_code(&lower, "504")
+        || contains_status_code(&lower, "412")
         || lower.contains("http 5xx")
-        || lower.contains("http 412")
         || lower.contains("http 400")
         || lower.contains("http 429")
-        || lower.contains("precondition failed")
-        || lower.contains("capacity")
+        || lower.contains("service unavailable")
+        || lower.contains("temporarily unavailable")
         || lower.contains("unavailable")
-        || lower.contains("backend rejected accelerator")
+        || lower.contains("no backends")
+        || lower.contains("capacity")
+        || lower.contains("try again later")
+        || lower.contains("deadline")
+        || lower.contains("allocation request")
+        || lower.contains("too many assignments")
+        || lower.contains("toomanyassignments")
         || lower.contains("too many active sessions")
+        || lower.contains("too many requests")
+        || lower.contains("rate limit")
+        || lower.contains("precondition failed")
+        || lower.contains("entitlement")
+        || lower.contains("resource exhausted")
+        || lower.contains("resource_exhausted")
+        || lower.contains("cannot connect to gpu")
+        || lower.contains("cannot connect to tpu")
+        || lower.contains("backend rejected accelerator")
 }
 
 /// Cancellable variant of [`create_session`]: kills the `colab new` child immediately when
@@ -1420,24 +1472,26 @@ pub(crate) fn create_session_with_budget(
         cmd.arg("--high-mem");
     }
     // Bound assign HTTP read timeout so stalled Google capacity calls fail over
-    // gracefully instead of hanging for 4+ minutes, while still giving legitimate
-    // TPU/GPU provisioning ample time (120s primary TPU default, 60s GPU default).
-    // Respect explicit user env overrides and guard against empty strings that
-    // would crash `int("")` / `float("")` in `colab_cli/client.py`.
-    let default_req_timeout_secs: u64 = budget
-        .req_timeout_secs
-        .unwrap_or(if accelerator.is_tpu() { 120 } else { 60 });
-    let user_req_timeout = std::env::var_os("COLAB_CLI_REQUEST_TIMEOUT")
-        .filter(|v| !v.is_empty() && !v.to_string_lossy().trim().is_empty());
-    let effective_req_timeout_secs = match &user_req_timeout {
-        Some(raw) => raw
-            .to_string_lossy()
+    // quickly instead of freezing for minutes (45s primary TPU default with 0
+    // retries -> 70s subprocess ceiling; 60s GPU default). Still fully honors
+    // budget.req_timeout_secs overrides (e.g. 20s cooldown fast-probe) and explicit
+    // user COLAB_CLI_REQUEST_TIMEOUT env vars, while guarding against empty or
+    // non-numeric strings that would crash `float(...)` in `colab_cli/client.py`.
+    let default_req_timeout_secs: u64 = budget.req_timeout_secs.unwrap_or(if accelerator.is_tpu() {
+        DEFAULT_TPU_ASSIGN_REQ_TIMEOUT_SECS
+    } else {
+        DEFAULT_GPU_ASSIGN_REQ_TIMEOUT_SECS
+    });
+    let user_req_timeout_secs = std::env::var_os("COLAB_CLI_REQUEST_TIMEOUT").and_then(|raw| {
+        raw.to_string_lossy()
             .trim()
             .parse::<f64>()
             .ok()
             .filter(|v| v.is_finite() && *v > 0.0)
             .map(|v| v.ceil() as u64)
-            .unwrap_or(default_req_timeout_secs),
+    });
+    let effective_req_timeout_secs = match user_req_timeout_secs {
+        Some(secs) => secs,
         None => {
             cmd.env(
                 "COLAB_CLI_REQUEST_TIMEOUT",
@@ -1447,15 +1501,13 @@ pub(crate) fn create_session_with_budget(
         }
     };
 
-    let default_assign_retries = budget.assign_retries.unwrap_or(1);
+    let default_assign_retries = budget
+        .assign_retries
+        .unwrap_or(if accelerator.is_tpu() { 0 } else { 1 });
     let user_assign_retries = std::env::var_os("COLAB_CLI_ASSIGN_RETRIES")
-        .filter(|v| !v.is_empty() && !v.to_string_lossy().trim().is_empty());
-    let effective_assign_retries = match &user_assign_retries {
-        Some(raw) => raw
-            .to_string_lossy()
-            .trim()
-            .parse::<u64>()
-            .unwrap_or(default_assign_retries),
+        .and_then(|raw| raw.to_string_lossy().trim().parse::<u64>().ok());
+    let effective_assign_retries = match user_assign_retries {
+        Some(retries) => retries,
         None => {
             cmd.env(
                 "COLAB_CLI_ASSIGN_RETRIES",
@@ -1490,23 +1542,25 @@ pub(crate) fn create_session_with_budget(
         let shift = effective_assign_retries.min(10) as u32;
         backoff_secs.saturating_mul((1u64 << shift).saturating_sub(1))
     };
-    let min_ceiling_secs = effective_req_timeout_secs.saturating_add(35).min(1800);
+    let min_ceiling_secs = effective_req_timeout_secs
+        .saturating_add(ASSIGN_SUBPROCESS_OVERHEAD_SECS)
+        .min(1800);
     let scaled_secs = attempts
         .saturating_mul(effective_req_timeout_secs)
         .saturating_add(total_backoff)
-        .saturating_add(35)
+        .saturating_add(ASSIGN_SUBPROCESS_OVERHEAD_SECS)
         .max(min_ceiling_secs)
         .min(1800);
-    let timeout = if user_req_timeout.is_some()
+    let timeout = if user_req_timeout_secs.is_some()
         || user_assign_retries.is_some()
         || user_retry_backoff.is_some()
+        || budget.req_timeout_secs.is_some()
+        || budget.assign_retries.is_some()
     {
-        Duration::from_secs(scaled_secs).max(base_timeout)
-    } else if budget.req_timeout_secs.is_some() || budget.assign_retries.is_some() {
         Duration::from_secs(scaled_secs)
     } else {
         base_timeout
-            .min(Duration::from_secs(scaled_secs.max(90)))
+            .min(Duration::from_secs(scaled_secs))
             .max(Duration::from_secs(min_ceiling_secs))
     };
 
@@ -1526,15 +1580,16 @@ pub(crate) fn create_session_with_budget(
     let stderr_text = strip_ansi(&String::from_utf8_lossy(&output.stderr));
 
     if !output.status.success() {
-        return Err(classify_colab_error(
-            &format!("allocate Colab {} runtime", accelerator.colab_name()),
-            &stderr_text,
-            &stdout_text,
-            output.status.code(),
+        return Err(classify_colab_error_with_ctx(ColabErrorContext {
+            action: &format!("allocate Colab {} runtime", accelerator.colab_name()),
+            stderr: &stderr_text,
+            stdout: &stdout_text,
+            exit_code: output.status.code(),
             auth_mode,
-            Some(accelerator),
-            effective_high_mem,
-        ));
+            accelerator: Some(accelerator),
+            high_mem: effective_high_mem,
+            req_timeout_secs: Some(effective_req_timeout_secs),
+        }));
     }
 
     enforce_owner_only_file_if_regular(config_path);
@@ -2519,7 +2574,7 @@ fn stream_ends_with_fatal_python_traceback(text: &str) -> bool {
         }
         let candidate = if is_rich_box_frame_line(trimmed) {
             trimmed
-                .trim_matches(|c: char| c.is_whitespace() || is_box_drawing_char(c))
+                .trim_matches(|c: char| c.is_whitespace() || is_box_drawing_char(c) || c == '|')
                 .trim()
         } else {
             trimmed
@@ -2851,7 +2906,7 @@ fn run_colab_command_or_err(
                 let shape_note = if high_mem { " (high-RAM)" } else { "" };
                 if accel.is_tpu() {
                     return Err(format!(
-                        "Timed out after {}s waiting for Google Colab to allocate Cloud TPU {}{shape_note}{detail_suffix}. Google Cloud TPU (V6E1/V5E1) capacity on Colab is limited and cold-boots frequently take 2–4 min or return HTTP 503; Studio will automatically check for late assignments and fall back to an available GPU (L4/T4). You can also run `ai-personas colab sessions` or connect a TPU in https://colab.research.google.com/ to auto-attach (first-time accounts may need to accept Colab ToS once).",
+                        "Timed out after {}s waiting for Google Colab to allocate Cloud TPU {}{shape_note}. Google Cloud TPU capacity is currently limited — Studio will check for late assignments and fall back to an available GPU, or set COLAB_CLI_REQUEST_TIMEOUT (e.g. 180) for a longer wait.",
                         timeout.as_secs(),
                         accel.colab_name()
                     ));
@@ -3327,6 +3382,28 @@ fn is_colab_session_unavailable(lower: &str, action: &str) -> bool {
             .any(|line| line.trim().contains("[colab]") && line.trim().contains("not found"))
 }
 
+struct ColabErrorContext<'a> {
+    action: &'a str,
+    stderr: &'a str,
+    stdout: &'a str,
+    exit_code: Option<i32>,
+    auth_mode: ColabAuthMode,
+    accelerator: Option<ColabAccelerator>,
+    high_mem: bool,
+    req_timeout_secs: Option<u64>,
+}
+
+fn extract_read_timeout_secs(lower: &str) -> Option<u64> {
+    let idx = lower.find("read timeout=")?;
+    let rest = &lower[idx + "read timeout=".len()..];
+    let val = parse_leading_f64(rest)?;
+    if val.is_finite() && val > 0.0 {
+        Some(val.ceil() as u64)
+    } else {
+        None
+    }
+}
+
 fn classify_colab_error(
     action: &str,
     stderr: &str,
@@ -3336,6 +3413,29 @@ fn classify_colab_error(
     accelerator: Option<ColabAccelerator>,
     high_mem: bool,
 ) -> String {
+    classify_colab_error_with_ctx(ColabErrorContext {
+        action,
+        stderr,
+        stdout,
+        exit_code,
+        auth_mode,
+        accelerator,
+        high_mem,
+        req_timeout_secs: None,
+    })
+}
+
+fn classify_colab_error_with_ctx(ctx: ColabErrorContext<'_>) -> String {
+    let ColabErrorContext {
+        action,
+        stderr,
+        stdout,
+        exit_code,
+        auth_mode,
+        accelerator,
+        high_mem,
+        req_timeout_secs,
+    } = ctx;
     let combined = format!("{stderr}\n{stdout}");
     let lower = combined.to_ascii_lowercase();
 
@@ -3473,8 +3573,13 @@ fn classify_colab_error(
         };
         if let Some(accel) = accelerator {
             if accel.is_tpu() {
+                if is_colab_tos && !is_http_5xx {
+                    return format!(
+                        "Google Colab rejected the request while trying to {action}{detail_suffix}. Open https://colab.research.google.com/ in your browser to accept Google Colab Terms of Service and retry."
+                    );
+                }
                 return format!(
-                    "Google Colab backend returned HTTP {code_tag} while trying to {action}{detail_suffix}. Google Cloud TPU (V6E1/V5E1) capacity on Colab is limited and cold-boots frequently take 2–4 min or return HTTP 503; Studio will automatically check for late assignments and fall back to an available GPU (L4/T4). You can also retry later, check `ai-personas colab sessions`, or connect a TPU in https://colab.research.google.com/ to auto-attach (first-time accounts may need to accept Colab ToS once)."
+                    "Google Colab returned HTTP {code_tag} while trying to {action}{detail_suffix}. Google Cloud TPU capacity is currently limited — Studio will check for late assignments and fall back to an available GPU, or set COLAB_CLI_REQUEST_TIMEOUT (e.g. 180) for a longer wait."
                 );
             }
             let shape_hint = if high_mem {
@@ -3532,9 +3637,14 @@ fn classify_colab_error(
             format!(" ({detail})")
         };
         if let Some(accel) = accelerator {
+            let shape_note = if high_mem { " (high-RAM)" } else { "" };
             if accel.is_tpu() {
+                let after_note = extract_read_timeout_secs(&lower)
+                    .or(req_timeout_secs)
+                    .map(|secs| format!(" after {secs}s"))
+                    .unwrap_or_default();
                 return format!(
-                    "Google Colab timed out while allocating Cloud TPU {}{detail_suffix}. Google Cloud TPU (V6E1/V5E1) capacity on Colab is limited and cold-boots frequently take 2–4 min or return HTTP 503; Studio will automatically check for late assignments and fall back to an available GPU (L4/T4). You can also check `ai-personas colab sessions` or connect a TPU in https://colab.research.google.com/ to auto-attach (first-time accounts may need to accept Colab ToS once).",
+                    "Google Colab timed out{after_note} allocating Cloud TPU {}{shape_note}. Google Cloud TPU capacity is currently limited — Studio will check for late assignments and fall back to an available GPU, or set COLAB_CLI_REQUEST_TIMEOUT (e.g. 180) for a longer wait.",
                     accel.colab_name()
                 );
             }
@@ -3616,7 +3726,22 @@ fn is_rich_box_border_line(trimmed: &str) -> bool {
         .chars()
         .last()
         .is_some_and(|c| matches!(c, '╮' | '╯' | '┐' | '┘' | '┤' | '─' | '━' | '═'));
-    starts_box && ends_box && trimmed.chars().filter(|&c| is_box_drawing_char(c)).count() >= 4
+    if starts_box && ends_box && trimmed.chars().filter(|&c| is_box_drawing_char(c)).count() >= 4 {
+        return true;
+    }
+    let ascii_dash_count = trimmed.bytes().filter(|&b| b == b'-' || b == b'=').count();
+    if ascii_dash_count >= 4 {
+        if trimmed.starts_with('+') && trimmed.ends_with('+') {
+            return true;
+        }
+        if trimmed
+            .bytes()
+            .all(|b| matches!(b, b'-' | b'=' | b'+' | b' '))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_rich_box_frame_line(trimmed: &str) -> bool {
@@ -3626,6 +3751,7 @@ fn is_rich_box_frame_line(trimmed: &str) -> bool {
         || trimmed.ends_with('│')
         || trimmed.ends_with('┃')
         || trimmed.ends_with('║')
+        || (trimmed.len() >= 2 && trimmed.starts_with('|') && trimmed.ends_with('|'))
 }
 
 fn is_rich_code_or_location_line(inner: &str) -> bool {
@@ -3639,6 +3765,19 @@ fn is_rich_code_or_location_line(inner: &str) -> bool {
         || trimmed.chars().all(|c| matches!(c, '^' | '~' | ' '))
     {
         return true;
+    }
+    // Rich ASCII active-line pointer such as `> 258     raise RuntimeError(...)`
+    if let Some(after_arrow) = trimmed.strip_prefix('>') {
+        let rest = after_arrow.trim_start();
+        let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits > 0
+            && rest[digits..]
+                .chars()
+                .next()
+                .is_some_and(char::is_whitespace)
+        {
+            return true;
+        }
     }
     // Rich numbered source lines such as `258     raise RuntimeError(...)`
     let digit_prefix_len = trimmed
@@ -3725,7 +3864,7 @@ fn extract_clean_error_lines(src: &str) -> Vec<String> {
             continue;
         }
         let inner = trimmed
-            .trim_matches(|c: char| c.is_whitespace() || is_box_drawing_char(c))
+            .trim_matches(|c: char| c.is_whitespace() || is_box_drawing_char(c) || c == '|')
             .trim();
         if is_rich_code_or_location_line(inner) {
             continue;

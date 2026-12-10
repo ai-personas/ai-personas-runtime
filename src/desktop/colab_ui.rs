@@ -2054,6 +2054,14 @@ impl ColabPanel {
         let sessions = self.sessions.clone();
         let auth_mode = self.auth_mode;
         let bin_override = self.colab_binary().map(str::to_owned);
+        let fallback_session_name = self
+            .session_name()
+            .unwrap_or(DEFAULT_COLAB_SESSION_NAME)
+            .to_owned();
+        let has_active_assignments = self
+            .usage_info
+            .as_ref()
+            .is_some_and(|u| u.active_assignments > 0);
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -2070,7 +2078,39 @@ impl ColabPanel {
                     .collect();
                 if stoppable_names.is_empty() {
                     if sessions.is_empty() {
-                        runtime::stop_colab_session_detailed(true)
+                        if has_active_assignments {
+                            if let Some(cfg_path) = colab_cli::sessions_config_path() {
+                                match cli_bridge::stop_session(
+                                    bin_override.as_deref(),
+                                    auth_mode,
+                                    &cfg_path,
+                                    &fallback_session_name,
+                                ) {
+                                    Ok(_) => Ok(ColabStopOutcome {
+                                        stopped: true,
+                                        remote_vm_stopped: true,
+                                        message: format!(
+                                            "Stopped remote Colab session '{fallback_session_name}'."
+                                        ),
+                                    }),
+                                    Err(err) => {
+                                        let low = err.to_ascii_lowercase();
+                                        if low.contains("not found")
+                                            || low.contains("no active")
+                                            || low.contains("does not exist")
+                                        {
+                                            runtime::stop_colab_session_detailed(true)
+                                        } else {
+                                            Err(format!("{fallback_session_name}: {err}"))
+                                        }
+                                    }
+                                }
+                            } else {
+                                runtime::stop_colab_session_detailed(true)
+                            }
+                        } else {
+                            runtime::stop_colab_session_detailed(true)
+                        }
                     } else {
                         Ok(ColabStopOutcome {
                             stopped: false,
@@ -3313,7 +3353,10 @@ impl ColabPanel {
             changed = true;
         }
 
-        // 1c. Visible Orphan Runtime Banner whenever an unmanaged active Colab VM exists
+        // 1c. Visible Active Colab VM Banners:
+        //     - Managed session active on Google while local bridge is disconnected
+        //       (e.g. after a bridge failure or Studio restart) -> fast reconnect or stop VM
+        //     - Unmanaged (orphan) active Colab VM -> adopt or manage in Colab
         let live_endpoint_id = self
             .server_status
             .as_ref()
@@ -3328,24 +3371,174 @@ impl ColabPanel {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
+        let managed_disconnected_sessions: Vec<ColabSessionEntry> =
+            if self.cached_live_state.is_none()
+                && !self.busy_starting
+                && !self
+                    .server_status
+                    .as_ref()
+                    .is_some_and(|st| st.healthy && st.managed)
+            {
+                self.sessions
+                    .iter()
+                    .filter(|s| {
+                        if s.is_orphan || !session_entry_is_active(s) {
+                            return false;
+                        }
+                        if let Some(live_ep) = live_endpoint_id.as_deref() {
+                            if !s.endpoint.trim().is_empty() && s.endpoint.trim() == live_ep {
+                                return false;
+                            }
+                        }
+                        true
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        if !managed_disconnected_sessions.is_empty() {
+            let mut reconnect_target: Option<Option<(ColabAccelerator, bool)>> = None;
+            let mut stop_disconnected_vm = false;
+            let live_cu = self
+                .usage_info
+                .as_ref()
+                .map(|u| u.consumption_rate_hourly)
+                .filter(|r| r.is_finite() && *r > 0.0);
+            ui.add_space(7.0_f32);
+            let disc_fill = p.wash(p.amber);
+            let disc_resp = egui::Frame::new()
+                .fill(disc_fill)
+                .stroke(Stroke::new(1.0_f32, p.border_for(p.amber)))
+                .corner_radius(8)
+                .inner_margin(egui::Margin {
+                    left: 13,
+                    right: 11,
+                    top: 8,
+                    bottom: 8,
+                })
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    for (idx, sess) in managed_disconnected_sessions.iter().enumerate() {
+                        if idx > 0 {
+                            ui.add_space(5.0_f32);
+                            design::divider_h(ui);
+                            ui.add_space(5.0_f32);
+                        }
+                        let parsed = parse_session_accelerator(sess);
+                        let desc = format_session_hardware_desc(sess);
+                        let sess_name = sess.name.trim();
+                        let sess_prefix = if sess_name.is_empty() {
+                            "Managed Colab VM".to_owned()
+                        } else {
+                            format!("Session '{sess_name}'")
+                        };
+                        let cu_note = if let Some(rate) = live_cu {
+                            format!(" · {rate:.2} CU/hr")
+                        } else if let Some((accel, high_mem)) = parsed {
+                            let ref_rate = accel.ref_cu_per_hour(high_mem);
+                            if ref_rate.is_finite() && ref_rate > 0.0 {
+                                format!(" · ~{ref_rate:.2} CU/hr")
+                            } else {
+                                String::new()
+                            }
+                        } else {
+                            String::new()
+                        };
+                        ui.push_id(("colab-disconnected", idx, &sess.name, &sess.endpoint), |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                                design::pill_tag(
+                                    ui,
+                                    "ACTIVE COLAB VM · BRIDGE DISCONNECTED",
+                                    p.amber,
+                                    true,
+                                    true,
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "{sess_prefix} is still running on {desc}{cu_note} without a live local bridge. Reconnect fast to the warm server or stop the VM to end Compute Unit burn."
+                                        ))
+                                        .size(11.0_f32)
+                                        .color(p.text),
+                                    )
+                                    .wrap(),
+                                );
+                                let reconnect_enabled = can_edit
+                                    && !self.is_probing()
+                                    && !self.busy_stopping
+                                    && self.is_signed_in()
+                                    && endpoint_ok;
+                                if ui
+                                    .add_enabled_ui(reconnect_enabled, |ui| {
+                                        theme::tinted_btn(ui, "Reconnect Bridge (fast)", p.blue)
+                                    })
+                                    .inner
+                                    .on_hover_text(
+                                        "Fast-reattach the local loopback bridge to your warm remote Colab VM (~10s, without re-downloading the model).",
+                                    )
+                                    .clicked()
+                                {
+                                    reconnect_target = Some(parsed);
+                                }
+                                if ui
+                                    .add_enabled_ui(can_edit && !self.busy_stopping, |ui| {
+                                        theme::tinted_btn(ui, "Stop VM", p.coral)
+                                    })
+                                    .inner
+                                    .on_hover_text(
+                                        "Stop the active remote Colab VM immediately to end Compute Unit burn.",
+                                    )
+                                    .clicked()
+                                {
+                                    stop_disconnected_vm = true;
+                                }
+                            });
+                        });
+                    }
+                })
+                .response;
+            paint_left_accent_spine(ui, disc_resp.rect, p.ink_on(p.amber, disc_fill));
+            if stop_disconnected_vm {
+                self.trigger_stop(ctx);
+            } else if let Some(target) = reconnect_target {
+                self.error = None;
+                if let Some((accel, high_mem)) = target {
+                    if self.accelerator != accel
+                        || (accel.supports_high_mem() && self.high_mem != high_mem)
+                    {
+                        self.on_accelerator_changed(accel, high_mem);
+                        changed = true;
+                    }
+                }
+                if self.selected_model_id.trim().is_empty()
+                    || self.selected_model_exceeds_memory()
+                    || self.selected_model_is_unsupported_fp8()
+                {
+                    self.pick_default_model_for_accelerator();
+                    if self.engine == ColabServingEngine::Ollama
+                        || (self.engine == ColabServingEngine::LlamaServer
+                            && self.selected_hf_file.is_none())
+                    {
+                        self.engine = ColabServingEngine::Auto;
+                    }
+                    changed = true;
+                }
+                if !self.selected_model_id.trim().is_empty()
+                    && endpoint_ok
+                    && self.is_signed_in()
+                {
+                    self.trigger_start(ctx);
+                }
+            }
+        }
         let orphan_sessions: Vec<ColabSessionEntry> = self
             .sessions
             .iter()
             .filter(|s| {
-                if !s.is_orphan {
+                if !s.is_orphan || !session_entry_is_active(s) {
                     return false;
-                }
-                if let Some(status) = s.status.as_deref() {
-                    let low = status.trim().to_ascii_lowercase();
-                    if low.contains("stop")
-                        || low.contains("term")
-                        || low.contains("dead")
-                        || low.contains("error")
-                        || low.contains("disconnect")
-                        || low.contains("expired")
-                    {
-                        return false;
-                    }
                 }
                 if let Some(live_ep) = live_endpoint_id.as_deref() {
                     if !s.endpoint.trim().is_empty() && s.endpoint.trim() == live_ep {
@@ -3379,26 +3572,7 @@ impl ColabPanel {
                             ui.add_space(5.0_f32);
                         }
                         let parsed = parse_session_accelerator(orphan);
-                        let hw_label = if !orphan.hardware.trim().is_empty() {
-                            orphan.hardware.trim()
-                        } else if !orphan.variant.trim().is_empty() {
-                            orphan.variant.trim()
-                        } else {
-                            "Colab VM"
-                        };
-                        let var_label = orphan.variant.trim();
-                        let shape_note = if !orphan.shape.trim().is_empty() {
-                            format!(", {}", orphan.shape.trim())
-                        } else {
-                            String::new()
-                        };
-                        let desc = if !var_label.is_empty()
-                            && !hw_label.eq_ignore_ascii_case(var_label)
-                        {
-                            format!("{hw_label} ({var_label}{shape_note})")
-                        } else {
-                            format!("{hw_label}{shape_note}")
-                        };
+                        let desc = format_session_hardware_desc(orphan);
                         ui.push_id(("colab-orphan", idx, &orphan.endpoint), |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
@@ -3649,7 +3823,7 @@ impl ColabPanel {
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(
-                                                "TPU + GGUF mismatch: Google Cloud TPUs only accelerate safetensors via vLLM-TPU — GGUF models fall back to slow CPU on TPU VMs. Also Google TPU capacity is limited (1–4 min cold-boot or 503).",
+                                                "TPU + GGUF mismatch: Google Cloud TPUs only accelerate safetensors via vLLM-TPU — GGUF models fall back to slow CPU on TPU VMs. Google Colab TPU capacity is heavily limited (frequently times out or returns 503), whereas L4 24GB allocates in ~3s.",
                                             )
                                             .size(11.0_f32)
                                             .color(p.text),
@@ -3733,7 +3907,7 @@ impl ColabPanel {
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(
-                                                "Google Colab TPUs have limited capacity and 1–4 min cold-boots; if unavailable, Studio automatically tries TPU v5e-1 then falls back to GPU (L4/T4).",
+                                                "Google Colab TPU capacity is heavily limited and frequently times out or returns 503. Studio probes TPU for 45s (20s if recently unavailable) and automatically falls back to GPU (L4 24GB allocates in ~3s).",
                                             )
                                             .size(11.0_f32)
                                             .color(p.muted),
@@ -5190,6 +5364,12 @@ impl ColabPanel {
         let busy_login_start = self.busy_login_start;
         let busy_login_submit = self.busy_login_submit;
         let busy_stopping = self.busy_stopping;
+        let has_active_vm = self.cached_live_state.is_some()
+            || self.sessions.iter().any(session_entry_is_active)
+            || self
+                .usage_info
+                .as_ref()
+                .is_some_and(|u| u.active_assignments > 0);
         let session_hf_token_set = self.session_hf_token_set;
         let hf_url = self
             .hf_repo()
@@ -5447,14 +5627,43 @@ impl ColabPanel {
                                     ));
                                 }
                             }
-                            ColabErrorKind::BridgeFailed
-                            | ColabErrorKind::LoopbackInvalid
+                            ColabErrorKind::BridgeFailed => {
+                                if ui
+                                    .add_enabled_ui(can_retry, |ui| {
+                                        theme::tinted_btn(ui, "Reconnect Bridge", p.blue)
+                                    })
+                                    .inner
+                                    .on_hover_text(
+                                        "Fast-reattach the local loopback bridge on a fresh kernel without re-downloading the model.",
+                                    )
+                                    .clicked()
+                                {
+                                    retry_clicked = true;
+                                }
+                                if has_active_vm
+                                    && ui
+                                        .add_enabled_ui(can_edit && !busy_stopping, |ui| {
+                                            theme::tinted_btn(ui, "Stop Active VM", p.amber)
+                                        })
+                                        .inner
+                                        .on_hover_text(
+                                            "Stop the active remote Colab VM immediately to end Compute Unit burn.",
+                                        )
+                                        .clicked()
+                                {
+                                    stop_sessions_clicked = true;
+                                }
+                            }
+                            ColabErrorKind::LoopbackInvalid
                             | ColabErrorKind::Generic => {}
                         }
-                        if ui
-                            .add_enabled_ui(can_retry, |ui| theme::tinted_btn(ui, "Retry", p.coral))
-                            .inner
-                            .clicked()
+                        if kind != ColabErrorKind::BridgeFailed
+                            && ui
+                                .add_enabled_ui(can_retry, |ui| {
+                                    theme::tinted_btn(ui, "Retry", p.coral)
+                                })
+                                .inner
+                                .clicked()
                         {
                             retry_clicked = true;
                         }
@@ -8016,9 +8225,10 @@ fn classify_colab_error_kind(err: &str) -> ColabErrorKind {
         return ColabErrorKind::KeyringLocked;
     }
 
-    // Route local loopback bridge / inference API-key 401/403 errors to BridgeFailed
+    // Route local loopback bridge / kernel-slot / inference API-key 401/403 errors to BridgeFailed
     // before GatedHf or Google OAuth/ADC Auth classification.
     let is_local_bridge_api_key_err = lower.contains("loopback bridge")
+        || lower.contains("kernel slot")
         || lower.contains("generated api key")
         || lower.contains("bearer api key")
         || lower.contains("endpoint rejected authentication");
@@ -8202,7 +8412,7 @@ fn diagnose_colab_error(err: &str) -> (&'static str, &'static str) {
         ),
         ColabErrorKind::BridgeFailed => (
             "Colab loopback bridge failed",
-            "Verify your Colab session is still active, or stop the Colab session and click Retry.",
+            "Click 'Reconnect Bridge' to re-attach on a fresh kernel (reuses your warm remote VM without re-downloading), or click 'Stop Active VM' to release it.",
         ),
         ColabErrorKind::LoopbackInvalid => (
             "Endpoint must remain on loopback",
@@ -8231,6 +8441,43 @@ fn diagnose_colab_error(err: &str) -> (&'static str, &'static str) {
             "Switch to a lower-tier accelerator below or click 'Open Colab Plans ↗' to check your Google Colab Compute Units and tier eligibility.",
         ),
         ColabErrorKind::Generic => ("Google Colab setup failed", ""),
+    }
+}
+
+fn session_entry_is_active(entry: &ColabSessionEntry) -> bool {
+    if let Some(status) = entry.status.as_deref() {
+        let low = status.trim().to_ascii_lowercase();
+        if low.contains("stop")
+            || low.contains("term")
+            || low.contains("dead")
+            || low.contains("error")
+            || low.contains("disconnect")
+            || low.contains("expired")
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn format_session_hardware_desc(entry: &ColabSessionEntry) -> String {
+    let hw_label = if !entry.hardware.trim().is_empty() {
+        entry.hardware.trim()
+    } else if !entry.variant.trim().is_empty() {
+        entry.variant.trim()
+    } else {
+        "Colab VM"
+    };
+    let var_label = entry.variant.trim();
+    let shape_note = if !entry.shape.trim().is_empty() {
+        format!(", {}", entry.shape.trim())
+    } else {
+        String::new()
+    };
+    if !var_label.is_empty() && !hw_label.eq_ignore_ascii_case(var_label) {
+        format!("{hw_label} ({var_label}{shape_note})")
+    } else {
+        format!("{hw_label}{shape_note}")
     }
 }
 

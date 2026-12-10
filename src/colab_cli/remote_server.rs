@@ -1673,15 +1673,38 @@ def _download_gguf_files(hf_repo, hf_file, extra_files, sha256, hf_token):
     return primary_dest
 
 
-def _http_get_json(port, path, api_key=None, timeout=5):
-    conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=timeout)
+def _http_get_json(port, path, api_key=None, timeout=6.0):
+    eff_timeout = max(0.5, min(float(timeout), 8.0))
+    req_deadline = time.monotonic() + eff_timeout
+    conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=eff_timeout)
     try:
         headers = {}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         conn.request("GET", path, headers=headers)
         resp = conn.getresponse()
-        body = resp.read()
+        chunks = []
+        total = 0
+        while total < 262144:
+            rem = req_deadline - time.monotonic()
+            if rem <= 0.0:
+                return None, None
+            sock = getattr(conn, "sock", None)
+            if sock is None:
+                fp = getattr(resp, "fp", None)
+                raw = getattr(fp, "raw", None)
+                sock = getattr(raw, "_sock", None)
+            if sock is not None:
+                try:
+                    sock.settimeout(max(0.2, rem))
+                except OSError:
+                    pass
+            chunk = resp.read(min(65536, 262144 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        body = b"".join(chunks)
         data = None
         try:
             data = json.loads(body.decode("utf-8", errors="replace"))
@@ -1703,8 +1726,7 @@ def _wait_for_ready(
     api_key,
     model_id,
     timeout_secs,
-    check_health=True,
-    check_models=True,
+    health_path="/health",
     require_model_match=True,
     label="server",
     log_offset=0,
@@ -1713,7 +1735,8 @@ def _wait_for_ready(
     start = time.monotonic()
     deadline = start + float(timeout_secs)
     last_beat = start
-    health_ok = not check_health
+    last_health_status = None
+    last_models_status = None
 
     while time.monotonic() < deadline:
         rc = proc.poll()
@@ -1724,40 +1747,60 @@ def _wait_for_ready(
                 f"{_read_log_tail(max_lines=max_log_lines, start_offset=log_offset)}",
             )
 
-        if not health_ok:
-            status, _ = _http_get_json(port, "/health", api_key=None, timeout=3)
-            if status is not None and 200 <= status < 300:
-                health_ok = True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            break
 
-        if health_ok:
-            if not check_models:
-                return True, ""
-            status, data = _http_get_json(port, "/v1/models", api_key=api_key, timeout=5)
+        # 1. Verify health endpoint == 200 (/health for llama-server/vLLM, / for Ollama)
+        health_timeout = min(5.0, max(0.5, remaining))
+        health_status, _ = _http_get_json(
+            port, health_path, api_key=None, timeout=health_timeout
+        )
+        last_health_status = health_status
+
+        if health_status == 200:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            # 2. Verify authenticated /v1/models == 200 with >= 1 valid served model
+            models_timeout = min(6.0, max(0.5, remaining))
+            status, data = _http_get_json(
+                port, "/v1/models", api_key=api_key, timeout=models_timeout
+            )
+            last_models_status = status
             if status in (401, 403):
                 return (
                     False,
                     f"{label} rejected Bearer API key on /v1/models (HTTP {status}).",
                 )
-            if status is not None and 200 <= status < 300 and isinstance(data, dict):
+            if status == 200 and isinstance(data, dict):
                 arr = data.get("data")
                 if isinstance(arr, list) and arr:
                     ids = [
-                        str(item.get("id"))
+                        str(item.get("id")).strip()
                         for item in arr
-                        if isinstance(item, dict) and item.get("id")
+                        if isinstance(item, dict)
+                        and isinstance(item.get("id"), str)
+                        and item.get("id").strip()
                     ]
-                    if (not require_model_match) or (model_id in ids):
+                    if ids and ((not require_model_match) or (model_id in ids)):
                         return True, ""
 
         now = time.monotonic()
         if now - last_beat >= 10.0:
-            _log(f"Waiting for {label} readiness ({int(now - start)}s/{int(timeout_secs)}s)...")
+            _log(
+                f"Waiting for {label} readiness ({int(now - start)}s/{int(timeout_secs)}s, "
+                f"{health_path}={last_health_status}, /v1/models={last_models_status})..."
+            )
             last_beat = now
-        time.sleep(0.5)
+        sleep_secs = min(0.5, max(0.0, deadline - time.monotonic()))
+        if sleep_secs > 0.0:
+            time.sleep(sleep_secs)
 
     return (
         False,
-        f"Timed out waiting {int(timeout_secs)}s for {label}. Log tail:\n"
+        f"Timed out waiting {int(timeout_secs)}s for {label} "
+        f"(last {health_path}={last_health_status}, /v1/models={last_models_status}). Log tail:\n"
         f"{_read_log_tail(max_lines=max_log_lines, start_offset=log_offset)}",
     )
 
@@ -2107,8 +2150,7 @@ def _launch_llama_server(hw):
             api_key=api_key,
             model_id=model_id,
             timeout_secs=180,
-            check_health=True,
-            check_models=True,
+            health_path="/health",
             require_model_match=True,
             label="llama-server",
             log_offset=log_offset,
@@ -2541,7 +2583,7 @@ def _probe_vllm_flags(vllm_bin, py_bin=None, allow_guidance=True):
     }
 
     help_text = ""
-    res = _run_cmd([vllm_bin, "serve", "--help"], timeout=30)
+    res = _run_cmd([vllm_bin, "serve", "--help"], timeout=45)
     if res is not None:
         help_text = (res.stdout or "") + "\n" + (res.stderr or "")
 
@@ -2556,7 +2598,7 @@ def _probe_vllm_flags(vllm_bin, py_bin=None, allow_guidance=True):
             or not _help_has_flag(help_text, "--max-model-len")
         )
     ):
-        res_all = _run_cmd([vllm_bin, "serve", "--help=all"], timeout=30)
+        res_all = _run_cmd([vllm_bin, "serve", "--help=all"], timeout=45)
         if res_all is not None and res_all.returncode == 0:
             help_text += "\n" + (res_all.stdout or "") + "\n" + (res_all.stderr or "")
         elif "--help=" in help_text and not _help_has_flag(help_text, "--max-model-len"):
@@ -2572,6 +2614,10 @@ def _probe_vllm_flags(vllm_bin, py_bin=None, allow_guidance=True):
 
     for key, flag in target_flags.items():
         result[key] = _help_has_flag(help_text, flag)
+    if not help_text.strip():
+        # --max-num-seqs has existed in every vLLM release; keep it enabled if
+        # `vllm serve --help` timed out so vLLM never falls back to default 256.
+        result["max_num_seqs"] = True
 
     if not py_bin:
         cand_py = os.path.join(os.path.dirname(vllm_bin), "python")
@@ -2772,7 +2818,9 @@ def _launch_vllm(hw):
         vllm_bin, py_bin, allow_guidance=bool(model_cfg.get("has_fast_tokenizer"))
     )
     _log(
-        f"Probed vLLM CLI flags: structured_outputs={vllm_flags['structured_outputs_config']} "
+        f"Probed vLLM CLI flags: enable_prefix_caching={vllm_flags['enable_prefix_caching']}, "
+        f"max_num_seqs={vllm_flags['max_num_seqs']}, "
+        f"structured_outputs={vllm_flags['structured_outputs_config']} "
         f"(backend={vllm_flags['structured_outputs_backend']}), "
         f"override_gen_cfg={vllm_flags['override_generation_config']}, "
         f"chat_template_kwargs={vllm_flags['default_chat_template_kwargs']}"
@@ -2786,6 +2834,7 @@ def _launch_vllm(hw):
 
     gpu_upper = (hw.get("gpu_name") or "").upper()
     cc = hw.get("compute_cap")
+    vram_gb = float(hw.get("vram_gb") or 0.0)
     is_turing_or_older = (cc is not None and cc < 8.0) or ("T4" in gpu_upper)
     model_type = model_cfg.get("model_type") or ""
     dtype_arg = None
@@ -2798,6 +2847,24 @@ def _launch_vllm(hw):
             )
         else:
             dtype_arg = "half"
+
+    # Keep ~3.4 GiB headroom on L4 24GB (~22.5 GiB) and ~2.2 GiB on T4 16GB for
+    # CUDA graph capture, FlashAttention/FlashInfer scratchpads, and allocator
+    # fragmentation so vLLM does not OOM or stall during warmup.
+    gpu_mem_util = 0.90 if vram_gb >= 38.0 else 0.85
+    gpu_mem_util_str = f"{gpu_mem_util:.2f}"
+
+    if vram_gb >= 64.0:
+        slot_cap = 8
+    elif vram_gb >= 38.0:
+        slot_cap = 6
+    elif vram_gb >= 20.0:
+        slot_cap = 4
+    else:
+        slot_cap = 2
+    requested_slots = int(_SPEC.get("parallel_slots") or 2)
+    target_seqs = max(1, min(requested_slots, slot_cap))
+    initial_target_seqs = target_seqs
 
     ctx_candidates = _build_ctx_candidates(ctx_size)
     last_err = ""
@@ -2826,21 +2893,24 @@ def _launch_vllm(hw):
             "--max-model-len",
             str(try_ctx),
             "--gpu-memory-utilization",
-            "0.90",
+            gpu_mem_util_str,
         ]
         if dtype_arg:
             cmd.extend(["--dtype", dtype_arg])
 
+        # Keep --max-num-seqs outside optional tuning flags so a CLI validation
+        # fallback never drops --max-num-seqs back to vLLM's 256 default on L4/T4.
+        use_max_num_seqs = bool(vllm_flags.get("max_num_seqs"))
+        if use_max_num_seqs:
+            cmd.extend(["--max-num-seqs", str(target_seqs)])
+        active_max_num_seqs = target_seqs if use_max_num_seqs else "default"
+
         passed_optional_flags = False
+        prefix_caching_enabled = False
         if use_optional_flags:
             if vllm_flags.get("enable_prefix_caching"):
                 cmd.append("--enable-prefix-caching")
-                passed_optional_flags = True
-            if vllm_flags.get("max_num_seqs"):
-                vram_gb = float(hw.get("vram_gb") or 0.0)
-                slot_cap = 8 if vram_gb >= 40.0 else 4
-                target_seqs = max(2, min(int(_SPEC.get("parallel_slots") or 2), slot_cap))
-                cmd.extend(["--max-num-seqs", str(target_seqs)])
+                prefix_caching_enabled = True
                 passed_optional_flags = True
             if try_ctx > 2048 and vllm_flags.get("override_generation_config"):
                 cmd.extend(
@@ -2878,7 +2948,10 @@ def _launch_vllm(hw):
 
         _log(
             f"Starting vLLM server for {hf_repo} on 127.0.0.1:{port} "
-            f"(max_model_len={try_ctx}, dtype={dtype_arg or 'default'}, "
+            f"(max_model_len={try_ctx}, max_num_seqs={active_max_num_seqs}, "
+            f"prefix_caching={prefix_caching_enabled}, "
+            f"gpu_memory_utilization={gpu_mem_util_str}, "
+            f"dtype={dtype_arg or 'default'}, "
             f"optional_flags={passed_optional_flags})..."
         )
         append_log = attempt_num > 0
@@ -2888,7 +2961,9 @@ def _launch_vllm(hw):
             env=env,
             append_log=append_log,
             banner=(
-                f"vLLM attempt {attempt_num + 1} (ctx={try_ctx}, dtype={dtype_arg or 'default'}, optional_flags={passed_optional_flags})"
+                f"vLLM attempt {attempt_num + 1} (ctx={try_ctx}, max_num_seqs={active_max_num_seqs}, "
+                f"prefix_caching={prefix_caching_enabled}, gpu_mem_util={gpu_mem_util_str}, "
+                f"dtype={dtype_arg or 'default'}, optional_flags={passed_optional_flags})"
                 if append_log
                 else None
             ),
@@ -2900,8 +2975,7 @@ def _launch_vllm(hw):
             api_key=api_key,
             model_id=model_id,
             timeout_secs=360,
-            check_health=True,
-            check_models=True,
+            health_path="/health",
             require_model_match=True,
             label="vllm",
             log_offset=log_offset,
@@ -2909,6 +2983,9 @@ def _launch_vllm(hw):
         )
         if ok:
             _SPEC["ctx_size"] = try_ctx
+            if use_max_num_seqs:
+                _SPEC["parallel_slots"] = target_seqs
+            _SPEC["cont_batching"] = True
             if is_turing_or_older and dtype_arg == "half":
                 fallback_note = _append_note(
                     fallback_note, "Added --dtype half for Turing/T4 (sm_75) compatibility"
@@ -2928,11 +3005,23 @@ def _launch_vllm(hw):
                     fallback_note,
                     "Retried without optional vLLM tuning flags after CLI validation error",
                 )
+            if use_max_num_seqs and target_seqs < initial_target_seqs:
+                fallback_note = _append_note(
+                    fallback_note,
+                    f"Reduced vLLM --max-num-seqs from {initial_target_seqs} to {target_seqs} to fit GPU VRAM",
+                )
             if try_ctx < ctx_size:
                 fallback_note = _append_note(
                     fallback_note,
                     f"Started vLLM with reduced max_model_len={try_ctx} to fit GPU VRAM",
                 )
+            _log(
+                f"vLLM ready (pid={proc.pid}, max_model_len={try_ctx}, "
+                f"max_num_seqs={active_max_num_seqs}, "
+                f"prefix_caching={prefix_caching_enabled}, "
+                f"gpu_memory_utilization={gpu_mem_util_str}, "
+                f"dtype={dtype_arg or 'default'})"
+            )
             return proc.pid, fallback_note
 
         last_err = err
@@ -2980,6 +3069,14 @@ def _launch_vllm(hw):
             continue
 
         if _is_vllm_oom_or_ctx_error(check_text):
+            if use_max_num_seqs and target_seqs > 2:
+                next_seqs = 2
+                _log(
+                    f"Retrying vLLM with reduced --max-num-seqs {next_seqs} "
+                    f"(after max_num_seqs={target_seqs}, max_model_len={try_ctx} hit memory error)..."
+                )
+                target_seqs = next_seqs
+                continue
             if ctx_idx + 1 < len(ctx_candidates):
                 next_ctx = ctx_candidates[ctx_idx + 1]
                 _log(
@@ -2987,6 +3084,13 @@ def _launch_vllm(hw):
                     f"(after {try_ctx} failed with memory/context error)..."
                 )
                 ctx_idx += 1
+                continue
+            if use_max_num_seqs and target_seqs > 1:
+                _log(
+                    f"Retrying vLLM with --max-num-seqs 1 at max_model_len={try_ctx} "
+                    f"(after max_num_seqs={target_seqs} hit memory error)..."
+                )
+                target_seqs = 1
                 continue
             break
 
@@ -3105,7 +3209,9 @@ def _launch_vllm_tpu(hw):
         vllm_bin, py_bin, allow_guidance=bool(model_cfg.get("has_fast_tokenizer"))
     )
     _log(
-        f"Probed vLLM TPU CLI flags: structured_outputs={vllm_flags['structured_outputs_config']} "
+        f"Probed vLLM TPU CLI flags: enable_prefix_caching={vllm_flags['enable_prefix_caching']}, "
+        f"max_num_seqs={vllm_flags['max_num_seqs']}, "
+        f"structured_outputs={vllm_flags['structured_outputs_config']} "
         f"(backend={vllm_flags['structured_outputs_backend']}), "
         f"override_gen_cfg={vllm_flags['override_generation_config']}, "
         f"chat_template_kwargs={vllm_flags['default_chat_template_kwargs']}"
@@ -3209,8 +3315,7 @@ def _launch_vllm_tpu(hw):
             api_key=api_key,
             model_id=model_id,
             timeout_secs=600,
-            check_health=True,
-            check_models=True,
+            health_path="/health",
             require_model_match=True,
             label="vllm-tpu",
             log_offset=log_offset,
@@ -3234,6 +3339,10 @@ def _launch_vllm_tpu(hw):
                     fallback_note,
                     f"Started vLLM TPU with reduced max_model_len={try_ctx} to fit TPU HBM",
                 )
+            _log(
+                f"vLLM TPU ready (pid={proc.pid}, max_model_len={try_ctx}, "
+                f"max_num_seqs={max_num_seqs}, dtype={dtype_arg})"
+            )
             return proc.pid, fallback_note
 
         last_err = err
@@ -3369,7 +3478,9 @@ def _launch_ollama(hw):
         if proc.poll() is not None:
             _terminate_pid(proc.pid)
             raise RuntimeError(f"ollama serve exited prematurely. Log tail:\n{_read_log_tail()}")
-        status, _ = _http_get_json(port, "/api/tags", timeout=3)
+        status, _ = _http_get_json(
+            port, "/api/tags", timeout=min(5.0, max(0.5, deadline - time.monotonic()))
+        )
         if status is not None and 200 <= status < 300:
             daemon_up = True
             break
@@ -3417,14 +3528,13 @@ def _launch_ollama(hw):
         api_key=api_key,
         model_id=effective_model_id,
         timeout_secs=60,
-        check_health=False,
-        check_models=True,
+        health_path="/",
         require_model_match=False,
         label="ollama",
     )
     if not ok:
         _terminate_pid(proc.pid)
-        raise RuntimeError(f"Ollama /v1/models check failed: {err}")
+        raise RuntimeError(f"Ollama readiness check failed: {err}")
 
     return proc.pid, effective_model_id, fallback_note
 
@@ -3949,15 +4059,65 @@ import hashlib
 import http.client
 import json
 import os
+import time
 
 _CFG = json.loads(base64.b64decode("__PROBE_B64__").decode("utf-8"))
 WORK_DIR = "/tmp/ai-personas-colab"
 KEY_FILE = os.path.join(WORK_DIR, "server.key")
 PID_FILE = os.path.join(WORK_DIR, "server.pid")
+_TOTAL_BUDGET_SECS = 8.0
+_MAX_REQ_TIMEOUT_SECS = 8.0
+
+
+def _probe_get(port, path, headers, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.1:
+        return None, b""
+    timeout = min(_MAX_REQ_TIMEOUT_SECS, max(0.5, remaining))
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        conn.request("GET", path, headers=headers or {})
+        resp = conn.getresponse()
+        chunks = []
+        total = 0
+        while total < 262144:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                return None, b""
+            sock = getattr(conn, "sock", None)
+            if sock is None:
+                fp = getattr(resp, "fp", None)
+                raw = getattr(fp, "raw", None)
+                sock = getattr(raw, "_sock", None)
+            if sock is not None:
+                try:
+                    sock.settimeout(min(_MAX_REQ_TIMEOUT_SECS, max(0.2, rem)))
+                except OSError:
+                    pass
+            chunk = resp.read(min(65536, 262144 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        return resp.status, b"".join(chunks)
+    except Exception:
+        return None, b""
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 def _main():
-    out = {"alive": False, "model_match": False, "key_match": False, "remote_pid": None}
+    deadline = time.monotonic() + _TOTAL_BUDGET_SECS
+    out = {
+        "alive": False,
+        "health_ok": False,
+        "model_match": False,
+        "key_match": False,
+        "remote_pid": None,
+    }
     try:
         if os.path.isfile(PID_FILE):
             with open(PID_FILE, "r", encoding="utf-8") as pf:
@@ -3990,30 +4150,47 @@ def _main():
 
     port = int(_CFG["remote_port"])
     expected_model = str(_CFG.get("expected_model_id") or "").strip()
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-    try:
-        conn.request("GET", "/v1/models", headers={"Authorization": "Bearer " + rkey})
-        resp = conn.getresponse()
-        body = resp.read(262144)
-        if 200 <= resp.status < 300:
+
+    # 1. Verify /health == 200 (or Ollama root / == 200 when /health returns 404).
+    health_status, _ = _probe_get(port, "/health", None, deadline)
+    health_ok = health_status == 200
+    if not health_ok and health_status == 404:
+        root_status, root_body = _probe_get(port, "/", None, deadline)
+        if root_status == 200 and b"ollama" in root_body.lower():
+            health_ok = True
+
+    out["health_ok"] = health_ok
+    if not health_ok:
+        print(json.dumps(out, separators=(",", ":")), flush=True)
+        return
+
+    # 2. Verify authenticated /v1/models == 200 with a valid non-empty JSON data array.
+    models_status, body = _probe_get(
+        port, "/v1/models", {"Authorization": "Bearer " + rkey}, deadline
+    )
+    if models_status == 200 and body:
+        try:
             data = json.loads(body.decode("utf-8", errors="replace"))
-            arr = data.get("data") if isinstance(data, dict) else None
-            if isinstance(arr, list) and arr:
+        except Exception:
+            data = None
+        arr = data.get("data") if isinstance(data, dict) else None
+        if isinstance(arr, list) and arr:
+            ids = [
+                str(item.get("id")).strip()
+                for item in arr
+                if isinstance(item, dict)
+                and isinstance(item.get("id"), str)
+                and item.get("id").strip()
+            ]
+            if ids:
                 out["alive"] = True
-                ids = [str(item.get("id") or "") for item in arr if isinstance(item, dict)]
                 out["model_match"] = bool(
-                    expected_model and any(
+                    expected_model
+                    and any(
                         m == expected_model or m.lower() == expected_model.lower()
                         for m in ids
                     )
                 )
-    except Exception:
-        pass
-    finally:
-        try:
-            conn.close()
-        except Exception:
-            pass
 
     print(json.dumps(out, separators=(",", ":")), flush=True)
 

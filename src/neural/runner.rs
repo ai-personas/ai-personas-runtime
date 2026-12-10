@@ -186,10 +186,16 @@ fn is_routine_proxy_startup_line(line: &str) -> bool {
         || lower.contains("refused")
         || lower.contains("timed out")
         || lower.contains("timeout")
+        || lower.contains("kernel slot")
+        || lower.contains("exited")
+        || lower.contains("prematurely")
         || lower.contains("unreachable")
+        || lower.contains("500")
         || lower.contains("502")
         || lower.contains("503")
         || lower.contains("504")
+        || lower.contains("429")
+        || lower.contains("408")
         || lower.contains("401")
         || lower.contains("403")
         || lower.contains("cannot")
@@ -197,13 +203,21 @@ fn is_routine_proxy_startup_line(line: &str) -> bool {
         || lower.contains("denied")
         || lower.contains("unavailable")
         || lower.contains("killed")
-        || lower.contains("abort");
+        || lower.contains("abort")
+        || lower.contains("died")
+        || lower.contains("broken")
+        || lower.contains("eof")
+        || lower.contains("reset")
+        || lower.contains("disconnected")
+        || lower.contains("rejected")
+        || lower.contains("not found");
     !has_error_signal
 }
 
 fn looks_like_error_diagnostic_line(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     lower.contains("error:")
+        || lower.contains("\"error\"")
         || lower.contains("exception:")
         || lower.contains("connection was lost")
         || lower.contains("connection reset")
@@ -212,15 +226,28 @@ fn looks_like_error_diagnostic_line(line: &str) -> bool {
         || lower.contains("broken pipe")
         || lower.contains("timed out")
         || lower.contains("timeout")
+        || lower.contains("kernel slot")
+        || lower.contains("exited prematurely")
+        || lower.contains("exited during")
+        || lower.contains("/health returned")
         || lower.contains("unreachable")
         || lower.contains("failed")
         || lower.contains("unavailable")
         || lower.contains("bad gateway")
+        || lower.contains("http 500")
+        || lower.contains("http 429")
+        || lower.contains("http 408")
         || lower.contains("502")
         || lower.contains("503")
         || lower.contains("504")
+        || lower.contains("kernel died")
+        || lower.contains("kernel busy")
+        || lower.contains("channel closed")
+        || lower.contains("unexpected eof")
+        || lower.contains("early eof")
         || lower.contains("unauthorized")
         || lower.contains("forbidden")
+        || lower.contains("rejected")
         || lower.contains("not found")
         || lower.contains("refused")
         || lower.contains("disconnected")
@@ -231,6 +258,7 @@ fn strip_kernel_proxy_prefix(s: &str) -> &str {
     trimmed
         .strip_prefix("[kernel-proxy]")
         .or_else(|| trimmed.strip_prefix("[kernel_proxy]"))
+        .or_else(|| trimmed.strip_prefix("kernel-proxy:"))
         .map(str::trim)
         .unwrap_or(trimmed)
 }
@@ -258,7 +286,21 @@ fn strip_rich_inline(text: &str) -> String {
 
     let step1 = unicode_gutter_re.replace_all(text, " ");
     let step2 = ascii_gutter_re.replace_all(&step1, " ");
-    let step3 = box_line_re.replace_all(&step2, " ");
+    let step3 = box_line_re.replace_all(&step2, |caps: &regex::Captures<'_>| {
+        let inner = caps
+            .get(0)
+            .map_or("", |m| m.as_str())
+            .trim_matches(|c| matches!(c, '│' | '┃'))
+            .trim();
+        if !inner.is_empty()
+            && !is_box_border_or_noise_segment(inner)
+            && looks_like_error_diagnostic_line(inner)
+        {
+            format!(" {inner} ")
+        } else {
+            " ".to_owned()
+        }
+    });
     let step4 = border_re.replace_all(&step3, " ");
     let mut out = String::with_capacity(step4.len());
     for ch in step4.chars() {
@@ -404,6 +446,40 @@ fn extract_tail_diagnostic(tail: &str) -> Option<String> {
     Some(clip_reason(best, 180))
 }
 
+fn extract_fallback_diagnostic(text: &str) -> Option<String> {
+    let mut best_diag: Option<String> = None;
+    let mut last_meaningful: Option<String> = None;
+    for raw_line in text.lines() {
+        let mut stripped = String::with_capacity(raw_line.len());
+        for ch in raw_line.chars() {
+            if is_box_drawing_char(ch) {
+                stripped.push(' ');
+            } else {
+                stripped.push(ch);
+            }
+        }
+        let cleaned = strip_kernel_proxy_prefix(stripped.trim())
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if cleaned.is_empty() || is_box_border_or_noise_segment(&cleaned) {
+            continue;
+        }
+        let lower = cleaned.to_ascii_lowercase();
+        if lower == "log tail:" || lower == "log tail" {
+            continue;
+        }
+        if looks_like_error_diagnostic_line(&cleaned) {
+            best_diag = Some(cleaned);
+        } else if !is_routine_proxy_startup_line(raw_line) {
+            last_meaningful = Some(cleaned);
+        }
+    }
+    best_diag
+        .or(last_meaningful)
+        .map(|s| clip_reason(&s, 220))
+}
+
 pub(super) fn sanitize_user_facing_error(raw: &str) -> String {
     let de_ansi = strip_ansi_sequences(raw);
     let text = de_ansi.trim();
@@ -422,17 +498,20 @@ pub(super) fn sanitize_user_facing_error(raw: &str) -> String {
                     .to_ascii_lowercase()
                     .contains(&d.to_ascii_lowercase()) =>
             {
-                let head_clean = headline.trim_end_matches('.');
+                let head_clean = clip_reason(headline.trim_end_matches('.'), 220);
                 format!("{head_clean} — {d}")
             }
             (false, _) => headline,
             (true, Some(d)) => d,
-            (true, None) => "Colab loopback bridge failed".to_owned(),
+            (true, None) => extract_fallback_diagnostic(headline_raw)
+                .or_else(|| extract_fallback_diagnostic(tail_raw))
+                .unwrap_or_else(|| "Colab loopback bridge failed".to_owned()),
         }
     } else {
         let cleaned = clean_rich_fragment(text);
         if cleaned.is_empty() {
-            "Runtime execution failed".to_owned()
+            extract_fallback_diagnostic(text)
+                .unwrap_or_else(|| "Runtime execution failed".to_owned())
         } else {
             cleaned
         }
@@ -1382,13 +1461,12 @@ fn is_transient_colab_setup_error(msg: &str) -> bool {
         || lower.contains("/health returned http 429")
         || lower.contains("/health returned http 408")
         || lower.contains("/health probe failed")
+        || lower.contains("timed out waiting for an available colab kernel slot")
         || lower.contains("timed out waiting for colab loopback bridge")
         || lower.contains("failed launching colab loopback bridge")
-        || (lower.contains("colab loopback bridge")
-            && (lower.contains("exited prematurely")
-                || lower.contains("exited during readiness check")
-                || lower.contains("timed out")
-                || lower.contains("failed")))
+        || lower.contains("colab loopback bridge")
+        || lower.contains("exited prematurely")
+        || lower.contains("exited during readiness check")
         || lower.contains("connection was lost")
         || lower.contains("connection reset")
         || lower.contains("reset by peer")

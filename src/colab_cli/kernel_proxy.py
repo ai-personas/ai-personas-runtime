@@ -58,11 +58,14 @@ TOKEN_REFRESH_MARGIN_SECS = 300.0
 HEALTH_BUSY_WAIT_SECS = 1.5
 MODELS_BUSY_WAIT_SECS = 8.0
 COLD_START_PROBE_WAIT_SECS = 15.0
+PROBE_REMOTE_TIMEOUT_SECS = 10.0
+PROBE_KERNEL_TIMEOUT_SECS = 15.0
 REQUEST_READ_TIMEOUT_SECS = 120.0
-DEFAULT_WS_REQUEST_TIMEOUT_SECS = "45"
+DEFAULT_WS_REQUEST_TIMEOUT_SECS = "15"
 
-# Ensure jupyter_kernel_client reads a 45s connect/handshake timeout instead of
-# its 10s default before importing colab_cli / jupyter_kernel_client.
+# Ensure jupyter_kernel_client reads a 15s connect/handshake timeout instead of
+# its 10s default (and avoids 45s x 3 = 135s cold-start hangs) before importing
+# colab_cli / jupyter_kernel_client.
 if not os.environ.get("REQUEST_TIMEOUT", "").strip():
     os.environ["REQUEST_TIMEOUT"] = DEFAULT_WS_REQUEST_TIMEOUT_SECS
 
@@ -621,11 +624,18 @@ def _build_remote_forwarder_code(
     remote_key_file: str,
     send_auth: bool,
     remote_timeout: float = DEFAULT_IDLE_TIMEOUT_SECS,
+    send_heartbeat: bool = True,
 ) -> str:
     """Build a self-contained remote Python snippet that forwards one HTTP
     request to 127.0.0.1:<remote_port> and streams framed base64 chunks back
     over stdout. Never embeds secret Bearer keys in the executed snippet."""
-    conn_timeout = max(30, int(round(_sanitize_idle_timeout(remote_timeout))))
+    try:
+        rt_val = float(remote_timeout)
+        if not math.isfinite(rt_val):
+            rt_val = DEFAULT_IDLE_TIMEOUT_SECS
+    except (TypeError, ValueError):
+        rt_val = DEFAULT_IDLE_TIMEOUT_SECS
+    conn_timeout = max(5, min(int(MAX_IDLE_TIMEOUT_SECS), int(round(rt_val))))
     envelope = {
         "port": int(remote_port),
         "method": method,
@@ -639,6 +649,38 @@ def _build_remote_forwarder_code(
     payload_b64 = base64.b64encode(
         json.dumps(envelope, separators=(",", ":")).encode("utf-8")
     ).decode("ascii")
+
+    if send_heartbeat:
+        hb_setup = (
+            "    _out_lock = threading.Lock()\n"
+            "    _hb_stop = threading.Event()\n"
+            "    def _emit(text):\n"
+            "        with _out_lock:\n"
+            "            sys.stdout.write(text)\n"
+            "            sys.stdout.flush()\n"
+            "    def _heartbeat_loop():\n"
+            f"        while not _hb_stop.wait({HEARTBEAT_INTERVAL_SECS!r}):\n"
+            "            try:\n"
+            f"                _emit('\\n' + {HEARTBEAT_MARKER!r} + '\\n')\n"
+            "            except Exception:\n"
+            "                break\n"
+            "    _hb_thread = threading.Thread(target=_heartbeat_loop, daemon=True)\n"
+            "    _hb_thread.start()\n"
+        )
+        hb_teardown = (
+            "        _hb_stop.set()\n"
+            "        try:\n"
+            "            _hb_thread.join(timeout=1.0)\n"
+            "        except Exception:\n"
+            "            pass\n"
+        )
+    else:
+        hb_setup = (
+            "    def _emit(text):\n"
+            "        sys.stdout.write(text)\n"
+            "        sys.stdout.flush()\n"
+        )
+        hb_teardown = ""
 
     return (
         "def _ap_proxy_forward():\n"
@@ -667,23 +709,10 @@ def _build_remote_forwarder_code(
         "    body = base64.b64decode(req['body_b64']) if req.get('body_b64') else b''\n"
         "    if body and 'Content-Length' not in hdrs and 'content-length' not in hdrs:\n"
         "        hdrs['Content-Length'] = str(len(body))\n"
-        "    conn = http.client.HTTPConnection('127.0.0.1', int(req['port']), timeout=max(30, int(req.get('timeout') or 900)))\n"
+        "    conn = http.client.HTTPConnection('127.0.0.1', int(req['port']), timeout=max(5, int(req.get('timeout') or 10)))\n"
         "    meta_sent = False\n"
         "    stream_ok = False\n"
-        "    _out_lock = threading.Lock()\n"
-        "    _hb_stop = threading.Event()\n"
-        "    def _emit(text):\n"
-        "        with _out_lock:\n"
-        "            sys.stdout.write(text)\n"
-        "            sys.stdout.flush()\n"
-        "    def _heartbeat_loop():\n"
-        f"        while not _hb_stop.wait({HEARTBEAT_INTERVAL_SECS!r}):\n"
-        "            try:\n"
-        f"                _emit('\\n' + {HEARTBEAT_MARKER!r} + '\\n')\n"
-        "            except Exception:\n"
-        "                break\n"
-        "    _hb_thread = threading.Thread(target=_heartbeat_loop, daemon=True)\n"
-        "    _hb_thread.start()\n"
+        f"{hb_setup}"
         "    try:\n"
         "        conn.request(req['method'], req['path'], body=body if body else None, headers=hdrs)\n"
         "        resp = conn.getresponse()\n"
@@ -718,11 +747,7 @@ def _build_remote_forwarder_code(
         "        else:\n"
         f"            _emit('\\n' + {ERR_PREFIX!r} + json.dumps({{'error': str(exc)}}, separators=(',', ':')) + '\\n')\n"
         "    finally:\n"
-        "        _hb_stop.set()\n"
-        "        try:\n"
-        "            _hb_thread.join(timeout=1.0)\n"
-        "        except Exception:\n"
-        "            pass\n"
+        f"{hb_teardown}"
         "        try:\n"
         "            conn.close()\n"
         "        except Exception:\n"
@@ -987,6 +1012,7 @@ class _ColabKernelPool:
         max_kernels: int,
         idle_timeout: float,
         colab_bin: Optional[str],
+        fresh_kernel: bool = False,
     ) -> None:
         self.session_name = session_name
         self.config_path = config_path
@@ -994,6 +1020,7 @@ class _ColabKernelPool:
         self.max_kernels = max(1, min(int(max_kernels), 6))
         self.idle_timeout = _sanitize_idle_timeout(idle_timeout)
         self.colab_bin = self._resolve_colab_bin(colab_bin)
+        self.fresh_kernel = bool(fresh_kernel)
 
         self._lock = threading.Lock()
         self._state: Any = None
@@ -1167,17 +1194,28 @@ class _ColabKernelPool:
             sess = self._session
             if sess is None:
                 raise RuntimeError("Primary session unavailable")
+            if self.fresh_kernel:
+                kid = None
+                sid = None
+            else:
+                kid = getattr(sess, "kernel_id", None)
+                sid = getattr(sess, "session_id", None)
             primary = _KernelSlot(
                 slot_index=0,
                 url=str(sess.url),
                 token=str(sess.token),
-                kernel_id=getattr(sess, "kernel_id", None),
-                session_id=getattr(sess, "session_id", None),
+                kernel_id=kid,
+                session_id=sid,
                 owned=False,
                 session_name=self.session_name,
             )
             self._all_slots.append(primary)
             self._available.put(primary)
+        if self.fresh_kernel:
+            _log(
+                "Fresh-kernel mode active: slot #0 will allocate a new dedicated "
+                "Jupyter kernel instead of reusing persisted kernel_id."
+            )
 
     def _create_secondary_kernel(
         self, url: str, token: str
@@ -1386,9 +1424,27 @@ class _ColabKernelPool:
                 and (self._active_in_flight_streams > 0 or self._pending_spawns > 0)
             )
 
-    def _mark_ever_succeeded(self) -> None:
+    def _mark_ever_succeeded(self, slot: Optional[_KernelSlot] = None) -> bool:
+        flipped = False
         with self._active_streams_lock:
-            self._has_ever_succeeded = True
+            if not self._has_ever_succeeded:
+                self._has_ever_succeeded = True
+                flipped = True
+        if flipped:
+            if slot is not None:
+                with slot._lock:
+                    kid = slot.kernel_id
+                kid_info = f" ({kid[:8]}...)" if kid else ""
+                _log(
+                    f"Kernel slot #{slot.slot_index}{kid_info} established first "
+                    "healthy connection to remote inference server."
+                )
+            else:
+                _log(
+                    "Established first healthy connection to remote inference server "
+                    "(subprocess mode)."
+                )
+        return flipped
 
     def _mark_stream_in_flight(self, slot: Optional[_KernelSlot], active: bool) -> None:
         with self._active_streams_lock:
@@ -1437,9 +1493,14 @@ class _ColabKernelPool:
         if is_lightweight_probe and self.is_actively_serving():
             return None
 
-        # All current slots busy: lazily open a secondary kernel if allowed
-        # (never spawn secondary kernels during lightweight health/models probes).
-        if not is_lightweight_probe and not self._closed:
+        with self._active_streams_lock:
+            cold_start = not self._has_ever_succeeded
+
+        # All current slots busy: lazily open a secondary kernel if allowed.
+        # Skip secondary spawns for lightweight health/models probes once warm,
+        # but ALLOW them during cold start (not _has_ever_succeeded) so a wedged
+        # slot #0 can never block initial /health or /v1/models verification.
+        if (not is_lightweight_probe or cold_start) and not self._closed:
             spawned = self._try_spawn_secondary_slot()
             if spawned is not None:
                 if self._closed:
@@ -1592,6 +1653,11 @@ class _ColabKernelPool:
         marked_in_flight = [False]
         current_attempt = [0]
         is_inference_req = not is_health_probe and not is_models_probe
+        exec_timeout = (
+            min(PROBE_KERNEL_TIMEOUT_SECS, self.idle_timeout)
+            if not is_inference_req
+            else self.idle_timeout
+        )
 
         def wrapped_on_meta(meta: Dict[str, Any]) -> None:
             if meta_sent_flag[0]:
@@ -1615,7 +1681,7 @@ class _ColabKernelPool:
                     f"({meta.get('reason') or 'server error'})."
                 )
             if 200 <= status < 300:
-                self._mark_ever_succeeded()
+                self._mark_ever_succeeded(slot)
                 if is_inference_req and not marked_healthy[0]:
                     marked_healthy[0] = True
                     self._mark_stream_healthy(slot, True)
@@ -1672,7 +1738,7 @@ class _ColabKernelPool:
                     outputs = rt.execute_code(
                         code,
                         output_hook=output_hook,
-                        timeout=self.idle_timeout,
+                        timeout=exec_timeout,
                     )
                     decoder.finish()
                     self._sync_slot_ids(slot, rt)
@@ -1688,12 +1754,30 @@ class _ColabKernelPool:
                                     break
 
                     if decoder.stream_error:
+                        if attempt == 0 and not meta_sent_flag[0] and not self._closed:
+                            with slot._lock:
+                                slot.kernel_id = None
+                                slot.session_id = None
+                            slot.close_connection()
+                            _log(
+                                f"Kernel slot #{slot.slot_index} pre-meta stream error "
+                                f"({decoder.stream_error}); clearing kernel_id and retrying on a fresh kernel."
+                            )
+                            continue
                         return meta_sent_flag[0], decoder.stream_error
 
                     if not decoder.meta_received:
-                        slot.close_connection()
                         if attempt == 0 and not meta_sent_flag[0] and not self._closed:
+                            with slot._lock:
+                                slot.kernel_id = None
+                                slot.session_id = None
+                            slot.close_connection()
+                            _log(
+                                f"Kernel slot #{slot.slot_index} returned no HTTP metadata "
+                                "before response; clearing kernel_id and retrying on a fresh kernel."
+                            )
                             continue
+                        slot.close_connection()
                         if self._closed:
                             return False, "Colab kernel proxy is shutting down"
                         return False, "Colab kernel returned no HTTP response metadata"
@@ -1714,19 +1798,26 @@ class _ColabKernelPool:
                     elapsed = time.monotonic() - attempt_started
                     self._sync_slot_ids(slot, rt)
                     self._best_effort_interrupt(slot)
+                    if not meta_sent_flag[0]:
+                        with slot._lock:
+                            slot.kernel_id = None
+                            slot.session_id = None
                     slot.close_connection()
-                    # Fast pre-meta TimeoutError is a transient WebSocket handshake
-                    # timeout rather than a 900s inference timeout: recycle this slot,
-                    # refresh the proxy token, and retry once.
+                    # Pre-meta TimeoutError indicates a stale/wedged kernel or
+                    # handshake stall: clear kernel_id/session_id, refresh the
+                    # proxy token, and retry once on a fresh kernel.
                     if (
                         attempt == 0
                         and not meta_sent_flag[0]
                         and not self._closed
-                        and elapsed < min(90.0, self.idle_timeout * 0.5)
+                        and (
+                            not is_inference_req
+                            or elapsed < min(90.0, self.idle_timeout * 0.5)
+                        )
                     ):
                         _log(
-                            f"Kernel slot #{slot.slot_index} handshake timed out after "
-                            f"{elapsed:.1f}s ({exc}); refreshing token and retrying once."
+                            f"Kernel slot #{slot.slot_index} pre-meta timeout after "
+                            f"{elapsed:.1f}s; clearing kernel_id and retrying on a fresh kernel."
                         )
                         continue
                     return meta_sent_flag[0], f"Colab kernel execution timed out: {exc}"
@@ -1739,11 +1830,18 @@ class _ColabKernelPool:
                     )
                 except Exception as exc:
                     self._sync_slot_ids(slot, rt)
-                    slot.close_connection()
                     formatted = _format_exc_with_status(exc)
                     err_low = formatted.lower()
+                    err_status, _ = _classify_colab_error(formatted, exc)
+                    will_retry = (
+                        attempt == 0
+                        and not meta_sent_flag[0]
+                        and not self._closed
+                        and not (rt is None and err_status in (401, 403))
+                    )
                     if (
-                        "404" in err_low
+                        will_retry
+                        or "404" in err_low
                         or "kernel not found" in err_low
                         or "no such kernel" in err_low
                         or "kernel died" in err_low
@@ -1751,16 +1849,11 @@ class _ColabKernelPool:
                         with slot._lock:
                             slot.kernel_id = None
                             slot.session_id = None
-                    err_status, _ = _classify_colab_error(formatted, exc)
-                    if (
-                        attempt == 0
-                        and not meta_sent_flag[0]
-                        and not self._closed
-                        and not (rt is None and err_status in (401, 403))
-                    ):
+                    slot.close_connection()
+                    if will_retry:
                         _log(
-                            f"Kernel slot #{slot.slot_index} error ({formatted}); "
-                            "refreshing token and retrying once."
+                            f"Kernel slot #{slot.slot_index} pre-meta error ({formatted}); "
+                            "clearing kernel_id, refreshing token, and retrying on a fresh kernel."
                         )
                         continue
                     return meta_sent_flag[0], f"Colab kernel execution failed: {formatted}"
@@ -1865,6 +1958,12 @@ class _ColabKernelPool:
                 if not acquired:
                     return False, "Timed out waiting for Colab subprocess slot"
 
+        is_inference_req = not is_health_probe and not is_models_probe
+        subproc_timeout = (
+            min(PROBE_KERNEL_TIMEOUT_SECS, self.idle_timeout)
+            if not is_inference_req
+            else self.idle_timeout
+        )
         cmd: List[str] = [self.colab_bin]
         if self.config_path:
             cmd.extend(["--config", self.config_path])
@@ -1875,14 +1974,13 @@ class _ColabKernelPool:
                 "-s",
                 self.session_name,
                 "--timeout",
-                str(max(30, int(round(self.idle_timeout)))),
+                str(max(10, int(round(subproc_timeout)))),
             ]
         )
 
         meta_sent = [False]
         marked_healthy = [False]
         marked_in_flight = [False]
-        is_inference_req = not is_health_probe and not is_models_probe
         proc: Optional[subprocess.Popen[bytes]] = None
         stdin_thread: Optional[threading.Thread] = None
         stderr_thread: Optional[threading.Thread] = None
@@ -2440,6 +2538,7 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
                 continue
             forward_headers.append((k, v))
 
+        is_lightweight_probe = is_unauth_health or is_models_get
         code = _build_remote_forwarder_code(
             remote_port=self.server.remote_port,
             method=self.command,
@@ -2448,7 +2547,12 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
             body=body,
             remote_key_file=self.server.remote_key_file,
             send_auth=not is_health,
-            remote_timeout=self.server.pool.idle_timeout,
+            remote_timeout=(
+                PROBE_REMOTE_TIMEOUT_SECS
+                if is_lightweight_probe
+                else self.server.pool.idle_timeout
+            ),
+            send_heartbeat=not is_lightweight_probe,
         )
 
         write_lock = threading.Lock()
@@ -2690,6 +2794,12 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--colab-bin", default=None)
     parser.add_argument("--idle-timeout", type=float, default=DEFAULT_IDLE_TIMEOUT_SECS)
     parser.add_argument("--default-model", default=None)
+    parser.add_argument(
+        "--fresh-kernel",
+        action="store_true",
+        default=False,
+        help="Start slot #0 with a fresh Jupyter kernel instead of reusing the persisted kernel_id.",
+    )
     return parser.parse_args(argv)
 
 
@@ -2729,6 +2839,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         max_kernels=args.max_kernels,
         idle_timeout=args.idle_timeout,
         colab_bin=args.colab_bin,
+        fresh_kernel=args.fresh_kernel,
     )
 
     try:
@@ -2760,7 +2871,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     _log(
         f"Listening on http://{listen_host}:{args.listen_port} -> "
         f"session {args.session!r} remote 127.0.0.1:{args.remote_port} "
-        f"(max_kernels={pool.max_kernels}, mode={'sdk' if not pool._use_subprocess_fallback else 'subprocess'})"
+        f"(max_kernels={pool.max_kernels}, mode={'sdk' if not pool._use_subprocess_fallback else 'subprocess'}"
+        f"{', fresh_kernel=true' if pool.fresh_kernel else ''})"
     )
 
     try:

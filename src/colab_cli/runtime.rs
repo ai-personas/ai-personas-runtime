@@ -24,7 +24,7 @@ use crate::local_llm::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     net::TcpListener,
@@ -43,6 +43,45 @@ use std::process::Output;
 static COLAB_OP_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static COLAB_BENCHMARK_STORE_LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
 static SESSION_HF_TOKEN: OnceLock<std::sync::Mutex<Option<String>>> = OnceLock::new();
+static TPU_CAPACITY_COOLDOWN: OnceLock<std::sync::Mutex<HashMap<ColabAccelerator, Instant>>> =
+    OnceLock::new();
+const TPU_COOLDOWN_SECS: u64 = 600;
+
+fn is_tpu_in_capacity_cooldown(accel: ColabAccelerator) -> bool {
+    if !accel.is_tpu() {
+        return false;
+    }
+    let lock = TPU_CAPACITY_COOLDOWN.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(&failed_at) = map.get(&accel) else {
+        return false;
+    };
+    if failed_at.elapsed() < Duration::from_secs(TPU_COOLDOWN_SECS) {
+        true
+    } else {
+        map.remove(&accel);
+        false
+    }
+}
+
+fn record_tpu_capacity_failure(accel: ColabAccelerator) {
+    if !accel.is_tpu() {
+        return;
+    }
+    let lock = TPU_CAPACITY_COOLDOWN.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
+    map.insert(accel, Instant::now());
+}
+
+fn clear_tpu_capacity_cooldown(accel: ColabAccelerator) {
+    if !accel.is_tpu() {
+        return;
+    }
+    if let Some(lock) = TPU_CAPACITY_COOLDOWN.get() {
+        let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&accel);
+    }
+}
 
 /// Store or clear an in-memory Hugging Face token for the current process
 /// (never persisted to disk). Whitespace is trimmed and empty values clear it.
@@ -1258,6 +1297,12 @@ impl BridgeChildGuard {
         }
     }
 
+    fn kill_and_wait(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            kill_and_reap_child(&mut child);
+        }
+    }
+
     fn disarm(mut self) -> Option<Child> {
         self.child.take()
     }
@@ -1265,9 +1310,7 @@ impl BridgeChildGuard {
 
 impl Drop for BridgeChildGuard {
     fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            kill_and_reap_child(&mut child);
-        }
+        self.kill_and_wait();
     }
 }
 
@@ -1551,7 +1594,62 @@ fn is_session_already_gone_error(err: &str) -> bool {
         || lower.contains("already terminated")
         || lower.contains("no active session")
         || lower.contains("assignment not found")
+        || lower.contains("no longer active")
         || lower.contains("not in store")
+}
+
+fn is_entry_status_active(s: &ColabSessionEntry) -> bool {
+    if let Some(status) = &s.status {
+        let lower = status.trim().to_ascii_lowercase();
+        if lower.contains("stop")
+            || lower.contains("term")
+            || lower.contains("dead")
+            || lower.contains("expired")
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn read_local_colab_session_names(config_path: &Path) -> Vec<String> {
+    let Ok(bytes) = read_private_file_capped(config_path, 512 * 1024, false) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+        return Vec::new();
+    };
+    let Some(root) = val.as_object() else {
+        return Vec::new();
+    };
+    let entries = root
+        .get("sessions")
+        .and_then(Value::as_object)
+        .unwrap_or(root);
+    let mut names = Vec::new();
+    for (key, entry) in entries {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        if !obj.contains_key("endpoint")
+            && !obj.contains_key("url")
+            && !obj.contains_key("name")
+        {
+            continue;
+        }
+        let raw_name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(key.as_str());
+        if let Ok(valid) = validate_session_name(raw_name) {
+            if !names.iter().any(|existing| existing == &valid) {
+                names.push(valid);
+            }
+        }
+    }
+    names
 }
 
 fn stop_colab_session_locked(stop_remote_vm: bool) -> Result<ColabStopOutcome, String> {
@@ -1559,36 +1657,38 @@ fn stop_colab_session_locked(stop_remote_vm: bool) -> Result<ColabStopOutcome, S
         remove_colab_state();
         remove_server_key();
         if stop_remote_vm {
-            if let Some(config_path) = super::sessions_config_path().filter(|p| p.exists()) {
+            if let Some(config_path) = super::sessions_config_path() {
+                let config_exists = config_path.exists();
+                let cfg_opt = config_exists.then_some(config_path.as_path());
                 fn is_active_managed(s: &ColabSessionEntry) -> bool {
-                    if s.is_orphan || s.name.trim().is_empty() {
-                        return false;
-                    }
-                    if let Some(status) = &s.status {
-                        let lower = status.trim().to_ascii_lowercase();
-                        if lower.contains("stop")
-                            || lower.contains("term")
-                            || lower.contains("dead")
-                            || lower.contains("expired")
-                        {
-                            return false;
-                        }
-                    }
-                    true
+                    !s.is_orphan && !s.name.trim().is_empty() && is_entry_status_active(s)
+                }
+                fn is_active_orphan(s: &ColabSessionEntry) -> bool {
+                    s.is_orphan && !s.endpoint.trim().is_empty() && is_entry_status_active(s)
                 }
                 let mut active_auth = ColabAuthMode::OAuth2;
                 let sessions_res = match cli_bridge::list_sessions(
                     None,
                     ColabAuthMode::OAuth2,
-                    Some(&config_path),
+                    cfg_opt,
                 ) {
-                    Ok(list) if list.iter().any(is_active_managed) => Ok(list),
+                    Ok(list)
+                        if list
+                            .iter()
+                            .any(|s| is_active_managed(s) || is_active_orphan(s)) =>
+                    {
+                        Ok(list)
+                    }
                     oauth_res => match cli_bridge::list_sessions(
                         None,
                         ColabAuthMode::Adc,
-                        Some(&config_path),
+                        cfg_opt,
                     ) {
-                        Ok(list) if list.iter().any(is_active_managed) => {
+                        Ok(list)
+                            if list
+                                .iter()
+                                .any(|s| is_active_managed(s) || is_active_orphan(s)) =>
+                        {
                             active_auth = ColabAuthMode::Adc;
                             Ok(list)
                         }
@@ -1602,45 +1702,125 @@ fn stop_colab_session_locked(stop_remote_vm: bool) -> Result<ColabStopOutcome, S
                         Err(_) => oauth_res,
                     },
                 };
-                if let Ok(sessions) = sessions_res {
-                    let active_managed: Vec<ColabSessionEntry> = sessions
-                        .into_iter()
-                        .filter(is_active_managed)
-                        .collect();
-                    if !active_managed.is_empty() {
-                        let mut stopped_names = Vec::new();
-                        let mut failures = Vec::new();
-                        for entry in &active_managed {
-                            match cli_bridge::stop_session(
+
+                let mut managed_names: Vec<String> = Vec::new();
+                let mut inactive_names: Vec<String> = Vec::new();
+                let mut active_orphans: Vec<ColabSessionEntry> = Vec::new();
+                if let Ok(sessions) = &sessions_res {
+                    for entry in sessions {
+                        if is_active_managed(entry) {
+                            if !managed_names.iter().any(|n| n == &entry.name) {
+                                managed_names.push(entry.name.clone());
+                            }
+                        } else if !entry.is_orphan && !entry.name.trim().is_empty() {
+                            inactive_names.push(entry.name.clone());
+                        } else if is_active_orphan(entry) {
+                            active_orphans.push(entry.clone());
+                        }
+                    }
+                }
+                if config_exists {
+                    for local_name in read_local_colab_session_names(&config_path) {
+                        let marked_inactive = inactive_names.iter().any(|n| n == &local_name);
+                        if !marked_inactive && !managed_names.iter().any(|n| n == &local_name) {
+                            managed_names.push(local_name);
+                        }
+                    }
+                }
+
+                let mut stopped_labels: Vec<String> = Vec::new();
+                let mut failures: Vec<String> = Vec::new();
+
+                if config_exists && !managed_names.is_empty() {
+                    let alt_auth = match active_auth {
+                        ColabAuthMode::OAuth2 => ColabAuthMode::Adc,
+                        ColabAuthMode::Adc => ColabAuthMode::OAuth2,
+                    };
+                    for name in &managed_names {
+                        let stop_res = match cli_bridge::stop_session(
+                            None,
+                            active_auth,
+                            &config_path,
+                            name,
+                        ) {
+                            Ok(out) => Ok(out),
+                            Err(err)
+                                if sessions_res.is_err()
+                                    && !is_session_already_gone_error(&err) =>
+                            {
+                                match cli_bridge::stop_session(None, alt_auth, &config_path, name) {
+                                    Ok(out) => {
+                                        active_auth = alt_auth;
+                                        Ok(out)
+                                    }
+                                    Err(_) => Err(err),
+                                }
+                            }
+                            Err(err) => Err(err),
+                        };
+                        match stop_res {
+                            Ok(_) => stopped_labels.push(name.clone()),
+                            Err(err) if is_session_already_gone_error(&err) => {
+                                stopped_labels.push(name.clone());
+                            }
+                            Err(err) => failures.push(format!("'{name}': {err}")),
+                        }
+                    }
+                }
+
+                if !active_orphans.is_empty() {
+                    if let Some(parent) = config_path.parent() {
+                        let _ = ensure_private_state_dir(parent);
+                    }
+                    const ORPHAN_CLEANUP_SESSION: &str = "colab-orphan-cleanup";
+                    for entry in &active_orphans {
+                        match cli_bridge::adopt_orphan_session(
+                            None,
+                            active_auth,
+                            &config_path,
+                            ORPHAN_CLEANUP_SESSION,
+                            &entry.endpoint,
+                            None,
+                        ) {
+                            Ok(_) => match cli_bridge::stop_session(
                                 None,
                                 active_auth,
                                 &config_path,
-                                &entry.name,
+                                ORPHAN_CLEANUP_SESSION,
                             ) {
-                                Ok(_) => stopped_names.push(entry.name.clone()),
+                                Ok(_) => stopped_labels.push(entry.endpoint.clone()),
                                 Err(err) if is_session_already_gone_error(&err) => {
-                                    stopped_names.push(entry.name.clone());
+                                    stopped_labels.push(entry.endpoint.clone());
                                 }
-                                Err(err) => failures.push(format!("'{}': {err}", entry.name)),
+                                Err(err) => {
+                                    failures.push(format!("'{}': {err}", entry.endpoint));
+                                }
+                            },
+                            Err(err) if is_session_already_gone_error(&err) => {
+                                stopped_labels.push(entry.endpoint.clone());
+                            }
+                            Err(err) => {
+                                failures.push(format!("'{}': {err}", entry.endpoint));
                             }
                         }
-                        if !failures.is_empty() {
-                            return Err(format!(
-                                "Failed terminating orphaned managed Colab session(s): {}",
-                                failures.join("; ")
-                            ));
-                        }
-                        if !stopped_names.is_empty() {
-                            return Ok(ColabStopOutcome {
-                                stopped: true,
-                                remote_vm_stopped: true,
-                                message: format!(
-                                    "Terminated orphaned managed remote Colab session(s): {}.",
-                                    stopped_names.join(", ")
-                                ),
-                            });
-                        }
                     }
+                }
+
+                if !failures.is_empty() {
+                    return Err(format!(
+                        "Failed terminating orphaned managed Colab session(s): {}",
+                        failures.join("; ")
+                    ));
+                }
+                if !stopped_labels.is_empty() {
+                    return Ok(ColabStopOutcome {
+                        stopped: true,
+                        remote_vm_stopped: true,
+                        message: format!(
+                            "Terminated active remote Colab session(s): {}.",
+                            stopped_labels.join(", ")
+                        ),
+                    });
                 }
             }
         }
@@ -2258,6 +2438,20 @@ fn compute_colab_ctx_and_slots(
                 1
             }
         } else if effective_mem_gb >= 48.0 {
+            2
+        } else {
+            1
+        }
+    } else if engine == ColabServingEngine::Vllm && !uses_host_ram {
+        // vLLM's PagedAttention handles 4+ concurrent personas effortlessly on 24GB+ GPUs
+        // (ensuring `--max-kernels 4` on L4 24GB and up to 6 on >=64GB GPUs).
+        if effective_mem_gb >= 64.0 {
+            6
+        } else if effective_mem_gb >= 36.0 {
+            5
+        } else if effective_mem_gb >= 22.0 {
+            4
+        } else if effective_mem_gb >= 16.0 {
             2
         } else {
             1
@@ -3105,6 +3299,7 @@ fn spawn_kernel_proxy(
     default_model: &str,
     log_path: &Path,
     append_log: bool,
+    fresh_kernel: bool,
 ) -> Result<Child, String> {
     let banner = if append_log {
         Some("Jupyter kernel proxy fallback launch")
@@ -3142,6 +3337,9 @@ fn spawn_kernel_proxy(
         .arg(colab_bin);
     if !default_model.trim().is_empty() {
         cmd.arg("--default-model").arg(default_model.trim());
+    }
+    if fresh_kernel {
+        cmd.arg("--fresh-kernel");
     }
     cmd.env("PYTHONUNBUFFERED", "1")
         .stdin(Stdio::null())
@@ -3971,19 +4169,39 @@ where
         }
 
         if let Some(adopted_ep) = adopted_endpoint {
+            clear_tpu_capacity_cooldown(actual_accel);
             Some(adopted_ep)
         } else {
-            emit_progress(
-                &mut on_progress,
-                "session",
-                format!(
-                    "Provisioning Google Colab {} runtime '{}'…",
-                    req.accelerator.display_label(high_mem),
-                    session_name
-                ),
-                Some(0.25),
-                None,
-            );
+            let tpu_in_cooldown =
+                req.accelerator.is_tpu() && is_tpu_in_capacity_cooldown(req.accelerator);
+            if tpu_in_cooldown {
+                let tpu_label = req
+                    .accelerator
+                    .short_label(high_mem)
+                    .trim_start_matches("TPU ")
+                    .trim();
+                emit_progress(
+                    &mut on_progress,
+                    "session",
+                    format!(
+                        "TPU {tpu_label} recently had no Google Colab capacity; fast-probing (20s) before GPU fallback…"
+                    ),
+                    Some(0.25),
+                    None,
+                );
+            } else {
+                emit_progress(
+                    &mut on_progress,
+                    "session",
+                    format!(
+                        "Provisioning Google Colab {} runtime '{}'…",
+                        req.accelerator.display_label(high_mem),
+                        session_name
+                    ),
+                    Some(0.25),
+                    None,
+                );
+            }
 
             let launch_is_gguf = launch
                 .hf_file
@@ -4001,10 +4219,15 @@ where
             let bin_for_create = bin_str.clone();
             let cfg_for_create = config_path.clone();
             let sess_for_create = session_name.clone();
+            let primary_req_timeout_secs = if req.accelerator.is_tpu() {
+                Some(if tpu_in_cooldown { 20 } else { 45 })
+            } else {
+                None
+            };
             let primary_budget = cli_bridge::ColabAssignBudget {
                 accelerator: req.accelerator,
                 high_mem,
-                req_timeout_secs: None,
+                req_timeout_secs: primary_req_timeout_secs,
                 assign_retries: if viable_fallbacks.is_empty() {
                     None
                 } else {
@@ -4030,6 +4253,7 @@ where
             let mut provisioned_out: Option<String> = None;
             match primary_res {
                 Ok(out) => {
+                    clear_tpu_capacity_cooldown(req.accelerator);
                     provisioned_out = Some(out);
                 }
                 Err(primary_err) => {
@@ -4040,6 +4264,8 @@ where
                     let err_low = primary_err.to_ascii_lowercase();
                     let primary_timed_out =
                         err_low.contains("timed out") || err_low.contains("readtimeout");
+                    let primary_capacity_or_timeout =
+                        cli_bridge::is_assign_capacity_or_timeout_error(&primary_err);
                     if primary_timed_out {
                         provisioned_out = find_or_adopt_timed_out_assignment(
                             &bin_str,
@@ -4050,56 +4276,61 @@ where
                             &cancel,
                         )
                         .await?;
+                    }
 
-                        // Google Cloud TPUs frequently finish provisioning asynchronously
-                        // moments after the client assign HTTP call times out; sleep briefly
-                        // and re-check before moving to fallbacks so we adopt the TPU instead
-                        // of leaking a billable assignment.
-                        if provisioned_out.is_none() && req.accelerator.is_tpu() {
+                    // On TPU assign timeout or capacity failure, record the failure in
+                    // TPU_CAPACITY_COOLDOWN and do a brief 3s cancellable grace re-check
+                    // on `list_sessions` (catching late async TPU allocations!) before
+                    // stepping cleanly into fallback accelerators.
+                    if provisioned_out.is_none()
+                        && req.accelerator.is_tpu()
+                        && (primary_timed_out || primary_capacity_or_timeout)
+                    {
+                        record_tpu_capacity_failure(req.accelerator);
+                        emit_progress(
+                            &mut on_progress,
+                            "session",
+                            format!(
+                                "Checking Google Colab for late {} assignment before fallback…",
+                                fallback_accel_display_name(req.accelerator, high_mem)
+                            ),
+                            Some(0.255),
+                            None,
+                        );
+                        sleep_cancellable(
+                            Duration::from_secs(3),
+                            &cancel,
+                            "waiting for late Colab TPU assignment",
+                        )
+                        .await?;
+                        provisioned_out = find_or_adopt_timed_out_assignment(
+                            &bin_str,
+                            auth_mode,
+                            &config_path,
+                            &session_name,
+                            (req.accelerator, high_mem),
+                            &cancel,
+                        )
+                        .await?;
+                        if let Some(ref late_ep) = provisioned_out {
+                            clear_tpu_capacity_cooldown(req.accelerator);
                             emit_progress(
                                 &mut on_progress,
                                 "session",
                                 format!(
-                                    "Checking Google Colab for late {} assignment before fallback…",
+                                    "Adopted late Google Colab {} assignment '{late_ep}'.",
                                     fallback_accel_display_name(req.accelerator, high_mem)
                                 ),
-                                Some(0.255),
+                                Some(0.32),
                                 None,
                             );
-                            sleep_cancellable(
-                                Duration::from_secs(4),
-                                &cancel,
-                                "waiting for late Colab TPU assignment",
-                            )
-                            .await?;
-                            provisioned_out = find_or_adopt_timed_out_assignment(
-                                &bin_str,
-                                auth_mode,
-                                &config_path,
-                                &session_name,
-                                (req.accelerator, high_mem),
-                                &cancel,
-                            )
-                            .await?;
-                            if let Some(ref late_ep) = provisioned_out {
-                                emit_progress(
-                                    &mut on_progress,
-                                    "session",
-                                    format!(
-                                        "Adopted late Google Colab {} assignment '{late_ep}'.",
-                                        fallback_accel_display_name(req.accelerator, high_mem)
-                                    ),
-                                    Some(0.32),
-                                    None,
-                                );
-                            }
                         }
+                    } else if provisioned_out.is_some() && req.accelerator.is_tpu() {
+                        clear_tpu_capacity_cooldown(req.accelerator);
                     }
 
                     if provisioned_out.is_none() {
-                        if !viable_fallbacks.is_empty()
-                            && cli_bridge::is_assign_capacity_or_timeout_error(&primary_err)
-                        {
+                        if !viable_fallbacks.is_empty() && primary_capacity_or_timeout {
                             emit_progress(
                                 &mut on_progress,
                                 "session_fallback",
@@ -4173,14 +4404,17 @@ where
                                     let bin_fb = bin_str.clone();
                                     let cfg_fb = config_path.clone();
                                     let sess_fb = session_name.clone();
+                                    let fb_req_timeout = if cand_accel.is_tpu()
+                                        && is_tpu_in_capacity_cooldown(cand_accel)
+                                    {
+                                        20
+                                    } else {
+                                        45
+                                    };
                                     let fb_budget = cli_bridge::ColabAssignBudget {
                                         accelerator: cand_accel,
                                         high_mem: cand_hm,
-                                        req_timeout_secs: Some(if cand_accel.is_tpu() {
-                                            60
-                                        } else {
-                                            45
-                                        }),
+                                        req_timeout_secs: Some(fb_req_timeout),
                                         assign_retries: Some(0),
                                     };
                                     let fb_res = run_cancellable_blocking_task(
@@ -4200,6 +4434,7 @@ where
                                     .await?;
                                     match fb_res {
                                         Ok(out) => {
+                                            clear_tpu_capacity_cooldown(cand_accel);
                                             actual_accel = cand_accel;
                                             actual_high_mem = cand_hm;
                                             accel_fallback_note = Some(format_accel_fallback_note(
@@ -4223,6 +4458,7 @@ where
                                             ) {
                                                 return Err(fb_err);
                                             }
+                                            record_tpu_capacity_failure(cand_accel);
                                             emit_progress(
                                                 &mut on_progress,
                                                 "session_fallback",
@@ -4301,6 +4537,8 @@ where
             })
         }
     };
+
+    clear_tpu_capacity_cooldown(actual_accel);
 
     // If we fell back to a different accelerator (e.g., TPU v6e-1 -> L4 or T4),
     // re-resolve serving engine, context window, and parallel slots for the ACTUAL
@@ -4601,15 +4839,16 @@ where
     let health_url = format!("http://127.0.0.1:{port}/health");
     let models_url = format!("http://127.0.0.1:{port}/v1/models");
     // Cold Jupyter WebSocket handshakes to distant Colab regions routinely take 4-10s;
-    // a shorter client timeout disconnects mid-handshake, which makes the kernel proxy
-    // tear its slot down and loop until the readiness deadline expires.
+    // a clean 12s per-request timeout avoids disconnecting mid-handshake while keeping
+    // readiness polling responsive.
     let probe_client = reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(12))
         .build()
         .map_err(|e| format!("Failed initializing Colab bridge health client: {e}"))?;
 
     let mut active_bridge: Option<(BridgeChildGuard, ColabBridgeKind, bool)> = None;
+    let mut kernel_proxy_paths: Option<(PathBuf, PathBuf)> = None;
     let mut tried_ssh = false;
 
     // Remote `ollama serve` does not enforce Bearer tokens; route Ollama through the
@@ -4783,6 +5022,9 @@ where
             })
             .await?;
 
+        // Always pass `fresh_kernel = true` on initial kernel proxy spawn after
+        // `remote_bootstrap` / `remote_probe`, because closing the bootstrap WebSocket
+        // moments earlier can leave the primary kernel momentarily wedged.
         let proxy_child = spawn_kernel_proxy(
             &colab_python,
             &colab_bin,
@@ -4797,7 +5039,9 @@ where
             &final_model_id,
             &log_path,
             tried_ssh,
+            true,
         )?;
+        kernel_proxy_paths = Some((colab_python, proxy_script));
         active_bridge = Some((BridgeChildGuard::new(proxy_child), ColabBridgeKind::KernelProxy, false));
     }
 
@@ -4906,103 +5150,191 @@ where
     // Persist starting state immediately so crashes/restarts can always reclaim the bridge PID.
     save_colab_state(&state)?;
 
-    // 11. Poll local /health and authenticated /v1/models until ready (up to 60s).
+    // 11. Poll local /health and authenticated /v1/models until ready.
+    //     For Jupyter kernel proxy, run up to 2 self-healing attempts (35s then 40s on a
+    //     fresh kernel) with a 750ms poll sleep so a transiently wedged kernel recovers
+    //     automatically without wasting a multi-minute remote bootstrap.
     if !already_verified {
-        emit_progress(
-            &mut on_progress,
-            "bridge_verify",
-            format!("Verifying authenticated Colab bridge at {endpoint_base}…"),
-            Some(0.92),
-            None,
-        );
-        let ready_deadline = Instant::now() + Duration::from_secs(60);
+        let max_attempts: usize = if bridge_kind == ColabBridgeKind::KernelProxy
+            && kernel_proxy_paths.is_some()
+        {
+            2
+        } else {
+            1
+        };
         let mut last_verify_err = String::new();
         let mut verified = false;
 
-        while Instant::now() < ready_deadline {
-            check_cancelled(&cancel, "verifying Colab loopback bridge")?;
-            if let Ok(Some(exit)) = child_guard.try_wait() {
-                let tail = read_log_tail_scrubbed(&log_path, 25, &api_key);
-                return Err(format!(
-                    "Colab loopback bridge ({}) exited prematurely ({exit}). Log tail:\n{tail}",
-                    bridge_kind.label()
-                ));
+        for attempt in 0..max_attempts {
+            if attempt > 0 {
+                check_cancelled(&cancel, "verifying Colab loopback bridge")?;
+                child_guard.kill_and_wait();
+                wait_for_port_available(port, Some(&cancel)).await?;
+                emit_progress(
+                    &mut on_progress,
+                    "bridge_proxy",
+                    "Retrying Colab loopback bridge on a fresh kernel…",
+                    Some(0.88),
+                    (!last_verify_err.is_empty()).then(|| last_verify_err.clone()),
+                );
+                let Some((ref colab_python, ref proxy_script)) = kernel_proxy_paths else {
+                    break;
+                };
+                let retry_child = spawn_kernel_proxy(
+                    colab_python,
+                    &colab_bin,
+                    proxy_script,
+                    auth_mode,
+                    &config_path,
+                    &state.colab_session_name,
+                    &key_path,
+                    port,
+                    actual_remote_port,
+                    actual_parallel_slots.clamp(2, 6),
+                    &state.model_id,
+                    &log_path,
+                    true,
+                    true,
+                )
+                .map_err(|e| {
+                    format!(
+                        "{e}. Remote Colab VM '{}' may still be running and warm — click Reconnect Bridge or Stop VM so Compute Units are not wasted.",
+                        state.colab_session_name
+                    )
+                })?;
+                child_guard = BridgeChildGuard::new(retry_child);
+                state.bridge_pid = child_guard.pid();
+                save_colab_state(&state)?;
             }
 
-            let health_ok = match probe_client.get(&health_url).send().await {
-                Ok(resp) if resp.status().is_success() => true,
-                Ok(resp)
-                    if resp.status().as_u16() == 404
-                        && actual_engine == ColabServingEngine::Ollama =>
-                {
-                    true
+            let attempt_budget_secs: u64 = if bridge_kind == ColabBridgeKind::KernelProxy {
+                if attempt == 0 {
+                    35
+                } else {
+                    40
                 }
-                Ok(resp) => {
-                    let code = resp.status().as_u16();
-                    let body_snippet = resp
-                        .text()
-                        .await
-                        .ok()
-                        .map(|t| {
-                            let s = t.trim();
-                            if api_key.is_empty() {
-                                s.to_owned()
-                            } else {
-                                s.replace(&api_key, "[REDACTED]")
-                            }
-                        })
-                        .map(|t| t.chars().take(280).collect::<String>())
-                        .filter(|t| !t.is_empty());
-                    last_verify_err = match body_snippet {
-                        Some(body) => format!("/health returned HTTP {code}: {body}"),
-                        None => format!("/health returned HTTP {code}"),
-                    };
-                    false
-                }
-                Err(e) => {
-                    last_verify_err = format!("/health probe failed: {e}");
-                    false
-                }
+            } else {
+                60
             };
+            emit_progress(
+                &mut on_progress,
+                "bridge_verify",
+                if attempt == 0 {
+                    format!("Verifying authenticated Colab bridge at {endpoint_base}…")
+                } else {
+                    format!(
+                        "Verifying authenticated Colab bridge at {endpoint_base} (attempt {}/{})…",
+                        attempt + 1,
+                        max_attempts
+                    )
+                },
+                Some(0.92),
+                None,
+            );
 
-            if health_ok {
+            let ready_deadline = Instant::now() + Duration::from_secs(attempt_budget_secs);
+            while Instant::now() < ready_deadline {
+                check_cancelled(&cancel, "verifying Colab loopback bridge")?;
                 if let Ok(Some(exit)) = child_guard.try_wait() {
-                    let tail = read_log_tail_scrubbed(&log_path, 25, &api_key);
-                    return Err(format!(
-                        "Colab loopback bridge exited during readiness check ({exit}); another process may have answered /health. Log tail:\n{tail}"
-                    ));
+                    last_verify_err = format!(
+                        "Colab loopback bridge ({}) exited prematurely ({exit})",
+                        bridge_kind.label()
+                    );
+                    break;
                 }
-                match check_authenticated_models(&probe_client, &models_url, &api_key).await {
-                    ModelsCheckOutcome::Ready(served_models) => {
-                        if served_models_match(&served_models, &state.model_id, actual_engine) {
-                            verified = true;
-                            break;
-                        }
+
+                let health_ok = match probe_client.get(&health_url).send().await {
+                    Ok(resp) if resp.status().is_success() => true,
+                    Ok(resp)
+                        if resp.status().as_u16() == 404
+                            && actual_engine == ColabServingEngine::Ollama =>
+                    {
+                        true
+                    }
+                    Ok(resp) => {
+                        let code = resp.status().as_u16();
+                        let body_snippet = resp
+                            .text()
+                            .await
+                            .ok()
+                            .map(|t| {
+                                let s = t.trim();
+                                if api_key.is_empty() {
+                                    s.to_owned()
+                                } else {
+                                    s.replace(&api_key, "[REDACTED]")
+                                }
+                            })
+                            .map(|t| t.chars().take(280).collect::<String>())
+                            .filter(|t| !t.is_empty());
+                        last_verify_err = match body_snippet {
+                            Some(body) => format!("/health returned HTTP {code}: {body}"),
+                            None => format!("/health returned HTTP {code}"),
+                        };
+                        false
+                    }
+                    Err(e) => {
+                        last_verify_err = format!("/health probe failed: {e}");
+                        false
+                    }
+                };
+
+                if health_ok {
+                    if let Ok(Some(exit)) = child_guard.try_wait() {
                         last_verify_err = format!(
-                            "/v1/models does not list expected model '{}' (got: {})",
-                            state.model_id,
-                            served_models.join(", ")
+                            "Colab loopback bridge exited during readiness check ({exit}); another process may have answered /health"
                         );
+                        break;
                     }
-                    ModelsCheckOutcome::Unauthorized(code) => {
-                        let tail = read_log_tail_scrubbed(&log_path, 25, &api_key);
-                        return Err(format!(
-                            "Colab loopback bridge rejected generated API key (HTTP {code}); another server may be listening on port {port}. Log tail:\n{tail}"
-                        ));
-                    }
-                    ModelsCheckOutcome::NotReady(err) => {
-                        last_verify_err = err;
+                    match check_authenticated_models(&probe_client, &models_url, &api_key).await {
+                        ModelsCheckOutcome::Ready(served_models) => {
+                            if served_models_match(&served_models, &state.model_id, actual_engine) {
+                                verified = true;
+                                break;
+                            }
+                            last_verify_err = format!(
+                                "/v1/models does not list expected model '{}' (got: {})",
+                                state.model_id,
+                                served_models.join(", ")
+                            );
+                        }
+                        ModelsCheckOutcome::Unauthorized(code) => {
+                            let tail = read_log_tail_scrubbed(&log_path, 25, &api_key);
+                            return Err(format!(
+                                "Colab loopback bridge rejected generated API key (HTTP {code}); another server may be listening on port {port}. Remote Colab VM '{}' may still be running and warm — click Reconnect Bridge or Stop VM so Compute Units are not wasted. Log tail:\n{tail}",
+                                state.colab_session_name
+                            ));
+                        }
+                        ModelsCheckOutcome::NotReady(err) => {
+                            last_verify_err = err;
+                        }
                     }
                 }
+
+                sleep_cancellable(
+                    Duration::from_millis(750),
+                    &cancel,
+                    "verifying Colab loopback bridge",
+                )
+                .await?;
             }
 
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            if verified {
+                break;
+            }
         }
 
         if !verified {
             let tail = read_log_tail_scrubbed(&log_path, 25, &api_key);
+            let reason = if last_verify_err.is_empty() {
+                "timed out before bridge became healthy".to_owned()
+            } else {
+                last_verify_err
+            };
             return Err(format!(
-                "Timed out waiting for Colab loopback bridge at {endpoint_base} ({last_verify_err}). Log tail:\n{tail}"
+                "Colab loopback bridge ({}) failed at {endpoint_base} after {max_attempts} attempt(s) ({reason}). Remote Colab VM '{}' may still be running and warm — click Reconnect Bridge or Stop VM so Compute Units are not wasted. Log tail:\n{tail}",
+                bridge_kind.label(),
+                state.colab_session_name
             ));
         }
     }
