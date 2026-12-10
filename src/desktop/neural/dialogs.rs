@@ -753,6 +753,9 @@ impl App {
                     if let Dialog::Settings(form) = &mut draft {
                         let outcome = form.show_body(ui, ctx, self);
                         command = outcome.immediate_command;
+                        if command.is_some() {
+                            start_workspace = outcome.start_workspace;
+                        }
                         if let Some(archive) = outcome.backup_path {
                             self.command(ctx, Command::Backup { archive });
                         }
@@ -1594,6 +1597,9 @@ impl App {
                         }
                         Dialog::Settings(form) => {
                             command = form.submit_primary(ctx, self);
+                            if command.is_some() {
+                                start_workspace = form.take_resume_workspace_after_colab();
+                            }
                         }
                         Dialog::Review(_) | Dialog::Agreement(_) | Dialog::Render(_) => {}
                     }

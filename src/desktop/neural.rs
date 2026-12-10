@@ -973,6 +973,21 @@ impl App {
         if let Some((_,finish))=&self.following { finish.store(true,std::sync::atomic::Ordering::Release); }
     }
 
+    pub(super) fn request_finish_active_run(&mut self, ctx: &egui::Context) {
+        self.finish_following();
+        if let ai_personas::neural::live::RunnerObservation::Observed {
+            session,
+            finish_requested_by: None,
+            ..
+        } = &self.runner_observation
+        {
+            if !self.busy {
+                let session = session.id.clone();
+                self.command(ctx, Command::FinishRun { session });
+            }
+        }
+    }
+
     fn command(&mut self, ctx: &egui::Context, command: Command) {
         self.command_with_request(ctx, command, None);
     }
