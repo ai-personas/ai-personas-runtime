@@ -38,7 +38,7 @@ const LOGOUT_TIMEOUT: Duration = Duration::from_secs(35);
 const PROBE_USAGE_TIMEOUT: Duration = Duration::from_secs(30);
 const LIST_SESSIONS_TIMEOUT: Duration = Duration::from_secs(30);
 const CREATE_SESSION_TIMEOUT: Duration = Duration::from_secs(165);
-const CREATE_TPU_SESSION_TIMEOUT: Duration = Duration::from_secs(210);
+const CREATE_TPU_SESSION_TIMEOUT: Duration = Duration::from_secs(285);
 const ADOPT_SESSION_TIMEOUT: Duration = Duration::from_secs(30);
 const STOP_SESSION_TIMEOUT: Duration = Duration::from_secs(60);
 const RESTART_KERNEL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -1421,11 +1421,12 @@ pub(crate) fn create_session_with_budget(
     }
     // Bound assign HTTP read timeout so stalled Google capacity calls fail over
     // gracefully instead of hanging for 4+ minutes, while still giving legitimate
-    // TPU/GPU provisioning ample time. Respect explicit user env overrides and guard
-    // against empty strings that would crash `int("")` / `float("")` in `colab_cli/client.py`.
+    // TPU/GPU provisioning ample time (120s primary TPU default, 60s GPU default).
+    // Respect explicit user env overrides and guard against empty strings that
+    // would crash `int("")` / `float("")` in `colab_cli/client.py`.
     let default_req_timeout_secs: u64 = budget
         .req_timeout_secs
-        .unwrap_or(if accelerator.is_tpu() { 90 } else { 60 });
+        .unwrap_or(if accelerator.is_tpu() { 120 } else { 60 });
     let user_req_timeout = std::env::var_os("COLAB_CLI_REQUEST_TIMEOUT")
         .filter(|v| !v.is_empty() && !v.to_string_lossy().trim().is_empty());
     let effective_req_timeout_secs = match &user_req_timeout {
@@ -1489,10 +1490,12 @@ pub(crate) fn create_session_with_budget(
         let shift = effective_assign_retries.min(10) as u32;
         backoff_secs.saturating_mul((1u64 << shift).saturating_sub(1))
     };
+    let min_ceiling_secs = effective_req_timeout_secs.saturating_add(35).min(1800);
     let scaled_secs = attempts
         .saturating_mul(effective_req_timeout_secs)
         .saturating_add(total_backoff)
-        .saturating_add(25)
+        .saturating_add(35)
+        .max(min_ceiling_secs)
         .min(1800);
     let timeout = if user_req_timeout.is_some()
         || user_assign_retries.is_some()
@@ -1502,7 +1505,9 @@ pub(crate) fn create_session_with_budget(
     } else if budget.req_timeout_secs.is_some() || budget.assign_retries.is_some() {
         Duration::from_secs(scaled_secs)
     } else {
-        base_timeout.min(Duration::from_secs(scaled_secs.max(90)))
+        base_timeout
+            .min(Duration::from_secs(scaled_secs.max(90)))
+            .max(Duration::from_secs(min_ceiling_secs))
     };
 
     let output = run_colab_command_or_err(
@@ -2844,8 +2849,14 @@ fn run_colab_command_or_err(
             };
             if let Some(accel) = accelerator {
                 let shape_note = if high_mem { " (high-RAM)" } else { "" };
-                let paid_or_tpu = accel.is_tpu()
-                    || high_mem
+                if accel.is_tpu() {
+                    return Err(format!(
+                        "Timed out after {}s waiting for Google Colab to allocate Cloud TPU {}{shape_note}{detail_suffix}. Google Cloud TPU (V6E1/V5E1) capacity on Colab is limited and cold-boots frequently take 2–4 min or return HTTP 503; Studio will automatically check for late assignments and fall back to an available GPU (L4/T4). You can also run `ai-personas colab sessions` or connect a TPU in https://colab.research.google.com/ to auto-attach (first-time accounts may need to accept Colab ToS once).",
+                        timeout.as_secs(),
+                        accel.colab_name()
+                    ));
+                }
+                let paid_or_high_mem_gpu = high_mem
                     || matches!(
                         accel,
                         ColabAccelerator::L4
@@ -2853,9 +2864,9 @@ fn run_colab_command_or_err(
                             | ColabAccelerator::A100
                             | ColabAccelerator::H100
                     );
-                if paid_or_tpu {
+                if paid_or_high_mem_gpu {
                     return Err(format!(
-                        "Timed out after {}s waiting for Google Colab to allocate {}{shape_note}{detail_suffix}. If this account has not yet accepted Google Colab Terms of Service for paid GPUs/TPUs, open https://colab.research.google.com/ once in your browser to accept the Terms of Service (or connect a matching runtime there and click Retry to auto-attach). Otherwise capacity may be temporarily unavailable — try T4 / CPU or run `ai-personas colab sessions`.",
+                        "Timed out after {}s waiting for Google Colab to allocate {}{shape_note}{detail_suffix}. Capacity for this accelerator may be temporarily unavailable — Studio will check for late assignments and fall back to an available GPU (L4/T4), or check `ai-personas colab sessions` (first-time paid accounts may need to accept Colab ToS once at https://colab.research.google.com/).",
                         timeout.as_secs(),
                         accel.colab_name()
                     ));
@@ -3460,14 +3471,20 @@ fn classify_colab_error(
         } else {
             format!(" ({detail})")
         };
-        if accelerator.is_some() {
+        if let Some(accel) = accelerator {
+            if accel.is_tpu() {
+                return format!(
+                    "Google Colab backend returned HTTP {code_tag} while trying to {action}{detail_suffix}. Google Cloud TPU (V6E1/V5E1) capacity on Colab is limited and cold-boots frequently take 2–4 min or return HTTP 503; Studio will automatically check for late assignments and fall back to an available GPU (L4/T4). You can also retry later, check `ai-personas colab sessions`, or connect a TPU in https://colab.research.google.com/ to auto-attach (first-time accounts may need to accept Colab ToS once)."
+                );
+            }
             let shape_hint = if high_mem {
                 " or disable --high-mem"
             } else {
                 ""
             };
             return format!(
-                "Google Colab backend returned HTTP {code_tag} while trying to {action}{detail_suffix}. If this is a newly entitled or first-time Colab account, open https://colab.research.google.com/ once in a browser to accept the Colab Terms of Service (or connect a matching GPU/TPU runtime in Colab Web UI and click Retry to auto-attach). Otherwise capacity for this accelerator may be temporarily unavailable — wait and retry, pick another accelerator (e.g. T4 or CPU){shape_hint}, or check `ai-personas colab sessions`."
+                "Google Colab backend returned HTTP {code_tag} while trying to {action}{detail_suffix}. Capacity for {} may be temporarily unavailable — wait and retry, pick another accelerator (e.g. L4, T4, or CPU){shape_hint}, or check `ai-personas colab sessions` (first-time paid accounts may need to accept Colab ToS once at https://colab.research.google.com/).",
+                accel.colab_name()
             );
         }
         if is_colab_tos && !is_http_5xx {
@@ -3515,13 +3532,19 @@ fn classify_colab_error(
             format!(" ({detail})")
         };
         if let Some(accel) = accelerator {
+            if accel.is_tpu() {
+                return format!(
+                    "Google Colab timed out while allocating Cloud TPU {}{detail_suffix}. Google Cloud TPU (V6E1/V5E1) capacity on Colab is limited and cold-boots frequently take 2–4 min or return HTTP 503; Studio will automatically check for late assignments and fall back to an available GPU (L4/T4). You can also check `ai-personas colab sessions` or connect a TPU in https://colab.research.google.com/ to auto-attach (first-time accounts may need to accept Colab ToS once).",
+                    accel.colab_name()
+                );
+            }
             let shape_hint = if high_mem {
                 " or disable --high-mem"
             } else {
                 ""
             };
             return format!(
-                "Google Colab timed out while allocating {}{detail_suffix}. If this is a newly entitled or first-time Colab account, open https://colab.research.google.com/ once in a browser to accept the Colab Terms of Service (or connect a matching GPU/TPU runtime in Colab Web UI and click Retry to auto-attach). Otherwise capacity for this accelerator may be temporarily unavailable — wait and retry, pick another accelerator (e.g. T4 or CPU){shape_hint}, or check `ai-personas colab sessions`.",
+                "Google Colab timed out while allocating {}{detail_suffix}. Capacity for this accelerator may be temporarily unavailable — Studio will check for late assignments and fall back to an available GPU (L4/T4), or pick another accelerator (e.g. T4 or CPU){shape_hint} / check `ai-personas colab sessions` (first-time paid accounts may need to accept Colab ToS once at https://colab.research.google.com/).",
                 accel.colab_name()
             );
         }

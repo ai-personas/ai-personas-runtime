@@ -117,24 +117,42 @@ impl ColabAccelerator {
         )
     }
 
-    /// Ordered fallback `(accelerator, high_mem)` tiers when the requested
-    /// accelerator times out on Google Colab's assign endpoint or lacks capacity.
-    /// Steps sideways or down in compute-unit cost so fallback never unexpectedly
-    /// escalates billing to a much pricier tier.
-    pub fn fallback_candidates(self, high_mem: bool) -> Vec<(Self, bool)> {
+    /// Ordered model-aware fallback `(accelerator, high_mem)` tiers when the
+    /// requested accelerator times out on Google Colab's assign endpoint or
+    /// lacks capacity.
+    ///
+    /// On TPU VMs, `vLLM-TPU` only accelerates Hugging Face safetensors models
+    /// while GGUF models fall back to host CPU execution via `llama-server`.
+    /// Accordingly, GGUF launches skip TPU fallbacks and drop straight to CUDA
+    /// GPUs, whereas safetensors launches try `TPU v5e-1` first when `v6e-1`
+    /// lacks capacity before stepping over to CUDA GPUs and CPU.
+    pub(crate) fn fallback_candidates_for_model(
+        self,
+        high_mem: bool,
+        is_gguf: bool,
+    ) -> Vec<(Self, bool)> {
         let hm = high_mem && self.supports_high_mem();
-        match (self, hm) {
-            (Self::TpuV6e1, _) => vec![
+        let mut candidates = match (self, hm) {
+            (Self::TpuV6e1, _) if is_gguf => vec![
                 (Self::L4, false),
+                (Self::T4, true),
+                (Self::T4, false),
+                (Self::Cpu, true),
+                (Self::Cpu, false),
+            ],
+            (Self::TpuV6e1, _) => vec![
                 (Self::TpuV5e1, false),
+                (Self::L4, false),
+                (Self::A100, false),
                 (Self::T4, true),
                 (Self::T4, false),
                 (Self::Cpu, true),
                 (Self::Cpu, false),
             ],
             (Self::TpuV5e1, _) => vec![
-                (Self::T4, false),
                 (Self::L4, false),
+                (Self::T4, true),
+                (Self::T4, false),
                 (Self::Cpu, true),
                 (Self::Cpu, false),
             ],
@@ -187,7 +205,11 @@ impl ColabAccelerator {
             ],
             (Self::Cpu, true) => vec![(Self::Cpu, false)],
             (Self::Cpu, false) => Vec::new(),
+        };
+        if is_gguf {
+            candidates.retain(|(accel, _)| !accel.is_tpu());
         }
+        candidates
     }
 
     pub fn display_label(self, high_mem: bool) -> &'static str {

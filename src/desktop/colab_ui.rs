@@ -108,16 +108,6 @@ enum LoginWorkerCmd {
 }
 
 enum WorkerMsg {
-    Hydrated {
-        seq: u64,
-        auth_seq: u64,
-        auth: ColabAuthStatus,
-        usage: Option<ColabUsageInfo>,
-        sessions: Vec<ColabSessionEntry>,
-        detected_binary: Option<PathBuf>,
-        status: ColabServerStatus,
-        live_state: Option<ManagedColabState>,
-    },
     AuthRefreshed {
         seq: u64,
         auth: ColabAuthStatus,
@@ -223,14 +213,47 @@ impl Drop for ColabPanel {
 
 impl ColabPanel {
     /// Zero-subprocess constructor: never blocks startup on CLI or HTTP probes.
-    /// Auth, Compute Units, remote sessions, and loopback bridge status hydrate
-    /// asynchronously on the first `poll(ctx)` call.
+    /// Reads local `session.json` (<0.2ms) so Frame 1 immediately displays any live
+    /// Colab instance; loopback health, auth, Compute Units, and remote sessions
+    /// hydrate asynchronously on the first `poll(ctx)` call.
     pub fn new() -> Self {
-        let accelerator = ColabAccelerator::default();
-        let high_mem = false;
+        let live_state = runtime::load_live_colab_state();
+        let (
+            accelerator,
+            high_mem,
+            engine,
+            auth_mode,
+            endpoint_base,
+            session_name,
+            auto_stop_on_exit,
+        ) = if let Some(live) = live_state.as_ref() {
+            (
+                live.accelerator,
+                live.high_mem && live.accelerator.supports_high_mem(),
+                live.engine,
+                live.auth_mode,
+                live.endpoint_base.clone(),
+                live.colab_session_name.clone(),
+                live.auto_stop_on_exit,
+            )
+        } else {
+            (
+                ColabAccelerator::default(),
+                false,
+                ColabServingEngine::Auto,
+                ColabAuthMode::OAuth2,
+                runtime::default_endpoint_base(DEFAULT_COLAB_CLI_PORT),
+                DEFAULT_COLAB_SESSION_NAME.to_owned(),
+                true,
+            )
+        };
         let curated_presets = accelerators::curated_tpu_vllm_models();
-        let ranked =
-            accelerators::rank_models_for_colab_with_running(accelerator, high_mem, &[], None);
+        let ranked = accelerators::rank_models_for_colab_with_running(
+            accelerator,
+            high_mem,
+            &[],
+            live_state.as_ref().map(|s| s.model_id.as_str()),
+        );
         let (tx, rx) = mpsc::channel();
         let mut panel = Self {
             auth_status: None,
@@ -238,15 +261,15 @@ impl ColabPanel {
             sessions: Vec::new(),
             detected_binary: None,
             server_status: None,
-            cached_live_state: None,
+            cached_live_state: live_state.clone(),
             accelerator,
             high_mem,
-            engine: ColabServingEngine::Auto,
-            auth_mode: ColabAuthMode::OAuth2,
-            endpoint_base: runtime::default_endpoint_base(DEFAULT_COLAB_CLI_PORT),
-            session_name: DEFAULT_COLAB_SESSION_NAME.to_owned(),
+            engine,
+            auth_mode,
+            endpoint_base,
+            session_name,
             colab_binary: String::new(),
-            auto_stop_on_exit: true,
+            auto_stop_on_exit,
             selected_model_id: String::new(),
             selected_hf_repo: None,
             selected_hf_file: None,
@@ -288,8 +311,44 @@ impl ColabPanel {
             tx,
             rx,
         };
-        panel.pick_default_model_for_accelerator();
+        if let Some(live) = live_state {
+            panel.ensure_live_model_in_extra_models(&live);
+            panel.rebuild_ranked();
+            if !live.model_id.trim().is_empty() {
+                panel.select_served_model(live.model_id, false);
+            } else {
+                panel.pick_default_model_for_accelerator();
+            }
+        } else {
+            panel.pick_default_model_for_accelerator();
+        }
         panel
+    }
+
+    fn ensure_live_model_in_extra_models(&mut self, live: &ManagedColabState) {
+        let repo_trimmed = live.hf_repo.trim();
+        if !repo_trimmed.is_empty() && local_llm::validate_hf_repo(repo_trimmed).is_ok() {
+            if let Some(hf_file) = live
+                .hf_file
+                .as_deref()
+                .map(str::trim)
+                .filter(|f| !f.is_empty())
+            {
+                if !self
+                    .extra_models
+                    .iter()
+                    .any(|e| e.model_id == live.model_id)
+                {
+                    self.extra_models.push(LocalModelSpec::custom_hf(
+                        Some(&live.model_id),
+                        repo_trimmed,
+                        hf_file,
+                        "Currently running managed Colab model",
+                    ));
+                    self.cap_extra_models();
+                }
+            }
+        }
     }
 
     pub fn apply_workspace_config(
@@ -298,6 +357,9 @@ impl ColabPanel {
         active_model: Option<&str>,
     ) {
         self.workspace_cfg_applied = true;
+        if let Some(live) = runtime::load_live_colab_state() {
+            self.cached_live_state = Some(live);
+        }
         let endpoint = cfg.endpoint_base.trim();
         self.endpoint_base = if endpoint.is_empty() {
             runtime::default_endpoint_base(DEFAULT_COLAB_CLI_PORT)
@@ -321,9 +383,26 @@ impl ColabPanel {
             .to_owned();
         self.auto_stop_on_exit = cfg.auto_stop_on_exit;
 
+        let active_trimmed = active_model.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(live) = self.cached_live_state.clone() {
+            let endpoint_matches = runtime::endpoint_matches_managed(&live, &self.endpoint_base);
+            let matches_requested = live.requested_accelerator == Some(cfg.accelerator);
+            let matches_model = active_trimmed
+                .is_some_and(|m| m.eq_ignore_ascii_case(live.model_id.trim()))
+                || cfg
+                    .hf_repo
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|r| !r.is_empty() && live.hf_repo.eq_ignore_ascii_case(r));
+            if endpoint_matches
+                && (matches_requested || matches_model || live.accelerator == cfg.accelerator)
+            {
+                self.ensure_live_model_in_extra_models(&live);
+            }
+        }
+
         self.rebuild_ranked();
 
-        let active_trimmed = active_model.map(str::trim).filter(|s| !s.is_empty());
         let cfg_repo = cfg
             .hf_repo
             .as_deref()
@@ -586,11 +665,134 @@ impl ColabPanel {
             .as_ref()
             .filter(|st| st.healthy)
             .and_then(|st| st.managed_state.as_ref())
-            .or_else(|| {
-                self.cached_live_state
-                    .as_ref()
-                    .filter(|_| self.server_status.as_ref().is_none_or(|st| st.healthy))
+            .or(self.cached_live_state.as_ref())
+    }
+
+    pub fn running_instance_label(&self) -> Option<String> {
+        self.active_managed_state()
+            .or(self.cached_live_state.as_ref())
+            .map(|ms| ms.accelerator.short_label(ms.high_mem).to_owned())
+    }
+
+    pub fn is_live_bridge_ready(&self) -> bool {
+        self.server_status.as_ref().is_some_and(|s| s.healthy)
+            || self.cached_live_state.is_some()
+    }
+
+    fn running_model_matches_selection(&self, ms: &ManagedColabState) -> bool {
+        let selected = self.selected_model_id.trim();
+        if selected.is_empty() {
+            return false;
+        }
+        let is_ollama =
+            self.engine == ColabServingEngine::Ollama || ms.engine == ColabServingEngine::Ollama;
+        let model_id_ok = model_id_matches_served(&ms.model_id, selected, is_ollama)
+            || self.server_status.as_ref().is_some_and(|st| {
+                st.active_model
+                    .as_deref()
+                    .is_some_and(|m| model_id_matches_served(m, selected, is_ollama))
+                    || st
+                        .served_models
+                        .iter()
+                        .any(|m| model_id_matches_served(m, selected, is_ollama))
+            });
+        let hf_ok = self
+            .hf_repo()
+            .is_none_or(|r| ms.hf_repo.eq_ignore_ascii_case(r))
+            && self.hf_file().is_none_or(|f| {
+                ms.hf_file
+                    .as_deref()
+                    .is_some_and(|sf| sf.eq_ignore_ascii_case(f))
+            });
+        model_id_ok && hf_ok
+    }
+
+    fn running_selector_differs_strict(&self) -> bool {
+        if let Some(ms) = self.active_managed_state() {
+            let desired_high_mem = self.high_mem && self.accelerator.supports_high_mem();
+            let hw_same = ms.accelerator == self.accelerator && ms.high_mem == desired_high_mem;
+            return !hw_same || !self.running_model_matches_selection(ms);
+        }
+        if let Some(st) = self.server_status.as_ref().filter(|s| s.healthy) {
+            let selected = self.selected_model_id.trim();
+            if selected.is_empty() {
+                return true;
+            }
+            let is_ollama = self.engine == ColabServingEngine::Ollama;
+            let model_same = st
+                .active_model
+                .as_deref()
+                .is_some_and(|m| model_id_matches_served(m, selected, is_ollama))
+                || st
+                    .served_models
+                    .iter()
+                    .any(|m| model_id_matches_served(m, selected, is_ollama));
+            return !model_same;
+        }
+        false
+    }
+
+    pub fn running_differs_from_selection(&self) -> bool {
+        if !self.is_live_bridge_ready() {
+            return false;
+        }
+        if let Some(ms) = self.active_managed_state() {
+            let desired_high_mem = self.high_mem && self.accelerator.supports_high_mem();
+            let hw_direct_match =
+                ms.accelerator == self.accelerator && ms.high_mem == desired_high_mem;
+            let hw_fallback_match = ms.requested_accelerator == Some(self.accelerator)
+                && ms.requested_high_mem.unwrap_or(false) == desired_high_mem;
+            let hw_matches = hw_direct_match || hw_fallback_match;
+            return !hw_matches || !self.running_model_matches_selection(ms);
+        }
+        self.running_selector_differs_strict()
+    }
+
+    fn apply_running_instance_to_selection(&mut self) -> bool {
+        if let Some(ms) = self.active_managed_state().cloned() {
+            self.accelerator = ms.accelerator;
+            self.high_mem = ms.high_mem && ms.accelerator.supports_high_mem();
+            self.engine = ms.engine;
+            self.auth_mode = ms.auth_mode;
+            self.endpoint_base = ms.endpoint_base.clone();
+            self.session_name = ms.colab_session_name.clone();
+            self.auto_stop_on_exit = ms.auto_stop_on_exit;
+            self.ensure_live_model_in_extra_models(&ms);
+            self.rebuild_ranked();
+            if !ms.model_id.trim().is_empty() {
+                self.select_served_model(ms.model_id, true);
+            } else {
+                self.user_edited = true;
+            }
+            return true;
+        }
+        if let Some(active_model) = self
+            .server_status
+            .as_ref()
+            .filter(|st| st.healthy)
+            .and_then(|st| {
+                st.active_model
+                    .as_deref()
+                    .or_else(|| st.served_models.first().map(String::as_str))
             })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+        {
+            self.select_served_model(active_model, true);
+            return true;
+        }
+        false
+    }
+
+    fn selected_model_is_gguf(&self) -> bool {
+        self.selected_hf_file
+            .as_deref()
+            .is_some_and(|f| f.trim().to_ascii_lowercase().ends_with(".gguf"))
+            || self
+                .selected_model_id
+                .to_ascii_lowercase()
+                .contains("gguf")
     }
 
     /// Resolve the live hourly Compute Unit burn rate `(cu_per_hour, is_live)` for the
@@ -1427,7 +1629,6 @@ impl ColabPanel {
             return;
         }
         self.hydrate_started = true;
-        self.probed_once = true;
         self.in_flight_probe = true;
         self.pending_probe = false;
         self.busy_auth = true;
@@ -1443,21 +1644,7 @@ impl ColabPanel {
         let ctx = ctx.clone();
 
         std::thread::spawn(move || {
-            let detected_binary = cli_bridge::find_colab_binary(bin_override.as_deref());
-            let auth = cli_bridge::probe_auth(bin_override.as_deref(), auth_mode);
-            let (usage, sessions) = if auth.is_signed_in() {
-                let u = cli_bridge::probe_usage(bin_override.as_deref(), auth_mode).ok();
-                let cfg_path = colab_cli::sessions_config_path();
-                let s = cli_bridge::list_sessions(
-                    bin_override.as_deref(),
-                    auth_mode,
-                    cfg_path.as_deref(),
-                )
-                .unwrap_or_default();
-                (u, s)
-            } else {
-                (None, Vec::new())
-            };
+            // Phase 1 (<0.3s): fast local session.json + loopback bridge probe
             let live_state = runtime::load_live_colab_state();
             let probe_target = if keep_endpoint {
                 requested_endpoint
@@ -1468,16 +1655,41 @@ impl ColabPanel {
                     .unwrap_or(requested_endpoint)
             };
             let status = runtime::probe_colab_server_blocking(&probe_target);
-            let final_live = status.managed_state.clone().or(live_state);
-            let _ = tx.send(WorkerMsg::Hydrated {
+            let final_live = live_state.or_else(|| status.managed_state.clone());
+            let effective_auth_mode = final_live
+                .as_ref()
+                .filter(|_| !keep_endpoint)
+                .map(|s| s.auth_mode)
+                .unwrap_or(auth_mode);
+            let _ = tx.send(WorkerMsg::Probed {
                 seq,
-                auth_seq,
+                status,
+                live_state: final_live,
+            });
+            ctx.request_repaint();
+
+            // Phase 2: slower Google Colab CLI auth, Compute Units usage & remote sessions
+            let detected_binary = cli_bridge::find_colab_binary(bin_override.as_deref());
+            let auth = cli_bridge::probe_auth(bin_override.as_deref(), effective_auth_mode);
+            let (usage, sessions) = if auth.is_signed_in() {
+                let u = cli_bridge::probe_usage(bin_override.as_deref(), effective_auth_mode).ok();
+                let cfg_path = colab_cli::sessions_config_path();
+                let s = cli_bridge::list_sessions(
+                    bin_override.as_deref(),
+                    effective_auth_mode,
+                    cfg_path.as_deref(),
+                )
+                .unwrap_or_default();
+                (u, s)
+            } else {
+                (None, Vec::new())
+            };
+            let _ = tx.send(WorkerMsg::AuthRefreshed {
+                seq: auth_seq,
                 auth,
                 usage,
                 sessions,
                 detected_binary,
-                status,
-                live_state: final_live,
             });
             ctx.request_repaint();
         });
@@ -1537,15 +1749,13 @@ impl ColabPanel {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
+            let live_state = runtime::load_live_colab_state();
             let status = runtime::probe_colab_server_blocking(&endpoint);
-            let live_state = status
-                .managed_state
-                .clone()
-                .or_else(runtime::load_live_colab_state);
+            let final_live = live_state.or_else(|| status.managed_state.clone());
             let _ = tx.send(WorkerMsg::Probed {
                 seq,
                 status,
-                live_state,
+                live_state: final_live,
             });
             ctx.request_repaint();
         });
@@ -1964,7 +2174,7 @@ impl ColabPanel {
                 self.auth_needs_refresh = false;
                 self.trigger_auth_refresh(ctx);
             }
-            if !self.probed_once {
+            if !self.probed_once && !self.in_flight_probe {
                 self.trigger_probe(ctx);
             }
         }
@@ -1972,80 +2182,6 @@ impl ColabPanel {
         let mut selection_changed = false;
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                WorkerMsg::Hydrated {
-                    seq,
-                    auth_seq,
-                    auth,
-                    usage,
-                    sessions,
-                    detected_binary,
-                    status,
-                    live_state,
-                } => {
-                    self.in_flight_probe = false;
-                    if auth_seq == self.auth_seq {
-                        self.busy_auth = false;
-                        self.auth_status = Some(auth);
-                        self.usage_info = usage;
-                        self.sessions = sessions;
-                        self.detected_binary = detected_binary;
-                    }
-                    if seq == self.probe_seq {
-                        let prev_auth_mode = self.auth_mode;
-                        if let Some(live) = live_state.as_ref() {
-                            if !self.workspace_cfg_applied && !self.user_edited {
-                                self.endpoint_base = live.endpoint_base.clone();
-                                self.accelerator = live.accelerator;
-                                self.high_mem =
-                                    live.high_mem && live.accelerator.supports_high_mem();
-                                self.engine = live.engine;
-                                self.auth_mode = live.auth_mode;
-                                self.session_name = live.colab_session_name.clone();
-                                self.auto_stop_on_exit = live.auto_stop_on_exit;
-                            }
-                            let repo_trimmed = live.hf_repo.trim();
-                            if !repo_trimmed.is_empty()
-                                && local_llm::validate_hf_repo(repo_trimmed).is_ok()
-                            {
-                                if let Some(hf_file) =
-                                    live.hf_file.as_deref().map(str::trim).filter(|f| !f.is_empty())
-                                {
-                                    if !self.extra_models.iter().any(|e| e.model_id == live.model_id)
-                                    {
-                                        self.extra_models.push(LocalModelSpec::custom_hf(
-                                            Some(&live.model_id),
-                                            repo_trimmed,
-                                            hf_file,
-                                            "Currently running managed Colab model",
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                        self.cached_live_state = live_state;
-                        self.server_status = Some(status.clone());
-                        self.rebuild_ranked();
-
-                        if !self.user_edited && !self.workspace_cfg_applied {
-                            if status.healthy {
-                                if let Some(active) = status
-                                    .active_model
-                                    .as_ref()
-                                    .or_else(|| status.served_models.first())
-                                {
-                                    self.select_served_model(active.clone(), false);
-                                    selection_changed = true;
-                                }
-                            } else if self.selected_model_id.trim().is_empty() {
-                                self.pick_default_model_for_accelerator();
-                                selection_changed = true;
-                            }
-                        }
-                        if self.auth_mode != prev_auth_mode {
-                            self.trigger_auth_refresh(ctx);
-                        }
-                    }
-                }
                 WorkerMsg::AuthRefreshed {
                     seq,
                     auth,
@@ -2071,22 +2207,54 @@ impl ColabPanel {
                     if seq != self.probe_seq {
                         continue;
                     }
-                    self.cached_live_state = live_state;
+                    self.probed_once = true;
+                    let resolved_live = live_state.or_else(|| status.managed_state.clone());
+                    if let Some(live) = resolved_live.as_ref() {
+                        if !self.workspace_cfg_applied && !self.user_edited {
+                            self.endpoint_base = live.endpoint_base.clone();
+                            self.accelerator = live.accelerator;
+                            self.high_mem =
+                                live.high_mem && live.accelerator.supports_high_mem();
+                            self.engine = live.engine;
+                            self.auth_mode = live.auth_mode;
+                            self.session_name = live.colab_session_name.clone();
+                            self.auto_stop_on_exit = live.auto_stop_on_exit;
+                        }
+                        self.ensure_live_model_in_extra_models(live);
+                    }
+                    self.cached_live_state = resolved_live;
+                    self.server_status = Some(status.clone());
                     self.rebuild_ranked();
-                    if status.healthy
-                        && !self.user_edited
-                        && self.selected_model_id.trim().is_empty()
-                    {
-                        if let Some(first) = status
-                            .active_model
-                            .as_ref()
-                            .or_else(|| status.served_models.first())
-                        {
-                            self.select_served_model(first.clone(), false);
-                            selection_changed = true;
+
+                    if !self.user_edited {
+                        if !self.workspace_cfg_applied {
+                            if status.healthy {
+                                if let Some(active) = status
+                                    .active_model
+                                    .as_ref()
+                                    .or_else(|| status.served_models.first())
+                                {
+                                    let prev = self.selected_model_id.clone();
+                                    self.select_served_model(active.clone(), false);
+                                    if self.selected_model_id != prev {
+                                        selection_changed = true;
+                                    }
+                                }
+                            } else if self.selected_model_id.trim().is_empty() {
+                                self.pick_default_model_for_accelerator();
+                                selection_changed = true;
+                            }
+                        } else if status.healthy && self.selected_model_id.trim().is_empty() {
+                            if let Some(first) = status
+                                .active_model
+                                .as_ref()
+                                .or_else(|| status.served_models.first())
+                            {
+                                self.select_served_model(first.clone(), false);
+                                selection_changed = true;
+                            }
                         }
                     }
-                    self.server_status = Some(status);
                 }
                 WorkerMsg::CliInstalled(res) => {
                     self.busy_installing = false;
@@ -2388,7 +2556,9 @@ impl ColabPanel {
                 }
             }
         }
-        if !self.in_flight_probe && std::mem::take(&mut self.pending_probe) {
+        if !self.in_flight_probe
+            && (std::mem::take(&mut self.pending_probe) || !self.probed_once)
+        {
             self.trigger_probe(ctx);
         }
         selection_changed
@@ -2409,6 +2579,45 @@ impl ColabPanel {
         let dark = ui.visuals().dark_mode;
         let can_edit = editable && !self.busy_starting && !self.busy_stopping;
 
+        // 0. Prominent Current Running Instance Card (Frame-1 instant from session.json / live probe)
+        let showing_running_card = self.cached_live_state.is_some()
+            || self.server_status.as_ref().is_some_and(|s| s.healthy);
+        if showing_running_card {
+            let live_cu_rate = self.active_cu_rate();
+            let probing_bridge = !self.probed_once
+                || self.in_flight_probe
+                || self.pending_probe
+                || self.server_status.is_none();
+            let selector_differs = self.running_selector_differs_strict();
+            let running_action = paint_running_instance_card(
+                ui,
+                RunningInstanceCard {
+                    status: self.server_status.as_ref(),
+                    live_state: self.cached_live_state.as_ref(),
+                    usage_info: self.usage_info.as_ref(),
+                    live_cu_rate,
+                    endpoint_base: &self.endpoint_base,
+                    probing_bridge,
+                    busy_stopping: self.busy_stopping,
+                    can_edit,
+                    selector_differs,
+                    auto_stop_on_exit: self.auto_stop_on_exit,
+                },
+                p,
+                dark,
+            );
+            if running_action.stop_vm {
+                self.trigger_stop(ctx);
+            }
+            if running_action.use_running && self.apply_running_instance_to_selection() {
+                changed = true;
+            }
+            if running_action.copied_model {
+                self.notice = Some("Copied running model ID to clipboard.".into());
+            }
+            ui.add_space(7.0_f32);
+        }
+
         // 1. Colab CLI & Google Account Auth Card + Compute Units Telemetry
         let mut do_refresh_all = false;
         let mut do_install_cli = false;
@@ -2420,7 +2629,6 @@ impl ColabPanel {
         let mut copied_adc_cmd = false;
         let mut low_cu_switch_t4 = false;
         let mut low_cu_switch_cpu = false;
-        let mut match_fallback_hw: Option<(ColabAccelerator, bool)> = None;
 
         let auth_tone = match &self.auth_status {
             Some(ColabAuthStatus::SignedIn { .. }) => p.green,
@@ -2914,133 +3122,34 @@ impl ColabPanel {
                     }
                 }
 
-                // Bottom Live Session Status Strip inside the top instrument plate
-                ui.add_space(7.0_f32);
-                design::divider_h(ui);
-                ui.add_space(6.0_f32);
-                let live_cu_rate = self.active_cu_rate();
-                let probing_bridge = !self.probed_once
-                    || self.in_flight_probe
-                    || self.pending_probe
-                    || self.server_status.is_none();
-                if paint_session_status_strip(
-                    ui,
-                    SessionStatusStrip {
-                        status: self.server_status.as_ref(),
-                        live_state: self.cached_live_state.as_ref(),
-                        sessions: &self.sessions,
-                        endpoint_base: &self.endpoint_base,
-                        live_cu_rate,
-                        probing_bridge,
-                        busy_starting: self.busy_starting,
-                        busy_stopping: self.busy_stopping,
-                        auto_stop_on_exit: self.auto_stop_on_exit,
-                        can_edit,
-                    },
-                    p,
-                ) {
-                    do_stop = true;
-                }
-
-                // Clear active fallback / timeout callout whenever the live runtime fell back
-                // from the requested accelerator or carries a runtime fallback note.
-                if let Some(ms) = self.active_managed_state() {
-                    let req_differs = ms.requested_accelerator.filter(|&ra| {
-                        ra != ms.accelerator
-                            || ms.requested_high_mem.unwrap_or(false) != ms.high_mem
-                    });
-                    let fb_note = ms
-                        .fallback_note
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    if req_differs.is_some() || fb_note.is_some() {
-                        ui.add_space(7.0_f32);
-                        let fb_fill = p.wash(p.amber);
-                        let active_hw_lbl = ms.accelerator.short_label(ms.high_mem);
-                        let gpu_detail = ms
-                            .remote_gpu_name
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(active_hw_lbl));
-                        let active_desc = match gpu_detail {
-                            Some(gpu) => format!("{active_hw_lbl} ({gpu})"),
-                            None => active_hw_lbl.to_owned(),
-                        };
-                        let badge_text = if req_differs.is_some() {
-                            "ACCELERATOR FALLBACK"
-                        } else {
-                            "FALLBACK NOTE"
-                        };
-                        let body_text = match (req_differs, fb_note) {
-                            (Some(req_acc), Some(note)) => {
-                                let req_lbl =
-                                    req_acc.short_label(ms.requested_high_mem.unwrap_or(false));
-                                format!(
-                                    "Running on assigned {active_desc} (requested {req_lbl}). {note}"
-                                )
-                            }
-                            (Some(req_acc), None) => {
-                                let req_lbl =
-                                    req_acc.short_label(ms.requested_high_mem.unwrap_or(false));
-                                format!(
-                                    "Requested {req_lbl} was unavailable; running on assigned {active_desc}."
-                                )
-                            }
-                            (None, Some(note)) => {
-                                format!("Active {active_desc}: {note}")
-                            }
-                            (None, None) => String::new(),
-                        };
-                        let selector_differs = self.accelerator != ms.accelerator
-                            || (ms.accelerator.supports_high_mem()
-                                && self.high_mem != ms.high_mem);
-                        let ms_accel = ms.accelerator;
-                        let ms_high_mem = ms.high_mem;
-                        let fb_resp = egui::Frame::new()
-                            .fill(fb_fill)
-                            .stroke(Stroke::new(1.0_f32, p.border_for(p.amber)))
-                            .corner_radius(7)
-                            .inner_margin(egui::Margin {
-                                left: 13,
-                                right: 10,
-                                top: 7,
-                                bottom: 7,
-                            })
-                            .show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
-                                    design::pill_tag(ui, badge_text, p.amber, true, true);
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&body_text)
-                                                .size(11.0_f32)
-                                                .color(p.ink_on(p.amber, fb_fill)),
-                                        )
-                                        .wrap(),
-                                    );
-                                    if selector_differs
-                                        && ui
-                                            .add_enabled_ui(can_edit, |ui| {
-                                                theme::tinted_btn(
-                                                    ui,
-                                                    &format!("Use active {active_hw_lbl}"),
-                                                    p.amber,
-                                                )
-                                            })
-                                            .inner
-                                            .on_hover_text(
-                                                "Align the hardware selector with the currently assigned fallback accelerator.",
-                                            )
-                                            .clicked()
-                                    {
-                                        match_fallback_hw = Some((ms_accel, ms_high_mem));
-                                    }
-                                });
-                            })
-                            .response;
-                        paint_left_accent_spine(ui, fb_resp.rect, p.ink_on(p.amber, fb_fill));
+                // Bottom Session Status Strip inside the auth card (omitted when the dedicated
+                // Current Running Instance card above is already showing live runtime details).
+                if !showing_running_card {
+                    ui.add_space(7.0_f32);
+                    design::divider_h(ui);
+                    ui.add_space(6.0_f32);
+                    let live_cu_rate = self.active_cu_rate();
+                    let probing_bridge = !self.probed_once
+                        || self.in_flight_probe
+                        || self.pending_probe
+                        || self.server_status.is_none();
+                    if paint_session_status_strip(
+                        ui,
+                        SessionStatusStrip {
+                            status: self.server_status.as_ref(),
+                            live_state: self.cached_live_state.as_ref(),
+                            sessions: &self.sessions,
+                            endpoint_base: &self.endpoint_base,
+                            live_cu_rate,
+                            probing_bridge,
+                            busy_starting: self.busy_starting,
+                            busy_stopping: self.busy_stopping,
+                            auto_stop_on_exit: self.auto_stop_on_exit,
+                            can_edit,
+                        },
+                        p,
+                    ) {
+                        do_stop = true;
                     }
                 }
             })
@@ -3058,10 +3167,7 @@ impl ColabPanel {
             self.notice =
                 Some("Copied `gcloud auth application-default login` command to clipboard.".into());
         }
-        if let Some((fb_accel, fb_hm)) = match_fallback_hw {
-            self.on_accelerator_changed(fb_accel, fb_hm);
-            changed = true;
-        } else if low_cu_switch_t4 {
+        if low_cu_switch_t4 {
             self.on_accelerator_changed(ColabAccelerator::T4, false);
             changed = true;
         } else if low_cu_switch_cpu {
@@ -3517,6 +3623,129 @@ impl ColabPanel {
                         }
                     }
                 });
+
+                // Honest TPU + GGUF compatibility & capacity callout right below the hardware grid
+                if self.accelerator.is_tpu() {
+                    ui.add_space(7.0_f32);
+                    if self.selected_model_is_gguf() {
+                        let mut tpu_switch_l4 = false;
+                        let mut tpu_pick_safetensors = false;
+                        let tpu_fill = p.wash(p.amber);
+                        let tpu_resp = egui::Frame::new()
+                            .fill(tpu_fill)
+                            .stroke(Stroke::new(1.0_f32, p.border_for(p.amber)))
+                            .corner_radius(7)
+                            .inner_margin(egui::Margin {
+                                left: 13,
+                                right: 10,
+                                top: 7,
+                                bottom: 7,
+                            })
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                                    design::pill_tag(ui, "TPU + GGUF", p.amber, true, true);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(
+                                                "TPU + GGUF mismatch: Google Cloud TPUs only accelerate safetensors via vLLM-TPU — GGUF models fall back to slow CPU on TPU VMs. Also Google TPU capacity is limited (1–4 min cold-boot or 503).",
+                                            )
+                                            .size(11.0_f32)
+                                            .color(p.text),
+                                        )
+                                        .wrap(),
+                                    );
+                                    if ui
+                                        .add_enabled_ui(can_edit, |ui| {
+                                            theme::tinted_btn(ui, "Switch to L4 24GB", p.green)
+                                        })
+                                        .inner
+                                        .on_hover_text(
+                                            "Switch accelerator to NVIDIA L4 24GB for fast CUDA acceleration of GGUF models.",
+                                        )
+                                        .clicked()
+                                    {
+                                        tpu_switch_l4 = true;
+                                    }
+                                    if ui
+                                        .add_enabled_ui(can_edit, |ui| {
+                                            theme::tinted_btn(
+                                                ui,
+                                                "Pick TPU safetensors model",
+                                                p.purple,
+                                            )
+                                        })
+                                        .inner
+                                        .on_hover_text(
+                                            "Select a curated safetensors model accelerated natively via vLLM-TPU.",
+                                        )
+                                        .clicked()
+                                    {
+                                        tpu_pick_safetensors = true;
+                                    }
+                                });
+                            })
+                            .response;
+                        paint_left_accent_spine(ui, tpu_resp.rect, p.ink_on(p.amber, tpu_fill));
+                        if tpu_switch_l4 {
+                            self.on_accelerator_changed(ColabAccelerator::L4, false);
+                            changed = true;
+                        } else if tpu_pick_safetensors {
+                            if let Some(preset) = accelerators::default_preset_for_accelerator(
+                                self.accelerator,
+                                self.high_mem,
+                                ColabServingEngine::VllmTpu,
+                            )
+                            .or_else(|| {
+                                self.curated_presets
+                                    .iter()
+                                    .find(|pr| {
+                                        pr.hf_file.is_none()
+                                            && accelerators::preset_compatible_with_accelerator(
+                                                pr,
+                                                self.accelerator,
+                                            )
+                                    })
+                                    .cloned()
+                            }) {
+                                self.select_preset(&preset, true);
+                                changed = true;
+                            }
+                        }
+                    } else {
+                        let info_fill = p.wash(p.teal);
+                        let info_resp = egui::Frame::new()
+                            .fill(info_fill)
+                            .stroke(Stroke::new(1.0_f32, p.border_for(p.teal)))
+                            .corner_radius(7)
+                            .inner_margin(egui::Margin {
+                                left: 13,
+                                right: 10,
+                                top: 6,
+                                bottom: 6,
+                            })
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+                                    design::pill_tag(ui, "TPU NOTE", p.teal, true, false);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(
+                                                "Google Colab TPUs have limited capacity and 1–4 min cold-boots; if unavailable, Studio automatically tries TPU v5e-1 then falls back to GPU (L4/T4).",
+                                            )
+                                            .size(11.0_f32)
+                                            .color(p.muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                            })
+                            .response;
+                        paint_left_accent_spine(ui, info_resp.rect, p.ink_on(p.teal, info_fill));
+                    }
+                }
 
                 ui.add_space(8.0_f32);
                 let resolved_engine = self.resolved_engine();
@@ -5506,6 +5735,445 @@ fn paint_auto_stop_warning(
     enable_clicked
 }
 
+fn format_ctx_label(ctx_size: u32) -> String {
+    if ctx_size == 0 {
+        return "default ctx".to_owned();
+    }
+    if ctx_size >= 1024 && ctx_size % 1024 == 0 {
+        format!("{}K ctx", ctx_size / 1024)
+    } else if ctx_size >= 1000 && ctx_size % 1000 == 0 {
+        format!("{}K ctx", ctx_size / 1000)
+    } else if ctx_size >= 1024 {
+        format!("{:.1}K ctx", ctx_size as f64 / 1024.0)
+    } else {
+        format!("{ctx_size} ctx")
+    }
+}
+
+fn format_uptime(started_unix: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(started_unix);
+    let secs = now.saturating_sub(started_unix);
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3600;
+    let mins = (secs % 3600) / 60;
+    if days > 0 {
+        format!("{days}d {hours}h")
+    } else if hours > 0 {
+        format!("{hours}h {mins}m")
+    } else if mins > 0 {
+        format!("{mins}m")
+    } else {
+        format!("{secs}s")
+    }
+}
+
+struct RunningInstanceCard<'a> {
+    status: Option<&'a ColabServerStatus>,
+    live_state: Option<&'a ManagedColabState>,
+    usage_info: Option<&'a ColabUsageInfo>,
+    live_cu_rate: Option<(f64, bool)>,
+    endpoint_base: &'a str,
+    probing_bridge: bool,
+    busy_stopping: bool,
+    can_edit: bool,
+    selector_differs: bool,
+    auto_stop_on_exit: bool,
+}
+
+#[derive(Default)]
+struct RunningInstanceAction {
+    stop_vm: bool,
+    use_running: bool,
+    copied_model: bool,
+}
+
+fn paint_running_instance_card(
+    ui: &mut Ui,
+    card: RunningInstanceCard<'_>,
+    p: theme::Palette,
+    dark: bool,
+) -> RunningInstanceAction {
+    let RunningInstanceCard {
+        status,
+        live_state,
+        usage_info,
+        live_cu_rate,
+        endpoint_base,
+        probing_bridge,
+        busy_stopping,
+        can_edit,
+        selector_differs,
+        auto_stop_on_exit,
+    } = card;
+
+    let mut action = RunningInstanceAction::default();
+    let live_ms = status
+        .and_then(|st| st.managed_state.as_ref())
+        .or(live_state);
+    let healthy = status.is_some_and(|st| st.healthy);
+    let status_detail = status
+        .map(|st| st.detail.trim())
+        .filter(|d| !d.is_empty());
+    let detail_busy = status_detail.is_some_and(|d| d.to_ascii_lowercase().contains("busy"));
+
+    let (spine_tone, badge_label, status_note): (Color32, &str, Option<&str>) = if healthy {
+        if detail_busy {
+            (p.green, "LIVE · BUSY", status_detail)
+        } else {
+            (p.green, "LIVE", None)
+        }
+    } else if probing_bridge || status.is_none() {
+        (
+            p.teal,
+            "LIVE · CHECKING",
+            Some("Verifying loopback bridge health…"),
+        )
+    } else {
+        let note = status_detail.filter(|d| !d.to_ascii_lowercase().contains("not running"));
+        (
+            p.amber,
+            "LIVE · BUSY",
+            note.or(Some("Bridge process is active; server is busy or warming up.")),
+        )
+    };
+
+    let hw_short = live_ms.map(|ms| ms.accelerator.short_label(ms.high_mem));
+    let hw_title = if let Some(ms) = live_ms {
+        let short_hw = ms.accelerator.short_label(ms.high_mem);
+        match ms
+            .remote_gpu_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(short_hw))
+        {
+            Some(gpu) => format!("{gpu} · {short_hw}"),
+            None => short_hw.to_owned(),
+        }
+    } else {
+        "Colab Server".to_owned()
+    };
+
+    let vram_chip: Option<String> = live_ms.and_then(|ms| {
+        let unit = if ms.accelerator.is_tpu() { "HBM" } else { "VRAM" };
+        if let Some(obs) = ms.remote_vram_gb.filter(|v| v.is_finite() && *v > 0.5) {
+            Some(format!("{obs:.1} GB {unit}"))
+        } else if !ms.accelerator.is_cpu() {
+            let cap = ms.accelerator.accelerator_memory_gb(ms.high_mem);
+            (cap > 0.5).then(|| format!("{} GB {unit}", fmt_gb(cap)))
+        } else {
+            None
+        }
+    });
+
+    let fallback_req_short: Option<String> = live_ms.and_then(|ms| {
+        ms.requested_accelerator
+            .filter(|&ra| {
+                ra != ms.accelerator || ms.requested_high_mem.unwrap_or(false) != ms.high_mem
+            })
+            .map(|ra| {
+                ra.short_label(ms.requested_high_mem.unwrap_or(false))
+                    .to_owned()
+            })
+    });
+    let fallback_note: Option<&str> = live_ms
+        .and_then(|ms| ms.fallback_note.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let model_id: Option<&str> = status
+        .and_then(|st| st.active_model.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            live_ms
+                .map(|ms| ms.model_id.trim())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            status
+                .and_then(|st| st.served_models.first())
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+
+    let serving_line: Option<String> = live_ms.map(|ms| {
+        let eng = engine_chip_label(ms.engine);
+        let ctx_lbl = format_ctx_label(ms.ctx_size);
+        let slots = ms.parallel_slots.max(1);
+        let slots_lbl = if slots == 1 {
+            "1 parallel slot".to_owned()
+        } else {
+            format!("{slots} parallel slots")
+        };
+        format!("{eng} · {ctx_lbl} · {slots_lbl}")
+    });
+
+    let compute_line: Option<String> = {
+        let mut parts = Vec::new();
+        if let Some((rate, is_live)) = live_cu_rate.filter(|(r, _)| r.is_finite() && *r > 0.0) {
+            parts.push(format_cu_rate_label(rate, is_live));
+        }
+        let balance_opt = usage_info
+            .map(|u| u.balance_compute_units)
+            .or_else(|| live_ms.and_then(|ms| ms.cu_balance_snapshot))
+            .filter(|b| b.is_finite());
+        if let Some(bal) = balance_opt {
+            parts.push(format!("{bal:.1} CU left"));
+        }
+        if let Some(started) = live_ms
+            .map(|ms| ms.vm_started_unix.unwrap_or(ms.started_unix))
+            .filter(|&ts| ts > 0)
+        {
+            parts.push(format!("up {}", format_uptime(started)));
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    };
+
+    let bridge_line: String = if let Some(ms) = live_ms {
+        let ep = if ms.endpoint_base.trim().is_empty() {
+            endpoint_base
+        } else {
+            ms.endpoint_base.trim()
+        };
+        let sess = ms.colab_session_name.trim();
+        if sess.is_empty() {
+            format!("{ep} · {}", ms.bridge_kind.label())
+        } else {
+            format!("{ep} · session '{sess}' · {}", ms.bridge_kind.label())
+        }
+    } else {
+        let ep = status
+            .map(|st| st.endpoint_base.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(endpoint_base);
+        format!("{ep} · external bridge")
+    };
+
+    let can_stop = live_ms.is_some() || status.is_some_and(|st| st.managed);
+
+    let card_resp = egui::Frame::new()
+        .fill(p.panel)
+        .stroke(Stroke::new(1.0_f32, p.border_for(spine_tone)))
+        .corner_radius(9)
+        .inner_margin(egui::Margin {
+            left: 15,
+            right: 12,
+            top: 10,
+            bottom: 10,
+        })
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+
+            // Eyebrow caption + right-aligned quick actions
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+                ui.label(design::caption("CURRENT RUNNING INSTANCE", p.muted));
+                if probing_bridge && !busy_stopping {
+                    design::inline_calm_spinner(ui, 11.0_f32, spine_tone);
+                }
+                if !auto_stop_on_exit {
+                    design::pill_tag(ui, "AUTO-STOP OFF", p.amber, true, true).on_hover_text(
+                        "Colab VM stays running & burning Compute Units after Studio exits.",
+                    );
+                }
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                    if can_stop {
+                        let stop_lbl = if busy_stopping {
+                            "Stopping…"
+                        } else {
+                            "Stop VM"
+                        };
+                        if ui
+                            .add_enabled_ui(can_edit && !busy_stopping, |ui| {
+                                theme::tinted_btn(ui, stop_lbl, p.coral)
+                            })
+                            .inner
+                            .on_hover_text(
+                                "Terminate the local bridge and release the remote Google Colab VM to stop Compute Unit billing.",
+                            )
+                            .clicked()
+                        {
+                            action.stop_vm = true;
+                        }
+                    }
+                    if selector_differs {
+                        let use_lbl = match hw_short {
+                            Some(hw) => format!("Use running {hw}"),
+                            None => "Use running model".to_owned(),
+                        };
+                        if ui
+                            .add_enabled_ui(can_edit, |ui| {
+                                theme::tinted_btn(ui, &use_lbl, p.green)
+                            })
+                            .inner
+                            .on_hover_text(
+                                "Align the hardware and model selector below with this currently running Colab instance.",
+                            )
+                            .clicked()
+                        {
+                            action.use_running = true;
+                        }
+                    }
+                });
+            });
+
+            ui.add_space(5.0_f32);
+
+            // Header row: ● LIVE badge + bold hardware name + VRAM chip + optional FALLBACK pill
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                design::pill_tag(ui, badge_label, spine_tone, true, true);
+                ui.label(design::semibold(&hw_title, 13.5_f32).color(p.text));
+                if let Some(vram) = vram_chip.as_deref() {
+                    design::pill_tag(ui, vram, p.teal, true, false);
+                }
+                if let Some(req_short) = fallback_req_short.as_deref() {
+                    let fb_pill = design::pill_tag(
+                        ui,
+                        &format!("FALLBACK ← {req_short}"),
+                        p.amber,
+                        true,
+                        true,
+                    );
+                    if let Some(note) = fallback_note {
+                        fb_pill.on_hover_text(note);
+                    } else {
+                        fb_pill.on_hover_text(
+                            "Requested accelerator was unavailable; running on assigned fallback hardware.",
+                        );
+                    }
+                }
+            });
+
+            if let Some(note) = status_note {
+                ui.add_space(3.0_f32);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(note)
+                            .size(11.0_f32)
+                            .color(p.ink_on(spine_tone, p.panel)),
+                    )
+                    .wrap(),
+                );
+            }
+
+            ui.add_space(7.0_f32);
+            design::divider_h(ui);
+            ui.add_space(6.0_f32);
+
+            // Clean key-value detail rows
+            let key_w = 64.0_f32;
+            let paint_kv_row = |ui: &mut Ui, key: &str, value: &str, copy_btn: bool| -> bool {
+                let mut copied = false;
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 2.0_f32);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(key_w, 16.0_f32),
+                        egui::Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(design::semibold(key, 11.0_f32).color(p.muted));
+                        },
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 2.0_f32);
+                        let resp = ui.add(
+                            egui::Label::new(
+                                RichText::new(value)
+                                    .monospace()
+                                    .size(if copy_btn { 11.5_f32 } else { 11.0_f32 })
+                                    .color(p.text),
+                            )
+                            .wrap(),
+                        );
+                        if copy_btn {
+                            resp.on_hover_text(value);
+                            if theme::ghost_btn(ui, "Copy")
+                                .on_hover_text("Copy full model ID to clipboard")
+                                .clicked()
+                            {
+                                ui.ctx().copy_text(value.to_owned());
+                                copied = true;
+                            }
+                        }
+                    });
+                });
+                copied
+            };
+
+            if let Some(mid) = model_id {
+                if paint_kv_row(ui, "Model", mid, true) {
+                    action.copied_model = true;
+                }
+                ui.add_space(3.0_f32);
+            }
+            if let Some(serving) = serving_line.as_deref() {
+                let _ = paint_kv_row(ui, "Serving", serving, false);
+                ui.add_space(3.0_f32);
+            }
+            if let Some(compute) = compute_line.as_deref() {
+                let _ = paint_kv_row(ui, "Compute", compute, false);
+                ui.add_space(3.0_f32);
+            }
+            let _ = paint_kv_row(ui, "Bridge", &bridge_line, false);
+
+            // Optional fallback note callout cleanly underneath when present
+            if fallback_req_short.is_some() || fallback_note.is_some() {
+                ui.add_space(7.0_f32);
+                let fb_fill = p.wash(p.amber);
+                let body = match (fallback_req_short.as_deref(), fallback_note) {
+                    (Some(req), Some(note)) => {
+                        format!("Running on assigned {hw_title} (requested {req}). {note}")
+                    }
+                    (Some(req), None) => {
+                        format!("Requested {req} was unavailable; running on assigned {hw_title}.")
+                    }
+                    (None, Some(note)) => note.to_owned(),
+                    (None, None) => String::new(),
+                };
+                let fb_resp = egui::Frame::new()
+                    .fill(fb_fill)
+                    .stroke(Stroke::new(1.0_f32, p.border_for(p.amber)))
+                    .corner_radius(6)
+                    .inner_margin(egui::Margin {
+                        left: 11,
+                        right: 9,
+                        top: 6,
+                        bottom: 6,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(body)
+                                    .size(11.0_f32)
+                                    .color(p.ink_on(p.amber, fb_fill)),
+                            )
+                            .wrap(),
+                        );
+                    })
+                    .response;
+                paint_left_accent_spine(ui, fb_resp.rect, p.ink_on(p.amber, fb_fill));
+            }
+        })
+        .response;
+
+    design::specimen_card_chrome(
+        ui.painter(),
+        card_resp.rect,
+        9.0_f32,
+        Some(spine_tone),
+        p,
+        dark,
+    );
+    paint_left_accent_spine(ui, card_resp.rect, p.ink_on(spine_tone, p.panel));
+    action
+}
+
 struct SessionStatusStrip<'a> {
     status: Option<&'a ColabServerStatus>,
     live_state: Option<&'a ManagedColabState>,
@@ -5538,6 +6206,32 @@ fn paint_session_status_strip(
     } = strip;
     let mut stop_clicked = false;
     let mut fallback_pill: Option<(String, Option<String>)> = None;
+    let push_managed_parts = |ms: &ManagedColabState,
+                              parts: &mut Vec<String>,
+                              fallback_pill: &mut Option<(String, Option<String>)>| {
+        let active_short = ms.accelerator.short_label(ms.high_mem);
+        let hw_lbl = ms
+            .remote_gpu_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|gpu| {
+                if gpu.eq_ignore_ascii_case(active_short) {
+                    active_short.to_owned()
+                } else {
+                    format!("{active_short} · {gpu}")
+                }
+            })
+            .unwrap_or_else(|| active_short.to_owned());
+        parts.push(hw_lbl);
+        if let Some(req_acc) = ms.requested_accelerator.filter(|&ra| {
+            ra != ms.accelerator || ms.requested_high_mem.unwrap_or(false) != ms.high_mem
+        }) {
+            let req_short = req_acc.short_label(ms.requested_high_mem.unwrap_or(false));
+            *fallback_pill = Some((format!("FALLBACK ← {req_short}"), ms.fallback_note.clone()));
+        }
+        parts.push(ms.bridge_kind.label().to_owned());
+    };
     let (dot_tone, label, items): (Color32, &str, Vec<String>) = if busy_starting {
         (
             p.accent,
@@ -5549,33 +6243,7 @@ fn paint_session_status_strip(
             Some(st) if st.healthy => {
                 let mut parts = Vec::new();
                 if let Some(ms) = st.managed_state.as_ref().or(live_state) {
-                    let active_short = ms.accelerator.short_label(ms.high_mem);
-                    let hw_lbl = ms
-                        .remote_gpu_name
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(|gpu| {
-                            if gpu.eq_ignore_ascii_case(active_short) {
-                                active_short.to_owned()
-                            } else {
-                                format!("{active_short} · {gpu}")
-                            }
-                        })
-                        .unwrap_or_else(|| active_short.to_owned());
-                    parts.push(hw_lbl);
-                    if let Some(req_acc) = ms.requested_accelerator.filter(|&ra| {
-                        ra != ms.accelerator
-                            || ms.requested_high_mem.unwrap_or(false) != ms.high_mem
-                    }) {
-                        let req_short =
-                            req_acc.short_label(ms.requested_high_mem.unwrap_or(false));
-                        fallback_pill = Some((
-                            format!("FALLBACK ← {req_short}"),
-                            ms.fallback_note.clone(),
-                        ));
-                    }
-                    parts.push(ms.bridge_kind.label().to_owned());
+                    push_managed_parts(ms, &mut parts, &mut fallback_pill);
                 }
                 if let Some((rate, is_live)) =
                     live_cu_rate.filter(|(r, _)| r.is_finite() && *r > 0.0)
@@ -5591,7 +6259,62 @@ fn paint_session_status_strip(
                 {
                     parts.push(model.to_owned());
                 }
-                (p.green, "LIVE", parts)
+                let lbl = if st.detail.to_ascii_lowercase().contains("busy") {
+                    "LIVE · BUSY"
+                } else {
+                    "LIVE"
+                };
+                (p.green, lbl, parts)
+            }
+            Some(st) if live_state.is_some() => {
+                let mut parts = Vec::new();
+                if let Some(ms) = live_state {
+                    push_managed_parts(ms, &mut parts, &mut fallback_pill);
+                    if let Some((rate, is_live)) =
+                        live_cu_rate.filter(|(r, _)| r.is_finite() && *r > 0.0)
+                    {
+                        parts.push(format_cu_rate_label(rate, is_live));
+                    }
+                    parts.push(if ms.endpoint_base.trim().is_empty() {
+                        endpoint_base.to_owned()
+                    } else {
+                        ms.endpoint_base.clone()
+                    });
+                    if !ms.model_id.trim().is_empty() {
+                        parts.push(ms.model_id.clone());
+                    }
+                }
+                let trimmed_detail = st.detail.trim();
+                if !trimmed_detail.is_empty()
+                    && !trimmed_detail.to_ascii_lowercase().contains("not running")
+                {
+                    parts.push(trimmed_detail.to_owned());
+                }
+                if probing_bridge {
+                    (p.teal, "LIVE (probing…)", parts)
+                } else {
+                    (p.amber, "LIVE · BUSY", parts)
+                }
+            }
+            None if live_state.is_some() => {
+                let mut parts = Vec::new();
+                if let Some(ms) = live_state {
+                    push_managed_parts(ms, &mut parts, &mut fallback_pill);
+                    if let Some((rate, is_live)) =
+                        live_cu_rate.filter(|(r, _)| r.is_finite() && *r > 0.0)
+                    {
+                        parts.push(format_cu_rate_label(rate, is_live));
+                    }
+                    parts.push(if ms.endpoint_base.trim().is_empty() {
+                        endpoint_base.to_owned()
+                    } else {
+                        ms.endpoint_base.clone()
+                    });
+                    if !ms.model_id.trim().is_empty() {
+                        parts.push(ms.model_id.clone());
+                    }
+                }
+                (p.teal, "LIVE (probing…)", parts)
             }
             Some(st) => {
                 let mut parts = vec![endpoint_base.to_owned()];

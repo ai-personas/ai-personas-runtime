@@ -509,6 +509,11 @@ impl Form {
         None
     }
 
+    fn colab_probing(&self) -> bool {
+        (!self.colab.is_live_bridge_ready() && self.colab.is_probing())
+            || (self.colab_active && self.key_file_rx.is_some())
+    }
+
     fn build_connect_colab_command(&self, auto_start: bool) -> Command {
         let endpoint_trimmed = self.colab.endpoint_base();
         let (gpu, tpu) = match self.colab.accelerator().cli_flag_pair() {
@@ -1004,8 +1009,7 @@ impl Form {
             Some(Choice::Colab) => {
                 if self.colab.is_starting()
                     || self.colab.is_stopping()
-                    || self.colab.is_probing()
-                    || (self.colab_active && self.key_file_rx.is_some())
+                    || self.colab_probing()
                     || self.colab.action_required_summary().is_some()
                     || self.colab.has_error()
                     || self.colab.selected_model_id().is_empty()
@@ -1018,7 +1022,8 @@ impl Form {
                 {
                     return None;
                 }
-                if !self.colab.is_selected_running() {
+                let will_auto_start = !self.colab.is_selected_running();
+                if will_auto_start {
                     self.local_error = None;
                     self.pending_apply_after_colab = true;
                     self.colab.trigger_start(ctx);
@@ -1323,8 +1328,7 @@ impl Form {
                 )
                 .is_ok();
                 let has_model = !self.colab.selected_model_id().is_empty();
-                let probing = self.colab.is_probing()
-                    || (self.colab_active && self.key_file_rx.is_some());
+                let probing = self.colab_probing();
                 if probing && !self.colab.is_starting() && !self.colab.is_stopping() {
                     ui.add_space(6.0_f32);
                     ui.horizontal_wrapped(|ui| {
@@ -1339,24 +1343,38 @@ impl Form {
                         );
                     });
                 }
-                let auth_ok = self.colab.is_selected_running() || self.colab.is_signed_in();
-                let will_auto_start = !self.colab.is_selected_running();
+                let running_matches = self.colab.is_selected_running();
+                let running_differs =
+                    !running_matches && self.colab.running_differs_from_selection();
+                let running_hw = self
+                    .colab
+                    .running_instance_label()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                let target_hw = self
+                    .colab
+                    .accelerator()
+                    .short_label(self.colab.high_mem());
+                let auth_ok = running_matches || self.colab.is_signed_in();
                 colab_action_required = self.colab.action_required_summary();
                 let action_needed = colab_action_required.is_some() || self.colab.has_error();
-                primary_label = Some(
-                    if self.colab.is_starting() {
-                        "Provisioning Colab…"
-                    } else if self.colab.is_stopping() {
-                        "Stopping Colab…"
-                    } else if probing {
-                        "Checking Colab…"
-                    } else if will_auto_start {
-                        "Start & Use Google Colab"
+                primary_label = Some(if self.colab.is_starting() {
+                    "Provisioning Colab…".to_owned()
+                } else if self.colab.is_stopping() {
+                    "Stopping Colab…".to_owned()
+                } else if probing {
+                    "Checking Colab…".to_owned()
+                } else if running_matches {
+                    if let Some(hw) = running_hw.as_deref() {
+                        format!("Save & Use Running {hw}")
                     } else {
-                        "Save & Use Google Colab"
+                        "Save & Use Google Colab".to_owned()
                     }
-                    .to_owned(),
-                );
+                } else if running_differs {
+                    format!("Switch to {target_hw} & Start")
+                } else {
+                    "Start & Use Google Colab".to_owned()
+                });
                 primary_enabled = ready
                     && !probing
                     && has_model
@@ -1365,10 +1383,13 @@ impl Form {
                     && !action_needed
                     && !self.colab.is_starting()
                     && !self.colab.is_stopping();
-                let (cu_rate, cu_live) = self
-                    .colab
-                    .active_cu_rate()
-                    .unwrap_or_else(|| self.colab.selected_cu_rate());
+                let (cu_rate, cu_live) = if running_matches {
+                    self.colab
+                        .active_cu_rate()
+                        .unwrap_or_else(|| self.colab.selected_cu_rate())
+                } else {
+                    self.colab.selected_cu_rate()
+                };
                 let cu_rate_desc = if cu_rate.is_finite() && cu_rate > 0.0 {
                     Some(if cu_live {
                         format!("{cu_rate:.2} CU/hr live")
@@ -1378,21 +1399,43 @@ impl Form {
                 } else {
                     None
                 };
-                let mut hover = if will_auto_start {
-                    match cu_rate_desc.as_deref() {
-                        Some(rate) => format!(
-                            "Provision the selected Google Colab GPU/TPU runtime ({rate}), boot the inference server over a loopback bridge, and connect this workspace."
+                let mut hover = if running_matches {
+                    match (running_hw.as_deref(), cu_rate_desc.as_deref()) {
+                        (Some(hw), Some(rate)) => format!(
+                            "Save this workspace onto the already-running Google Colab {hw} instance ({rate}) with zero downtime — no restart or re-provisioning."
                         ),
-                        None => "Provision the selected Google Colab GPU/TPU runtime, boot the inference server over a loopback bridge, and connect this workspace."
+                        (Some(hw), None) => format!(
+                            "Save this workspace onto the already-running Google Colab {hw} instance with zero downtime — no restart or re-provisioning."
+                        ),
+                        (None, Some(rate)) => format!(
+                            "Save this workspace onto the already-running Google Colab instance ({rate}) with zero downtime — no restart or re-provisioning."
+                        ),
+                        (None, None) => "Save this workspace onto the already-running Google Colab instance with zero downtime — no restart or re-provisioning."
                             .to_owned(),
+                    }
+                } else if running_differs {
+                    match (running_hw.as_deref(), cu_rate_desc.as_deref()) {
+                        (Some(active_hw), Some(rate)) => format!(
+                            "Replace the running {active_hw} session by starting a new Google Colab {target_hw} VM ({rate}) with the selected model, then connect this workspace."
+                        ),
+                        (Some(active_hw), None) => format!(
+                            "Replace the running {active_hw} session by starting a new Google Colab {target_hw} VM with the selected model, then connect this workspace."
+                        ),
+                        (None, Some(rate)) => format!(
+                            "Switch from the running Colab instance to a new Google Colab {target_hw} VM ({rate}) with the selected model, then connect this workspace."
+                        ),
+                        (None, None) => format!(
+                            "Switch from the running Colab instance to a new Google Colab {target_hw} VM with the selected model, then connect this workspace."
+                        ),
                     }
                 } else {
                     match cu_rate_desc.as_deref() {
                         Some(rate) => format!(
-                            "Save this Google Colab CLI endpoint, accelerator ({rate}), and model selection for this workspace."
+                            "Start a new Google Colab {target_hw} VM ({rate}), boot the inference server over a loopback bridge, and connect this workspace."
                         ),
-                        None => "Save this Google Colab CLI endpoint, accelerator, and model selection for this workspace."
-                            .to_owned(),
+                        None => format!(
+                            "Start a new Google Colab {target_hw} VM, boot the inference server over a loopback bridge, and connect this workspace."
+                        ),
                     }
                 };
                 if let Some(fb) = self.colab.active_fallback_summary() {
@@ -1426,6 +1469,11 @@ impl Form {
                     Some(action.clone())
                 } else if self.colab.has_error() {
                     Some("Resolve the Google Colab error above before connecting.".to_owned())
+                } else if !auth_ok && self.colab.is_probing() {
+                    Some(
+                        "Checking Google Colab CLI authentication before starting a new runtime…"
+                            .to_owned(),
+                    )
                 } else if !auth_ok {
                     Some(
                         "Complete Google Colab setup above before provisioning or connecting a Colab runtime."

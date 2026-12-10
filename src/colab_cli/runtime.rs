@@ -3473,6 +3473,131 @@ fn request_for_fallback(
     adapted
 }
 
+fn fallback_accel_display_name(accel: ColabAccelerator, high_mem: bool) -> &'static str {
+    match accel {
+        ColabAccelerator::TpuV6e1 => "TPU v6e-1",
+        ColabAccelerator::TpuV5e1 => "TPU v5e-1",
+        _ => accel.short_label(high_mem),
+    }
+}
+
+fn format_accel_fallback_note(
+    requested: ColabAccelerator,
+    req_hm: bool,
+    actual: ColabAccelerator,
+    actual_hm: bool,
+    primary_timed_out: bool,
+    attached_existing: bool,
+) -> String {
+    let req_label = fallback_accel_display_name(requested, req_hm);
+    let actual_label = actual.short_label(actual_hm);
+    let reason = if primary_timed_out {
+        if requested.is_tpu() {
+            "timed out on Google Colab (capacity/cold-boot)"
+        } else {
+            "timed out on Google Colab (capacity)"
+        }
+    } else if requested.is_tpu() {
+        "unavailable on Google Colab (capacity/cold-boot)"
+    } else {
+        "unavailable on Google Colab (capacity)"
+    };
+    let action = if attached_existing {
+        "attached to active"
+    } else {
+        "fell back to"
+    };
+    format!("{req_label} {reason} · {action} {actual_label}")
+}
+
+async fn sleep_cancellable(
+    duration: Duration,
+    cancel: &AtomicBool,
+    action: &str,
+) -> Result<(), String> {
+    check_cancelled(cancel, action)?;
+    let sleep_fut = tokio::time::sleep(duration);
+    tokio::pin!(sleep_fut);
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            biased;
+            () = &mut sleep_fut => {
+                check_cancelled(cancel, action)?;
+                return Ok(());
+            }
+            _ = tick.tick() => {
+                check_cancelled(cancel, action)?;
+            }
+        }
+    }
+}
+
+async fn find_or_adopt_timed_out_assignment(
+    bin_str: &str,
+    auth_mode: ColabAuthMode,
+    config_path: &Path,
+    session_name: &str,
+    target: (ColabAccelerator, bool),
+    cancel: &Arc<AtomicBool>,
+) -> Result<Option<String>, String> {
+    let (accelerator, high_mem) = target;
+    let bin_chk = bin_str.to_owned();
+    let cfg_chk = config_path.to_path_buf();
+    let post_sessions = run_blocking_cancellable(
+        cancel,
+        "checking for completed Colab assignment after timeout",
+        move || {
+            Ok(cli_bridge::list_sessions(
+                Some(bin_chk.as_str()),
+                auth_mode,
+                Some(&cfg_chk),
+            )
+            .unwrap_or_default())
+        },
+    )
+    .await?;
+
+    if let Some(entry) = post_sessions
+        .iter()
+        .find(|s| s.name == session_name && session_matches_request(s, accelerator, high_mem, false))
+    {
+        return Ok(Some(entry.endpoint.clone()));
+    }
+    if let Some(orphan) = post_sessions.iter().find(|s| {
+        s.is_orphan
+            && !s.endpoint.trim().is_empty()
+            && session_matches_request(s, accelerator, high_mem, true)
+    }) {
+        let bin_ad = bin_str.to_owned();
+        let cfg_ad = config_path.to_path_buf();
+        let sess_ad = session_name.to_owned();
+        let ep_ad = orphan.endpoint.clone();
+        match run_cancellable_blocking_task(
+            cancel,
+            "adopting timed-out Colab assignment",
+            move |cancel_flag| {
+                Ok(cli_bridge::adopt_orphan_session(
+                    Some(bin_ad.as_str()),
+                    auth_mode,
+                    &cfg_ad,
+                    &sess_ad,
+                    &ep_ad,
+                    Some(&cancel_flag),
+                ))
+            },
+        )
+        .await
+        {
+            Ok(Ok(ep)) => return Ok(Some(ep)),
+            Ok(Err(_)) => check_cancelled(cancel, "adopting timed-out Colab assignment")?,
+            Err(cancel_err) => return Err(cancel_err),
+        }
+    }
+    Ok(None)
+}
+
 fn parse_remote_probe_alive(stdout: &str) -> Option<u32> {
     for line in stdout.lines().rev() {
         let trimmed = line.trim();
@@ -3860,9 +3985,14 @@ where
                 None,
             );
 
+            let launch_is_gguf = launch
+                .hf_file
+                .as_deref()
+                .is_some_and(|f| f.to_ascii_lowercase().ends_with(".gguf"))
+                || launch.model_id.to_ascii_lowercase().contains("gguf");
             let viable_fallbacks: Vec<(ColabAccelerator, bool)> = req
                 .accelerator
-                .fallback_candidates(high_mem)
+                .fallback_candidates_for_model(high_mem, launch_is_gguf)
                 .into_iter()
                 .filter(|&(cand_accel, cand_hm)| candidate_fits_launch(cand_accel, cand_hm, &launch))
                 .take(4)
@@ -3874,11 +4004,7 @@ where
             let primary_budget = cli_bridge::ColabAssignBudget {
                 accelerator: req.accelerator,
                 high_mem,
-                req_timeout_secs: if viable_fallbacks.is_empty() {
-                    None
-                } else {
-                    Some(if req.accelerator.is_tpu() { 75 } else { 60 })
-                },
+                req_timeout_secs: None,
                 assign_retries: if viable_fallbacks.is_empty() {
                     None
                 } else {
@@ -3912,53 +4038,60 @@ where
                     // server-side right after our HTTP client timed out. Check before
                     // falling back so we never orphan a billable runtime.
                     let err_low = primary_err.to_ascii_lowercase();
-                    if err_low.contains("timed out") || err_low.contains("readtimeout") {
-                        let bin_chk = bin_str.clone();
-                        let cfg_chk = config_path.clone();
-                        let post_sessions = run_blocking_cancellable(
+                    let primary_timed_out =
+                        err_low.contains("timed out") || err_low.contains("readtimeout");
+                    if primary_timed_out {
+                        provisioned_out = find_or_adopt_timed_out_assignment(
+                            &bin_str,
+                            auth_mode,
+                            &config_path,
+                            &session_name,
+                            (req.accelerator, high_mem),
                             &cancel,
-                            "checking for completed Colab assignment after timeout",
-                            move || {
-                                Ok(cli_bridge::list_sessions(
-                                    Some(bin_chk.as_str()),
-                                    auth_mode,
-                                    Some(&cfg_chk),
-                                )
-                                .unwrap_or_default())
-                            },
                         )
                         .await?;
-                        if let Some(entry) = post_sessions.iter().find(|s| {
-                            s.name == session_name
-                                && session_matches_request(s, req.accelerator, high_mem, false)
-                        }) {
-                            provisioned_out = Some(entry.endpoint.clone());
-                        } else if let Some(orphan) = post_sessions.iter().find(|s| {
-                            s.is_orphan
-                                && !s.endpoint.trim().is_empty()
-                                && session_matches_request(s, req.accelerator, high_mem, true)
-                        }) {
-                            let bin_ad = bin_str.clone();
-                            let cfg_ad = config_path.clone();
-                            let sess_ad = session_name.clone();
-                            let ep_ad = orphan.endpoint.clone();
-                            if let Ok(Ok(ep)) = run_cancellable_blocking_task(
+
+                        // Google Cloud TPUs frequently finish provisioning asynchronously
+                        // moments after the client assign HTTP call times out; sleep briefly
+                        // and re-check before moving to fallbacks so we adopt the TPU instead
+                        // of leaking a billable assignment.
+                        if provisioned_out.is_none() && req.accelerator.is_tpu() {
+                            emit_progress(
+                                &mut on_progress,
+                                "session",
+                                format!(
+                                    "Checking Google Colab for late {} assignment before fallback…",
+                                    fallback_accel_display_name(req.accelerator, high_mem)
+                                ),
+                                Some(0.255),
+                                None,
+                            );
+                            sleep_cancellable(
+                                Duration::from_secs(4),
                                 &cancel,
-                                "adopting timed-out Colab assignment",
-                                move |cancel_flag| {
-                                    Ok(cli_bridge::adopt_orphan_session(
-                                        Some(bin_ad.as_str()),
-                                        auth_mode,
-                                        &cfg_ad,
-                                        &sess_ad,
-                                        &ep_ad,
-                                        Some(&cancel_flag),
-                                    ))
-                                },
+                                "waiting for late Colab TPU assignment",
                             )
-                            .await
-                            {
-                                provisioned_out = Some(ep);
+                            .await?;
+                            provisioned_out = find_or_adopt_timed_out_assignment(
+                                &bin_str,
+                                auth_mode,
+                                &config_path,
+                                &session_name,
+                                (req.accelerator, high_mem),
+                                &cancel,
+                            )
+                            .await?;
+                            if let Some(ref late_ep) = provisioned_out {
+                                emit_progress(
+                                    &mut on_progress,
+                                    "session",
+                                    format!(
+                                        "Adopted late Google Colab {} assignment '{late_ep}'.",
+                                        fallback_accel_display_name(req.accelerator, high_mem)
+                                    ),
+                                    Some(0.32),
+                                    None,
+                                );
                             }
                         }
                     }
@@ -4007,10 +4140,13 @@ where
                                     {
                                         actual_accel = cand_accel;
                                         actual_high_mem = cand_hm;
-                                        accel_fallback_note = Some(format!(
-                                            "{} assign timed out / lacked capacity; attached to active fallback {}",
-                                            req.accelerator.short_label(high_mem),
-                                            cand_accel.short_label(cand_hm)
+                                        accel_fallback_note = Some(format_accel_fallback_note(
+                                            req.accelerator,
+                                            high_mem,
+                                            cand_accel,
+                                            cand_hm,
+                                            primary_timed_out,
+                                            true,
                                         ));
                                         provisioned_out = Some(ep);
                                         break;
@@ -4066,10 +4202,13 @@ where
                                         Ok(out) => {
                                             actual_accel = cand_accel;
                                             actual_high_mem = cand_hm;
-                                            accel_fallback_note = Some(format!(
-                                                "{} assign unavailable/timed out; fell back to {}",
-                                                req.accelerator.short_label(high_mem),
-                                                cand_accel.short_label(cand_hm)
+                                            accel_fallback_note = Some(format_accel_fallback_note(
+                                                req.accelerator,
+                                                high_mem,
+                                                cand_accel,
+                                                cand_hm,
+                                                primary_timed_out,
+                                                false,
                                             ));
                                             provisioned_out = Some(out);
                                             break;

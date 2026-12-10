@@ -251,9 +251,25 @@ pub(crate) struct Stage {
     pub palette: palette::State,
     pub timeline: timeline::State,
     pub stream: stream::StreamMonitorState,
+    live_route_checked: Option<std::time::Instant>,
+    live_colab_state: Option<ai_personas::colab_cli::runtime::ManagedColabState>,
+    live_local_state: Option<ai_personas::local_llm::ManagedServerState>,
 }
 
 impl Stage {
+    /// Refresh the local managed-runtime liveness cache at most once every 2 seconds.
+    /// Reads only local state JSON + `/proc/<pid>` (<0.2ms, zero network I/O, zero idle repaint).
+    fn refresh_live_route_cache(&mut self) {
+        if self
+            .live_route_checked
+            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(2))
+        {
+            self.live_colab_state = ai_personas::colab_cli::runtime::load_live_colab_state();
+            self.live_local_state = ai_personas::local_llm::load_live_server_state();
+            self.live_route_checked = Some(std::time::Instant::now());
+        }
+    }
+
     /// Auto-compact the bottom dock to `Ticker` (34px) when the in-place Visual Delta
     /// Stage expands (`false -> true`), and restore the prior dock size when collapsing
     /// (`true -> false`) unless the operator manually expanded the dock in the meantime.
@@ -772,6 +788,26 @@ impl App {
         let active_tool = self.tool;
         let can_start_run = self.can_start_run();
         let has_open_work = ready && self.stage.model.works.iter().any(|w| w.is_open());
+        let starting_colab = matches!(
+            &self.dialog,
+            Some(Dialog::Settings(form)) if form.is_starting_colab()
+        );
+        let stopping_colab = matches!(
+            &self.dialog,
+            Some(Dialog::Settings(form)) if form.is_stopping_colab()
+        );
+        let featured_route_is_colab = ready
+            .then(|| self.stage.model.workspace_route_label.as_deref())
+            .flatten()
+            .filter(|r| is_featured_route(r))
+            .map(is_colab_route);
+        if let Some(route_is_colab) = featured_route_is_colab {
+            if route_is_colab && (starting_colab || stopping_colab) {
+                self.stage.live_route_checked = None;
+            } else {
+                self.stage.refresh_live_route_cache();
+            }
+        }
         let ws_name = workspace_name(&self.root);
         let shortcut = ctx.format_shortcut(&palette::SHORTCUT);
         let find_shortcut = if cfg!(target_os = "macos") {
@@ -928,14 +964,29 @@ impl App {
                                     actions,
                                 );
 
-                                // Glowing Local LLM / Google Colab route pill (hidden gracefully when tight).
+                                // Dynamic Local LLM / Google Colab current-instance pill (hidden gracefully when tight).
                                 if viewport_w >= 1060.0_f32 && ui.available_width() >= 96.0_f32 {
                                     if let Some(route) = model
                                         .workspace_route_label
                                         .as_deref()
                                         .filter(|r| is_featured_route(r))
                                     {
-                                        if paint_route_pill(ui, route, model, p, dark) {
+                                        let route_state = RoutePillState {
+                                            live_colab: self.stage.live_colab_state.as_ref(),
+                                            live_local: self.stage.live_local_state.as_ref(),
+                                            colab_live: self.llm_tracker.colab_live.as_ref(),
+                                            starting_colab,
+                                            stopping_colab,
+                                            viewport_w,
+                                        };
+                                        if paint_route_pill(
+                                            ui,
+                                            route,
+                                            model,
+                                            &route_state,
+                                            p,
+                                            dark,
+                                        ) {
                                             actions.push(Action::Settings);
                                         }
                                     }
@@ -3511,20 +3562,351 @@ fn paint_live_status_beacon(
     resp.clicked()
 }
 
-/// Glowing `● Local LLM` (green) or `● Google Colab` (blue) route pill when the workspace targets
-/// a local LLM or Google Colab CLI endpoint.
+struct RoutePillState<'a> {
+    live_colab: Option<&'a ai_personas::colab_cli::runtime::ManagedColabState>,
+    live_local: Option<&'a ai_personas::local_llm::ManagedServerState>,
+    colab_live: Option<&'a crate::desktop::llm_tracker::ColabLiveSnapshot>,
+    starting_colab: bool,
+    stopping_colab: bool,
+    viewport_w: f32,
+}
+
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &s[prefix.len()..])
+}
+
+fn strip_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    let split = s.len().checked_sub(suffix.len())?;
+    s.get(split..)
+        .filter(|tail| tail.eq_ignore_ascii_case(suffix))
+        .map(|_| &s[..split])
+}
+
+fn short_model_badge(model_id: &str) -> String {
+    let mut s = model_id.trim();
+    if s.is_empty() {
+        return "Model".to_owned();
+    }
+    for prefix in [
+        "https://huggingface.co/",
+        "http://huggingface.co/",
+        "hf.co/",
+        "hf/",
+        "hf:",
+    ] {
+        if let Some(rest) = strip_prefix_ci(s, prefix) {
+            s = rest.trim_start_matches('/');
+            break;
+        }
+    }
+    if let Some((_, tail)) = s.rsplit_once('/') {
+        if !tail.is_empty() {
+            s = tail;
+        }
+    }
+    if let Some((head, _)) = s.split_once(':') {
+        if !head.is_empty() {
+            s = head;
+        }
+    }
+    loop {
+        let next = strip_suffix_ci(s, ".gguf")
+            .or_else(|| strip_suffix_ci(s, "-gguf"))
+            .or_else(|| strip_suffix_ci(s, "_gguf"));
+        match next {
+            Some(trimmed) if !trimmed.is_empty() => s = trimmed,
+            _ => break,
+        }
+    }
+    if s.chars().count() > 18 {
+        for suffix in ["-instruct", "_instruct", "-chat", "_chat"] {
+            if let Some(trimmed) = strip_suffix_ci(s, suffix) {
+                if !trimmed.is_empty() {
+                    s = trimmed;
+                    break;
+                }
+            }
+        }
+    }
+    if s.chars().count() > 18 {
+        let mut out: String = s.chars().take(15).collect();
+        while out.ends_with(['-', '_', '.', ' ']) {
+            out.pop();
+        }
+        out.push('…');
+        out
+    } else {
+        s.to_owned()
+    }
+}
+
+fn format_compact_uptime(started_unix: u64) -> Option<String> {
+    if started_unix == 0 {
+        return None;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    let elapsed = now.saturating_sub(started_unix);
+    if elapsed < 60 {
+        Some("<1m".to_owned())
+    } else if elapsed < 3600 {
+        Some(format!("{}m", elapsed / 60))
+    } else if elapsed < 86_400 {
+        let h = elapsed / 3600;
+        let m = (elapsed % 3600) / 60;
+        if m == 0 {
+            Some(format!("{h}h"))
+        } else {
+            Some(format!("{h}h {m}m"))
+        }
+    } else {
+        let d = elapsed / 86_400;
+        let h = (elapsed % 86_400) / 3600;
+        if h == 0 {
+            Some(format!("{d}d"))
+        } else {
+            Some(format!("{d}d {h}h"))
+        }
+    }
+}
+
+fn format_ctx_size(ctx_size: u32) -> Option<String> {
+    if ctx_size == 0 {
+        None
+    } else if ctx_size >= 1024 {
+        if ctx_size % 1024 == 0 {
+            Some(format!("{}K ctx", ctx_size / 1024))
+        } else {
+            Some(format!("{:.1}K ctx", f64::from(ctx_size) / 1024.0_f64))
+        }
+    } else {
+        Some(format!("{ctx_size} ctx"))
+    }
+}
+
+fn configured_route_model(model: &StageModel, route: &str) -> Option<String> {
+    let mut models: Vec<&str> = model
+        .personas
+        .iter()
+        .filter(|pr| {
+            pr.provider_route == route
+                || (is_colab_route(route) && is_colab_route(&pr.provider_route))
+        })
+        .map(|pr| pr.model.trim())
+        .filter(|m| !m.is_empty())
+        .collect();
+    models.sort_unstable();
+    models.dedup();
+    match models.as_slice() {
+        [only] => Some((*only).to_owned()),
+        [first, rest @ ..] => Some(format!("{first} (+{})", rest.len())),
+        [] => None,
+    }
+}
+
+fn build_colab_live_tooltip(
+    ms: &ai_personas::colab_cli::runtime::ManagedColabState,
+    colab_live: Option<&crate::desktop::llm_tracker::ColabLiveSnapshot>,
+) -> String {
+    let mut tip = String::from("Google Colab · LIVE");
+    if let Some(req_acc) = ms.requested_accelerator {
+        let req_hm = ms.requested_high_mem.unwrap_or(ms.high_mem);
+        if req_acc != ms.accelerator || (req_acc.supports_high_mem() && req_hm != ms.high_mem) {
+            tip.push_str(&format!(" (Fallback ← {})", req_acc.short_label(req_hm)));
+        }
+    }
+
+    let short = ms.accelerator.short_label(ms.high_mem);
+    let gpu_name = ms
+        .remote_gpu_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let vram = ms.remote_vram_gb.filter(|v| v.is_finite() && *v > 0.0_f64);
+    match (gpu_name, vram) {
+        (Some(name), Some(v)) => {
+            tip.push_str(&format!("\nInstance: {short} ({name} · {v:.1} GB VRAM)"));
+        }
+        (Some(name), None) => {
+            tip.push_str(&format!("\nInstance: {short} ({name})"));
+        }
+        (None, Some(v)) => {
+            tip.push_str(&format!("\nInstance: {short} ({v:.1} GB VRAM)"));
+        }
+        (None, None) => {
+            tip.push_str(&format!(
+                "\nInstance: {}",
+                ms.accelerator.display_label(ms.high_mem)
+            ));
+        }
+    }
+
+    let model_name = if !ms.model_id.trim().is_empty() {
+        ms.model_id.trim()
+    } else {
+        ms.hf_repo.trim()
+    };
+    if !model_name.is_empty() {
+        tip.push_str(&format!("\nModel: {model_name}"));
+    }
+
+    let engine_label = match ms.engine {
+        ai_personas::colab_cli::ColabServingEngine::Auto => "Auto",
+        ai_personas::colab_cli::ColabServingEngine::LlamaServer => "llama-server",
+        ai_personas::colab_cli::ColabServingEngine::Vllm => "vLLM",
+        ai_personas::colab_cli::ColabServingEngine::VllmTpu => "vLLM-TPU",
+        ai_personas::colab_cli::ColabServingEngine::Ollama => "Ollama",
+    };
+    let mut serving_parts = vec![engine_label.to_owned()];
+    if let Some(ctx_str) = format_ctx_size(ms.ctx_size) {
+        serving_parts.push(ctx_str);
+    }
+    let slots = ms.parallel_slots.max(1);
+    let slot_word = if slots == 1 { "slot" } else { "slots" };
+    serving_parts.push(format!("{slots} parallel {slot_word}"));
+    tip.push_str(&format!("\nServing: {}", serving_parts.join(" · ")));
+
+    let live_snap = colab_live.filter(|s| s.connected);
+    let cu_rate = live_snap
+        .and_then(|s| s.consumption_rate_hourly)
+        .filter(|r| r.is_finite() && *r > 0.0_f64)
+        .map(|r| format!("{r:.2} CU/hr"))
+        .or_else(|| {
+            ms.cu_rate_hourly
+                .filter(|r| r.is_finite() && *r > 0.0_f64)
+                .map(|r| {
+                    if ms.cu_rate_is_live {
+                        format!("{r:.2} CU/hr")
+                    } else {
+                        format!("~{r:.2} CU/hr")
+                    }
+                })
+        })
+        .unwrap_or_else(|| {
+            format!(
+                "~{:.2} CU/hr",
+                ms.accelerator.ref_cu_per_hour(ms.high_mem)
+            )
+        });
+    let mut compute_parts = vec![cu_rate];
+    if let Some(bal) = live_snap
+        .and_then(|s| s.balance_compute_units)
+        .or(ms.cu_balance_snapshot)
+        .filter(|b| b.is_finite())
+    {
+        compute_parts.push(format!("{bal:.1} CU left"));
+    }
+    let started = ms.vm_started_unix.filter(|&t| t > 0).unwrap_or(ms.started_unix);
+    if let Some(up) = format_compact_uptime(started) {
+        compute_parts.push(format!("up {up}"));
+    }
+    tip.push_str(&format!("\nCompute: {}", compute_parts.join(" · ")));
+
+    let bridge_label = match ms.bridge_kind {
+        ai_personas::colab_cli::ColabBridgeKind::SshTunnel => "SSH tunnel",
+        ai_personas::colab_cli::ColabBridgeKind::KernelProxy => "Kernel proxy",
+    };
+    let session = ms.colab_session_name.trim();
+    if session.is_empty() {
+        tip.push_str(&format!("\nBridge: {} ({bridge_label})", ms.endpoint_base));
+    } else {
+        tip.push_str(&format!(
+            "\nBridge: {} ({bridge_label}, session '{session}')",
+            ms.endpoint_base
+        ));
+    }
+
+    if let Some(note) = ms
+        .fallback_note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        tip.push_str(&format!("\nNote: {note}"));
+    }
+
+    tip.push_str("\nClick to inspect running instance, switch model, or stop VM");
+    tip
+}
+
+fn build_local_live_tooltip(ls: &ai_personas::local_llm::ManagedServerState) -> String {
+    let mut tip = String::from("Local LLM · LIVE");
+    let accel = ls.accelerator.trim();
+    if !accel.is_empty() {
+        tip.push_str(&format!("\nAccelerator: {accel}"));
+    }
+    let model_name = if !ls.model_id.trim().is_empty() {
+        ls.model_id.trim()
+    } else {
+        ls.hf_repo.trim()
+    };
+    if !model_name.is_empty() {
+        tip.push_str(&format!("\nModel: {model_name}"));
+    }
+    let mut serving_parts = vec!["llama-server".to_owned()];
+    if let Some(ctx_str) = format_ctx_size(ls.ctx_size) {
+        serving_parts.push(ctx_str);
+    }
+    let slots = ls.parallel_slots.max(1);
+    let slot_word = if slots == 1 { "slot" } else { "slots" };
+    serving_parts.push(format!("{slots} parallel {slot_word}"));
+    if let Some(up) = format_compact_uptime(ls.started_unix) {
+        serving_parts.push(format!("up {up}"));
+    }
+    tip.push_str(&format!("\nServing: {}", serving_parts.join(" · ")));
+    let endpoint = ls.endpoint_base.trim();
+    if !endpoint.is_empty() {
+        tip.push_str(&format!("\nEndpoint: {endpoint}"));
+    }
+    tip.push_str("\nClick to inspect running server, switch model, or stop");
+    tip
+}
+
+/// Dynamic current-instance pill for Google Colab and Local LLM workspaces, reflecting
+/// live accelerator + model status, starting/stopping transitions, or stopped state.
 fn paint_route_pill(
     ui: &mut Ui,
     route: &str,
     model: &StageModel,
+    state: &RoutePillState<'_>,
     p: theme::Palette,
     dark: bool,
 ) -> bool {
     let is_colab = is_colab_route(route);
-    let display_label = route_display_label(route);
-    let tone = if is_colab { p.blue } else { p.green };
+    let wide = state.viewport_w >= 1260.0_f32 && ui.available_width() >= 340.0_f32;
+    let (display_label, tone, dot_hollow) = if is_colab {
+        if state.starting_colab {
+            ("Colab · Starting…".to_owned(), p.accent, false)
+        } else if state.stopping_colab {
+            ("Colab · Stopping…".to_owned(), p.amber, false)
+        } else if let Some(ms) = state.live_colab {
+            let accel = ms.accelerator.short_label(ms.high_mem);
+            let label = if wide {
+                format!("{accel} · {}", short_model_badge(&ms.model_id))
+            } else {
+                format!("Colab · {accel}")
+            };
+            (label, p.green, false)
+        } else {
+            ("Colab · Stopped".to_owned(), p.amber, true)
+        }
+    } else if let Some(ls) = state.live_local {
+        let label = if wide {
+            format!("Local · {}", short_model_badge(&ls.model_id))
+        } else {
+            "Local · Live".to_owned()
+        };
+        (label, p.green, false)
+    } else {
+        ("Local · Stopped".to_owned(), p.amber, true)
+    };
+
     let galley = egui::WidgetText::from(
-        design::semibold(display_label, 11.5_f32).color(Color32::PLACEHOLDER),
+        design::semibold(display_label.as_str(), 11.5_f32).color(Color32::PLACEHOLDER),
     )
     .into_galley(
         ui,
@@ -3537,9 +3919,19 @@ fn paint_route_pill(
     let pill_w = (dot_zone + gsz.x + 16.0_f32).ceil();
     let pill_h = 24.0_f32;
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(pill_w, pill_h), egui::Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, display_label));
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, display_label.clone())
+    });
     let hovered = resp.hovered() || resp.has_focus();
-    let mix = if hovered {
+    let mix = if dot_hollow {
+        if hovered {
+            if dark { 0.18_f32 } else { 0.12_f32 }
+        } else if dark {
+            0.11_f32
+        } else {
+            0.07_f32
+        }
+    } else if hovered {
         if dark { 0.21_f32 } else { 0.14_f32 }
     } else if dark {
         0.14_f32
@@ -3551,7 +3943,13 @@ fn paint_route_pill(
     let border = if resp.has_focus() {
         p.accent
     } else {
-        ink.gamma_multiply(if hovered { 0.65_f32 } else { 0.42_f32 })
+        ink.gamma_multiply(if hovered {
+            0.65_f32
+        } else if dot_hollow {
+            0.36_f32
+        } else {
+            0.44_f32
+        })
     };
 
     let painter = ui.painter();
@@ -3573,8 +3971,13 @@ fn paint_route_pill(
     );
     let cy = rect.center().y;
     let dot_c = egui::pos2(rect.left() + 10.0_f32, cy);
-    painter.circle_filled(dot_c, 4.4_f32, ink.gamma_multiply(0.24_f32));
-    painter.circle_filled(dot_c, 2.5_f32, ink);
+    if dot_hollow {
+        painter.circle_filled(dot_c, 2.8_f32, ink.gamma_multiply(0.16_f32));
+        painter.circle_stroke(dot_c, 2.8_f32, Stroke::new(1.3_f32, ink));
+    } else {
+        painter.circle_filled(dot_c, 4.6_f32, ink.gamma_multiply(0.26_f32));
+        painter.circle_filled(dot_c, 2.5_f32, ink);
+    }
     painter.galley(
         egui::pos2(rect.left() + 7.5_f32 + dot_zone, cy - gsz.y * 0.5_f32),
         galley,
@@ -3583,27 +3986,32 @@ fn paint_route_pill(
 
     let mut resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     if resp.hovered() {
-        let local_model = {
-            let mut models: Vec<&str> = model
-                .personas
-                .iter()
-                .filter(|pr| pr.provider_route == route)
-                .map(|pr| pr.model.trim())
-                .filter(|m| !m.is_empty())
-                .collect();
-            models.sort_unstable();
-            models.dedup();
-            match models.as_slice() {
-                [only] => Some((*only).to_owned()),
-                [first, rest @ ..] => Some(format!("{first} (+{})", rest.len())),
-                [] => None,
+        let tip = if is_colab {
+            if state.starting_colab {
+                "Google Colab · Starting…\nProvisioning remote runtime and loopback bridge.\nClick to inspect startup progress in Connection Settings".to_owned()
+            } else if state.stopping_colab {
+                "Google Colab · Stopping…\nReleasing remote Colab VM and shutting down loopback bridge.\nClick to inspect status in Connection Settings".to_owned()
+            } else if let Some(ms) = state.live_colab {
+                build_colab_live_tooltip(ms, state.colab_live)
+            } else {
+                let mut tip =
+                    String::from("Google Colab · Stopped (no active VM running)");
+                if let Some(cfg_model) = configured_route_model(model, route) {
+                    tip.push_str(&format!("\nConfigured model: {cfg_model}"));
+                }
+                tip.push_str("\nClick to open Connection Settings & start Colab");
+                tip
             }
-        };
-        let tip = match local_model {
-            Some(m) => {
-                format!("Connected to {display_label} ({m}) — click to open Connection Settings")
+        } else if let Some(ls) = state.live_local {
+            build_local_live_tooltip(ls)
+        } else {
+            let mut tip =
+                String::from("Local LLM · Stopped (no active local server running)");
+            if let Some(cfg_model) = configured_route_model(model, route) {
+                tip.push_str(&format!("\nConfigured model: {cfg_model}"));
             }
-            None => format!("Connected to {display_label} — click to open Connection Settings"),
+            tip.push_str("\nClick to open Connection Settings & start Local LLM");
+            tip
         };
         resp = resp.on_hover_text(tip);
     }
