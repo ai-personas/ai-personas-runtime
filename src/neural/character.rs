@@ -6,7 +6,7 @@ use super::{
     store::{self, Reference},
     Result,
 };
-use crate::persona_model::{Appraisal, AppraisalReconsideration, Evaluation};
+use crate::persona_model::{Appraisal, AppraisalReconsideration, Evaluation, FeatureContract};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -509,6 +509,18 @@ pub(super) fn verify_input(db: &Connection, snapshot: &Snapshot, call: &str, att
     if snapshot.development_version >= 13 {
         let data = &snapshot.data;
         if let Some(model) = &snapshot.model {
+            let package = super::character_paths::package(db, model, &snapshot.actor)?;
+            let contract = FeatureContract::standard();
+            let expected_numerical = package.numerical_digest(&contract).map_err(failure)?;
+            if data["identity"]["id"] != snapshot.actor
+                || data["identity"]["active_model"] != model.as_str()
+                || data["identity"]["numerical"] != expected_numerical.as_str()
+                || !data["initial_seed"].is_null()
+            {
+                return Err(failure(
+                    "Supplied identity metadata differs from the active owned character package",
+                ));
+            }
             let source = if data["last_contextual_evaluation"]["outputs"].is_object() {
                 "last_contextual_evaluation"
             } else {
@@ -516,6 +528,7 @@ pub(super) fn verify_input(db: &Connection, snapshot: &Snapshot, call: &str, att
             };
             if data["identity"]["inclinations_from"] != source
                 || data["baseline_character"]["model"] != model.as_str()
+                || data["baseline_character"]["contract"] != package.contract.as_str()
                 || !data["baseline_character"]["outputs"].is_object()
                 || data[source]["model"] != model.as_str()
                 || !data[source]["outputs"].is_object()

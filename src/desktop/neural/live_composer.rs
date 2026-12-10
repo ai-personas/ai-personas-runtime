@@ -305,9 +305,11 @@ impl Draft {
         destination: &Destination,
         person: &Recipient,
         operator: &str,
+        multi_peer: bool,
     ) -> Option<Attempt> {
         let p = theme::palette(ui);
         let recipient_tone = persona_color(&person.id);
+        let room_shared = multi_peer && destination.delivery.is_none();
         ui.push_id(
             ("message-files", work, &person.id, &destination.delivery),
             |ui| {
@@ -406,6 +408,11 @@ impl Draft {
                                     "Add a note to accompany these files (optional)…".into()
                                 } else if destination.delivery.is_some() {
                                     format!("Write package feedback to {}…", person.name)
+                                } else if room_shared {
+                                    format!(
+                                        "Addressed to {} · visible to peers in this work…",
+                                        person.name
+                                    )
                                 } else {
                                     format!(
                                         "Steer ensemble, answer a question, or write to {}…",
@@ -459,16 +466,25 @@ impl Draft {
                     };
                     ui.label(RichText::new(hint_lbl).size(10.5_f32).color(p.muted));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let send_tip = if room_shared {
+                            format!(
+                                "Send as {operator}, addressed to {} · visible to peers in this work ({})",
+                                person.name,
+                                ui.ctx().format_shortcut(&shortcut)
+                            )
+                        } else {
+                            format!(
+                                "Send as {operator} to {} ({})",
+                                person.name,
+                                ui.ctx().format_shortcut(&shortcut)
+                            )
+                        };
                         let btn_resp = ui
                             .add_enabled_ui(enabled, |ui| {
                                 theme::primary_btn(ui, if retry_same { "Retry" } else { "Send" })
                             })
                             .inner
-                            .on_hover_text(format!(
-                                "Send as {operator} to {} ({})",
-                                person.name,
-                                ui.ctx().format_shortcut(&shortcut)
-                            ));
+                            .on_hover_text(send_tip);
                         if btn_resp.clicked() {
                             clicked_send = true;
                         }
@@ -704,7 +720,8 @@ impl App {
                     }
                 }
                 let bound = activity.selected.delivery.is_some();
-                let use_recipient_chips = !bound && members.len() > 1 && members.len() <= 6;
+                let multi_peer = members.len() > 1;
+                let use_recipient_chips = !bound && multi_peer && members.len() <= 6;
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
                     if width >= 245.0_f32 {
@@ -842,8 +859,14 @@ impl App {
                                 }
                             }
                             let tip = match draft_status {
-                                Some(st) => format!("{} ({}) · {st}", person.name, person.id),
-                                None => format!("{} ({})", person.name, person.id),
+                                Some(st) => format!(
+                                    "Addressed to {} ({}) · visible to peers in this work · {st}",
+                                    person.name, person.id
+                                ),
+                                None => format!(
+                                    "Addressed to {} ({}) · visible to peers in this work",
+                                    person.name, person.id
+                                ),
                             };
                             if cresp
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -897,7 +920,10 @@ impl App {
                                                 activity.selected == to,
                                                 label.as_deref().unwrap_or(&person.name),
                                             )
-                                            .on_hover_text(&person.id)
+                                            .on_hover_text(format!(
+                                                "Addressed to {} ({}) · visible to peers in this work",
+                                                person.name, person.id
+                                            ))
                                             .clicked()
                                         })
                                         .inner;
@@ -971,9 +997,20 @@ impl App {
                         ui.ctx().format_shortcut(&palette_shortcut)
                     ));
                 }
+                if multi_peer && !bound {
+                    ui.add_space(2.0_f32);
+                    ui.label(
+                        RichText::new(format!(
+                            "Addressed to {} · visible to peers in this work",
+                            person.name
+                        ))
+                        .size(10.5_f32)
+                        .color(p.muted),
+                    );
+                }
                 ui.add_space(4.0_f32);
                 let draft = activity.drafts.entry(activity.selected.clone()).or_default();
-                draft.editor(ui, work, &activity.selected, person, operator)
+                draft.editor(ui, work, &activity.selected, person, operator, multi_peer)
             });
         let dock_rect = frame_resp.response.rect;
         let selected_tone = members

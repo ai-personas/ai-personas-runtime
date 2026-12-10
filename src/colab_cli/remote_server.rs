@@ -54,6 +54,14 @@ pub struct RemoteServerLaunchReport {
     pub model_id: String,
     pub ctx_size: u32,
     pub parallel_slots: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_size: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ubatch_size: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_unified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cont_batching: Option<bool>,
     pub gpu_name: Option<String>,
     pub vram_gb: Option<f64>,
     pub driver_version: Option<String>,
@@ -1795,6 +1803,9 @@ def _launch_llama_server(hw):
     def supports(flag):
         return (not help_text) or _help_has_flag(help_text, flag)
 
+    cont_batching_enabled = bool(supports("--cont-batching"))
+    kv_unified_enabled = bool(supports("--kv-unified"))
+
     cpu_cores = int(hw.get("cpu_cores") or 2)
     vram_gb = float(hw.get("vram_gb") or 0.0)
     port = int(_SPEC["remote_port"])
@@ -1857,9 +1868,9 @@ def _launch_llama_server(hw):
             "--api-key-file",
             KEY_FILE,
         ]
-        if supports("--cont-batching"):
+        if cont_batching_enabled:
             cmd.append("--cont-batching")
-        if supports("--kv-unified"):
+        if kv_unified_enabled:
             cmd.append("--kv-unified")
         if supports("--timeout"):
             cmd.extend(["--timeout", "900"])
@@ -1913,6 +1924,32 @@ def _launch_llama_server(hw):
                 bin_fallback_note,
             )
         )
+        # When parallel_slots >= 3 fails/OOMs on GPU, step down to 2 parallel
+        # slots first while keeping full ctx_size, q8_0 KV, --flash-attn on,
+        # --cont-batching, --kv-unified, and --slot-prompt-similarity 0.50
+        # BEFORE dropping all the way down to 1 slot.
+        if parallel_slots >= 3:
+            step2_batch = min(default_batch, 2048)
+            step2_ubatch = min(default_ubatch, 512)
+            attempts.append(
+                (
+                    f"GPU q8_0 + flash-attn on (2-slot ctx={ctx_size} ub={step2_ubatch})",
+                    True,
+                    "q8_0",
+                    "on",
+                    ctx_size,
+                    2,
+                    step2_batch,
+                    step2_ubatch,
+                    False,
+                    _append_note(
+                        bin_fallback_note,
+                        f"Reduced llama-server from {parallel_slots} to 2 parallel slots "
+                        f"(ctx={ctx_size}, batch={step2_batch}/{step2_ubatch}) with q8_0 KV "
+                        "and flash-attn on to fit GPU VRAM",
+                    ),
+                )
+            )
         # Before dropping q8_0 KV or GPU layers, step down slots/ctx/ubatch while
         # keeping 100% GPU execution + q8_0 KV + flash-attn (avoids blowing VRAM with f16).
         stepped_ctx = min(ctx_size, 32768) if parallel_slots > 1 else max(16384, min(ctx_size, (ctx_size // 4096) * 2048))
@@ -2042,8 +2079,9 @@ def _launch_llama_server(hw):
         if idx > 0:
             _stop_prior_listener(port)
         _log(
-            f"Starting llama-server ({label}, ctx={try_ctx}, slots={try_slots}, "
-            f"batch={try_batch}/{try_ubatch})..."
+            f"Starting llama-server ({label}, parallel_slots={try_slots}, ctx_size={try_ctx}, "
+            f"batch_size={try_batch}, ubatch_size={try_ubatch}, "
+            f"kv_unified={kv_unified_enabled}, cont_batching={cont_batching_enabled})..."
         )
         cmd = build_cmd(
             use_gpu=use_gpu,
@@ -2079,6 +2117,15 @@ def _launch_llama_server(hw):
         if ok:
             _SPEC["ctx_size"] = try_ctx
             _SPEC["parallel_slots"] = try_slots
+            _SPEC["batch_size"] = try_batch
+            _SPEC["ubatch_size"] = try_ubatch
+            _SPEC["kv_unified"] = kv_unified_enabled
+            _SPEC["cont_batching"] = cont_batching_enabled
+            _log(
+                f"llama-server ready (pid={proc.pid}, parallel_slots={try_slots}, "
+                f"ctx_size={try_ctx}, batch_size={try_batch}, ubatch_size={try_ubatch}, "
+                f"kv_unified={kv_unified_enabled}, cont_batching={cont_batching_enabled})"
+            )
             return proc.pid, note
         last_err = err
         _log(f"llama-server attempt '{label}' failed: {err.splitlines()[0]}")
@@ -3416,6 +3463,10 @@ def _main():
         "model_id": str(model_id),
         "ctx_size": int(_SPEC["ctx_size"]),
         "parallel_slots": int(_SPEC["parallel_slots"]),
+        "batch_size": _SPEC.get("batch_size"),
+        "ubatch_size": _SPEC.get("ubatch_size"),
+        "kv_unified": _SPEC.get("kv_unified"),
+        "cont_batching": _SPEC.get("cont_batching"),
         "gpu_name": hw.get("gpu_name"),
         "vram_gb": hw.get("vram_gb"),
         "driver_version": hw.get("driver_version"),

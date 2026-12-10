@@ -36,8 +36,8 @@ Rules:
    - Use NEGATIVE values (-0.20..-0.90) whenever observations genuinely ground low, calm, resolved, absent, or opposite conditions, and POSITIVE values (+0.20..+0.90) whenever observations genuinely ground high, active, unresolved, or pressing conditions.
    - Omit an input axis ONLY when current observations give you no basis to judge it (unknown -> [0.0, 0.0]), NEVER merely because the condition is calm, low, or negative; use near-zero (-0.15..+0.15) when observations genuinely ground a mixed or neutral state.
 4. Score completely FRESH from the current observations below. If previously_scored_axes is present, it lists only which input axis names were previously considered (without prior values) so you can re-evaluate whether they changed or resolved—NEVER anchor on prior appraisal numbers or assume earlier states persist.
-5. Prioritize the input axes connected in your_model_sensitivities and your_signed_model_weights plus valence, arousal, and dominance whenever observations genuinely ground them.
-6. Grounding & handle hygiene: each item in features requires {"axis", "value", "evidence", "interpretation"} where axis is an exact ID from input_axes, value is a finite number in [-1.0, 1.0], interpretation is a concise reason grounded in what happened, and evidence is a nonempty list of exact colon-delimited handle strings copied verbatim ONLY from available_evidence_handles. Prefer concise IMMUTABLE observation/mandate handles ('experience:event-<seq>@1', 'experience:call-<id>@1', 'work:work-<id>@<rev>') whenever an observed event or brief grounds the score, citing mutable 'outcome:...@<rev>' or 'asset:...@<rev>' handles only for facts visible solely on those records (concurrent peer edits bump outcome/asset revisions and immediately stale appraisals pinned to old revisions). NEVER invent handles, NEVER cite handles absent from available_evidence_handles, NEVER write JSON dot/bracket paths (e.g. 'recent_observations[0].body'), and NEVER write bare JSON keys (e.g. 'recent_observations', 'work', 'need_standing', 'open_outcomes', 'participation').
+5. Focus & conciseness: score ONLY the axes where fresh situational weather is clearly evidenced right now—typically 3–6 active axes prioritized from your_model_sensitivities, your_signed_model_weights, and modeled affect (valence, arousal, dominance). Omit uninvolved or unknown axes so (0.0, known=0) masking stays honest (never pad with filler axes). Keep "reason" to 1–2 concise sentences (<= 35 words) and each feature "interpretation" to 1 crisp clause (<= 20 words).
+6. Grounding & handle hygiene: each item in features requires {"axis", "value", "evidence", "interpretation"} where axis is an exact ID from input_axes, value is a finite number in [-1.0, 1.0], interpretation is 1 crisp clause (<= 20 words) grounded in what happened, and evidence is a nonempty list of exact colon-delimited handle strings copied verbatim ONLY from available_evidence_handles. Prefer concise IMMUTABLE observation/mandate handles ('experience:event-<seq>@1', 'experience:call-<id>@1', 'work:work-<id>@<rev>') whenever an observed event or brief grounds the score, citing mutable 'outcome:...@<rev>' or 'asset:...@<rev>' handles only for facts visible solely on those records (concurrent peer edits bump outcome/asset revisions and immediately stale appraisals pinned to old revisions). NEVER invent handles, NEVER cite handles absent from available_evidence_handles, NEVER write JSON dot/bracket paths (e.g. 'recent_observations[0].body'), and NEVER write bare JSON keys (e.g. 'recent_observations', 'work', 'need_standing', 'open_outcomes', 'participation').
 7. Always include the top-level "reconsideration" key: set it to null (required when kind="baseline", and normal when default event-driven refresh suffices), or to {"condition": "...", "at_unix": <int|null>, "event_kind": <string|null>} with all three keys present (at_unix null unless strictly > now_unix; event_kind null unless naming an exact incoming event kind).
 8. Do not choose actions, run tools, or draft replies here—only appraise what is happening right now."#;
 
@@ -355,14 +355,17 @@ fn is_bookkeeping_event(event: &Value) -> bool {
     ) || event["body"]["bootstrap"] == true
 }
 
-fn is_high_signal_tool_result(db: &Connection, event: &Value, actor: &str) -> bool {
+fn is_assessment_tool_result(event: &Value, actor: &str) -> bool {
+    event["kind"].as_str() == Some("tool_result")
+        && event["actor"].as_str() == Some(actor)
+        && event["body"]["tool"].as_str() == Some("persona.assess")
+}
+
+fn is_failed_execution_tool_result(db: &Connection, event: &Value, actor: &str) -> bool {
     if event["kind"].as_str() != Some("tool_result") || event["actor"].as_str() != Some(actor) {
         return false;
     }
     let tool = event["body"]["tool"].as_str().unwrap_or("");
-    if tool == "persona.assess" {
-        return true;
-    }
     if matches!(
         tool,
         "command.local"
@@ -382,6 +385,10 @@ fn is_high_signal_tool_result(db: &Connection, event: &Value, actor: &str) -> bo
         return stored_tool_result(db, event).is_some_and(|r| result_indicates_failure(&r));
     }
     false
+}
+
+fn is_high_signal_tool_result(db: &Connection, event: &Value, actor: &str) -> bool {
+    is_assessment_tool_result(event, actor) || is_failed_execution_tool_result(db, event, actor)
 }
 
 fn text_mentions_handle(text: &str) -> bool {
@@ -1518,10 +1525,17 @@ fn prepare(
                 && e["kind"].as_str() == Some("model_changed")
                 && e["actor"].as_str() == Some(actor)
         });
-        let has_high_signal_tool = events.iter().any(|e| {
+        let has_assessment_tool_result = events.iter().any(|e| {
             e["event"].as_i64().unwrap_or(0) > origin_through
-                && is_high_signal_tool_result(db, e, actor)
+                && is_assessment_tool_result(e, actor)
         });
+        let failed_tool_results_since = events
+            .iter()
+            .filter(|e| {
+                e["event"].as_i64().unwrap_or(0) > origin_through
+                    && is_failed_execution_tool_result(db, e, actor)
+            })
+            .count();
 
         let resume_event_seq = part.pending_resume.as_ref().and_then(|r| {
             r.event
@@ -1545,7 +1559,8 @@ fn prepare(
                 || part.pending_resume.is_some()
                 || current_eval["status"] == "refresh_appraisal"
                 || has_model_changed
-                || has_high_signal_tool
+                || has_assessment_tool_result
+                || failed_tool_results_since > 0
                 || (part.turn >= 4 && max_substantive_seq > 0)
                 || events.iter().any(|e| is_consequential_event(db, e, actor))
         } else {
@@ -1591,6 +1606,12 @@ fn prepare(
             } else {
                 false
             };
+            // Trigger on ordinary failed tool executions only when they form a
+            // multi-step obstacle or the existing contextual appraisal is at least
+            // two decisions old—not on one-off shell/syntax snags right after a
+            // fresh appraisal.
+            let failed_tool_trigger = failed_tool_results_since >= 2
+                || (failed_tool_results_since >= 1 && accepted_decisions_since >= 2);
             // Keep emotional VAD and situational axes alive during long autonomous solo
             // streaks while staying lean and never re-triggering on unchanged retries.
             let periodic_solo_streak_refresh =
@@ -1599,8 +1620,9 @@ fn prepare(
                 || has_unappraised_resume
                 || current_eval["status"] == "refresh_appraisal"
                 || has_model_changed
+                || has_assessment_tool_result
                 || has_major_shift
-                || has_high_signal_tool
+                || failed_tool_trigger
                 || routine_peer_message_trigger
                 || periodic_solo_streak_refresh
         };

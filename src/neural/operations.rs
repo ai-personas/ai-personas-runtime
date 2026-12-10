@@ -599,11 +599,21 @@ fn check_duplicate_peer_message(
     work: &str,
     actor: &str,
     target: &str,
-    text: &str,
+    msg: &tools::Message,
 ) -> Result<()> {
-    let prior: Option<(i64, i64, Option<String>, Option<String>)> = db
+    let prior: Option<(
+        i64,
+        i64,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> = db
         .query_row(
-            "SELECT e.seq, e.created, e.invocation, json_extract(CAST(o.bytes AS TEXT), '$.text')
+            "SELECT e.seq, e.created, e.invocation,
+                    json_extract(CAST(o.bytes AS TEXT), '$.text'),
+                    json_extract(CAST(o.bytes AS TEXT), '$.reply_to'),
+                    json_extract(CAST(o.bytes AS TEXT), '$.references')
              FROM events e
              JOIN objects o ON o.digest = e.digest
              WHERE e.work = ?1
@@ -614,13 +624,33 @@ fn check_duplicate_peer_message(
              ORDER BY e.seq DESC
              LIMIT 1",
             params![work, actor, target],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )
         .optional()?;
-    let Some((prior_seq, prior_created, prior_invocation, Some(prior_text))) = prior else {
+    let Some((
+        prior_seq,
+        prior_created,
+        prior_invocation,
+        Some(prior_text),
+        prior_reply_to,
+        prior_refs_raw,
+    )) = prior
+    else {
         return Ok(());
     };
-    if !texts_substantially_duplicate(text, &prior_text) {
+    if msg.reply_to.is_some() && msg.reply_to != prior_reply_to {
+        return Ok(());
+    }
+    if !msg.references.is_empty() {
+        let prior_refs: Vec<String> = prior_refs_raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_default();
+        if msg.references != prior_refs {
+            return Ok(());
+        }
+    }
+    if !texts_substantially_duplicate(&msg.text, &prior_text) {
         return Ok(());
     }
     let has_substantive_event: bool = db.query_row(
@@ -630,8 +660,31 @@ fn check_duplicate_peer_message(
             WHERE e.work = ?1
               AND e.seq > ?2
               AND (
-                (e.target IN (?3, '*') AND e.kind IN ('user_message', 'requirements_amended', 'user_acceptance', 'explicit_resume'))
-                OR e.kind IN ('delivery', 'package_review', 'delivery_check', 'outcome_changed', 'asset_feedback')
+                e.kind IN (
+                  'user_message',
+                  'requirements_amended',
+                  'user_acceptance',
+                  'explicit_resume',
+                  'human_request_progress',
+                  'activity_reopened',
+                  'delivery',
+                  'package_review',
+                  'delivery_check',
+                  'outcome_changed',
+                  'asset_feedback',
+                  'commitment_changed',
+                  'responsibility_accepted',
+                  'agreement_proposed',
+                  'agreement_response',
+                  'handoff_offered',
+                  'handoff_resolved',
+                  'contribution_proposal',
+                  'request_reply',
+                  'request_delivery',
+                  'requester_message',
+                  'requester_review'
+                )
+                OR (e.actor != ?3 AND e.kind IN ('message', 'reply'))
                 OR (
                   e.kind = 'tool_result'
                   AND json_valid(CAST(o.bytes AS TEXT))
@@ -670,7 +723,7 @@ fn check_duplicate_peer_message(
         return Ok(());
     }
     Err(failure(
-        "Avoid repeating the same peer.message with no new tool results, artifacts, or user input since your last message to this target.",
+        "Avoid repeating the same peer.message with no new tool results, artifacts, peer messages, or user input since your last message to this target.",
     ))
 }
 
@@ -708,7 +761,7 @@ fn check_duplicate_user_reply(
     if let Some(Some(prior_text)) = last_outgoing {
         if texts_substantially_duplicate(reply, &prior_text) {
             return Err(failure(
-                "You already sent an essentially identical reply to the user with no user response since. Do not repeat the same unanswered reply: set reply to null, and if you need user input before proceeding, use continuation kind 'wait' with wake_at_unix: null and on_events: [\"user_message\"].",
+                "You already sent an essentially identical reply to the user with no user response since. Do not repeat the same unanswered reply: set reply to null, and either advance conditional craft with continuation 'ready' (under explicit [unverified premise] markers), reach out to peers directly via peer.message, or if genuinely blocked on outside input use continuation 'wait' with wake_at_unix: null and on_events: [\"user_message\", \"peer_message\"].",
             ));
         }
     }
@@ -1255,7 +1308,7 @@ fn internal(
                 if !others {
                     return Err(failure("Room broadcast (to=\"*\") requires at least one other invited or accepted participant in this activity"));
                 }
-                check_duplicate_peer_message(db, work, actor, "*", &x.text)?;
+                check_duplicate_peer_message(db, work, actor, "*", &x)?;
                 let event = store::event(db, work, actor, "*", "message", &x, Some(call))?;
                 let mut receipt = json!({"event":event,"broadcast":true,"delivered_to_room":true,"read_or_accepted":false});
                 if let Some(cue) = super::peer_timing::before_send(db, work, actor, "*",
@@ -1278,7 +1331,7 @@ fn internal(
             if let Some(parent) = &x.reply_to {
                 check_observed_reply(db,snapshot,&x.to,parent)?;
             }
-            check_duplicate_peer_message(db, work, actor, &x.to, &x.text)?;
+            check_duplicate_peer_message(db, work, actor, &x.to, &x)?;
             let event = store::event(db, work, actor, &x.to, "message", &x, Some(call))?;
             let notice = requester.map(|o| super::activity_requests::return_to_parent(
                 db, snapshot, o, event, "request_reply", &serde_json::to_value(&x)?,
@@ -2481,7 +2534,7 @@ fn validate_wait_can_end(
         return Ok(());
     }
     Err(failure(
-        "No other participant is active and work remains unfinished; an untimed wait without a matching wakeup source would leave the activity idle. If you asked the user a question (via reply or peer.message to \"user\") and are awaiting their response, include \"user_message\" in on_events. Otherwise, continue with ready to advance the remaining work, set an explicit wake_at_unix for a timed wait, or choose stop if your character and judgment genuinely conclude that no further participation is warranted.",
+        "No other participant is active and work remains unfinished; an untimed wait without a matching wakeup source would leave the activity idle. Advance conditional craft with continuation 'ready' (under explicit [unverified premise] markers), coordinate with peers via peer.message, or if genuinely awaiting user or peer input include [\"user_message\", \"peer_message\"] in on_events (or set an explicit wake_at_unix for a timed wait, or choose stop if your character and judgment genuinely conclude that no further participation is warranted).",
     ))
 }
 
@@ -2581,7 +2634,7 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
             )
         {
             return Err(failure(
-                "Continuation 'ready' with zero operations, no reply, and unchanged context/tools would spin without progress. Include a concrete operation, use continuation 'wait' (e.g. on_events: [\"user_message\"]), or 'stop'.",
+                "Continuation 'ready' with zero operations, no reply, and unchanged context/tools would spin without progress. Include a concrete work or peer operation (e.g. workspace/asset craft or peer.message), use continuation 'wait' with on_events: [\"user_message\", \"peer_message\"], or choose an honest 'stop'.",
             ));
         }
         if let Continuation::Wait{wake_at_unix,on_events,on_peer_settled,on_peer_publication,..}=&decision.continuation {
@@ -2601,20 +2654,10 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
         }
         let switching=!matches!(decision.next_model,NextModel::Preserve);
         if switching&&!snapshot.data["context_recovery"].is_null(){return Err(failure("Context recovery supplies metadata rather than full candidate, assessment, or experience bodies. Select and read the required records before activating or rolling back a character model."));}
-        if switching {
-            if persona.model.is_none() && !decision.operations.is_empty() {
-                return Err(failure("activate your initial character in a separate response with no operations; the next call uses the replacement model"));
-            }
-            if let Some(op) = decision
-                .operations
-                .iter()
-                .find(|op| tools::Channel::PersonaMaintenance.applicable(&op.tool))
-            {
-                return Err(failure(format!(
-                    "Cannot combine {} with activate/rollback in the same decision; ordinary work operations are allowed alongside activate/rollback, and character/development maintenance runs separately",
-                    op.tool
-                )));
-            }
+        if switching && !decision.operations.is_empty() {
+            return Err(failure(
+                "Activate or roll back a character model in a dedicated operation-free decision (operations: []); the next turn runs under the newly active model with cleanly separated causal receipts.",
+            ));
         }
         // Host commands may be read-only; explicit asset mutations must be acknowledged.
         let mut auto_assess: Option<tools::AssessModel> = None;

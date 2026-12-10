@@ -527,6 +527,42 @@ impl TurnVoice {
     }
 }
 
+fn is_peer_coordination_wake(body: &Value) -> bool {
+    for key in ["kind", "wake_kind"] {
+        if let Some(kind) = body[key].as_str() {
+            if kind.eq_ignore_ascii_case("peer_coordination")
+                || kind.eq_ignore_ascii_case("user_wait_grace")
+            {
+                return true;
+            }
+        }
+    }
+    let reason = s(body, "reason");
+    if reason.is_empty() {
+        return false;
+    }
+    [
+        "peer coordination",
+        "peer-coordination",
+        "grace period",
+        "no user reply",
+        "no user response",
+        "unanswered",
+        "waiting for a user",
+        "waiting for user",
+        "waiting for the user",
+        "waiting on user",
+        "awaiting user",
+        "awaiting a user",
+        "answer each other",
+        "advance conditional",
+        "conditional craft",
+        "user_message",
+    ]
+    .iter()
+    .any(|needle| desktop_fmt::contains_ascii_ci(reason, needle))
+}
+
 fn timeline_accent(event: &Value, p: theme::Palette) -> Option<Color32> {
     if is_problem_event(event) {
         return Some(p.ink(PEER_CONCERN_COLOR));
@@ -546,7 +582,11 @@ fn timeline_accent(event: &Value, p: theme::Palette) -> Option<Color32> {
         } else {
             p.ink(theme::ACCENT)
         }),
-        "room_quiescent_wake" => Some(p.ink(theme::BLUE)),
+        "room_quiescent_wake" => Some(p.ink(if is_peer_coordination_wake(&event["body"]) {
+            TEAL
+        } else {
+            theme::BLUE
+        })),
         _ => None,
     }
 }
@@ -3715,12 +3755,32 @@ impl App {
                                         if broadcast {
                                             broadcast_chip(ui);
                                         } else if !to.is_empty() {
-                                            let (to_label, to_color) = if to == "user" {
-                                                ("→ Workspace inbox".to_owned(), theme::ACCENT)
+                                            let (to_label, to_color, to_hover) = if to == "user" {
+                                                (
+                                                    "→ Workspace inbox".to_owned(),
+                                                    theme::ACCENT,
+                                                    to.to_owned(),
+                                                )
+                                            } else if kind == "user_message"
+                                                && feedback_reference(event).is_none()
+                                                && body["human_request"].is_null()
+                                            {
+                                                let lbl = self.label(to);
+                                                (
+                                                    format!("→ {lbl}"),
+                                                    self.color(to),
+                                                    format!(
+                                                        "Addressed to {lbl} ({to}) · visible to peers in this work"
+                                                    ),
+                                                )
                                             } else {
-                                                (format!("→ {}", self.label(to)), self.color(to))
+                                                (
+                                                    format!("→ {}", self.label(to)),
+                                                    self.color(to),
+                                                    to.to_owned(),
+                                                )
                                             };
-                                            compact_pill(ui, &to_label, to_color, false, to);
+                                            compact_pill(ui, &to_label, to_color, false, &to_hover);
                                         }
                                         if feedback_reference(event).is_some() {
                                             ui.label(
@@ -3890,11 +3950,13 @@ impl App {
                                         ui.label(design::semibold(&who, 14.0_f32).color(tint))
                                             .on_hover_text(actor);
                                         if kind == "room_quiescent_wake" {
-                                            theme::badge(
-                                                ui,
-                                                "Mutual-wait recovery",
-                                                theme::BLUE,
-                                            );
+                                            let (wake_badge, wake_color) =
+                                                if is_peer_coordination_wake(body) {
+                                                    ("Peer coordination wake", TEAL)
+                                                } else {
+                                                    ("Mutual-wait recovery", theme::BLUE)
+                                                };
+                                            theme::badge(ui, wake_badge, wake_color);
                                         }
                                         if !heading.is_empty() {
                                             ui.label(
@@ -4632,21 +4694,42 @@ impl App {
                     .as_array()
                     .map_or(0, Vec::len);
                 let unfinished = body["unfinished_outcomes_count"].as_u64().unwrap_or(0);
-                match (waiting, unfinished) {
-                    (0, 0) => "woke waiting participants to break a mutual wait".into(),
-                    (w, 0) => format!(
-                        "woke {} to break a mutual wait",
-                        counted(w as u64, "waiting participant", "waiting participants")
-                    ),
-                    (0, u) => format!(
-                        "woke waiting participants · {} unfinished",
-                        counted(u, "outcome", "outcomes")
-                    ),
-                    (w, u) => format!(
-                        "woke {} · {} unfinished",
-                        counted(w as u64, "waiting participant", "waiting participants"),
-                        counted(u, "outcome", "outcomes")
-                    ),
+                if is_peer_coordination_wake(body) {
+                    match (waiting, unfinished) {
+                        (0, 0) => {
+                            "woke waiting peers to coordinate while awaiting user reply".into()
+                        }
+                        (w, 0) => format!(
+                            "woke {} to coordinate while awaiting user reply",
+                            counted(w as u64, "waiting peer", "waiting peers")
+                        ),
+                        (0, u) => format!(
+                            "woke waiting peers to coordinate · {} unfinished",
+                            counted(u, "outcome", "outcomes")
+                        ),
+                        (w, u) => format!(
+                            "woke {} to coordinate · {} unfinished",
+                            counted(w as u64, "waiting peer", "waiting peers"),
+                            counted(u, "outcome", "outcomes")
+                        ),
+                    }
+                } else {
+                    match (waiting, unfinished) {
+                        (0, 0) => "woke waiting participants to break a mutual wait".into(),
+                        (w, 0) => format!(
+                            "woke {} to break a mutual wait",
+                            counted(w as u64, "waiting participant", "waiting participants")
+                        ),
+                        (0, u) => format!(
+                            "woke waiting participants · {} unfinished",
+                            counted(u, "outcome", "outcomes")
+                        ),
+                        (w, u) => format!(
+                            "woke {} · {} unfinished",
+                            counted(w as u64, "waiting participant", "waiting participants"),
+                            counted(u, "outcome", "outcomes")
+                        ),
+                    }
                 }
             }
             "requirements_amended" => "amended the brief".into(),

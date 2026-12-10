@@ -471,8 +471,10 @@ fn desired_local_llm_permits() -> usize {
         }
     }
     let hw = crate::local_llm::LocalHardwareProfile::detect_cached();
-    if hw.has_gpu() && hw.total_vram_gb >= 20.0 {
-        2
+    if hw.has_gpu() && hw.total_vram_gb >= 40.0 {
+        6
+    } else if hw.has_gpu() && hw.total_vram_gb >= 20.0 {
+        4
     } else {
         1
     }
@@ -864,10 +866,17 @@ fn desired_colab_cli_permits(colab: Option<&crate::colab_cli::WorkspaceColabConf
             {
                 return 1;
             }
-            if state.accelerator.is_gpu()
-                && state.accelerator.accelerator_memory_gb(state.high_mem) >= 16.0
-            {
-                return 2;
+            if state.accelerator.is_gpu() {
+                let vram_gb = state.accelerator.accelerator_memory_gb(state.high_mem);
+                if vram_gb >= 40.0 {
+                    return 6;
+                }
+                if vram_gb >= 20.0 {
+                    return 4;
+                }
+                if vram_gb >= 16.0 {
+                    return 2;
+                }
             }
             return 1;
         }
@@ -876,10 +885,17 @@ fn desired_colab_cli_permits(colab: Option<&crate::colab_cli::WorkspaceColabConf
         if cfg.accelerator.is_tpu() {
             return 1;
         }
-        if cfg.accelerator.is_gpu()
-            && cfg.accelerator.accelerator_memory_gb(cfg.high_mem) >= 16.0
-        {
-            return 2;
+        if cfg.accelerator.is_gpu() {
+            let vram_gb = cfg.accelerator.accelerator_memory_gb(cfg.high_mem);
+            if vram_gb >= 40.0 {
+                return 6;
+            }
+            if vram_gb >= 20.0 {
+                return 4;
+            }
+            if vram_gb >= 16.0 {
+                return 2;
+            }
         }
     }
     1
@@ -3905,6 +3921,7 @@ fn detect_and_break_mutual_wait(
             |r| r.get(0),
         )?;
         let mut waiting_parts = Vec::new();
+        let mut user_waiters = Vec::new();
         let mut has_excluded_waiter = false;
         let mut room_has_producer = false;
         let mut open_human_request: Option<bool> = None;
@@ -4052,7 +4069,13 @@ fn detect_and_break_mutual_wait(
                                 open
                             }
                         };
-                        let has_unanswered_user = if !has_open_req && wants_operator_event {
+                        if has_open_req {
+                            // Keep THIS participant waiting on the open formal
+                            // human_request without vetoing independent peers.
+                            has_excluded_waiter = true;
+                            continue;
+                        }
+                        let has_unanswered_user = if wants_operator_event {
                             store::has_unanswered_user_communication(
                                 &store.db,
                                 wid,
@@ -4061,10 +4084,12 @@ fn detect_and_break_mutual_wait(
                         } else {
                             false
                         };
-                        if has_open_req || has_unanswered_user {
-                            // Keep THIS participant waiting on the human without
-                            // vetoing independent peers who have autonomous work.
-                            has_excluded_waiter = true;
+                        if has_unanswered_user {
+                            // Keep THIS participant out of `waiting_parts` so
+                            // independent peers with autonomous work wake first,
+                            // while tracking `user_waiters` in case the entire
+                            // room freezes waiting on an unanswered user reply.
+                            user_waiters.push(part.persona);
                             continue;
                         }
                     }
@@ -4072,10 +4097,7 @@ fn detect_and_break_mutual_wait(
                 }
             }
         }
-        let has_schedulable_waiter = waiting_parts
-            .iter()
-            .any(|p| !busy.contains_key(p) && !occupied.contains(p));
-        if room_has_producer || waiting_parts.is_empty() || !has_schedulable_waiter {
+        if room_has_producer {
             continue;
         }
         let has_open_human_request = match open_human_request {
@@ -4089,6 +4111,19 @@ fn detect_and_break_mutual_wait(
                     )
                 }),
         };
+        let user_waiter_wake =
+            waiting_parts.is_empty() && !has_open_human_request && !user_waiters.is_empty();
+        let target_waiters = if user_waiter_wake {
+            &user_waiters
+        } else {
+            &waiting_parts
+        };
+        let has_schedulable_waiter = target_waiters
+            .iter()
+            .any(|p| !busy.contains_key(p) && !occupied.contains(p));
+        if target_waiters.is_empty() || !has_schedulable_waiter {
+            continue;
+        }
         let outcomes = store::in_work(&store.db, "outcome", wid)?;
         let total_outcomes = outcomes.len();
         let unfinished_outcomes = outcomes
@@ -4217,10 +4252,11 @@ fn detect_and_break_mutual_wait(
              WHERE e.work = ?1
                AND (
                  e.kind IN (
-                   'explicit_resume', 'user_message', 'requirements_amended',
+                   'explicit_resume', 'user_message', 'user_acceptance',
+                   'requirements_amended', 'activity_reopened',
                    'delivery', 'package_review', 'delivery_check',
                    'agreement_proposed', 'agreement_response',
-                   'handoff_resolved', 'outcome_changed'
+                   'handoff_resolved', 'outcome_changed', 'asset_feedback'
                  )
                  OR (
                    e.kind = 'tool_result'
@@ -4288,41 +4324,59 @@ fn detect_and_break_mutual_wait(
             2 => 300_i64,
             _ => continue,
         };
-        if delay > 0 {
-            let due = last_wake_created.unwrap_or(0).saturating_add(delay);
+        let mut due = if delay > 0 {
+            Some(last_wake_created.unwrap_or(0).saturating_add(delay))
+        } else {
+            None
+        };
+        if user_waiter_wake {
+            const USER_WAITER_GRACE_SECS: i64 = 60;
+            let latest_work_event_created: i64 = store.db.query_row(
+                "SELECT COALESCE(MAX(created), 0) FROM events WHERE work = ?1",
+                [wid],
+                |r| r.get(0),
+            )?;
+            let grace_due = latest_work_event_created.saturating_add(USER_WAITER_GRACE_SECS);
+            due = Some(due.map_or(grace_due, |prior| prior.max(grace_due)));
+        }
+        if let Some(due) = due {
             if now() < due {
                 earliest_reconsider = Some(earliest_reconsider.map_or(due, |p| p.min(due)));
                 continue;
             }
         }
-        let reason = match (
-            waiting_parts.len() >= 2,
-            unfinished_outcomes > 0,
-            claimed_complete_deliveries == 0,
-        ) {
-            (true, true, _) => {
-                "All active participants are waiting with no timer or pending outside request while unfinished outcomes remain."
-            }
-            (false, true, _) => {
-                "No other participant is active (none joined, or peers have stopped, departed, or are paused), and you are waiting with no timer or pending outside request while unfinished outcomes remain."
-            }
-            (true, false, true) => {
-                "All active participants are waiting with no timer or pending outside request while no current claimed_complete delivery has been recorded yet."
-            }
-            (false, false, true) => {
-                "No other participant is active (none joined, or peers have stopped, departed, or are paused), and you are waiting with no timer or pending outside request while no current claimed_complete delivery has been recorded yet."
-            }
-            (true, false, false) => {
-                "All active participants are waiting with no timer or pending outside request while an open human request remains."
-            }
-            (false, false, false) => {
-                "No other participant is active (none joined, or peers have stopped, departed, or are paused), and you are waiting with no timer or pending outside request while an open human request remains."
+        let reason = if user_waiter_wake {
+            "No user reply has arrived yet and no participants are currently active while the work remains unfinished. Like a collaborative team, peers may answer open questions from workspace evidence, reach out directly to each other via peer.message for clarification or coordination, or advance conditional craft under explicit [unverified premise] markers—or stop explicitly if no further work is warranted."
+        } else {
+            match (
+                waiting_parts.len() >= 2,
+                unfinished_outcomes > 0,
+                claimed_complete_deliveries == 0,
+            ) {
+                (true, true, _) => {
+                    "All active participants are waiting with no timer or pending outside request while unfinished outcomes remain."
+                }
+                (false, true, _) => {
+                    "No other participant is active (none joined, or peers have stopped, departed, or are paused), and you are waiting with no timer or pending outside request while unfinished outcomes remain."
+                }
+                (true, false, true) => {
+                    "All active participants are waiting with no timer or pending outside request while no current claimed_complete delivery has been recorded yet."
+                }
+                (false, false, true) => {
+                    "No other participant is active (none joined, or peers have stopped, departed, or are paused), and you are waiting with no timer or pending outside request while no current claimed_complete delivery has been recorded yet."
+                }
+                (true, false, false) => {
+                    "All active participants are waiting with no timer or pending outside request while an open human request remains."
+                }
+                (false, false, false) => {
+                    "No other participant is active (none joined, or peers have stopped, departed, or are paused), and you are waiting with no timer or pending outside request while an open human request remains."
+                }
             }
         };
         let wake_attempt = consecutive_wakes + 1;
         let payload = json!({
             "reason": reason,
-            "waiting_participants": waiting_parts,
+            "waiting_participants": target_waiters,
             "unfinished_outcomes_count": unfinished_outcomes,
             "total_outcomes_count": total_outcomes,
             "total_deliveries_count": total_deliveries,
@@ -4330,6 +4384,8 @@ fn detect_and_break_mutual_wait(
             "has_open_human_request": has_open_human_request,
             "wake_attempt": wake_attempt,
         });
+        let send_targeted =
+            has_excluded_waiter || (!user_waiter_wake && !user_waiters.is_empty());
         let emitted = store.transaction(|db| {
             let current_head: i64 = db.query_row(
                 "SELECT COALESCE(MAX(seq), 0) FROM events WHERE work=?1",
@@ -4339,8 +4395,8 @@ fn detect_and_break_mutual_wait(
             if current_head != observed_head {
                 return Ok(false);
             }
-            if has_excluded_waiter {
-                for actor in &waiting_parts {
+            if send_targeted {
+                for actor in target_waiters {
                     store::event(
                         db,
                         wid,
@@ -4368,7 +4424,7 @@ fn detect_and_break_mutual_wait(
             emit_runner_jsonl(json!({
                     "event": "room_quiescent_wake",
                     "work": wid,
-                    "waiting_participants": waiting_parts,
+                    "waiting_participants": target_waiters,
                     "unfinished_outcomes_count": unfinished_outcomes,
                     "total_outcomes_count": total_outcomes,
                     "total_deliveries_count": total_deliveries,

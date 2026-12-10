@@ -236,9 +236,12 @@ pub(super) fn retained_evidence(body: &Value, reference: &str) -> bool {
         body["interpretation"][*field]
             .as_array()
             .is_some_and(|refs| refs.iter().any(|r| r == reference))
-    }) || body["origin_experiences"]
+    }) || body["retained_contrary_evidence"]
         .as_array()
         .is_some_and(|refs| refs.iter().any(|r| r == reference))
+        || body["origin_experiences"]
+            .as_array()
+            .is_some_and(|refs| refs.iter().any(|r| r == reference))
         || body["deferral"]["considered_experience"]
             .as_array()
             .is_some_and(|refs| refs.iter().any(|r| r == reference))
@@ -551,7 +554,11 @@ pub(super) fn close(db: &Connection, snapshot: &Snapshot, choice: Close) -> Resu
     if current.body["interpretation"]["disposition"] == "closed" {
         return Err(failure("This question is already closed"));
     }
-    for reference in &choice.evidence { observed_experience(db, snapshot, reference)?; }
+    for reference in &choice.evidence {
+        if !retained_evidence(&current.body, reference) {
+            observed_experience(db, snapshot, reference)?;
+        }
+    }
     let mut body = current.body;
     body["closure"] = json!({"previous":choice.base,"decision":snapshot.invocation,"work":snapshot.work,
         "reason":choice.reason,"evidence":choice.evidence});
@@ -715,6 +722,57 @@ fn write_update(db:&Connection, snapshot:&Snapshot, update:Update, plan:Option<&
     }
     if !matches!(update.disposition, Disposition::Closed) {
         if let Some(fields) = body.as_object_mut() { fields.remove("closure"); }
+    }
+    // Preserve prior contrary evidence and protected non-goals across revisions
+    // so a later update (e.g. filing a follow-up or evolving a plan) never erases them.
+    let mut retained_contrary: Vec<String> = Vec::new();
+    for source in [
+        body["retained_contrary_evidence"].as_array(),
+        body["interpretation"]["contrary_evidence"].as_array(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for entry in source {
+            if let Some(s) = entry.as_str() {
+                if !retained_contrary.iter().any(|existing| existing == s) {
+                    retained_contrary.push(s.to_owned());
+                }
+            }
+        }
+    }
+    for reference in &update.contrary_evidence {
+        if !retained_contrary.iter().any(|existing| existing == reference) {
+            retained_contrary.push(reference.clone());
+        }
+    }
+    if !retained_contrary.is_empty() {
+        body["retained_contrary_evidence"] = json!(retained_contrary);
+    }
+    let mut retained_non_goals: Vec<String> = Vec::new();
+    if let Some(existing) = body["retained_non_goals"].as_array() {
+        for entry in existing {
+            if let Some(s) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                if !retained_non_goals.iter().any(|item| item == s) {
+                    retained_non_goals.push(s.to_owned());
+                }
+            }
+        }
+    }
+    for preserve in [
+        body["behavioral_plan"]["preserve"].as_str(),
+        plan.and_then(|p| p["preserve"].as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let trimmed = preserve.trim();
+        if !trimmed.is_empty() && !retained_non_goals.iter().any(|item| item == trimmed) {
+            retained_non_goals.push(trimmed.to_owned());
+        }
+    }
+    if !retained_non_goals.is_empty() {
+        body["retained_non_goals"] = json!(retained_non_goals);
     }
     if let Some(intention)=plan {body["behavioral_plan"]=intention.clone();}
     else if let Some(prior)=body.get("behavioral_plan") {

@@ -57,6 +57,7 @@ SUBPROCESS_STDERR_CAP_BYTES = 64 * 1024
 TOKEN_REFRESH_MARGIN_SECS = 300.0
 HEALTH_BUSY_WAIT_SECS = 1.5
 MODELS_BUSY_WAIT_SECS = 8.0
+COLD_START_PROBE_WAIT_SECS = 15.0
 REQUEST_READ_TIMEOUT_SECS = 120.0
 DEFAULT_WS_REQUEST_TIMEOUT_SECS = "45"
 
@@ -990,7 +991,7 @@ class _ColabKernelPool:
         self.session_name = session_name
         self.config_path = config_path
         self.auth_mode = auth_mode
-        self.max_kernels = max(1, min(int(max_kernels), 4))
+        self.max_kernels = max(1, min(int(max_kernels), 6))
         self.idle_timeout = _sanitize_idle_timeout(idle_timeout)
         self.colab_bin = self._resolve_colab_bin(colab_bin)
 
@@ -1249,14 +1250,22 @@ class _ColabKernelPool:
                 url, token = str(sess.url), str(sess.token)
             except (Exception, SystemExit):
                 return None
-            self._pending_spawns += 1
+            with self._active_streams_lock:
+                self._pending_spawns += 1
 
         kid: Optional[str] = None
         permanent_reject = False
         delete_orphan = False
+        spawn_released = False
+        created_slot: Optional[_KernelSlot] = None
         try:
+            # HTTPS POST /api/kernels runs outside self._lock so concurrent
+            # multi-persona requests can spawn secondary slots in parallel.
             kid, permanent_reject = self._create_secondary_kernel(url, token)
             with self._lock:
+                with self._active_streams_lock:
+                    self._pending_spawns = max(0, self._pending_spawns - 1)
+                spawn_released = True
                 if not kid:
                     if permanent_reject:
                         self._secondary_rejected = True
@@ -1265,7 +1274,7 @@ class _ColabKernelPool:
                     delete_orphan = True
                     return None
                 slot_idx = len(self._all_slots)
-                slot = _KernelSlot(
+                created_slot = _KernelSlot(
                     slot_index=slot_idx,
                     url=url,
                     token=token,
@@ -1274,14 +1283,21 @@ class _ColabKernelPool:
                     owned=True,
                     session_name=self.session_name,
                 )
-                self._all_slots.append(slot)
-                _log(f"Started secondary Colab kernel slot #{slot_idx} ({kid[:8]}...)")
-                return slot
+                self._all_slots.append(created_slot)
         finally:
-            with self._lock:
-                self._pending_spawns = max(0, self._pending_spawns - 1)
+            if not spawn_released:
+                with self._lock:
+                    with self._active_streams_lock:
+                        self._pending_spawns = max(0, self._pending_spawns - 1)
             if delete_orphan and kid:
                 self._delete_secondary_kernel(url, token, kid)
+
+        if created_slot is not None and kid:
+            _log(
+                f"Started secondary Colab kernel slot #{created_slot.slot_index} "
+                f"({kid[:8]}...)"
+            )
+        return created_slot
 
     def _sync_slot_ids(self, slot: _KernelSlot, rt: Any) -> None:
         if rt is None:
@@ -1360,12 +1376,14 @@ class _ColabKernelPool:
 
     def is_actively_serving(self) -> bool:
         """True when a 2xx inference stream is active OR the remote server has
-        already proven healthy and all kernel slots are busy executing live
-        prefill/inference requests (prevents /health & /v1/models 502s during
-        long 30K-token prompt evaluations)."""
+        already proven healthy and kernel slots are busy executing live
+        prefill/inference requests or spawning secondary kernel slots (prevents
+        /health & /v1/models 502s during long 30K-token prompt evaluations and
+        multi-persona batch bursts)."""
         with self._active_streams_lock:
             return self._active_healthy_streams > 0 or (
-                self._has_ever_succeeded and self._active_in_flight_streams > 0
+                self._has_ever_succeeded
+                and (self._active_in_flight_streams > 0 or self._pending_spawns > 0)
             )
 
     def _mark_ever_succeeded(self) -> None:
@@ -1433,11 +1451,16 @@ class _ColabKernelPool:
             return None
 
         if is_lightweight_probe:
-            wait_budget = (
-                HEALTH_BUSY_WAIT_SECS
-                if is_health_probe
-                else min(MODELS_BUSY_WAIT_SECS, self.idle_timeout)
-            )
+            with self._active_streams_lock:
+                cold_start = not self._has_ever_succeeded
+            if cold_start:
+                wait_budget = min(COLD_START_PROBE_WAIT_SECS, self.idle_timeout)
+            else:
+                wait_budget = (
+                    HEALTH_BUSY_WAIT_SECS
+                    if is_health_probe
+                    else min(MODELS_BUSY_WAIT_SECS, self.idle_timeout)
+                )
             deadline = time.monotonic() + wait_budget
             while not self._closed:
                 if self.is_actively_serving():
@@ -1771,10 +1794,24 @@ class _ColabKernelPool:
 
         acquired = self._subprocess_lock.acquire(blocking=False)
         if not acquired:
+            with self._active_streams_lock:
+                cold_start = not self._has_ever_succeeded
             if is_health_probe:
                 if self.is_actively_serving():
                     return self._emit_fast_health_ok(on_meta, on_chunk)
-                acquired = self._subprocess_lock.acquire(timeout=HEALTH_BUSY_WAIT_SECS)
+                wait_budget = (
+                    min(COLD_START_PROBE_WAIT_SECS, self.idle_timeout)
+                    if cold_start
+                    else HEALTH_BUSY_WAIT_SECS
+                )
+                deadline = time.monotonic() + wait_budget
+                while not acquired and not self._closed:
+                    if self.is_actively_serving():
+                        return self._emit_fast_health_ok(on_meta, on_chunk)
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    acquired = self._subprocess_lock.acquire(timeout=min(0.25, rem))
                 if not acquired:
                     if self.is_actively_serving():
                         return self._emit_fast_health_ok(on_meta, on_chunk)
@@ -1790,7 +1827,12 @@ class _ColabKernelPool:
                             on_chunk,
                             extra_headers=[["X-Colab-Proxy-Cache", "hit"]],
                         )
-                deadline = time.monotonic() + min(MODELS_BUSY_WAIT_SECS, self.idle_timeout)
+                wait_budget = (
+                    min(COLD_START_PROBE_WAIT_SECS, self.idle_timeout)
+                    if cold_start
+                    else min(MODELS_BUSY_WAIT_SECS, self.idle_timeout)
+                )
+                deadline = time.monotonic() + wait_budget
                 while not acquired and not self._closed:
                     if self.is_actively_serving() and get_cached_models is not None:
                         cached = get_cached_models()

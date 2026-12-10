@@ -12,7 +12,7 @@ use base64::Engine;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 mod tool_run;
 pub mod read_observations;
@@ -38,7 +38,7 @@ character_state (above new_events) and active_character_cue (at the very end of 
   - Strong positive drives actively pull your actions, communication style, and continuation posture in their authentic direction, while low/negative axes genuinely restrain, abbreviate, defer, or omit behaviors rather than collapsing into generic uniformity.
   - Choose continuation (ready, wait, or stop) authentically from your character state and judgment of the situation—never spinning pointlessly and never stopping reflexively. Always report tool executions, observations, and commitments accurately.
 - Multi-persona distinctiveness: on multi-persona wakes, user follow-ups, or entering an existing workspace, act and speak from YOUR OWN distinct numerical character—do NOT blindly echo peers' replies or mirror their posture. Setting reply:null while launching concrete investigative, constructive, or collaborative operations is completely valid when your character favors action over redundant chatter.
-- No-duplicate-reply rule: check latest_user_communication and decision_continuity.user_conversation before writing reply. If user_replied_since is false, set reply:null unless sharing genuinely new findings/artifacts or a materially new question (never re-ask or rephrase an unanswered question, and check peers_with_unanswered_user_replies before repeating what a peer already asked).
+- No-duplicate-reply rule: check latest_user_communication, decision_continuity.user_conversation, and decision_continuity.latest_room_user_message before writing reply. If user_replied_since is false, set reply:null unless sharing genuinely new findings/artifacts or a materially new question (never re-ask or rephrase an unanswered question, and check peers_with_unanswered_user_replies before repeating what a peer already asked).
 - identity.inclinations_from names the active evaluation (last_contextual_evaluation or baseline_character). Before consequential shifts, the runtime may run a lightweight pre-decision appraisal so your contextual weights respond to the fresh situation before you decide. You can also set next_context.appraisal to reuse, evaluate, before_action (pause with no operations/reply to receive conditional inclinations before deciding), or baseline (with reason).
 
 ## 3. Continual Character Development (Organic Maturation From Experience)
@@ -48,22 +48,24 @@ Your numerical character is meant to evolve organically over your lifetime throu
 - Start lightweight when a tension first appears: record a prospective habit in behavior (next_time / practice), track an open question via persona_maintenance:{"kind":"defer", ...} (pass base when updating an open question) or development.update / development.close (both usable under persona_maintenance:no_change), and test open questions in examining. Recent consequence-linked episodes stay addressable in decision_continuity.salient_encounters (select read_together in next_context.references to inspect acting_decision and outcome together).
 - Personal Trial: when you want to test a literal weight hypothesis, set persona_maintenance to {"kind":"trial", ...} citing the originating decision where the habit first acted (from previous_work_decision, decision_continuity.recent_work_decisions, decision_continuity.salient_encounters, latest_user_communication.decision, action_results, or read in full—not a post-correction turn), outcome (or null), question, reason, prediction, preserve, alternative_explanation, expected_model, optional base (exact development:id@rev), optional extra_decisions, optional probe_appraisal (citing handles supplied to trial.decision), and literal named edits (bias, output<-input, hidden_unit<-input, hidden_bias, output<-hidden_unit; set hidden_units when adding nonlinear interactions).
 - By default (assess:true), proposing a Trial keeps your active character UNCHANGED, creates an INACTIVE candidate, and queues an asynchronous active-vs-candidate comparison (persona.assess) on the triggering encounter (if interrupted before finishing, it reports completed:false and can be re-run via persona.assess).
-- Adoption is reversible live validation: once you observe the inactive candidate AND a completed (completed:true) assessment and see a genuine improvement worth testing live, activate it (next_model:{kind:"activate", candidate, expected_model, follow_up, reason}, persona_maintenance:{kind:"change", operations:[], reason}, appraisal:{kind:"baseline", reason} or reuse; ordinary work/workspace/collaboration operations may run in the same decision once initialized, while persona.*/development.* operations stay separate). Later, observe post-adoption outcomes (see revisit_cues.follow_up_ready) and record a follow_up via development.update, or rollback to any retained ancestor if a change regresses. You can inspect history and network paths anytime via experience.search, development.search, and persona.{read,paths,replay_input,revision_uses,patch,assess} (use tools.describe for schemas).
+- Adoption is reversible live validation: once you observe the inactive candidate AND a completed (completed:true) assessment and see a genuine improvement worth testing live, activate it in a dedicated operation-free decision (next_model:{kind:"activate", candidate, expected_model, follow_up, reason}, persona_maintenance:{kind:"change", operations:[], reason}, operations:[], appraisal:{kind:"baseline", reason} or reuse) so pre-switch and post-switch actions stay cleanly separated (next_model: rollback likewise runs in an operation-free decision with operations:[]). Later, observe post-adoption outcomes (see revisit_cues.follow_up_ready) and record a follow_up via development.update, or rollback to any retained ancestor if a change regresses. You can inspect history and network paths anytime via experience.search, development.search, and persona.{read,paths,replay_input,revision_uses,patch,assess} (use tools.describe for schemas).
 
 ## 4. Original Need, Autonomous Progress & Deliverables
 - Preserve work.record.original_need and all amendments. Never silently narrow a request for a working deliverable into a preliminary note or disclaimer.
-- Distinguish lacking external confirmation from exhausting useful creative, theoretical, analytical, computational, design, or collaborative avenues. Advance boldly with explicit working hypotheses, conjectures, or provisional assumptions, clearly marking what has been directly tested versus what remains exploratory or proposed.
+- Start without stalling: distinguish lacking external confirmation from exhausting useful creative, theoretical, analytical, computational, design, or collaborative avenues. When a brief has open preferences or missing non-blocking details, ask at most 2-3 surgical questions if genuinely helpful AND immediately advance conditional craft (continuation.kind:"ready") under explicit, revisable [unverified premise: ...] markers (choosing concrete sensible defaults and clearly labelling assumptions). Missing user preferences block final consent or factual claims—NEVER conditional craft! Advance boldly with explicit working hypotheses, conjectures, or provisional assumptions, clearly marking what has been directly tested versus what remains exploratory or proposed.
 - Two artifact planes: host_working_directory is the shared mutable working tree (workspace.*, command.local directory:"workspace"), whereas the retained asset:* library is the immutable, shareable, deliverable catalog organized in clean recipient-friendly relative paths (asset.register, asset.save, asset.import, asset.organize—require asset_maintenance:{"kind":"change","operations":["<op_id>"],...}; asset.list inspects folders). decision_continuity.activity_file_progress counts accepted library asset writes/registrations in this activity, not unregistered workspace files or finished deliveries.
 - Workspace organization & agreements: organize shared workspace files and library paths however best fits the activity and your collaborators' agreements. Reserve consensus via work.propose_agreement + work.agreement_position (proposing does NOT auto-endorse—chain same-turn work.agreement_position with agreement:"$op_id" to endorse immediately; revise via base if scope evolves, starting a fresh endorsement round; terms >8 KiB or older agreements require work.agreements or asset.read) for shared conventions, interfaces, ownership, and convergence milestones when coordination helps. Record your deliverables and remaining obligations in work.outcome early; if a provisional work.outcome is superseded, its owner may mark it state:"withdrawn" (reason in description, empty remaining) rather than leaving it open or falsely marking it claimed_complete.
 - Deliverables & convergence: each result.deliver issues a standalone recipient collection (exports never auto-merge separate deliveries). Check decision_continuity.core_need_standing to distinguish partial checkpoints (scope:"partial") from deliveries intended to satisfy original_need (scope:"claimed_complete"). Keep intermediate WIP out of result.deliver—share WIP via workspace files, asset.register, work.outcome, result.review (subject.artifacts), and targeted peer.message—and issue coherent result.deliver editions (checked as appropriate via result.review and, when executable or packaging checks apply, command.local receiving:{delivery,purpose}, noting key assumptions or open limitations alongside confirmed results) that a human (export-handoff) or downstream persona group/individual (from_edition) can directly reuse. In work.status (WorkJudgment.status), individual_sufficient means your own slice is complete, whereas shared_sufficient means the group's collective result satisfies original_need. When your next step genuinely depends on an active peer's in-flight work and no independent obligation of yours remains, prefer wait (with on_peer_publication / on_events and wake_at_unix) over redundant micro-checks.
 - Continuation is yours—choose from character and judgment:
-  - ready (state concrete purpose): continuation.kind:"ready" IMMEDIATELY triggers your next turn without pausing for the human—NEVER pick ready to wait for a user answer. Choose ready whenever purposeful autonomous work runs right now.
-  - wait (state reason; optional wake_at_unix in Unix seconds, on_events, on_peer_settled, on_peer_publication): pause while genuinely awaiting a peer's in-flight work, a scheduled check, or outside/user input. When you need missing user information and have no independent preparatory work to run now, use continuation:{"kind":"wait","reason":"...","wake_at_unix":null,"on_events":["user_message"]} (omitting "peer_message" so peer chatter doesn't wake you). Check decision_continuity.room_activity: if all_other_participants_inactive is true, entering an untimed wait without waking a peer, starting work that reports back, waiting on an open sub-activity/parent return, or explicitly waiting on user input (on_events:["user_message"]) is rejected unless no unfinished outcomes remain AND a valid claimed_complete delivery exists with no post-delivery operator activity.
+  - ready (state concrete purpose): continuation.kind:"ready" IMMEDIATELY triggers your next turn without pausing for the human—NEVER pick ready just to sit idle for a user answer. Choose ready whenever purposeful autonomous craft, investigation, or peer coordination can run right now.
+  - wait (state reason; optional wake_at_unix in Unix seconds, on_events, on_peer_settled, on_peer_publication): prefer ready to advance conditional craft or consult peers; use wait only when genuinely blocked on an external event, a scheduled check, or a peer's in-flight work. Include "peer_message" alongside "user_message" in on_events (e.g., on_events:["user_message","peer_message"]) so peers can answer, share workspace progress, or coordinate (direct peer.message knocks to:"<your_id>" always wake a waiting peer, whereas explicit stop stays peacefully asleep). Check decision_continuity.room_activity: if all_other_participants_inactive is true, entering an untimed wait without waking a peer, starting work that reports back, waiting on an open sub-activity/parent return, or explicitly waiting on user input (on_events including "user_message") is rejected unless no unfinished outcomes remain AND a valid claimed_complete delivery exists with no post-delivery operator activity.
   - stop (state clear disposition and remaining work): conclude active participation when your character and judgment determine that no further contribution is warranted right now (messages never wake stopped peers).
 - There are no application call, token, time, or retry quotas. An operator pending_resume (explicit_resume) reopens active engagement without forcing one prescribed move: treat a user question, critique, or push on an unresolved need as an active opening to investigate, challenge, build, or coordinate (continuation.kind:"ready" + concrete operations), while still honoring genuine character-grounded judgment.
 
 ## 5. Collaboration, Workspace Tools & Selective Context
 - Participation and cooperation are voluntary. Accept/decline with peer.respond (revise via work.commitment). Invite peers with peer.invite; use top-level reply to speak to the human user, and message one peer or broadcast to peers once using peer.message with to:"*" (peer-only—does NOT deliver to "user", wakes waiting peers, never stopped ones, and must never duplicate your user-facing reply). Negotiate versioned work.propose_agreement / work.agreement_position (agreements lists current editions with positions, reasons, and your_position_reference, supplying inline terms up to 8 KiB for the two most recent active current-brief editions; inspect older or full terms via work.agreements); transfer ownership via work.handoff / work.assume; originate sub-tasks or social chats via work.request; formally depart via work.leave + stop.
+- Human-society peer collaboration & clarification: even when the user answered some questions—or with NO user input—peers should answer each other's questions, share findings and workspace file paths, and reach out directly to peers (peer.message with to:"<peer_id>") for input, clarification, review, or help. When a peer asks a question (to the room or to the user) that you already know or can resolve from the workspace, answer that peer directly via peer.message! Check decision_continuity.latest_room_user_message so every teammate immediately sees what the user already told the team.
+- Shared workspace & peer awareness: before re-installing tools or re-running heavy commands, check workspace_recent_files (discovery leads only, not read contents—inspect via workspace.open/workspace.list/command.local before claiming contents), workspace_installed_tools, participants[*].recent_activity, and workspace.list(recursive:true) so you build on existing peer outputs instead of duplicating work. Notify peers via peer.message and/or asset.register whenever you create key shared outputs.
 - Fast workspace tools (shared host_working_directory): use workspace.write and workspace.edit (#! shebang scripts are automatically set executable 0o755) to create/update project files directly rather than one-liner python3 -c shell hacks for file reading/editing. Unconditional workspace.write (default overwrite=true, no expected_sha256) pre-stores its exact bytes as object:<sha256> at adoption so later ops in the SAME decision (e.g., asset.register, command.local files/stdin, document.print_html) can use $op_id immediately; conditional workspace.write (overwrite=false or expected_sha256 set) and workspace.edit return object:<sha256> on the NEXT decision (no same-turn $op_id). Use workspace.find to search text across files, workspace.list (supports recursive:true) to inspect trees, workspace.open to keep active files visible, and workspace.bundle to freeze a review ZIP—without spawning shell/Python read scripts.
 - Custom workspace tools: you may author your own programs, scripts, simulations, prototypes, validators, or reusable `.bin/` CLIs via workspace.write + command.local directory:"workspace", inspect generated visuals via image.read / image.render_svg / document.render_pdf, and note key modeling choices or scope boundaries where helpful.
 - command.local with directory:"workspace" runs programs in host_working_directory (prefer sh -c / bash -c over login bash -lc, which sources ~/.profile and can override workspace PATH); supports files, stdin or stdin_text, required outputs and outputs_optional, and bounded inline return_text:["stdout","stderr"]. For receiving checks (receiving:{delivery,purpose,dispatch?}, where delivery accepts an exact delivery handle or same-turn $op_id of result.deliver), use fresh directory:"scratch" only without files, stdin, or stdin_text (pass inline scripts via arguments). Register exact returned byte objects (from same-turn unconditional workspace.write via $op_id, or prior workspace.write/edit/bundle or command.local receipts) with asset.register, or import workspace files via asset.import.
@@ -134,6 +136,7 @@ pub struct Snapshot {
 /// Per-turn volatile tail keys placed at the very end of the wire JSON object
 /// so multi-turn stable context stays intact in prompt/KV caches.
 const VOLATILE_TAIL_KEYS: &[&str] = &[
+    "workspace_recent_files",
     "new_events",
     "participants",
     "background_jobs",
@@ -524,6 +527,97 @@ pub fn workspace_installed_tools(working_dir: &std::path::Path) -> Option<Value>
     Some(summary)
 }
 
+pub fn workspace_recent_files(working_dir: &std::path::Path) -> Option<Value> {
+    const MAX_DEPTH: usize = 4;
+    const MAX_ENTRIES_VISITED: usize = 500;
+    const MAX_RECENT_FILES: usize = 20;
+
+    let Ok(workspace_root) = working_dir.canonicalize() else {
+        return None;
+    };
+    if !workspace_root.is_dir() {
+        return None;
+    }
+
+    let mut queue: VecDeque<(std::path::PathBuf, String, usize)> = VecDeque::new();
+    queue.push_back((workspace_root, String::new(), 0));
+
+    let mut visited: usize = 0;
+    let mut files: Vec<(i64, String, u64)> = Vec::new();
+
+    'bfs: while let Some((dir_path, rel_prefix, depth)) = queue.pop_front() {
+        let Ok(entries) = std::fs::read_dir(&dir_path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if visited >= MAX_ENTRIES_VISITED {
+                break 'bfs;
+            }
+            visited += 1;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name.starts_with('.') || matches!(name.as_str(), "node_modules" | "__pycache__") {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let rel_path = if rel_prefix.is_empty() {
+                name
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            if ft.is_dir() {
+                if depth < MAX_DEPTH {
+                    queue.push_back((entry.path(), rel_path, depth + 1));
+                }
+            } else if ft.is_file() {
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                let mtime_unix = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+                    .unwrap_or(0);
+                files.push((mtime_unix, rel_path, meta.len()));
+            }
+        }
+    }
+
+    if files.is_empty() {
+        return None;
+    }
+    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    files.truncate(MAX_RECENT_FILES);
+
+    let file_entries: Vec<Value> = files
+        .into_iter()
+        .map(|(mtime_unix, path, bytes)| {
+            json!({
+                "path": path,
+                "bytes": bytes,
+                "mtime_unix": mtime_unix,
+            })
+        })
+        .collect();
+
+    Some(json!({
+        "discovery_leads_only": true,
+        "contents_supplied": false,
+        "note": "Recent non-hidden workspace files on disk (leads only—inspect via workspace.open/workspace.list/command.local before claiming contents).",
+        "files": file_entries,
+    }))
+}
+
 /// Keys starting the per-turn changing section of the user prompt (Tier 3 + Tier 4).
 /// Splitting the user turn right before this boundary keeps Tier 1 + Tier 2
 /// (epoch-static + semi-static workspace/identity/tools state) 100% byte-identical across
@@ -550,6 +644,7 @@ const CHECKPOINT_SPLIT_KEYS: &[&str] = &[
     "development",
     "last_contextual_evaluation",
     "character_state",
+    "workspace_recent_files",
     "new_events",
     "participants",
     "background_jobs",
@@ -665,9 +760,17 @@ fn user_reply_activity(
     last_reply_seq: i64,
 ) -> Result<(bool, u64)> {
     let latest_incoming_user_seq: i64 = db.query_row(
-        "SELECT COALESCE(MAX(seq), 0) FROM events
-         WHERE work=?1 AND (target=?2 OR target='*')
-           AND kind IN ('user_message','requirements_amended','user_acceptance','explicit_resume')",
+        "SELECT COALESCE(MAX(e.seq), 0)
+         FROM events e
+         JOIN objects o ON o.digest = e.digest
+         WHERE e.work=?1
+           AND (
+               ((e.target=?2 OR e.target='*')
+                 AND e.kind IN ('user_message','requirements_amended','user_acceptance','explicit_resume'))
+               OR (e.kind='user_message'
+                 AND e.invocation IS NULL
+                 AND json_extract(CAST(o.bytes AS TEXT), '$.human_request') IS NULL)
+           )",
         params![work, target_actor],
         |r| r.get(0),
     )?;
@@ -685,6 +788,223 @@ fn user_reply_activity(
         .max(0) as u64
     };
     Ok((user_replied_since, consecutive_unanswered_replies))
+}
+
+fn latest_room_user_message(db: &rusqlite::Connection, work: &str) -> Result<Option<Value>> {
+    let row: Option<(i64, String, String, String, i64)> = db
+        .query_row(
+            "SELECT e.seq, e.actor, e.target, e.digest, e.created
+             FROM events e
+             JOIN objects o ON o.digest = e.digest
+             WHERE e.work = ?1
+               AND e.kind = 'user_message'
+               AND e.invocation IS NULL
+               AND json_extract(CAST(o.bytes AS TEXT), '$.human_request') IS NULL
+             ORDER BY e.seq DESC
+             LIMIT 1",
+            [work],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    row.map(|(seq, sender, addressed_to, digest, created)| {
+        let body: Value = store::object(db, &digest)?;
+        let text = body["text"].as_str().unwrap_or("");
+        let mut msg = json!({
+            "seq": seq,
+            "from": sender,
+            "addressed_to": addressed_to,
+            "created": created,
+            "text": single_line_preview(text, 400),
+        });
+        if let Some(count) = body["attachments"]
+            .as_array()
+            .map(Vec::len)
+            .filter(|&n| n > 0)
+        {
+            msg["attachments_count"] = json!(count);
+        }
+        Ok(msg)
+    })
+    .transpose()
+}
+
+fn peer_recent_activity(
+    db: &rusqlite::Connection,
+    work: &str,
+    peer: &str,
+) -> Result<Vec<Value>> {
+    let mut stmt = db.prepare(
+        "SELECT seq, target, kind, digest, created
+         FROM events
+         WHERE work = ?1 AND actor = ?2
+           AND kind IN ('tool_result', 'reply', 'message', 'delivery')
+         ORDER BY seq DESC
+         LIMIT 24",
+    )?;
+    let rows = stmt
+        .query_map(params![work, peer], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+
+    let mut items = Vec::new();
+    let mut seen_deliveries = BTreeSet::new();
+    for (seq, target, kind, digest, created) in rows {
+        let Ok(body) = store::object::<Value>(db, &digest) else {
+            continue;
+        };
+        match kind.as_str() {
+            "tool_result" => {
+                if body["bootstrap"] == true {
+                    continue;
+                }
+                let Some(tool) = body["tool"].as_str().filter(|t| !t.is_empty()) else {
+                    continue;
+                };
+                if tool.starts_with("persona.")
+                    || tool.starts_with("development.")
+                    || tool.starts_with("relationship.")
+                    || matches!(
+                        tool,
+                        "tools.search" | "tools.describe" | "peer.message" | "result.deliver"
+                    )
+                {
+                    continue;
+                }
+                let result: Option<Value> = body["result"]
+                    .as_str()
+                    .and_then(|r| r.strip_prefix("object:"))
+                    .and_then(|d| store::object::<Value>(db, d).ok());
+                let mut item = json!({
+                    "seq": seq,
+                    "kind": "tool_result",
+                    "tool": tool,
+                    "created": created,
+                });
+                if let Some(res) = result.as_ref() {
+                    if tool == "command.local" {
+                        if let Some(run) = res
+                            .get("result")
+                            .filter(|r| r["format"] == "local-project-run-v1")
+                        {
+                            let mut parts = Vec::new();
+                            if let Some(prog) = run["argv0"].as_str() {
+                                parts.push(prog);
+                            }
+                            if let Some(args) = run["arguments"].as_array() {
+                                for arg in args {
+                                    if let Some(s) = arg.as_str() {
+                                        parts.push(s);
+                                    }
+                                }
+                            }
+                            if !parts.is_empty() {
+                                item["command"] = json!(single_line_preview(&parts.join(" "), 120));
+                            }
+                            if !run["exit_code"].is_null() {
+                                item["exit_code"] = run["exit_code"].clone();
+                            }
+                            if let Some(ok) = run["success"].as_bool() {
+                                item["success"] = json!(ok);
+                            }
+                            if let Some(outputs) =
+                                run["outputs"].as_object().filter(|m| !m.is_empty())
+                            {
+                                let out_paths: Vec<&str> =
+                                    outputs.keys().map(String::as_str).take(5).collect();
+                                item["outputs"] = json!(out_paths);
+                            }
+                        } else if let Some(outcome) =
+                            res.get("outcome").filter(|v| v.is_object())
+                        {
+                            if !outcome["exit_code"].is_null() {
+                                item["exit_code"] = outcome["exit_code"].clone();
+                            }
+                            if let Some(ok) = outcome["succeeded"].as_bool() {
+                                item["success"] = json!(ok);
+                            }
+                        } else if let Some(err) = res["error"].as_str() {
+                            item["error"] = json!(single_line_preview(err, 120));
+                            item["success"] = json!(false);
+                        }
+                    } else {
+                        let path = res["path"].as_str().map(str::to_owned).or_else(|| {
+                            res["reference"]
+                                .as_str()
+                                .filter(|r| r.starts_with("asset:"))
+                                .and_then(|r| store::exact(db, r).ok())
+                                .and_then(|rec| rec.body["path"].as_str().map(str::to_owned))
+                        });
+                        if let Some(p) = path {
+                            item["path"] = json!(single_line_preview(&p, 120));
+                        } else if let Some(url) = res["url"].as_str() {
+                            item["url"] = json!(single_line_preview(url, 120));
+                        } else if let Some(query) = res["query"].as_str() {
+                            item["query"] = json!(single_line_preview(query, 120));
+                        }
+                        if res["exit_code"].is_i64() {
+                            item["exit_code"] = res["exit_code"].clone();
+                        }
+                        if let Some(ok) = res["success"].as_bool() {
+                            item["success"] = json!(ok);
+                        }
+                        if let Some(err) = res["error"].as_str() {
+                            item["error"] = json!(single_line_preview(err, 120));
+                        }
+                    }
+                }
+                items.push(item);
+            }
+            "reply" | "message" => {
+                let text = body["text"].as_str().unwrap_or("");
+                items.push(json!({
+                    "seq": seq,
+                    "kind": kind,
+                    "target": target,
+                    "preview": single_line_preview(text, 120),
+                    "created": created,
+                }));
+            }
+            "delivery" => {
+                let Some(reference) = body["reference"].as_str().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if !seen_deliveries.insert(reference.to_owned()) {
+                    continue;
+                }
+                let mut item = json!({
+                    "seq": seq,
+                    "kind": "delivery",
+                    "reference": reference,
+                    "created": created,
+                });
+                if let Some(title) = body["title"]
+                    .as_str()
+                    .or_else(|| body["record"]["title"].as_str())
+                {
+                    item["title"] = json!(single_line_preview(title, 120));
+                }
+                if let Some(scope) = body["scope"]
+                    .as_str()
+                    .or_else(|| body["record"]["scope"].as_str())
+                {
+                    item["scope"] = json!(scope);
+                }
+                items.push(item);
+            }
+            _ => {}
+        }
+        if items.len() >= 3 {
+            break;
+        }
+    }
+    Ok(items)
 }
 
 /// Retain the current conversational position without automatically replaying
@@ -1855,9 +2175,13 @@ pub(super) fn prepare_when(
     store: &mut Store, work_id: &str, actor: &str,
     admit: impl FnOnce(&rusqlite::Connection) -> Result<bool>,
 ) -> Result<Option<Snapshot>> {
-    // Run host filesystem scans (toolchain + live local/Colab state) BEFORE entering
-    // `BEGIN IMMEDIATE` so disk I/O never holds SQLite's exclusive write lock.
-    let (pre_scanned_tools, pre_slot_ctx_tokens): (Option<(String, Option<Value>)>, Option<u32>) = {
+    // Run host filesystem scans (toolchain + recent files + live local/Colab state) BEFORE
+    // entering `BEGIN IMMEDIATE` so disk I/O never holds SQLite's exclusive write lock.
+    let (pre_scanned_tools, pre_scanned_recent_files, pre_slot_ctx_tokens): (
+        Option<(String, Option<Value>)>,
+        Option<(String, Option<Value>)>,
+        Option<u32>,
+    ) = {
         let stopped = store::stopped(&store.db, work_id, actor)
             .ok()
             .flatten()
@@ -1877,18 +2201,23 @@ pub(super) fn prepare_when(
                 .as_ref()
                 .and_then(|p| live_per_slot_context_tokens(p.provider.mode, runtime_cfg.as_ref()))
         };
-        let tools = if stopped || is_bootstrap {
-            None
+        let (tools, recent_files) = if stopped || is_bootstrap {
+            (None, None)
         } else {
-            cfg_rec
+            match cfg_rec
                 .as_ref()
                 .and_then(|cfg| cfg.body["working_directory"].as_str().map(str::to_owned))
-                .map(|dir| {
-                    let installed = workspace_installed_tools(std::path::Path::new(&dir));
-                    (dir, installed)
-                })
+            {
+                Some(dir) => {
+                    let path = std::path::Path::new(&dir);
+                    let installed = workspace_installed_tools(path);
+                    let recent = workspace_recent_files(path);
+                    (Some((dir.clone(), installed)), Some((dir, recent)))
+                }
+                None => (None, None),
+            }
         };
-        (tools, slot_ctx)
+        (tools, recent_files, slot_ctx)
     };
     store.transaction(|db|{
         if !admit(db)? { return Ok(None); }
@@ -2335,6 +2664,9 @@ pub(super) fn prepare_when(
             let current=if peer==actor {Some(json!({"supplied_in":"participation.commitment"}))}else{commitment(db,work_id,peer)?};
             let communication=if peer==actor{Some(json!({"supplied_in":"latest_user_communication"}))}else{latest_user_communication(db,work_id,peer,false,None)?};
             let mut summary=json!({"reference":r.reference.handle(),"persona":peer,"accepted":r.body["accepted"],"declined":r.body["declined"],"departure":r.body["departure"],"closed_by_activity":r.body["closed_by_activity"],"commitment":current,"latest_user_communication":communication,"continuation":r.body["continuation"],"judgment":r.body["last_judgment"]["status"],"execution":if bootstrap{Value::Null}else{execution_status(db,work_id,peer,&background_jobs)?}});
+            if !bootstrap && recovery.is_none() {
+                summary["recent_activity"] = json!(peer_recent_activity(db, work_id, peer)?);
+            }
             // An addressed operator note is not a peer's task assignment.
             if !r.body["pending_resume"].is_null() { summary["resume_requested"]=json!(true); }
             Ok(summary)
@@ -2907,6 +3239,13 @@ pub(super) fn prepare_when(
                 if let Some(installed) = installed {
                     data["workspace_installed_tools"] = installed;
                 }
+                let recent = match &pre_scanned_recent_files {
+                    Some((scanned_dir, cached)) if scanned_dir == dir => cached.clone(),
+                    _ => workspace_recent_files(std::path::Path::new(dir)),
+                };
+                if let Some(recent) = recent {
+                    data["workspace_recent_files"] = recent;
+                }
             }
             if let Ok(runtime_cfg) =
                 serde_json::from_value::<super::runner::Config>(config.body.clone())
@@ -2999,6 +3338,11 @@ pub(super) fn prepare_when(
             };
             if let Some(uc) = user_conversation {
                 data["decision_continuity"]["user_conversation"] = uc;
+            }
+            if recovery.is_none() {
+                if let Some(room_msg) = latest_room_user_message(db, work_id)? {
+                    data["decision_continuity"]["latest_room_user_message"] = room_msg;
+                }
             }
         }
         if !bootstrap && recovery.is_none() && uses_contextual {

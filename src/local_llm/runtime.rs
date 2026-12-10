@@ -922,6 +922,44 @@ fn binary_help_text(bin: &Path, lib_dir: Option<&Path>) -> String {
     )
 }
 
+fn help_contains_token(help_text: &str, token: &str) -> bool {
+    let bytes = help_text.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = help_text[start..].find(token) {
+        let idx = start + rel;
+        let end = idx + token.len();
+        let left_ok = idx == 0 || {
+            let b = bytes[idx - 1];
+            !b.is_ascii_alphanumeric() && b != b'-' && b != b'_'
+        };
+        let right_ok = end == bytes.len() || {
+            let b = bytes[end];
+            !b.is_ascii_alphanumeric() && b != b'-' && b != b'_'
+        };
+        if left_ok && right_ok {
+            return true;
+        }
+        start = end;
+    }
+    false
+}
+
+fn help_supports_flag(help_text: &str, flag: &str) -> bool {
+    if help_text.is_empty() {
+        return false;
+    }
+    if help_contains_token(help_text, flag) {
+        return true;
+    }
+    if let Some(rest) = flag.strip_prefix("--no-") {
+        return help_contains_token(help_text, &format!("--[no-]{rest}"));
+    }
+    if let Some(rest) = flag.strip_prefix("--") {
+        return help_contains_token(help_text, &format!("--[no-]{rest}"));
+    }
+    false
+}
+
 fn parse_llama_gpu_devices_stream(text: &str) -> Vec<String> {
     let mut in_section = false;
     let mut devices = Vec::new();
@@ -2681,26 +2719,50 @@ fn build_gpu_optimal_launch_config(
     let max_kv_tokens = ((avail_kv_vram * 1_073_741_824.0) / bytes_per_tok.max(1024.0)) as u64;
     let max_pool_ctx = ((max_kv_tokens / 4096) * 4096).min(u32::MAX as u64) as u32;
 
-    let per_slot_ctx = est
-        .recommended_ctx_size
-        .clamp(4096, spec.context_length.max(4096));
+    let model_max_ctx = spec.context_length.max(4096);
+    let per_slot_ctx = est.recommended_ctx_size.clamp(4096, model_max_ctx);
 
-    // Only enable 2 unified slots on >=20 GB GPUs when VRAM strictly fits the larger pool.
-    let (parallel_slots, ctx_size, kv_unified_per_slot) = if hw.total_vram_gb >= 20.0 {
-        let desired_pool = per_slot_ctx
-            .saturating_mul(2)
-            .min(spec.context_length.saturating_mul(2))
-            .min(131_072);
-        let verified_pool = desired_pool.min(max_pool_ctx);
-        let min_two_slot_pool = per_slot_ctx
-            .saturating_add((per_slot_ctx / 2).max(16_384))
-            .min(desired_pool);
-        if verified_pool >= min_two_slot_pool && verified_pool >= 32_768 {
-            (2, verified_pool, Some(per_slot_ctx.min(verified_pool)))
-        } else {
+    // Scale unified continuous-batching slots by VRAM tier while keeping <=16 GB GPUs
+    // strictly single-slot to prevent OOM and preserving >=24K context per slot so
+    // concurrent multi-persona prompts batch cleanly without queueing or KV eviction.
+    // Threshold 22.0 GB includes 24 GB-class GPUs whose drivers report ~22.5-24.0 GiB
+    // usable VRAM (e.g. L4 23034 MiB, RTX 3090/4090 24564-24576 MiB, 32 GB unified Mac).
+    let max_parallel_slots: u32 = if hw.total_vram_gb >= 22.0 {
+        4
+    } else if hw.total_vram_gb >= 20.0 {
+        2
+    } else {
+        1
+    };
+
+    let (parallel_slots, ctx_size, kv_unified_per_slot) = if max_parallel_slots > 1 {
+        let pool_cap: u32 = 131_072;
+        let effective_max_pool = max_pool_ctx.min(pool_cap);
+        let min_parallel_per_slot = 24_576u32.min(model_max_ctx);
+        let target_per_slot = per_slot_ctx
+            .max(32_768u32.min(model_max_ctx))
+            .min(65_536u32.min(model_max_ctx));
+
+        let mut chosen = None;
+        for slots in (2..=max_parallel_slots).rev() {
+            let min_pool = min_parallel_per_slot.saturating_mul(slots);
+            if effective_max_pool >= min_pool && min_pool >= 16_384 {
+                let desired_pool = target_per_slot.saturating_mul(slots);
+                let pool = effective_max_pool.min(desired_pool);
+                if pool >= min_pool {
+                    let unified_cap = per_slot_ctx
+                        .max(pool / slots)
+                        .min(model_max_ctx)
+                        .min(pool);
+                    chosen = Some((slots, pool, Some(unified_cap)));
+                    break;
+                }
+            }
+        }
+        chosen.unwrap_or_else(|| {
             let single_ctx = per_slot_ctx.min(max_pool_ctx.max(4096));
             (1, single_ctx, None)
-        }
+        })
     } else {
         let single_ctx = per_slot_ctx.min(max_pool_ctx.max(4096));
         (1, single_ctx, None)
@@ -2903,6 +2965,53 @@ pub async fn ensure_model_running(
         return Err(last_err);
     }
 
+    // If a multi-slot GPU launch failed (e.g. desktop VRAM contention on a local GPU),
+    // step down to 1 GPU slot with q8_0 KV + smaller ubatch before dropping to f16 or CPU.
+    if matches!(est.fit, ExecutionFit::GpuOptimal) && primary.parallel_slots > 1 {
+        let stepped_ctx = (primary.ctx_size / primary.parallel_slots.max(1))
+            .clamp(8192, 32_768)
+            .min(spec.context_length.max(4096));
+        on_progress(PullProgress {
+            phase: "server_start".into(),
+            message: format!(
+                "{} {}-slot startup failed ({last_err}); retrying GPU with 1 slot ({}K ctx)…",
+                active_accel.short_tag(),
+                primary.parallel_slots,
+                stepped_ctx / 1024
+            ),
+            downloaded_bytes: 0,
+            total_bytes: None,
+            speed_bytes_per_sec: 0.0,
+        });
+        let _ = tokio::task::spawn_blocking(stop_managed_server_locked).await;
+        let mut stepped_cfg = primary.clone();
+        stepped_cfg.parallel_slots = 1;
+        stepped_cfg.ctx_size = stepped_ctx;
+        stepped_cfg.kv_unified_per_slot = None;
+        stepped_cfg.ubatch_size = primary.ubatch_size.min(256);
+        match launch_llama_server(
+            &bin_path,
+            lib_dir.as_deref(),
+            spec,
+            &model_path,
+            port,
+            &stepped_cfg,
+            true,
+            on_progress,
+            cancel.clone(),
+        )
+        .await
+        {
+            Ok(state) => return Ok(state),
+            Err(err_step) => {
+                last_err = err_step;
+                if is_cancelled() {
+                    return Err(last_err);
+                }
+            }
+        }
+    }
+
     // On Vulkan / ROCm full-GPU launches (determined from actual probed backend), retry once
     // with conservative f16 KV + flash-attn auto before falling all the way back to CPU.
     if matches!(est.fit, ExecutionFit::GpuOptimal)
@@ -3053,10 +3162,15 @@ async fn launch_llama_server(
     let api_key = generate_local_api_key()?;
     let key_path = save_server_key(&api_key)?;
 
+    let slots_note = if cfg.parallel_slots > 1 {
+        format!(", {} slots", cfg.parallel_slots)
+    } else {
+        String::new()
+    };
     on_progress(PullProgress {
         phase: "server_start".into(),
         message: format!(
-            "Starting {} on 127.0.0.1:{port} ({}, {}K ctx)…",
+            "Starting {} on 127.0.0.1:{port} ({}, {}K ctx{slots_note})…",
             spec.display_name,
             cfg.accel_label,
             cfg.ctx_size / 1024
@@ -3075,7 +3189,7 @@ async fn launch_llama_server(
     })
     .await
     .unwrap_or_default();
-    let supports_flag = |flag: &str| !help_text.is_empty() && help_text.contains(flag);
+    let supports_flag = |flag: &str| help_supports_flag(&help_text, flag);
 
     let mut cmd = Command::new(bin_path);
     cmd.env_remove("LLAMA_API_KEY")
@@ -3109,6 +3223,12 @@ async fn launch_llama_server(
         .arg("--api-key-file")
         .arg(&key_path);
 
+    if supports_flag("--cont-batching") {
+        cmd.arg("--cont-batching");
+    }
+    if supports_flag("--timeout") {
+        cmd.arg("--timeout").arg("900");
+    }
     if supports_flag("--cache-ram") {
         cmd.arg("--cache-ram").arg(cfg.cache_ram_mib.to_string());
     }
@@ -3130,7 +3250,7 @@ async fn launch_llama_server(
     if supports_flag("--jinja") {
         cmd.arg("--jinja");
     }
-    if supports_flag("--no-webui") || help_text.contains("--[no-]webui") {
+    if supports_flag("--no-webui") {
         cmd.arg("--no-webui");
     }
     if supports_flag("--reasoning-format") {
@@ -3163,9 +3283,9 @@ async fn launch_llama_server(
         }
     }
 
-    if let Some(per_slot) = cfg.kv_unified_per_slot {
-        if supports_flag("--kv-unified") {
-            cmd.arg("--kv-unified");
+    if supports_flag("--kv-unified") {
+        cmd.arg("--kv-unified");
+        if let Some(per_slot) = cfg.kv_unified_per_slot {
             if supports_flag("--kv-unified-per-slot") {
                 cmd.arg("--kv-unified-per-slot").arg(per_slot.to_string());
             }
@@ -3180,15 +3300,13 @@ async fn launch_llama_server(
         .kv_unified_per_slot
         .is_some_and(|p| cfg.ctx_size < p.saturating_mul(cfg.parallel_slots));
     if kv_unified_oversubscribed {
-        if cfg.cache_ram_mib > 0 && help_text.contains("--cache-idle-slots") {
+        if cfg.cache_ram_mib > 0 && supports_flag("--cache-idle-slots") {
             cmd.arg("--cache-idle-slots");
         }
-    } else if help_text.contains("--no-cache-idle-slots")
-        || help_text.contains("--[no-]cache-idle-slots")
-    {
+    } else if supports_flag("--no-cache-idle-slots") {
         cmd.arg("--no-cache-idle-slots");
     }
-    if help_text.contains("--cors-origins") {
+    if supports_flag("--cors-origins") {
         cmd.arg("--cors-origins").arg("localhost");
     }
 

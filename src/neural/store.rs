@@ -647,8 +647,19 @@ pub fn event<T: Serialize>(
     Ok(db.last_insert_rowid())
 }
 pub fn events(db: &Connection, work: &str, actor: &str, after: i64) -> Result<Vec<Value>> {
-    let mut statement=db.prepare("SELECT seq,actor,target,kind,digest,invocation,created FROM events e WHERE work=?1 AND seq>?2 AND
-        (target=?3 OR (target='*' AND EXISTS(SELECT 1 FROM events j WHERE j.work=e.work AND j.target=?3 AND j.kind='invitation' AND j.seq<=e.seq))) ORDER BY seq")?;
+    let mut statement = db.prepare(
+        "SELECT e.seq,e.actor,e.target,e.kind,e.digest,e.invocation,e.created
+         FROM events e
+         WHERE e.work=?1 AND e.seq>?2 AND
+           (e.target=?3 OR
+             ((e.target='*' OR
+               (e.kind='user_message' AND e.invocation IS NULL AND
+                 EXISTS(SELECT 1 FROM objects o WHERE o.digest=e.digest
+                   AND json_valid(CAST(o.bytes AS TEXT))
+                   AND json_extract(CAST(o.bytes AS TEXT),'$.human_request') IS NULL)))
+              AND EXISTS(SELECT 1 FROM events j WHERE j.work=e.work AND j.target=?3 AND j.kind='invitation' AND j.seq<=e.seq)))
+         ORDER BY e.seq",
+    )?;
     let rows = statement
         .query_map(params![work, after, actor], |r| {
             Ok((
@@ -700,6 +711,12 @@ pub fn wait_signal(db: &Connection, part: &super::protocol::Participation) -> Re
         if let Some(event) = matching_event(db, &part.work, &part.persona, part.cursor, HIGH_PRIORITY_WAIT_EVENTS)? {
             return Ok(Some(WaitSignal::Inbox { event }));
         }
+        // A direct peer knock addressed specifically to this waiting persona always wakes
+        // a voluntary Wait (never Continuation::Stop, which already returned Ok(None) above).
+        // Broadcast target='*' remains governed by on_events.
+        if let Some(event) = direct_peer_knock(db, &part.work, &part.persona, part.cursor)? {
+            return Ok(Some(WaitSignal::Inbox { event }));
+        }
     }
     if let Some(reference) = super::human_requests::following::new_edition(db, part)? {
         return Ok(Some(WaitSignal::OutsideStep { reference }));
@@ -727,6 +744,24 @@ pub fn has_arrival(db:&Connection, work:&str, actor:&str, after:i64, kinds:&[Str
     Ok(matching_event(db, work, actor, after, kinds)?.is_some())
 }
 
+fn direct_peer_knock(db: &Connection, work: &str, actor: &str, after: i64) -> Result<Option<i64>> {
+    let event: Option<i64> = db
+        .query_row(
+            "SELECT seq FROM events
+             WHERE work = ?1
+               AND target = ?2
+               AND seq > ?3
+               AND actor != ?2
+               AND kind IN ('message', 'handoff_offered', 'contribution_proposal', 'agreement_proposed')
+             ORDER BY seq
+             LIMIT 1",
+            params![work, actor, after],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(event)
+}
+
 fn matching_event<S: AsRef<str>>(db:&Connection, work:&str, actor:&str, after:i64, kinds:&[S])->Result<Option<i64>> {
     let specific = kinds.iter().any(|k| k.as_ref().starts_with("human_request:"));
     let part_id = format!("{work}/{actor}");
@@ -742,15 +777,23 @@ fn matching_event<S: AsRef<str>>(db:&Connection, work:&str, actor:&str, after:i6
         .flatten();
     // Keep the eligibility scan lazy. Sorting all candidates could evaluate
     // an unrelated malformed report after we already have a matching event.
-    let mut query=db.prepare("SELECT e.kind, e.actor, e.target, e.invocation,
+    let mut query = db.prepare(
+        "SELECT e.kind, e.actor, e.target, e.invocation,
         CASE WHEN e.kind='tool_result' AND e.invocation IS NOT NULL AND e.actor=?3
         THEN EXISTS(SELECT 1 FROM outbox o WHERE o.invocation=e.invocation AND o.state IN ('completed','superseded')
             AND o.id=(SELECT json_extract(CAST(bytes AS TEXT),'$.effect') FROM objects WHERE digest=e.digest))
         ELSE 0 END,
         CASE WHEN ?4 AND e.invocation IS NULL AND e.target=?3 AND e.kind IN ('user_message','human_request_progress')
         THEN (SELECT json_extract(CAST(bytes AS TEXT),'$.human_request') FROM objects WHERE digest=e.digest) END, e.seq
-        FROM events e WHERE work=?1 AND seq>?2 AND
-        (target=?3 OR (target='*' AND EXISTS(SELECT 1 FROM events j WHERE j.work=e.work AND j.target=?3 AND j.kind='invitation' AND j.seq<=e.seq)))")?;
+        FROM events e WHERE e.work=?1 AND e.seq>?2 AND
+        (e.target=?3 OR
+          ((e.target='*' OR
+            (e.kind='user_message' AND e.invocation IS NULL AND
+              EXISTS(SELECT 1 FROM objects o WHERE o.digest=e.digest
+                AND json_valid(CAST(o.bytes AS TEXT))
+                AND json_extract(CAST(o.bytes AS TEXT),'$.human_request') IS NULL)))
+           AND EXISTS(SELECT 1 FROM events j WHERE j.work=e.work AND j.target=?3 AND j.kind='invitation' AND j.seq<=e.seq)))",
+    )?;
     let mut rows=query.query(params![work,after,actor,specific])?;
     while let Some(row)=rows.next()? {
         let kind: String = row.get(0)?;
@@ -931,10 +974,26 @@ pub fn has_unanswered_user_communication(
     };
     let last_incoming_seq: i64 = match actor {
         Some(actor) => db.query_row(
-            "SELECT COALESCE(MAX(seq), 0) FROM events
-             WHERE work = ?1
-               AND target IN (?2, '*')
-               AND kind IN ('user_message', 'requirements_amended', 'user_acceptance', 'explicit_resume')",
+            "SELECT COALESCE(MAX(e.seq), 0) FROM events e
+             WHERE e.work = ?1
+               AND (
+                 (e.target IN (?2, '*')
+                   AND e.kind IN ('user_message', 'requirements_amended', 'user_acceptance', 'explicit_resume'))
+                 OR (
+                   e.kind = 'user_message'
+                   AND e.invocation IS NULL
+                   AND EXISTS(
+                     SELECT 1 FROM objects o
+                     WHERE o.digest = e.digest
+                       AND json_valid(CAST(o.bytes AS TEXT))
+                       AND json_extract(CAST(o.bytes AS TEXT), '$.human_request') IS NULL
+                   )
+                   AND EXISTS(
+                     SELECT 1 FROM events j
+                     WHERE j.work = e.work AND j.target = ?2 AND j.kind = 'invitation' AND j.seq <= e.seq
+                   )
+                 )
+               )",
             params![work, actor],
             |r| r.get(0),
         )?,

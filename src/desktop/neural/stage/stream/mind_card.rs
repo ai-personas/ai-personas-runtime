@@ -1117,7 +1117,13 @@ pub(super) fn paint_mind_card_with_delta(
                                     ui.label(format!("Focus {} on Stage & Drawer", person.label));
                                 });
 
-                                paint_mini_state_chip(ui, person.state, p, dark);
+                                paint_mini_state_chip(
+                                    ui,
+                                    person.state,
+                                    person.waiting_on.as_deref(),
+                                    p,
+                                    dark,
+                                );
                                 if has_rejection_streak {
                                     rej_chip_rect = Some(paint_mini_rejection_chip(
                                         ui,
@@ -3731,7 +3737,13 @@ fn measure_mini_state_chip_width(ui: &Ui, state: NowState) -> f32 {
         + 10.0_f32
 }
 
-fn paint_mini_state_chip(ui: &mut Ui, state: NowState, p: theme::Palette, dark: bool) {
+fn paint_mini_state_chip(
+    ui: &mut Ui,
+    state: NowState,
+    waiting_on: Option<&str>,
+    p: theme::Palette,
+    dark: bool,
+) {
     let tone = state_color(state, p);
     let fill = if tone == p.muted {
         p.field
@@ -3742,7 +3754,7 @@ fn paint_mini_state_chip(ui: &mut Ui, state: NowState, p: theme::Palette, dark: 
     let g = WidgetText::from(design::semibold(state.label(), 9.5_f32).color(ink))
         .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
     let sz = g.size();
-    let (r, _) = ui.allocate_exact_size(vec2(sz.x + 10.0_f32, 15.5_f32), Sense::hover());
+    let (r, resp) = ui.allocate_exact_size(vec2(sz.x + 10.0_f32, 15.5_f32), Sense::hover());
     ui.painter().rect(
         r,
         CornerRadius::same(7),
@@ -3755,6 +3767,20 @@ fn paint_mini_state_chip(ui: &mut Ui, state: NowState, p: theme::Palette, dark: 
         g,
         ink,
     );
+    if state == NowState::Waiting {
+        let wait_reason = waiting_on.map(str::trim).filter(|s| !s.is_empty());
+        resp.on_hover_ui(|ui| {
+            if let Some(reason) = wait_reason {
+                ui.label(format!(
+                    "{reason}\nStill reachable by direct peer messages, room updates, or a quiescent coordination wake."
+                ));
+            } else {
+                ui.label(
+                    "Waiting · still reachable by direct peer messages, room updates, or a quiescent coordination wake.",
+                );
+            }
+        });
+    }
 }
 
 fn paint_passing_pill(

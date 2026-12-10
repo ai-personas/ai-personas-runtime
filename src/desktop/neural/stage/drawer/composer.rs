@@ -219,6 +219,7 @@ pub(super) fn room_composer(
         egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Enter);
     let shortcut_pressed = has_focus && ui.input_mut(|i| i.consume_shortcut(&send_shortcut));
 
+    let multi_peer = work_node.members.len() > 1;
     let hint = if state.msg_target == "*" {
         let clipped = clip(&work_node.title, 34);
         if clipped.ends_with('…') || clipped.ends_with("...") {
@@ -226,6 +227,11 @@ pub(super) fn room_composer(
         } else {
             format!("Message everyone on {clipped}…")
         }
+    } else if multi_peer {
+        format!(
+            "Addressed to {} · visible to peers in this work…",
+            view.model.label(&state.msg_target)
+        )
     } else {
         format!("Message {}…", view.model.label(&state.msg_target))
     };
@@ -249,29 +255,50 @@ pub(super) fn room_composer(
                 p,
                 dark,
             )
+            .on_hover_text("Address everyone (*) in this work")
             .clicked()
             {
                 state.msg_target = "*".to_owned();
             }
             for m in &work_node.members {
                 let sel = state.msg_target == *m;
+                let member_label = view.model.label(m);
+                let chip_tip = if multi_peer {
+                    format!("Addressed to {member_label} · visible to peers in this work")
+                } else {
+                    format!("Address {member_label}")
+                };
                 if composer_recipient_chip(
                     ui,
                     view,
                     Some(m.as_str()),
-                    view.model.label(m),
+                    member_label,
                     view.color(m),
                     sel,
                     p,
                     dark,
                 )
+                .on_hover_text(chip_tip)
                 .clicked()
                 {
                     state.msg_target = m.clone();
                 }
             }
         });
-        ui.add_space(7.0_f32);
+        if state.msg_target != "*" && multi_peer {
+            ui.add_space(3.0_f32);
+            ui.label(
+                RichText::new(format!(
+                    "Addressed to {} · visible to peers in this work",
+                    view.model.label(&state.msg_target)
+                ))
+                .size(10.5_f32)
+                .color(p.muted),
+            );
+            ui.add_space(5.0_f32);
+        } else {
+            ui.add_space(7.0_f32);
+        }
 
         let shell_stroke = if has_focus {
             Stroke::new(1.3_f32, p.ink(recipient_tone))
@@ -323,8 +350,21 @@ pub(super) fn room_composer(
                     );
                     ui.label(RichText::new("send").size(10.5_f32).color(p.muted));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let send_tip = if state.msg_target == "*" {
+                            "Send to everyone (*) in this work".to_owned()
+                        } else if multi_peer {
+                            format!(
+                                "Send addressed to {} · visible to peers in this work",
+                                view.model.label(&state.msg_target)
+                            )
+                        } else {
+                            format!("Send to {}", view.model.label(&state.msg_target))
+                        };
                         ui.add_enabled_ui(can_send, |ui| {
-                            if theme::primary_btn(ui, "Send").clicked() {
+                            if theme::primary_btn(ui, "Send")
+                                .on_hover_text(send_tip)
+                                .clicked()
+                            {
                                 trigger_send = true;
                             }
                         });
@@ -434,11 +474,20 @@ pub(super) fn direct_inline_composer(
         state.msg_target = persona_id.to_owned();
         state.msg_draft.clear();
     }
+    let multi_peer = view
+        .model
+        .work(work_id)
+        .is_some_and(|w| w.members.len() > 1);
     editorial_card(ui, None, |ui| {
         let can_send = !view.busy && !state.msg_draft.trim().is_empty();
         let mut trigger_send = false;
         let row_h = ui.spacing().interact_size.y.max(28.0_f32);
         let row = vec2(ui.available_width(), row_h);
+        let send_tip = if multi_peer {
+            format!("Addressed to {persona_label} · visible to peers in this work")
+        } else {
+            format!("Send to {persona_label}")
+        };
         ui.allocate_ui_with_layout(
             row,
             egui::Layout::right_to_left(egui::Align::Center),
@@ -453,7 +502,10 @@ pub(super) fn direct_inline_composer(
                     });
                 }
                 ui.add_enabled_ui(can_send, |ui| {
-                    if theme::primary_btn(ui, "Send").clicked() {
+                    if theme::primary_btn(ui, "Send")
+                        .on_hover_text(send_tip.as_str())
+                        .clicked()
+                    {
                         trigger_send = true;
                     }
                 });
@@ -463,7 +515,7 @@ pub(super) fn direct_inline_composer(
                             .text_styles
                             .insert(egui::TextStyle::Body, FontId::proportional(13.5_f32));
                         let hint = format!("Message {persona_label}…");
-                        let resp = ui.add(
+                        let mut resp = ui.add(
                             egui::TextEdit::singleline(&mut state.msg_draft)
                                 .id(ui.make_persistent_id(("persona-dm", persona_id)))
                                 .font(FontId::proportional(13.5_f32))
@@ -471,6 +523,9 @@ pub(super) fn direct_inline_composer(
                                 .margin(egui::Margin::symmetric(8, 5))
                                 .desired_width(f32::INFINITY),
                         );
+                        if multi_peer {
+                            resp = resp.on_hover_text(send_tip.as_str());
+                        }
                         if resp.lost_focus()
                             && ui.input(|i| i.key_pressed(egui::Key::Enter))
                             && can_send
@@ -481,6 +536,16 @@ pub(super) fn direct_inline_composer(
                 });
             },
         );
+        if multi_peer {
+            ui.add_space(3.0_f32);
+            ui.label(
+                RichText::new(format!(
+                    "Addressed to {persona_label} · visible to peers in this work"
+                ))
+                .size(10.5_f32)
+                .color(theme::palette(ui).muted),
+            );
+        }
         if trigger_send {
             let text = state.msg_draft.trim().to_owned();
             actions.push(Action::SendMessage {

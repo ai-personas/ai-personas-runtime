@@ -8,7 +8,7 @@ use super::{
     tools::{AssessModel, Probe},
     Result,
 };
-use crate::persona_model::{Appraisal, FeatureContract, ModelPackage};
+use crate::persona_model::{Appraisal, Evaluation, FeatureContract, ModelPackage};
 use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -421,7 +421,17 @@ fn is_isolated_leak_reference(db: &Connection, reference: &str) -> Result<bool> 
         return Ok(true);
     }
     if let Some(digest) = reference.strip_prefix("object:") {
-        if store::object::<ModelPackage>(db, digest).is_ok() {
+        if store::object::<ModelPackage>(db, digest).is_ok()
+            || store::object::<Evaluation>(db, digest).is_ok()
+        {
+            return Ok(true);
+        }
+        let snapshot_leak: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM invocations WHERE snapshot=?1)",
+            [digest],
+            |r| r.get(0),
+        )?;
+        if snapshot_leak {
             return Ok(true);
         }
         let versioned_leak: bool = db.query_row(
@@ -434,10 +444,10 @@ fn is_isolated_leak_reference(db: &Connection, reference: &str) -> Result<bool> 
         }
         let event_leak: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM events e JOIN objects o ON o.digest=e.digest
-             WHERE e.kind IN ('personal_trial_proposed','model_changed','tool_result')
+             WHERE e.kind IN ('personal_trial_proposed','personal_practice','appraisal_selected','model_changed','tool_result')
                AND (e.digest=?1 OR json_extract(CAST(o.bytes AS TEXT),'$.result')=?2)
-               AND (e.kind IN ('personal_trial_proposed','model_changed')
-                 OR json_extract(CAST(o.bytes AS TEXT),'$.tool') IN ('persona.assess','persona.patch','persona.initialize','development.update','development.close','persona.read')))",
+               AND (e.kind IN ('personal_trial_proposed','personal_practice','appraisal_selected','model_changed')
+                 OR json_extract(CAST(o.bytes AS TEXT),'$.tool') IN ('persona.assess','persona.patch','persona.initialize','persona.evaluate','persona.read','persona.paths','persona.revision_uses','persona.replay_input','development.update','development.close','development.index')))",
             rusqlite::params![digest, reference],
             |r| r.get(0),
         )?;
@@ -450,9 +460,9 @@ fn is_isolated_leak_reference(db: &Connection, reference: &str) -> Result<bool> 
     {
         let event_leak: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM events e JOIN objects o ON o.digest=e.digest
-             WHERE e.seq=?1 AND e.kind IN ('personal_trial_proposed','model_changed','tool_result')
-               AND (e.kind IN ('personal_trial_proposed','model_changed')
-                 OR json_extract(CAST(o.bytes AS TEXT),'$.tool') IN ('persona.assess','persona.patch','persona.initialize','development.update','development.close','persona.read')))",
+             WHERE e.seq=?1 AND e.kind IN ('personal_trial_proposed','personal_practice','appraisal_selected','model_changed','tool_result')
+               AND (e.kind IN ('personal_trial_proposed','personal_practice','appraisal_selected','model_changed')
+                 OR json_extract(CAST(o.bytes AS TEXT),'$.tool') IN ('persona.assess','persona.patch','persona.initialize','persona.evaluate','persona.read','persona.paths','persona.revision_uses','persona.replay_input','development.update','development.close','development.index')))",
             [seq],
             |r| r.get(0),
         )?;
@@ -471,15 +481,29 @@ fn is_isolated_leak_reference(db: &Connection, reference: &str) -> Result<bool> 
             .optional()?;
         if let Some(digest) = decision_digest {
             if let Ok(decision) = store::object::<Value>(db, &digest) {
-                if decision["persona_maintenance"]["kind"] == "trial"
-                    || decision["next_model"]["kind"]
-                        .as_str()
-                        .is_some_and(|k| k != "preserve")
+                if matches!(
+                    decision["persona_maintenance"]["kind"].as_str(),
+                    Some("trial" | "defer")
+                ) || decision["next_model"]["kind"]
+                    .as_str()
+                    .is_some_and(|k| k != "preserve")
                     || decision["operations"].as_array().is_some_and(|ops| {
                         ops.iter().any(|op| {
                             matches!(
                                 op["tool"].as_str(),
-                                Some("persona.assess" | "persona.patch" | "persona.initialize")
+                                Some(
+                                    "persona.assess"
+                                        | "persona.patch"
+                                        | "persona.initialize"
+                                        | "persona.evaluate"
+                                        | "persona.read"
+                                        | "persona.paths"
+                                        | "persona.revision_uses"
+                                        | "persona.replay_input"
+                                        | "development.update"
+                                        | "development.close"
+                                        | "development.index"
+                                )
                             )
                         })
                     })

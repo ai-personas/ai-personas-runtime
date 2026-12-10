@@ -2242,7 +2242,27 @@ fn compute_colab_ctx_and_slots(
 
     // Enable parallel slots scaled to available VRAM/RAM while preserving at least
     // 24K-32K context per slot so multi-persona 30K-token prompts never truncate.
-    let mut parallel_slots: u32 = if effective_mem_gb >= 64.0 && !uses_host_ram {
+    // Remote llama-server runs with `--cont-batching --kv-unified` (one shared q8_0 KV pool
+    // across all slots), so extra GPU slots add negligible KV VRAM overhead.
+    let mut parallel_slots: u32 = if engine == ColabServingEngine::LlamaServer {
+        if !uses_host_ram {
+            if effective_mem_gb >= 64.0 {
+                6
+            } else if effective_mem_gb >= 36.0 {
+                5
+            } else if effective_mem_gb >= 22.0 {
+                4
+            } else if effective_mem_gb >= 16.0 {
+                2
+            } else {
+                1
+            }
+        } else if effective_mem_gb >= 48.0 {
+            2
+        } else {
+            1
+        }
+    } else if effective_mem_gb >= 64.0 && !uses_host_ram {
         4
     } else if effective_mem_gb >= 36.0 && !uses_host_ram {
         3
@@ -2276,25 +2296,42 @@ fn compute_colab_ctx_and_slots(
                 (28_000.0 + spec.total_params_b.max(0.5).sqrt() * 38_000.0)
                     .clamp(28_672.0, 360_000.0)
             };
-            // Remote llama-server runs q8_0 KV cache (on GPU and CPU).
+            // Remote llama-server runs q8_0 KV cache (on GPU and CPU) with
+            // `--cont-batching --kv-unified`, sharing one unified KV pool across all
+            // `--parallel` slots.
             let q8_bpt = f16_bpt * (34.0 / 64.0);
             let max_tokens = ((usable_gb * 1_073_741_824.0) / q8_bpt.max(1024.0)) as u64;
-            let pool_cap = if uses_host_ram { 65_536 } else { 131_072 };
+            let pool_cap: u64 = if uses_host_ram {
+                65_536
+            } else if effective_mem_gb >= 64.0 {
+                196_608
+            } else if effective_mem_gb >= 36.0 {
+                163_840
+            } else if effective_mem_gb >= 22.0 {
+                131_072
+            } else {
+                65_536
+            };
             let max_rounded = (((max_tokens / 4096) * 4096).min(pool_cap)) as u32;
             let min_slot_ctx = 8_192u32.min(max_model_ctx);
-            // In llama-server, `--ctx-size` is divided across `--parallel` slots.
-            // Never split VRAM into <24K per slot just to enable multi-slot concurrency;
-            // 1 slot with 32K+ context beats 2 slots with 16K that fail on 30K prompts.
+            // Even with `--kv-unified`, concurrent active sequences share the pool.
+            // Require >=24K tokens per concurrent slot (or >=96K unified pool for up to 4
+            // slots on >=22 GB GPUs) so multi-persona prompts batch cleanly without eviction.
             let min_parallel_per_slot = 24_576u32.min(max_model_ctx);
 
             for slots in (2..=parallel_slots).rev() {
-                if max_rounded >= min_parallel_per_slot.saturating_mul(slots) {
-                    let per_slot_raw = (max_rounded / slots).min(desired_per_slot);
-                    let per_slot = ((per_slot_raw / 4_096) * 4_096)
-                        .max(min_parallel_per_slot)
-                        .min(max_model_ctx);
-                    let pool = per_slot.saturating_mul(slots).min(pool_cap as u32);
-                    if pool >= min_parallel_per_slot.saturating_mul(slots) {
+                let min_pool_needed = min_parallel_per_slot.saturating_mul(slots);
+                let unified_min = 96_000u32.min(max_model_ctx.saturating_mul(slots));
+                let unified_gpu_ok = !uses_host_ram
+                    && effective_mem_gb >= 22.0
+                    && slots <= 4
+                    && max_rounded >= unified_min;
+                if max_rounded >= min_pool_needed || unified_gpu_ok {
+                    let desired_pool = desired_per_slot
+                        .saturating_mul(slots)
+                        .min(pool_cap as u32);
+                    let pool = max_rounded.min(desired_pool);
+                    if pool >= min_pool_needed || (unified_gpu_ok && pool >= unified_min) {
                         return (pool, slots);
                     }
                 }
@@ -3098,7 +3135,7 @@ fn spawn_kernel_proxy(
         .arg("--remote-key-file")
         .arg(remote_server::REMOTE_KEY_FILE)
         .arg("--max-kernels")
-        .arg(max_kernels.max(2).to_string())
+        .arg(max_kernels.clamp(2, 6).to_string())
         .arg("--idle-timeout")
         .arg("900")
         .arg("--colab-bin")
@@ -4617,7 +4654,7 @@ where
             &key_path,
             port,
             actual_remote_port,
-            actual_parallel_slots.max(2),
+            actual_parallel_slots.clamp(2, 6),
             &final_model_id,
             &log_path,
             tried_ssh,
@@ -4630,8 +4667,10 @@ where
     };
 
     let started_unix = now_unix();
-    let vm_started_unix = prior_state
-        .filter(|p| p.colab_endpoint_id.is_some() && p.colab_endpoint_id == colab_endpoint_id)
+    let same_vm_prior = prior_state
+        .as_ref()
+        .filter(|p| p.colab_endpoint_id.is_some() && p.colab_endpoint_id == colab_endpoint_id);
+    let vm_started_unix = same_vm_prior
         .map(|p| p.vm_started_unix.unwrap_or(p.started_unix))
         .filter(|t| *t > 0 && *t <= started_unix)
         .unwrap_or(started_unix);
@@ -4668,6 +4707,24 @@ where
         (None, None) => None,
     };
     let fell_back_hw = actual_accel != req.accelerator || actual_high_mem != high_mem;
+    let preserved_prior_fallback = if fell_back_hw {
+        None
+    } else {
+        same_vm_prior.filter(|p| {
+            p.requested_accelerator.is_some() && p.requested_accelerator != Some(actual_accel)
+        })
+    };
+    let (requested_accelerator, requested_high_mem, fallback_note) = if fell_back_hw {
+        (Some(req.accelerator), Some(high_mem), combined_fallback_note)
+    } else if let Some(prior) = preserved_prior_fallback {
+        (
+            prior.requested_accelerator,
+            prior.requested_high_mem,
+            combined_fallback_note.or_else(|| prior.fallback_note.clone()),
+        )
+    } else {
+        (None, None, combined_fallback_note)
+    };
 
     let mut state = ManagedColabState {
         bridge_pid: child_guard.pid(),
@@ -4702,9 +4759,9 @@ where
         cu_balance_snapshot,
         remote_gpu_name,
         remote_vram_gb,
-        requested_accelerator: fell_back_hw.then_some(req.accelerator),
-        requested_high_mem: fell_back_hw.then_some(high_mem),
-        fallback_note: combined_fallback_note,
+        requested_accelerator,
+        requested_high_mem,
+        fallback_note,
     };
 
     // Persist starting state immediately so crashes/restarts can always reclaim the bridge PID.

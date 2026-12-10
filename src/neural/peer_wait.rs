@@ -12,8 +12,8 @@ use std::collections::BTreeSet;
 
 /// Check whether an event `(kind, target)` emitted in this activity will actually
 /// wake a waiting peer under `store::wait_signal` / `store::matching_event`.
-/// Only checks the inbox filter (`on_events` or completely unfiltered wait);
-/// `on_peer_publication` and `on_peer_settled` are checked separately.
+/// Only checks inbox wake conditions (direct peer knock, `on_events`, or completely
+/// unfiltered wait); `on_peer_publication` and `on_peer_settled` are checked separately.
 pub(super) fn wait_matches_inbox_event(
     continuation: &Value,
     peer: &str,
@@ -23,6 +23,22 @@ pub(super) fn wait_matches_inbox_event(
 ) -> bool {
     if target != peer && target != "*" {
         return false;
+    }
+    if continuation["kind"].as_str().is_some_and(|k| k != "wait") {
+        return false;
+    }
+    // Mirrors store::wait_signal: a direct peer knock addressed specifically to a waiting
+    // peer always wakes their voluntary Wait (never Continuation::Stop), even when on_events
+    // only listed ["user_message"] or they are waiting on peer settlement/publication.
+    // Broadcast target="*" remains governed by on_events below.
+    if from_peer
+        && target == peer
+        && matches!(
+            kind,
+            "message" | "handoff_offered" | "contribution_proposal" | "agreement_proposed"
+        )
+    {
+        return true;
     }
     let on_events = continuation["on_events"].as_array();
     let on_peer_settled = continuation["on_peer_settled"].as_array();
